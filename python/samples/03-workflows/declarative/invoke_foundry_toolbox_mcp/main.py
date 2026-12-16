@@ -31,7 +31,7 @@ from agent_framework.declarative import (
 from agent_framework.foundry import FoundryChatClient
 from azure.core.credentials import TokenCredential
 from azure.identity import AzureCliCredential, get_bearer_token_provider
-from toolbox_provisioning import (  # ty: ignore[unresolved-import]  # pyrefly: ignore[missing-import]
+from toolbox_provisioning import (  # ty: ignore[import-not-found]  # pyrefly: ignore[missing-import]
     create_sample_toolbox,
 )
 

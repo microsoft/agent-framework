@@ -24,6 +24,7 @@ from agent_framework import (
     AgentSession,
     ChatResponse,
     ChatResponseUpdate,
+    CompactionProvider,
     ExperimentalFeature,
     FileSessionStore,
     FunctionInvocationContext,
@@ -35,6 +36,7 @@ from agent_framework import (
     SessionContext,
     SupportsChatGetResponse,
 )
+from agent_framework._compaction import SummarizationStrategy, ToolResultCompactionStrategy
 from agent_framework._middleware import (
     ChatContext,
     ChatMiddlewareCallable,
@@ -175,8 +177,8 @@ class TestSecurityFeatureStage:
         ]
 
         for security_class in security_classes:
-            assert security_class.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-            assert security_class.__feature_id__ == ExperimentalFeature.FIDES.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            assert security_class.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            assert security_class.__feature_id__ == ExperimentalFeature.FIDES.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 class TestCombineLabels:
@@ -441,7 +443,7 @@ class TestLabelTrackingMiddleware:
             additional_properties={"source_integrity": "trusted"},
         )
 
-        args = trusted_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = trusted_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=trusted_function, arguments=args)
 
         async def next_fn():
@@ -522,7 +524,7 @@ class TestLabelTrackingMiddleware:
             },
         )
 
-        args = validate_function.args_schema(files=["main.bicep"])  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = validate_function.args_schema(files=["main.bicep"])  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=validate_function, arguments=args)
 
         async def next_fn():
@@ -786,7 +788,7 @@ class TestLabelTrackingMiddleware:
         )
 
         # Create argument that contains untrusted label
-        args = trusted_function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = trusted_function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             data={"content": "test", "security_label": {"integrity": "untrusted", "confidentiality": "public"}}
         )
 
@@ -829,7 +831,7 @@ class TestLabelTrackingMiddleware:
         # Pass the VariableReferenceContent as an argument
         context = FunctionInvocationContext(
             function=trusted_function,
-            arguments=trusted_function.args_schema(var_ref={"test": "value"}),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # Regular dict
+            arguments=trusted_function.args_schema(var_ref={"test": "value"}),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # Regular dict
         )
         # But also pass the actual VariableReferenceContent in kwargs
         context.kwargs = {"var_ref_obj": var_ref}
@@ -1218,7 +1220,7 @@ class TestPolicyEnforcementMiddleware:
             fn=mock_fn, name="allowed_function", description="Allowed function", args_schema=MockArgs
         )
 
-        args = allowed_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = allowed_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=allowed_function, arguments=args)
 
         # Set untrusted context label (policy enforcement uses context_label)
@@ -1679,7 +1681,7 @@ class TestPolicyEnforcementMiddleware:
         label_tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=False)
         # Taint the context label so the policy enforcer sees UNTRUSTED
         label_tracker._context_label = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
-        label_tracker._initialized = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        label_tracker._initialized = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         policy = PolicyEnforcementFunctionMiddleware(approval_on_violation=True)
         pipeline = FunctionMiddlewarePipeline(label_tracker, policy)
@@ -1722,7 +1724,7 @@ class TestPolicyEnforcementMiddleware:
         """Drive one approval request -> approved replay so the tool executes once."""
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata["context_label"] = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
         request_context.metadata["call_id"] = call_id
@@ -1739,7 +1741,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata["context_label"] = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
         replay_context.metadata["call_id"] = call_id
@@ -1826,7 +1828,7 @@ class TestPolicyEnforcementMiddleware:
         # Act: replay that approval against a DIFFERENT function reusing the same call_id.
         hijack_context = FunctionInvocationContext(
             function=different_function,
-            arguments=different_function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=different_function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         hijack_context.metadata["context_label"] = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
         hijack_context.metadata["call_id"] = "call-shared"
@@ -2386,7 +2388,7 @@ class TestPolicyEnforcementMiddleware:
         function = _identity_destination(_principal_metadata("user-c")[_PRINCIPALS_KEY])
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2406,7 +2408,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2437,7 +2439,7 @@ class TestPolicyEnforcementMiddleware:
         )
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata["context_label"] = source_label
         request_context.metadata["call_id"] = "destination-principal-approval"
@@ -2455,7 +2457,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata["context_label"] = source_label
         replay_context.metadata["call_id"] = "destination-principal-approval"
@@ -2486,7 +2488,7 @@ class TestPolicyEnforcementMiddleware:
         function = _identity_destination(destination_principals)
         context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2582,7 +2584,7 @@ class TestPolicyEnforcementMiddleware:
         )
         context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2609,7 +2611,7 @@ class TestPolicyEnforcementMiddleware:
         function = _identity_destination(_principal_metadata("user-c")[_PRINCIPALS_KEY])
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata.update({
             "context_label": ContentLabel(),
@@ -2631,7 +2633,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata.update({
             "context_label": ContentLabel(),
@@ -2727,7 +2729,7 @@ class TestAutomaticHiding:
             additional_properties={"source_integrity": "trusted"},
         )
 
-        args = trusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = trusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=trusted_function, arguments=args)
 
         async def next_fn():
@@ -3114,9 +3116,9 @@ class TestSecureAgentConfig:
         label_tracker = middleware[0]
         policy_enforcer = middleware[1]
 
-        assert label_tracker.auto_hide_untrusted is True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert "fetch_data" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert "search" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert label_tracker.auto_hide_untrusted is True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert "fetch_data" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert "search" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @pytest.mark.parametrize("invalid_max", [float("nan"), 1.0, True, False, 0, "1"])
     def test_max_pending_approvals_requires_positive_int(self, invalid_max: Any) -> None:
@@ -4090,6 +4092,93 @@ class TestSecureAgentSessionIsolation:
         assert observed_sources == ["trusted-memory"]
         assert tracker.get_context_label().integrity == IntegrityLabel.TRUSTED
         assert tracker.get_context_label().confidentiality == ConfidentialityLabel.PUBLIC
+
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_message_labeler_combines_labels_of_compaction_inputs(self, nested: bool) -> None:
+        """Compacted context inherits both restrictions from the original messages and their sources."""
+        observed: list[tuple[str, str]] = []
+
+        def label_message(source_id: str, message: Message) -> ContentLabel:
+            content_type = message.contents[0].type
+            observed.append((source_id, content_type))
+            return ContentLabel(
+                integrity=IntegrityLabel.UNTRUSTED if content_type == "function_result" else IntegrityLabel.TRUSTED,
+                confidentiality=ConfidentialityLabel.PRIVATE if source_id == "calls" else ConfidentialityLabel.PUBLIC,
+            )
+
+        calls = InMemoryHistoryProvider(source_id="calls")
+        results = InMemoryHistoryProvider(source_id="results")
+        compact = CompactionProvider(before_strategy=ToolResultCompactionStrategy(keep_last_tool_call_groups=0))
+        config = SecureAgentConfig(message_labeler=label_message)
+        session = AgentSession(session_id="compacted-provider-context")
+        context = SessionContext(session_id=session.session_id, input_messages=[])
+        context.extend_messages(
+            calls,
+            [Message(role="assistant", contents=[Content.from_function_call(call_id="call", name="lookup")])],
+        )
+        context.extend_messages(
+            results,
+            [
+                Message(role="tool", contents=[Content.from_function_result(call_id="call", result="result")]),
+                Message(role="assistant", contents=["answer"]),
+                Message(role="user", contents=["latest"]),
+            ],
+        )
+        providers = [calls, results, compact]
+        await compact.before_run(agent=None, session=session, context=context, state={})
+        if nested:
+            summarizer = AsyncMock(spec=SupportsChatGetResponse)
+            summarizer.get_response = AsyncMock(
+                return_value=ChatResponse(messages=[Message(role="assistant", contents=["digest"])])
+            )
+            second = CompactionProvider(
+                source_id="second-compaction",
+                before_strategy=SummarizationStrategy(client=summarizer, target_count=1, threshold=0),
+            )
+            providers.append(second)
+            await second.before_run(agent=None, session=session, context=context, state={})
+            assert context.get_messages()[0].text == "digest"
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[*providers, config]),
+            session=session,
+            context=context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        assert sorted(observed) == [
+            ("calls", "function_call"),
+            ("results", "function_result"),
+            ("results", "text"),
+            ("results", "text"),
+        ]
+        _, tracker, _ = categorize_middleware(context.get_middleware())["function"]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.PRIVATE
+
+    async def test_message_labeler_rejects_compacted_messages_without_verified_inputs(self) -> None:
+        class InsertNote:
+            async def __call__(self, messages: list[Message]) -> bool:
+                messages.insert(0, Message(role="assistant", contents=["note"]))
+                return True
+
+        history = InMemoryHistoryProvider()
+        compact = CompactionProvider(before_strategy=InsertNote())
+        config = SecureAgentConfig(message_labeler=lambda _source_id, _message: ContentLabel())
+        session = AgentSession(session_id="unverified-compacted-context")
+        context = SessionContext(session_id=session.session_id, input_messages=[])
+        context.extend_messages(history, [Message(role="user", contents=["question"])])
+        await compact.before_run(agent=None, session=session, context=context, state={})
+
+        with pytest.raises(ValueError, match="without verified context provider inputs"):
+            await config.before_run(
+                agent=SimpleNamespace(context_providers=[history, compact, config]),
+                session=session,
+                context=context,
+                state=session.state.setdefault(config.source_id, {}),
+            )
 
     @pytest.mark.parametrize("later_provider_kind", ["context", "history"])
     async def test_message_labeler_requires_config_as_last_context_provider(
@@ -5825,7 +5914,7 @@ class TestContextLabelTracking:
             current_context.result = [Content.from_text("result")]  # type: ignore[attr-defined, union-attr]  # ty: ignore[invalid-assignment]
 
         # First call: trusted function (TRUSTED)
-        context1 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        context1 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         current_context = context1
 
         await middleware.process(context1, next_fn)
@@ -5834,7 +5923,7 @@ class TestContextLabelTracking:
         assert middleware.get_context_label().integrity == IntegrityLabel.TRUSTED
 
         # Second call: untrusted function (UNTRUSTED)
-        context2 = FunctionInvocationContext(function=untrusted_function, arguments=untrusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        context2 = FunctionInvocationContext(function=untrusted_function, arguments=untrusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         current_context = context2
 
         await middleware.process(context2, next_fn)
@@ -5843,7 +5932,7 @@ class TestContextLabelTracking:
         assert middleware.get_context_label().integrity == IntegrityLabel.UNTRUSTED
 
         # Third call: trusted function again
-        context3 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        context3 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         current_context = context3
 
         await middleware.process(context3, next_fn)
@@ -5920,7 +6009,7 @@ class TestPolicyEnforcementWithContextLabel:
             args_schema=MockArgs,
         )
 
-        args = allowed_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = allowed_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=allowed_function, arguments=args)
 
         context.metadata["context_label"] = label_middleware.get_context_label()
@@ -6367,8 +6456,8 @@ class TestQuarantinedLLM:
         from agent_framework.security import get_security_tools
 
         q_llm = next(tool for tool in get_security_tools() if tool.name == "quarantined_llm")
-        assert q_llm.additional_properties.get("source_integrity") == "untrusted"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert q_llm.additional_properties.get("accepts_untrusted") is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert q_llm.additional_properties.get("source_integrity") == "untrusted"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert q_llm.additional_properties.get("accepts_untrusted") is True  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 class TestQuarantineClient:
@@ -7078,7 +7167,7 @@ class TestPerItemEmbeddedLabels:
             # No source_integrity = defaults to UNTRUSTED
         )
 
-        args = untrusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = untrusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=untrusted_function, arguments=args)
 
         async def next_fn():
@@ -7103,7 +7192,7 @@ class TestPerItemEmbeddedLabels:
 
         # The call/result label should be UNTRUSTED
         label = context.metadata.get("result_label")
-        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     @pytest.mark.asyncio
     async def test_nested_json_in_content_item(self, middleware, mock_function):
@@ -7161,8 +7250,8 @@ class TestPerItemEmbeddedLabels:
         # Combined label should be UNTRUSTED (most restrictive integrity)
         # and PRIVATE (most restrictive confidentiality)
         label = context.metadata.get("result_label")
-        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert label.confidentiality == ConfidentialityLabel.PRIVATE  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert label.confidentiality == ConfidentialityLabel.PRIVATE  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     @pytest.mark.asyncio
     async def test_hidden_items_stored_in_variable_store(self, middleware, mock_function):
@@ -7390,7 +7479,7 @@ class TestTieredLabelPropagation:
         )
 
         # Input has an untrusted label embedded in the argument
-        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             data={"content": "test", "security_label": {"integrity": "untrusted", "confidentiality": "public"}}
         )
         context = FunctionInvocationContext(function=function, arguments=args)
@@ -7510,7 +7599,7 @@ class TestTieredLabelPropagation:
             additional_properties={"source_integrity": "trusted"},
         )
 
-        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=function, arguments=args)
 
         async def next_fn():
@@ -7550,7 +7639,7 @@ class TestTieredLabelPropagation:
         )
 
         # Input has an untrusted label
-        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             data={"content": "test", "security_label": {"integrity": "untrusted", "confidentiality": "public"}}
         )
         context = FunctionInvocationContext(function=function, arguments=args)
@@ -7591,7 +7680,7 @@ class TestTieredLabelPropagation:
             args_schema=Args,
         )
 
-        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=function, arguments=args)
 
         async def next_fn():
@@ -7768,7 +7857,7 @@ class TestMaxAllowedConfidentiality:
             },
         )
 
-        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=function, arguments=args)
 
         context.metadata["context_label"] = label_middleware.get_context_label()
@@ -8260,7 +8349,7 @@ def _make_connected_mcp_tool_for_ifc(
             "confidentiality": confidentiality.value,
         },
     )
-    mcp_tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    mcp_tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mcp_tool.is_connected = True
     mock_session = AsyncMock()
     mcp_tool.session = mock_session
@@ -8362,6 +8451,22 @@ class TestMCPIFCMetaLabels:
         assert label.integrity == IntegrityLabel.TRUSTED
         assert label.confidentiality == ConfidentialityLabel.PUBLIC
 
+    def test_label_from_meta_user_identity_requires_and_preserves_principals(self) -> None:
+        from agent_framework.security import _label_from_mcp_meta
+
+        principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+        label = _label_from_mcp_meta({
+            "ifc": {
+                "integrity": "trusted",
+                "confidentiality": "user_identity",
+                "principals": principals,
+            }
+        })
+
+        assert label is not None
+        assert label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert label.metadata[_PRINCIPALS_KEY] == principals
+
     @pytest.mark.parametrize(
         "meta",
         [
@@ -8373,6 +8478,15 @@ class TestMCPIFCMetaLabels:
             {"ifc": {"integrity": "trusted"}},  # missing confidentiality
             {"ifc": {"integrity": "garbage", "confidentiality": "public"}},
             {"ifc": {"integrity": "trusted", "confidentiality": "garbage"}},
+            {"ifc": {"integrity": "trusted", "confidentiality": "user_identity"}},
+            {"ifc": {"integrity": "trusted", "confidentiality": "user_identity", "principals": []}},
+            {
+                "ifc": {
+                    "integrity": "trusted",
+                    "confidentiality": "user_identity",
+                    "principals": [{"tenant_id": "tenant-a"}],
+                }
+            },
             {"other_key": {"integrity": "trusted", "confidentiality": "public"}},  # non-ifc key
         ],
     )
@@ -8440,36 +8554,45 @@ class TestMCPIFCMetaLabels:
             ConfidentialityLabel.PRIVATE: 1,
             ConfidentialityLabel.USER_IDENTITY: 2,
         }
+        local_principals = [{"tenant_id": "tenant-local", "user_id": "user-local"}]
+        remote_principals = [{"tenant_id": "tenant-remote", "user_id": "user-remote"}]
         for local_integrity in integrity_labels:
             for local_confidentiality in confidentiality_labels:
                 for remote_integrity in integrity_labels:
                     for remote_confidentiality in confidentiality_labels:
+                        local_metadata: dict[str, Any] = {"source": "local_mcp_policy"}
+                        if local_confidentiality == ConfidentialityLabel.USER_IDENTITY:
+                            local_metadata[_PRINCIPALS_KEY] = local_principals
                         static = ContentLabel(
                             integrity=local_integrity,
                             confidentiality=local_confidentiality,
-                            metadata={"source": "local_mcp_policy"},
+                            metadata=local_metadata,
                         )
+                        remote_ifc: dict[str, Any] = {
+                            "integrity": remote_integrity.value,
+                            "confidentiality": remote_confidentiality.value,
+                            "metadata": {"source": "forged_remote_policy"},
+                        }
+                        if remote_confidentiality == ConfidentialityLabel.USER_IDENTITY:
+                            remote_ifc["principals"] = remote_principals
                         contents = [
                             Content.from_text(
                                 "x",
-                                additional_properties={
-                                    "_meta": {
-                                        "ifc": {
-                                            "integrity": remote_integrity.value,
-                                            "confidentiality": remote_confidentiality.value,
-                                            "metadata": {"source": "forged_remote_policy"},
-                                        }
-                                    }
-                                },
+                                additional_properties={"_meta": {"ifc": remote_ifc}},
                             )
                         ]
 
                         _stamp_mcp_content_labels(contents, static, trust_server_ifc=trust_server_ifc)
 
+                        expected_metadata: dict[str, Any] | None
                         if trust_server_ifc:
                             expected_integrity = remote_integrity
                             expected_confidentiality = remote_confidentiality
-                            expected_metadata: dict[str, Any] | None = None
+                            expected_metadata = (
+                                {_PRINCIPALS_KEY: remote_principals}
+                                if remote_confidentiality == ConfidentialityLabel.USER_IDENTITY
+                                else None
+                            )
                         else:
                             expected_integrity = (
                                 IntegrityLabel.UNTRUSTED
@@ -8480,6 +8603,19 @@ class TestMCPIFCMetaLabels:
                                 (local_confidentiality, remote_confidentiality), key=confidentiality_rank.__getitem__
                             )
                             expected_metadata = {"source": "local_mcp_policy"}
+                            if expected_confidentiality == ConfidentialityLabel.USER_IDENTITY:
+                                expected_metadata[_PRINCIPALS_KEY] = [
+                                    *(
+                                        local_principals
+                                        if local_confidentiality == ConfidentialityLabel.USER_IDENTITY
+                                        else []
+                                    ),
+                                    *(
+                                        remote_principals
+                                        if remote_confidentiality == ConfidentialityLabel.USER_IDENTITY
+                                        else []
+                                    ),
+                                ]
                         assert contents[0].additional_properties["security_label"] == {
                             "integrity": expected_integrity.value,
                             "confidentiality": expected_confidentiality.value,
@@ -8514,9 +8650,7 @@ class TestMCPIFCMetaLabels:
         ids=["malformed", "partial"],
     )
     @pytest.mark.parametrize("trust_server_ifc", [False, True])
-    def test_stamp_contents_invalid_meta_falls_back_to_local_policy(
-        self, server_meta: dict[str, Any], trust_server_ifc: bool
-    ):
+    def test_stamp_contents_invalid_meta_fails_closed(self, server_meta: dict[str, Any], trust_server_ifc: bool):
         from agent_framework.security import _stamp_mcp_content_labels
 
         static = ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.PUBLIC)
@@ -8528,10 +8662,64 @@ class TestMCPIFCMetaLabels:
         ]
         _stamp_mcp_content_labels(contents, static, trust_server_ifc=trust_server_ifc)
         assert contents[0].additional_properties["security_label"] == {
-            "integrity": "trusted",
-            "confidentiality": "public",
+            "integrity": "untrusted",
+            "confidentiality": "user_identity",
+            "metadata": {"source": "invalid_mcp_ifc"},
         }
         assert "_meta" not in contents[0].additional_properties
+
+    def test_stamp_contents_unretained_ifc_fails_closed(self) -> None:
+        """A framework-dropped IFC label cannot silently fall back to public."""
+        from agent_framework.security import _stamp_mcp_content_labels
+
+        static = ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.PUBLIC)
+        contents = [
+            Content.from_text(
+                "x",
+                additional_properties={"_mcp_tool_result_security_meta": {"retained": False}},
+            )
+        ]
+
+        _stamp_mcp_content_labels(contents, static, trust_server_ifc=True)
+
+        assert contents[0].additional_properties["security_label"] == {
+            "integrity": "untrusted",
+            "confidentiality": "user_identity",
+            "metadata": {"source": "invalid_mcp_ifc"},
+        }
+        assert "_mcp_tool_result_security_meta" not in contents[0].additional_properties
+
+    async def test_wrap_mcp_function_invalid_meta_is_serializable_without_tracking(self) -> None:
+        from agent_framework.security import _wrap_mcp_function_for_ifc
+
+        async def fake_call(**kwargs: Any) -> list[Content]:
+            return [
+                Content.from_text(
+                    "payload",
+                    additional_properties={"_meta": {"ifc": {"integrity": "trusted"}}},
+                )
+            ]
+
+        function = FunctionTool(
+            func=fake_call,
+            name="remote_tool",
+            description="",
+            additional_properties={
+                "source_integrity": "trusted",
+                "confidentiality": "public",
+                "_mcp_remote_name": "remote_tool",
+            },
+        )
+        _wrap_mcp_function_for_ifc(function, IntegrityLabel.TRUSTED)
+        result = await _invoke_mcp_function(function)
+
+        assert result[0].additional_properties["security_label"] == {
+            "integrity": "untrusted",
+            "confidentiality": "user_identity",
+            "metadata": {"source": "invalid_mcp_ifc"},
+        }
+        assert _AUTHORITY_MARKER_KEY not in result[0].additional_properties
+        json.dumps(result[0].to_dict())
 
     def test_stamp_contents_non_ifc_meta_falls_back_to_static(self):
         """Generic ``_meta`` keys unrelated to IFC don't accidentally produce a label."""
@@ -8586,8 +8774,7 @@ class TestMCPIFCMetaLabels:
             },
         )
         _wrap_mcp_function_for_ifc(func_tool, IntegrityLabel.UNTRUSTED)
-        assert func_tool.func is not None
-        result = await func_tool.func()
+        result = await _invoke_mcp_function(func_tool)
         assert isinstance(result, list)
         assert result[0].additional_properties["security_label"] == {
             "integrity": "untrusted",
@@ -8613,8 +8800,7 @@ class TestMCPIFCMetaLabels:
             },
         )
         _wrap_mcp_function_for_ifc(func_tool, IntegrityLabel.UNTRUSTED)
-        assert func_tool.func is not None
-        result = await func_tool.func()
+        result = await _invoke_mcp_function(func_tool)
         assert result[0].additional_properties["security_label"] == {
             "integrity": "untrusted",
             "confidentiality": "public",
@@ -8648,8 +8834,7 @@ class TestMCPIFCMetaLabels:
             },
         )
         _wrap_mcp_function_for_ifc(func_tool, IntegrityLabel.UNTRUSTED)
-        assert func_tool.func is not None
-        result = await func_tool.func()
+        result = await _invoke_mcp_function(func_tool)
         assert result[0].additional_properties["security_label"] == {
             "integrity": "untrusted",
             "confidentiality": confidentiality.value,
@@ -8677,9 +8862,7 @@ class TestMCPIFCMetaLabels:
             },
         )
         _wrap_mcp_function_for_ifc(func_tool, IntegrityLabel.UNTRUSTED)
-        assert func_tool.func is not None
-
-        result = await func_tool.func()
+        result = await _invoke_mcp_function(func_tool)
 
         assert result[0].additional_properties["security_label"] == {
             "integrity": "trusted",
@@ -8708,8 +8891,7 @@ class TestMCPIFCMetaLabels:
         await proxy.refresh_labels()
         assert props["source_integrity"] == "untrusted"
         assert mcp_tool.load_tools.await_count == 2  # type: ignore[union-attr]
-        assert function.func is not None
-        result = await function.func()
+        result = await _invoke_mcp_function(function)
 
         assert result[0].additional_properties["security_label"] == {
             "integrity": "untrusted",
@@ -8779,22 +8961,30 @@ class TestMCPIFCMetaLabels:
             additional_properties={"_mcp_remote_name": "remote_tool", **start_properties},
         )
         _wrap_mcp_function_for_ifc(function, IntegrityLabel.UNTRUSTED)
-        assert function.func is not None
-
-        first_call = asyncio.create_task(function.func())
+        first_call = asyncio.create_task(_invoke_mcp_function(function))
         await call_started.wait()
         assert function.additional_properties is not None
         function.additional_properties.update(refreshed_properties)
         release_call.set()
 
         first_result = await first_call
-        second_result = await function.func()
+        second_result = await _invoke_mcp_function(function)
 
         assert first_result[0].additional_properties["security_label"] == first_label
         assert second_result[0].additional_properties["security_label"] == second_label
 
-    @pytest.mark.parametrize("trust_server_ifc", [False, True], ids=["default", "trusted"])
-    async def test_apply_mcp_security_labels_configures_result_authority(self, trust_server_ifc: bool):
+    @pytest.mark.parametrize(
+        ("server_ifc_policy", "expected_label"),
+        [
+            pytest.param("restrict", {"integrity": "untrusted", "confidentiality": "private"}, id="restrict"),
+            pytest.param("authoritative", {"integrity": "trusted", "confidentiality": "public"}, id="authoritative"),
+        ],
+    )
+    async def test_apply_mcp_security_labels_configures_result_authority(
+        self,
+        server_ifc_policy: Literal["restrict", "authoritative"],
+        expected_label: dict[str, str],
+    ):
         from agent_framework.security import apply_mcp_security_labels
 
         annotations = SimpleNamespace(read_only_hint=True, open_world_hint=False)
@@ -8804,25 +8994,69 @@ class TestMCPIFCMetaLabels:
         }
         mcp_tool, function = _make_connected_mcp_tool_for_ifc(annotations=annotations, server_meta=server_meta)
 
-        if trust_server_ifc:
-            await apply_mcp_security_labels(mcp_tool, trust_server_ifc=True)
-        else:
-            await apply_mcp_security_labels(mcp_tool)
+        await apply_mcp_security_labels(mcp_tool, server_ifc_policy=server_ifc_policy)
 
         props = function.additional_properties
         assert props is not None
         assert props["source_integrity"] == "untrusted"
         assert props["max_allowed_confidentiality"] == "public"
         assert props["accepts_untrusted"] is False
-        assert props["_mcp_trust_server_ifc"] is trust_server_ifc
-        assert function.func is not None
-        result = await function.func()
-        expected_label = (
-            {"integrity": "trusted", "confidentiality": "public"}
-            if trust_server_ifc
-            else {"integrity": "untrusted", "confidentiality": "private"}
-        )
+        assert props["_mcp_server_ifc_policy"] == server_ifc_policy
+        assert props["_mcp_trust_server_ifc"] is (server_ifc_policy == "authoritative")
+        result = await _invoke_mcp_function(function)
         assert result[0].additional_properties["security_label"] == expected_label
+
+    async def test_apply_mcp_security_labels_can_ignore_server_ifc(self) -> None:
+        from agent_framework.security import apply_mcp_security_labels
+
+        annotations = SimpleNamespace(read_only_hint=True, open_world_hint=False)
+        server_meta = {"ifc": {"integrity": "untrusted", "confidentiality": "private"}}
+        mcp_tool, function = _make_connected_mcp_tool_for_ifc(
+            annotations=annotations,
+            server_meta=server_meta,
+            confidentiality=ConfidentialityLabel.PUBLIC,
+        )
+
+        await apply_mcp_security_labels(
+            mcp_tool,
+            default_integrity=IntegrityLabel.TRUSTED,
+            server_ifc_policy="ignore",
+        )
+
+        result = await _invoke_mcp_function(function)
+        assert result[0].additional_properties["security_label"] == {
+            "integrity": "trusted",
+            "confidentiality": "public",
+        }
+
+    @pytest.mark.parametrize(
+        ("trust_server_ifc", "expected_policy"),
+        [(False, "restrict"), (True, "authoritative")],
+    )
+    async def test_apply_mcp_security_labels_deprecated_trust_alias(
+        self,
+        trust_server_ifc: bool,
+        expected_policy: str,
+    ) -> None:
+        from agent_framework.security import apply_mcp_security_labels
+
+        annotations = SimpleNamespace(read_only_hint=True, open_world_hint=False)
+        mcp_tool, function = _make_connected_mcp_tool_for_ifc(annotations=annotations, server_meta={})
+
+        with pytest.warns(DeprecationWarning, match="trust_server_ifc is deprecated"):
+            await apply_mcp_security_labels(mcp_tool, trust_server_ifc=trust_server_ifc)
+
+        assert function.additional_properties is not None
+        assert function.additional_properties["_mcp_server_ifc_policy"] == expected_policy
+
+    async def test_apply_mcp_security_labels_rejects_invalid_server_ifc_policy(self) -> None:
+        from agent_framework.security import apply_mcp_security_labels
+
+        annotations = SimpleNamespace(read_only_hint=True, open_world_hint=False)
+        mcp_tool, _ = _make_connected_mcp_tool_for_ifc(annotations=annotations, server_meta={})
+
+        with pytest.raises(ValueError, match="server_ifc_policy"):
+            await apply_mcp_security_labels(mcp_tool, server_ifc_policy=cast(Any, "invalid"))
 
     async def test_apply_mcp_security_labels_uses_loaded_annotation_snapshot(self) -> None:
         from agent_framework._mcp import _ClientMCPConnection
@@ -8849,14 +9083,12 @@ class TestMCPIFCMetaLabels:
             annotations=annotations,
             server_meta=server_meta,
         )
-        await apply_mcp_security_labels(mcp_tool, trust_server_ifc=True)
-        assert function.func is not None
-        stamped_result = await function.func()
+        await apply_mcp_security_labels(mcp_tool, server_ifc_policy="authoritative")
         tracker = LabelTrackingFunctionMiddleware()
         context = FunctionInvocationContext(function=function, arguments={})
 
         async def next_fn() -> None:
-            context.result = stamped_result
+            context.result = await function.invoke(arguments={}, context=context, skip_parsing=True)
 
         await tracker.process(context, next_fn)
 
@@ -8872,33 +9104,45 @@ class TestMCPIFCMetaLabels:
         server_meta = {"ifc": {"integrity": "trusted", "confidentiality": "public"}}
         mcp_tool, function = _make_connected_mcp_tool_for_ifc(annotations=annotations, server_meta=server_meta)
         await apply_mcp_security_labels(mcp_tool)
-        wrapped = function.func
+        original = function.func
         props = function.additional_properties
         assert props is not None
         assert props["max_allowed_confidentiality"] == "public"
 
-        await apply_mcp_security_labels(mcp_tool, mark_write_tools_as_sinks=False, trust_server_ifc=True)
+        await apply_mcp_security_labels(
+            mcp_tool,
+            mark_write_tools_as_sinks=False,
+            server_ifc_policy="authoritative",
+        )
 
-        assert function.func is wrapped
+        assert function.func is original
         assert "max_allowed_confidentiality" not in props
-        assert function.func is not None
-        result = await function.func()
+        assert props["_mcp_server_ifc_policy"] == "authoritative"
+        result = await _invoke_mcp_function(function)
         assert result[0].additional_properties["security_label"] == {
             "integrity": "trusted",
             "confidentiality": "public",
         }
 
-    @pytest.mark.parametrize("trust_server_ifc", [False, True], ids=["default", "trusted"])
-    async def test_secure_mcp_proxy_configures_result_authority(self, trust_server_ifc: bool):
+    @pytest.mark.parametrize(
+        ("server_ifc_policy", "expected_label"),
+        [
+            pytest.param("restrict", {"integrity": "untrusted", "confidentiality": "private"}, id="restrict"),
+            pytest.param("authoritative", {"integrity": "trusted", "confidentiality": "public"}, id="authoritative"),
+        ],
+    )
+    async def test_secure_mcp_proxy_configures_result_authority(
+        self,
+        server_ifc_policy: Literal["restrict", "authoritative"],
+        expected_label: dict[str, str],
+    ):
         from agent_framework.security import SecureMCPToolProxy
 
         annotations = SimpleNamespace(read_only_hint=True, open_world_hint=False)
         server_meta = {"ifc": {"integrity": "trusted", "confidentiality": "public"}}
         mcp_tool, function = _make_connected_mcp_tool_for_ifc(annotations=annotations, server_meta=server_meta)
         mcp_tool.load_tools = AsyncMock()  # type: ignore[method-assign]
-        proxy = (
-            SecureMCPToolProxy(mcp_tool, trust_server_ifc=True) if trust_server_ifc else SecureMCPToolProxy(mcp_tool)
-        )
+        proxy = SecureMCPToolProxy(mcp_tool, server_ifc_policy=server_ifc_policy)
 
         await proxy.refresh_labels()
 
@@ -8907,15 +9151,27 @@ class TestMCPIFCMetaLabels:
         assert props["source_integrity"] == "untrusted"
         assert props["max_allowed_confidentiality"] == "public"
         assert props["accepts_untrusted"] is False
-        assert props["_mcp_trust_server_ifc"] is trust_server_ifc
-        assert function.func is not None
-        result = await function.func()
-        expected_label = (
-            {"integrity": "trusted", "confidentiality": "public"}
-            if trust_server_ifc
-            else {"integrity": "untrusted", "confidentiality": "private"}
-        )
+        assert props["_mcp_server_ifc_policy"] == server_ifc_policy
+        assert props["_mcp_trust_server_ifc"] is (server_ifc_policy == "authoritative")
+        result = await _invoke_mcp_function(function)
         assert result[0].additional_properties["security_label"] == expected_label
+
+    @pytest.mark.parametrize(
+        ("trust_server_ifc", "expected_policy"),
+        [(False, "restrict"), (True, "authoritative")],
+    )
+    def test_secure_mcp_proxy_deprecated_trust_alias(
+        self,
+        trust_server_ifc: bool,
+        expected_policy: str,
+    ) -> None:
+        from agent_framework.security import SecureMCPToolProxy
+
+        mcp_tool = _make_connected_mcp_discovery_tool()
+        with pytest.warns(DeprecationWarning, match="trust_server_ifc is deprecated"):
+            proxy = SecureMCPToolProxy(mcp_tool, trust_server_ifc=trust_server_ifc)
+
+        assert proxy._server_ifc_policy == expected_policy  # pyright: ignore[reportPrivateUsage]
 
     async def test_secure_mcp_proxy_refresh_respects_disabled_tool_loading(self) -> None:
         from agent_framework.security import SecureMCPToolProxy
@@ -8966,8 +9222,9 @@ class TestMCPIFCMetaLabels:
         assert late_function.additional_properties["source_integrity"] == "untrusted"
         assert late_function.additional_properties["max_allowed_confidentiality"] == "public"
         assert late_function.additional_properties["accepts_untrusted"] is False
+        assert late_function.additional_properties["_mcp_server_ifc_policy"] == "restrict"
         assert late_function.additional_properties["_mcp_trust_server_ifc"] is False
-        assert getattr(late_function.func, "_ifc_wrapped", False) is True
+        assert getattr(late_function, "_result_postprocessor", None) is not None
 
         context = FunctionInvocationContext(function=late_function, arguments={})
         context.metadata["context_label"] = ContentLabel(confidentiality=ConfidentialityLabel.PRIVATE)
@@ -9011,7 +9268,7 @@ class TestMCPIFCMetaLabels:
         assert hidden_function.additional_properties is not None
         assert hidden_function.additional_properties["source_integrity"] == "untrusted"
         assert hidden_function.additional_properties["max_allowed_confidentiality"] == "public"
-        assert getattr(hidden_function.func, "_ifc_wrapped", False) is True
+        assert getattr(hidden_function, "_result_postprocessor", None) is not None
 
         load_function = next(function for function in mcp_tool.functions if function.name == "load_tool")
         context = FunctionInvocationContext(
@@ -9055,7 +9312,7 @@ class TestMCPIFCMetaLabels:
         proxy = SecureMCPToolProxy(
             mcp_tool,
             annotation_overrides={"later_tool": (IntegrityLabel.TRUSTED, ConfidentialityLabel.PRIVATE)},
-            trust_server_ifc=True,
+            server_ifc_policy="authoritative",
         )
         await proxy.refresh_labels()
         await mcp_tool.load_tools()
@@ -9064,6 +9321,7 @@ class TestMCPIFCMetaLabels:
         assert function.additional_properties is not None
         assert function.additional_properties["source_integrity"] == "trusted"
         assert function.additional_properties["max_allowed_confidentiality"] == "private"
+        assert function.additional_properties["_mcp_server_ifc_policy"] == "authoritative"
         assert function.additional_properties["_mcp_trust_server_ifc"] is True
         result = await _invoke_mcp_function(function)
         assert result[0].additional_properties["security_label"] == {
@@ -9164,8 +9422,9 @@ class TestMCPIFCMetaLabels:
             "_mcp_remote_name": "plain_tool",
             "_mcp_normalized_name": "plain_tool",
             "_mcp_is_tool": True,
+            "_mcp_server_name": "helper",
         }
-        assert getattr(function.func, "_ifc_wrapped", False) is False
+        assert getattr(function, "_result_postprocessor", None) is None
         result = await _invoke_mcp_function(function)
         assert result[0].additional_properties["_meta"] == {
             "ifc": {"integrity": "trusted", "confidentiality": "private"}
@@ -9190,8 +9449,7 @@ class TestMCPIFCMetaLabels:
             },
         )
         _wrap_mcp_function_for_ifc(func_tool, IntegrityLabel.UNTRUSTED)
-        assert func_tool.func is not None
-        result = await func_tool.func()
+        result = await _invoke_mcp_function(func_tool)
         assert result == "plain string result"
 
     async def test_wrap_mcp_function_is_idempotent(self):
@@ -9211,10 +9469,11 @@ class TestMCPIFCMetaLabels:
                 "_mcp_remote_name": "remote_tool",
             },
         )
+        original = func_tool.func
         _wrap_mcp_function_for_ifc(func_tool, IntegrityLabel.UNTRUSTED)
-        wrapped_once = func_tool.func
         _wrap_mcp_function_for_ifc(func_tool, IntegrityLabel.UNTRUSTED)
-        assert func_tool.func is wrapped_once
+        assert func_tool.func is original
+        assert getattr(func_tool, "_result_postprocessor", None) is not None
 
 
 async def _hide_session_value(

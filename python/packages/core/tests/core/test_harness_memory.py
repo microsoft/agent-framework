@@ -635,11 +635,11 @@ async def test_memory_context_provider_tools_and_automation(tmp_path) -> None:
     search_memory_transcripts = _tool_by_name(tools, "search_memory_transcripts")
     consolidate_memories = _tool_by_name(tools, "consolidate_memories")
 
-    write_result = await write_memory.invoke(arguments={"topic": "travel", "memory": "Visit Oslo in June."})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    write_result = await write_memory.invoke(arguments={"topic": "travel", "memory": "Visit Oslo in June."})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     created_topic = json.loads(write_result[0].text)
     assert created_topic["topic"] == "travel"
 
-    list_result = await list_memory_topics.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    list_result = await list_memory_topics.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert [entry["topic"] for entry in json.loads(list_result[0].text)] == ["travel"]
 
     await agent.run("Please remember that I prefer concise answers.", session=session)
@@ -651,12 +651,12 @@ async def test_memory_context_provider_tools_and_automation(tmp_path) -> None:
     assert preferences_topic.summary == "Prefers concise answers."
     assert preferences_topic.memories == ["Prefers concise answers."]
 
-    transcript_search_result = await search_memory_transcripts.invoke(arguments={"query": "concise", "limit": 5})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    transcript_search_result = await search_memory_transcripts.invoke(arguments={"query": "concise", "limit": 5})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     search_payload = json.loads(transcript_search_result[0].text)
     assert search_payload[0]["role"] == "user"
     assert "concise answers" in search_payload[0]["text"]
 
-    consolidate_result = await consolidate_memories.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    consolidate_result = await consolidate_memories.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(consolidate_result[0].text)["consolidated_topics"] >= 1
 
 
@@ -913,8 +913,8 @@ async def test_memory_context_provider_uses_explicit_consolidation_client(tmp_pa
     write_memory = _tool_by_name(tools, "write_memory")
     consolidate_memories = _tool_by_name(tools, "consolidate_memories")
 
-    await write_memory.invoke(arguments={"topic": "travel", "memory": "Visit Oslo in June."})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    await consolidate_memories.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    await write_memory.invoke(arguments={"topic": "travel", "memory": "Visit Oslo in June."})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    await consolidate_memories.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     travel_topic = store.get_topic(session, source_id=DEFAULT_MEMORY_SOURCE_ID, topic="travel")
     assert travel_topic.summary == "Consolidated by the cheaper client."
@@ -940,7 +940,7 @@ async def test_memory_context_provider_preserves_concurrent_writes_to_same_topic
     memories = [f"Concurrent memory {index}." for index in range(20)]
 
     await asyncio.gather(
-        *(write_memory.invoke(arguments={"topic": "preferences", "memory": memory}) for memory in memories)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        *(write_memory.invoke(arguments={"topic": "preferences", "memory": memory}) for memory in memories)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     )
 
     topic = store.get_topic(session, source_id=DEFAULT_MEMORY_SOURCE_ID, topic="preferences")
@@ -1396,11 +1396,11 @@ async def test_memory_session_stays_pending_when_extraction_is_cancelled_after_a
 
 def test_memory_harness_classes_are_marked_experimental() -> None:
     """Memory harness public classes should expose HARNESS experimental metadata."""
-    assert MemoryIndexEntry.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute, deprecated]
-    assert MemoryTopicRecord.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute, deprecated]
-    assert MemoryStore.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute, deprecated]
-    assert MemoryFileStore.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute, deprecated]
-    assert MemoryContextProvider.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute, deprecated]
+    assert MemoryIndexEntry.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute, deprecated]
+    assert MemoryTopicRecord.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute, deprecated]
+    assert MemoryStore.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute, deprecated]
+    assert MemoryFileStore.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute, deprecated]
+    assert MemoryContextProvider.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute, deprecated]
     assert ".. warning:: Experimental" in MemoryContextProvider.__doc__  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator, deprecated]
 
 

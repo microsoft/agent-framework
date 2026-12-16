@@ -50,14 +50,12 @@ describe('Issue routing workflow', () => {
     assert.doesNotMatch(job('prepare'), /\$\{\{ github\.event\.issue\.(?:body|title) \}\}/);
   });
 
-  it('isolates team credentials and OIDC from the agent and its artifacts', () => {
+  it('prepares with the read-only workflow token and keeps credentials out of the agent', () => {
     const prepare = job('prepare');
-    assert.match(prepare, /environment: github-app-auth/);
-    assert.match(prepare, /id-token: write/);
-    assert.match(prepare, /issues-permission: read/);
-    assert.match(prepare, /pull-requests-permission: read/);
+    assert.doesNotMatch(prepare, /environment:|id-token: write|github-app-token|secrets\./);
+    assert.match(prepare, /^    permissions:\n      actions: read\n      contents: read\n      issues: read\n    outputs:/m);
     assert.match(prepare, /persist-credentials: false/);
-    assert.match(prepare, /TEAM_NAME: \$\{\{ secrets.DEVELOPER_TEAM \}\}/);
+    assert.match(prepare, /AUTOMATIC: \$\{\{ inputs.automatic \}\}/);
     const exported = prepare.match(/^    outputs:\n((?:      .+\n)+)/m)[1];
     assert.deepEqual([...exported.matchAll(/^      (\w+):/gm)].map(match => match[1]).sort(),
       ['issue_number', 'issue_type', 'should_route']);
@@ -116,7 +114,7 @@ describe('Issue routing workflow', () => {
     assert.ok(prepare.includes("github.event_name != 'issue_comment' ||"));
     assert.ok(prepare.includes(reply.replace(/\s+/g, ' ')));
     assert.match(job('prepare'), /actions: read/);
-    assert.match(job('prepare'), /actionsGithub: getOctokit\(process.env.ACTIONS_TOKEN\)/);
+    assert.match(job('prepare'), /actionsGithub: github,/);
   });
 
   it('keeps the publishing step that marks a run as routed', () => {

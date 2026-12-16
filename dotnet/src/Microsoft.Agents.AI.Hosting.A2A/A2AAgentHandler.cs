@@ -26,22 +26,38 @@ internal sealed class A2AAgentHandler : IAgentHandler
     /// </summary>
     private const string ConfigurationPropertyKey = "a2a.configuration";
 
-    private readonly AIHostAgent _hostAgent;
+    private readonly AIAgent _agent;
+    private readonly AgentSessionStore _sessionStore;
+    private readonly IsolationKeyScopedAgentSessionStoreFactory _isolationFactory;
     private readonly AgentRunMode _runMode;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="A2AAgentHandler"/> class.
     /// </summary>
-    /// <param name="hostAgent">The hosted agent that provides the execution logic.</param>
+    /// <param name="agent">The agent that provides the execution logic.</param>
+    /// <param name="sessionStore">The store that persists the agent's sessions.</param>
+    /// <param name="isolationFactory">Creates, at the start of each run, the store that isolates sessions per caller.</param>
     /// <param name="runMode">Controls which A2A artifact the agent response is returned as.</param>
+    /// <remarks>
+    /// Session keys contain the A2A context identifier and the agent's <see cref="AIAgent.Name"/> as the
+    /// <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition. The caller's isolation key is added by the
+    /// store that <paramref name="isolationFactory"/> creates for each run.
+    /// </remarks>
     public A2AAgentHandler(
-        AIHostAgent hostAgent,
+        AIAgent agent,
+        AgentSessionStore sessionStore,
+        IsolationKeyScopedAgentSessionStoreFactory isolationFactory,
         AgentRunMode runMode)
     {
-        ArgumentNullException.ThrowIfNull(hostAgent);
+        ArgumentNullException.ThrowIfNull(agent);
+        ArgumentException.ThrowIfNullOrWhiteSpace(agent.Name, nameof(agent) + "." + nameof(agent.Name));
+        ArgumentNullException.ThrowIfNull(sessionStore);
+        ArgumentNullException.ThrowIfNull(isolationFactory);
         ArgumentNullException.ThrowIfNull(runMode);
 
-        this._hostAgent = hostAgent;
+        this._agent = agent;
+        this._sessionStore = sessionStore;
+        this._isolationFactory = isolationFactory;
         this._runMode = runMode;
     }
 
@@ -129,8 +145,13 @@ internal sealed class A2AAgentHandler : IAgentHandler
     /// </remarks>
     private async Task HandleNewMessageAsync(RequestContext context, AgentEventQueue eventQueue, bool aggregateTaskUpdates, CancellationToken cancellationToken)
     {
+#pragma warning disable MAAI001
+        FeatureUsage.MarkUsed((int)FeatureIndex.HostingAgent);
+#pragma warning restore MAAI001
         var contextId = context.ContextId ?? Guid.NewGuid().ToString("N");
-        var session = await this._hostAgent.GetOrCreateSessionAsync(contextId, cancellationToken).ConfigureAwait(false);
+        var sessionKey = this.CreateSessionKey(contextId);
+        var sessionStore = await this._isolationFactory.CreateStoreAsync(this._sessionStore, cancellationToken).ConfigureAwait(false);
+        var session = await sessionStore.GetOrCreateSessionAsync(this._agent, sessionKey, cancellationToken).ConfigureAwait(false);
 
         // AIAgent does not support resuming from arbitrary prior tasks.
         // Throw explicitly so the client gets a clear error rather than a response
@@ -148,7 +169,7 @@ internal sealed class A2AAgentHandler : IAgentHandler
 
         var options = CreateRunOptions(context);
 
-        var updates = this._hostAgent.RunStreamingAsync(chatMessages, session, options, cancellationToken);
+        var updates = this._agent.RunStreamingAsync(chatMessages, session, options, cancellationToken);
 
         bool executionFailed = false;
         try
@@ -183,14 +204,19 @@ internal sealed class A2AAgentHandler : IAgentHandler
         }
         finally
         {
-            await this.SaveSessionAsync(contextId, session, suppressFailure: executionFailed).ConfigureAwait(false);
+            await this.SaveSessionAsync(sessionStore, sessionKey, session, suppressFailure: executionFailed).ConfigureAwait(false);
         }
     }
 
     private async Task HandleTaskUpdateAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
     {
+#pragma warning disable MAAI001
+        FeatureUsage.MarkUsed((int)FeatureIndex.HostingAgent);
+#pragma warning restore MAAI001
         var contextId = context.ContextId ?? Guid.NewGuid().ToString("N");
-        var session = await this._hostAgent.GetOrCreateSessionAsync(contextId, cancellationToken).ConfigureAwait(false);
+        var sessionKey = this.CreateSessionKey(contextId);
+        var sessionStore = await this._isolationFactory.CreateStoreAsync(this._sessionStore, cancellationToken).ConfigureAwait(false);
+        var session = await sessionStore.GetOrCreateSessionAsync(this._agent, sessionKey, cancellationToken).ConfigureAwait(false);
 
         List<ChatMessage> chatMessages = ExtractChatMessagesFromTaskHistory(context.Task);
 
@@ -200,7 +226,7 @@ internal sealed class A2AAgentHandler : IAgentHandler
         bool executionFailed = false;
         try
         {
-            response = await this._hostAgent.RunAsync(
+            response = await this._agent.RunAsync(
                 chatMessages,
                 session: session,
                 options: options,
@@ -220,7 +246,7 @@ internal sealed class A2AAgentHandler : IAgentHandler
         }
         finally
         {
-            await this.SaveSessionAsync(contextId, session, suppressFailure: executionFailed).ConfigureAwait(false);
+            await this.SaveSessionAsync(sessionStore, sessionKey, session, suppressFailure: executionFailed).ConfigureAwait(false);
         }
 
         if (response.ContinuationToken is null)
@@ -243,11 +269,11 @@ internal sealed class A2AAgentHandler : IAgentHandler
         }
     }
 
-    private async Task SaveSessionAsync(string contextId, AgentSession session, bool suppressFailure)
+    private async Task SaveSessionAsync(AgentSessionStore sessionStore, AgentSessionStoreKey sessionKey, AgentSession session, bool suppressFailure)
     {
         try
         {
-            await this._hostAgent.SaveSessionAsync(contextId, session, CancellationToken.None).ConfigureAwait(false);
+            await sessionStore.SaveSessionAsync(this._agent, sessionKey, session, CancellationToken.None).ConfigureAwait(false);
         }
 #pragma warning disable CA1031, RCS1075 // Preserve the exception already propagating from agent execution.
         catch (Exception) when (suppressFailure)
@@ -428,4 +454,7 @@ internal sealed class A2AAgentHandler : IAgentHandler
             Role = Role.Agent,
             Parts = [new Part { Text = "The agent encountered an unexpected error and could not complete the request." }]
         };
+
+    private AgentSessionStoreKey CreateSessionKey(string contextId) =>
+        new AgentSessionStoreKey(contextId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, this._agent.Name!);
 }
