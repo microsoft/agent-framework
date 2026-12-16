@@ -60,6 +60,8 @@ internal sealed class WorkflowFormulaState
 
     public IEnumerable<string> Keys(string scopeName) => this.GetScope(scopeName).Keys;
 
+    public IEnumerable<string> SensitivityKeys(string scopeName) => this.GetScope(scopeName).Sensitivities.Keys;
+
     public FormulaValue Get(string variableName, string? scopeName = null)
     {
         if (this.GetScope(scopeName).TryGetValue(variableName, out FormulaValue? value))
@@ -170,6 +172,7 @@ internal sealed class WorkflowFormulaState
         async Task ReadScopeAsync(string scopeName, IReadOnlyCollection<string>? allowedKeys = null)
         {
             HashSet<string> keys = await context.ReadStateKeysAsync(scopeName, cancellationToken).ConfigureAwait(false);
+            string sensitivityScope = GetSensitivityScopeName(scopeName);
             foreach (string key in keys)
             {
                 if (allowedKeys?.Contains(key) == false)
@@ -177,7 +180,7 @@ internal sealed class WorkflowFormulaState
                     continue;
                 }
                 PortableValue? value = await context.ReadStateAsync<PortableValue>(key, scopeName, cancellationToken).ConfigureAwait(false);
-                SensitivityLevel sensitivity = await context.ReadStateAsync<SensitivityLevel>(key, GetSensitivityScopeName(scopeName), cancellationToken).ConfigureAwait(false);
+                SensitivityLevel sensitivity = await context.ReadStateAsync<SensitivityLevel>(key, sensitivityScope, cancellationToken).ConfigureAwait(false);
                 if (value is null)
                 {
                     this.Set(key, FormulaValue.NewBlank(), scopeName, sensitivity);
@@ -186,6 +189,17 @@ internal sealed class WorkflowFormulaState
                 FormulaValue formulaValue = value.ToFormula();
                 this.Set(key, formulaValue, scopeName, sensitivity);
                 Debug.WriteLine($"RESTORED: {scopeName}.{key} => {formulaValue.Type}");
+            }
+
+            HashSet<string> sensitivityKeys = await context.ReadStateKeysAsync(sensitivityScope, cancellationToken).ConfigureAwait(false);
+            foreach (string key in sensitivityKeys.Except(keys))
+            {
+                if (allowedKeys?.Contains(key) == false)
+                {
+                    continue;
+                }
+                SensitivityLevel sensitivity = await context.ReadStateAsync<SensitivityLevel>(key, sensitivityScope, cancellationToken).ConfigureAwait(false);
+                this.SetSensitivity(key, scopeName, sensitivity);
             }
 
             this.Bind(scopeName);

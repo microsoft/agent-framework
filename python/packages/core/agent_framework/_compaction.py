@@ -6,6 +6,8 @@ import json
 import logging
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -18,9 +20,15 @@ from typing import (
 )
 
 from ._feature_stage import ExperimentalFeature, experimental
-from ._sessions import ContextProvider
+from ._sessions import ContextProvider, SessionContext
 from ._telemetry import FeatureIndex, mark_feature_used
-from ._types import APPROVAL_REJECTION_RESULT_KEY, SKILL_CONTEXT_NAME_KEY, ChatResponse, Content, Message
+from ._types import (
+    _APPROVAL_REJECTION_RESULT_KEY,  # pyright: ignore[reportPrivateUsage]
+    SKILL_CONTEXT_NAME_KEY,
+    ChatResponse,
+    Content,
+    Message,
+)
 
 if TYPE_CHECKING:
     from ._clients import SupportsChatGetResponse
@@ -50,6 +58,17 @@ _SKILL_CONTEXT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"load_skill", "rea
 
 
 logger = logging.getLogger("agent_framework")
+
+# Record actual inputs only during provider compaction, not in serialized message annotations.
+_SUMMARY_INPUTS: ContextVar[dict[int, tuple[Message, tuple[Message, ...]]] | None] = ContextVar(
+    "_SUMMARY_INPUTS", default=None
+)
+
+
+def _record_summary_inputs(summary: Message, inputs: Iterable[Message]) -> None:
+    if (bindings := _SUMMARY_INPUTS.get()) is not None:
+        bindings[id(summary)] = (summary, tuple(inputs))
+
 
 _TOOL_CALL_CONTENT_TYPES: Final[set[str]] = {
     "function_call",
@@ -191,7 +210,7 @@ def _unambiguous_approval_pairs(messages: Sequence[Message]) -> list[tuple[int, 
 
 def _unambiguous_tool_call_output_pairs(messages: Sequence[Message]) -> list[tuple[int, int]]:
     """Pair tool results and approval requests with unambiguous declaration occurrences."""
-    unmatched_declaration_indices: dict[tuple[str, str], list[int]] = {}
+    unmatched_declaration_indices: dict[tuple[str, str, str], list[int]] = {}
     pairs: list[tuple[int, int]] = []
 
     for message_index, message in enumerate(messages):
@@ -203,20 +222,36 @@ def _unambiguous_tool_call_output_pairs(messages: Sequence[Message]) -> list[tup
                 and content.type in ("function_call", "computer_tool_call")
                 and content.call_id
             ):
-                unmatched_declaration_indices.setdefault((content.type, content.call_id), []).append(message_index)
+                unmatched_declaration_indices.setdefault((content.type, "", content.call_id), []).append(message_index)
+                continue
+            if (
+                message.role == "assistant"
+                and content.type == "search_tool_call"
+                and content.call_id
+                and content.tool_name
+            ):
+                unmatched_declaration_indices.setdefault(
+                    ("search_tool_call", content.tool_name, content.call_id), []
+                ).append(message_index)
                 continue
             if message.role == "assistant" and content.type == "function_approval_request":
                 function_call = getattr(content, "function_call", None)
                 call_id = getattr(function_call, "call_id", None)
-                candidates = unmatched_declaration_indices.get(("function_call", call_id)) if call_id else None
+                candidates = unmatched_declaration_indices.get(("function_call", "", call_id)) if call_id else None
                 if candidates is not None and len(candidates) == 1:
                     # The same declaration also owns the later tool result.
                     pairs.append((candidates[0], message_index))
                 continue
-            if content.type not in ("function_result", "computer_tool_result") or not content.call_id:
+            if content.type == "search_tool_result":
+                if not content.call_id or not content.tool_name:
+                    continue
+                identity = ("search_tool_call", content.tool_name, content.call_id)
+            elif content.type in ("function_result", "computer_tool_result") and content.call_id:
+                call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
+                identity = (call_type, "", content.call_id)
+            else:
                 continue
-            call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
-            candidates = unmatched_declaration_indices.get((call_type, content.call_id))
+            candidates = unmatched_declaration_indices.get(identity)
             if candidates is None or len(candidates) != 1:
                 continue
             pairs.append((candidates.pop(), message_index))
@@ -285,6 +320,8 @@ def _link_tool_call_result_spans(messages: Sequence[Message], spans: list[dict[s
         result_span_index = span_by_message_index[result_message_index]
         if declaration_span_index < result_span_index and union(result_span_index, declaration_span_index):
             linked = True
+            if _has_content_type(messages[declaration_message_index], "search_tool_call"):
+                spans[result_span_index]["kind"] = spans[declaration_span_index]["kind"]
     if not linked:
         return
 
@@ -318,7 +355,7 @@ def group_messages(
     Returns:
         Ordered list of lightweight span dicts with keys:
         ``group_id``, ``kind``, ``start_index``, ``end_index``, ``has_reasoning``.
-        Non-contiguous function or computer call/result spans share a group id.
+        Non-contiguous function, computer, and native search call/result spans share a group id.
     """
     _ensure_message_ids(messages, id_offset=id_offset, reserved_ids=reserved_ids)
     spans: list[dict[str, Any]] = []
@@ -486,6 +523,14 @@ def _reconcile_compaction_summaries(  # pyright: ignore[reportUnusedFunction]
     warn_on_rejection: bool = False,
 ) -> None:
     """Reconcile summaries rooted in source-owned messages without persisting unrelated rewrites."""
+    # Decide whether to build dependency maps from the messages, not the configured strategy.
+    # Middleware or the inner client can insert summaries into the working list, while stale
+    # exclusions may remain only on source messages that are no longer in that list.
+    if not message_replacements and not any(
+        GROUP_ANNOTATION_KEY in message.additional_properties for message in chain(source_messages, working_messages)
+    ):
+        return
+
     source_messages_by_identity = {id(message): message for message in source_messages}
     source_messages_by_id: dict[str, list[Message]] = {}
     for source_message in source_messages:
@@ -887,7 +932,7 @@ def _reannotation_start(messages: Sequence[Message], index: int) -> int:
 
 
 def _tool_pair_reannotation_start(messages: Sequence[Message], start_index: int) -> int:
-    unmatched_declaration_indices: dict[tuple[str, str], list[int]] = {}
+    unmatched_declaration_indices: dict[tuple[str, str, str], list[int]] = {}
     matching_indices: list[int] = []
     for message_index, message in enumerate(messages):
         if message.role not in ("assistant", "tool"):
@@ -898,12 +943,28 @@ def _tool_pair_reannotation_start(messages: Sequence[Message], start_index: int)
                 and content.type in ("function_call", "computer_tool_call")
                 and content.call_id
             ):
-                unmatched_declaration_indices.setdefault((content.type, content.call_id), []).append(message_index)
+                unmatched_declaration_indices.setdefault((content.type, "", content.call_id), []).append(message_index)
                 continue
-            if content.type not in ("function_result", "computer_tool_result") or not content.call_id:
+            if (
+                message.role == "assistant"
+                and content.type == "search_tool_call"
+                and content.call_id
+                and content.tool_name
+            ):
+                unmatched_declaration_indices.setdefault(
+                    ("search_tool_call", content.tool_name, content.call_id), []
+                ).append(message_index)
                 continue
-            call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
-            candidates = unmatched_declaration_indices.get((call_type, content.call_id))
+            if content.type == "search_tool_result":
+                if not content.call_id or not content.tool_name:
+                    continue
+                identity = ("search_tool_call", content.tool_name, content.call_id)
+            elif content.type in ("function_result", "computer_tool_result") and content.call_id:
+                call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
+                identity = (call_type, "", content.call_id)
+            else:
+                continue
+            candidates = unmatched_declaration_indices.get(identity)
             if not candidates:
                 continue
             if message_index >= start_index:
@@ -957,7 +1018,12 @@ def annotate_message_groups(
         start_index = min(candidate_starts)
 
     start_index = _reannotation_start(messages, start_index)
-    start_index = _tool_pair_reannotation_start(messages, start_index)
+    while True:
+        expanded_start = _tool_pair_reannotation_start(messages, start_index)
+        if expanded_start >= start_index:
+            break
+        # Expanding for one interleaved pair can expose an earlier result/call pair.
+        start_index = expanded_start
 
     # Linked groups can be non-contiguous, so the last prefix message does not
     # necessarily carry the highest group index.
@@ -1307,7 +1373,7 @@ def _completed_function_call_pairs(
         if (
             call.name == tool_name
             and result.exception is None
-            and result.additional_properties.get(APPROVAL_REJECTION_RESULT_KEY) is not True
+            and result.additional_properties.get(_APPROVAL_REJECTION_RESULT_KEY) is not True
             and (include_consumed or call.additional_properties.get(_AGENT_COMPACTION_TRIGGER_CONSUMED_KEY) is not True)
         )
     ]
@@ -1728,7 +1794,7 @@ class UnloadSkillsCompactionStrategy:
             if (
                 result is None
                 or result.exception is not None
-                or result.additional_properties.get(APPROVAL_REJECTION_RESULT_KEY) is True
+                or result.additional_properties.get(_APPROVAL_REJECTION_RESULT_KEY) is True
             ):
                 return None
             skill_name = result.additional_properties.get(SKILL_CONTEXT_NAME_KEY)
@@ -1999,11 +2065,10 @@ class ToolResultCompactionStrategy:
             if group_id in keep_ids:
                 continue
             group_msgs = grouped.get(group_id, [])
+            included_group_msgs = [msg for msg in group_msgs if not msg.additional_properties.get(EXCLUDED_KEY)]
             # Build a call_id -> tool-name map from tool-call contents.
             call_id_to_name: dict[str, str] = {}
-            for msg in group_msgs:
-                if msg.additional_properties.get(EXCLUDED_KEY, False):
-                    continue
+            for msg in included_group_msgs:
                 for content in msg.contents:
                     if content.type == "function_call" and content.call_id and content.name:
                         call_id_to_name[content.call_id] = content.name
@@ -2016,9 +2081,7 @@ class ToolResultCompactionStrategy:
 
             # Collect tool results with the tool name for context.
             tool_results: list[str] = []
-            for msg in group_msgs:
-                if msg.additional_properties.get(EXCLUDED_KEY, False):
-                    continue
+            for msg in included_group_msgs:
                 for content in msg.contents:
                     if content.type == "function_result":
                         result_text = content.result if isinstance(content.result, str) else str(content.result)
@@ -2068,6 +2131,7 @@ class ToolResultCompactionStrategy:
                 message_id=summary_id,
                 additional_properties=summary_additional_properties,
             )
+            _record_summary_inputs(summary_message, included_group_msgs)
             messages.insert(insertion_index, summary_message)
             annotate_message_groups(messages, from_index=insertion_index, force_reannotate=False)
             starts = _group_start_indices(messages)
@@ -2506,6 +2570,7 @@ class SummarizationStrategy:
             message_id=summary_id,
             additional_properties=summary_additional_properties,
         )
+        _record_summary_inputs(summary_message, messages_to_summarize)
 
         for message in messages_to_summarize:
             _set_group_summarized_by_summary_id(message, summary_id)
@@ -2662,6 +2727,51 @@ async def apply_compaction(
 COMPACTION_STATE_KEY: Final[str] = "_compaction_messages"
 
 
+def _set_attribution_source_id(message: Message, source_id: str) -> None:
+    attribution = message.additional_properties.get("_attribution")
+    merged: dict[str, Any] = dict(cast(Mapping[str, Any], attribution)) if isinstance(attribution, Mapping) else {}
+    merged["source_id"] = source_id
+    message.additional_properties["_attribution"] = merged
+
+
+def _resolve_synthetic_message_sources(
+    messages: Sequence[Message], source_by_id: Mapping[int, str]
+) -> dict[str, frozenset[str] | None]:
+    """Map synthetic summary ids to the sources of the messages they replace, or None when unknown."""
+    replaced_by_summary: dict[str, list[Message]] = {}
+    for message in messages:
+        annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
+        if isinstance(annotation, Mapping):
+            summary_id = cast(Mapping[str, Any], annotation).get(SUMMARIZED_BY_SUMMARY_ID_KEY)
+            if isinstance(summary_id, str):
+                replaced_by_summary.setdefault(summary_id, []).append(message)
+
+    resolved: dict[str, frozenset[str] | None] = {}
+
+    def resolve(summary_id: str, visiting: frozenset[str]) -> frozenset[str] | None:
+        if summary_id in resolved:
+            return resolved[summary_id]
+        if summary_id in visiting or not replaced_by_summary.get(summary_id):
+            return None
+        sources: set[str] = set()
+        for replaced in replaced_by_summary[summary_id]:
+            source = source_by_id.get(id(replaced))
+            if source is not None:
+                sources.add(source)
+                continue
+            nested = resolve(replaced.message_id, visiting | {summary_id}) if replaced.message_id else None
+            if nested is None:
+                resolved[summary_id] = None
+                return None
+            sources.update(nested)
+        resolved[summary_id] = frozenset(sources)
+        return resolved[summary_id]
+
+    for summary_id in replaced_by_summary:
+        resolve(summary_id, frozenset())
+    return resolved
+
+
 class CompactionProvider(ContextProvider):
     """Context provider that compacts messages before and after agent runs.
 
@@ -2755,31 +2865,77 @@ class CompactionProvider(ContextProvider):
             id(message): sid for sid, msgs in context.context_messages.items() for message in msgs
         }
 
-        await _run_compaction_strategy(
-            all_messages,
-            strategy=self.before_strategy,
-            tokenizer=self.tokenizer,
-            phase="before_run",
-        )
+        summary_inputs: dict[int, tuple[Message, tuple[Message, ...]]] = {}
+        token = _SUMMARY_INPUTS.set(summary_inputs)
+        try:
+            await _run_compaction_strategy(
+                all_messages,
+                strategy=self.before_strategy,
+                tokenizer=self.tokenizer,
+                phase="before_run",
+            )
+        finally:
+            _SUMMARY_INPUTS.reset(token)
 
         projected = project_included_messages(all_messages)
+        if isinstance(context, SessionContext):
+            bindings = context._compaction_inputs  # pyright: ignore[reportPrivateUsage]
 
-        # Rebuild provider message lists from the projected list, preserving source attribution
-        # and including new synthetic messages created by compaction strategies
-        rebuilt: dict[str, list[Message]] = {sid: [] for sid in context.context_messages}
-        fallback_sid = next(iter(rebuilt), self.source_id)
-        last_sid = fallback_sid
-        for message in projected:
-            # For new synthetic messages, use the last known source; for original messages, use their tracked source
-            sid = source_by_id.get(id(message), last_sid)
-            if sid not in rebuilt:
-                # If the source was somehow removed during compaction, fall back to the last known source
-                sid = last_sid
+            def original_inputs(message: Message) -> tuple[tuple[str, Message], ...] | None:
+                message_identity = id(message)
+                if message_identity in bindings:
+                    return bindings[message_identity][1]
+                if message_identity in source_by_id:
+                    return ((source_by_id[message_identity], message),)
+
+                inputs: dict[tuple[str, int], Message] = {}
+                if message_identity in summary_inputs:
+                    for child in summary_inputs[message_identity][1]:
+                        if not (origins := original_inputs(child)):
+                            inputs.clear()
+                            break
+                        inputs.update(((source, id(original)), original) for source, original in origins)
+                resolved = tuple((source, original) for (source, _), original in inputs.items()) or None
+                bindings[message_identity] = (message, resolved)
+                return resolved
+
+            for message in projected:
+                if id(message) not in source_by_id:
+                    original_inputs(message)
+
+        # Synthetic messages inherit a source only when everything they replace came from that one
+        # source; otherwise they go to this provider's own bucket so source-filtered history
+        # providers never persist content derived from other sources.
+        synthetic_sources = _resolve_synthetic_message_sources(all_messages, source_by_id)
+        bucket_order: list[str] = list(context.context_messages)
+        rebuilt: dict[str, list[Message]] = {sid: [] for sid in bucket_order}
+        projected_order: list[tuple[str, Message]] = []
+        for index, message in enumerate(projected):
+            sid = source_by_id.get(id(message))
+            if sid is None:
+                sources = synthetic_sources.get(message.message_id) if message.message_id else None
+                sid = next(iter(sources)) if sources is not None and len(sources) == 1 else self.source_id
+                _set_attribution_source_id(message, sid)
+                if sid not in rebuilt:
+                    next_sid = next(
+                        (source_by_id[id(later)] for later in projected[index + 1 :] if id(later) in source_by_id),
+                        None,
+                    )
+                    position = bucket_order.index(next_sid) if next_sid is not None else len(bucket_order)
+                    bucket_order.insert(position, sid)
+                    rebuilt[sid] = []
             rebuilt[sid].append(message)
-            last_sid = sid
+            projected_order.append((sid, message))
 
         context.context_messages.clear()
-        context.context_messages.update(rebuilt)
+        context.context_messages.update((sid, rebuilt[sid]) for sid in bucket_order)
+        if isinstance(context, SessionContext):
+            bucket_sources = (sid for sid in bucket_order for _ in rebuilt[sid])
+            context._compacted_message_order = (  # pyright: ignore[reportPrivateUsage]
+                tuple(projected_order)
+                if any(source != bucket for (source, _), bucket in zip(projected_order, bucket_sources, strict=True))
+                else ()
+            )
 
     async def after_run(
         self,
