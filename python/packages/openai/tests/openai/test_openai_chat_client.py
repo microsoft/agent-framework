@@ -29,6 +29,7 @@ from agent_framework import (
     FunctionTool,
     Message,
     ResponseStream,
+    SlidingWindowStrategy,
     SupportsChatGetResponse,
     SupportsCodeInterpreterTool,
     SupportsFileSearchTool,
@@ -38,6 +39,8 @@ from agent_framework import (
     TextSpanRegion,
     TruncationStrategy,
     WorkflowBuilder,
+    annotate_message_groups,
+    included_messages,
     tool,
 )
 from agent_framework._sessions import (
@@ -68,6 +71,7 @@ from openai.types.responses import (
     ResponseOutputTextAnnotationAddedEvent,
     ResponseStreamEvent,
 )
+from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
 from openai.types.responses.response_reasoning_summary_text_delta_event import (
     ResponseReasoningSummaryTextDeltaEvent,
@@ -85,7 +89,7 @@ from openai.types.responses.response_refusal_delta_event import ResponseRefusalD
 from openai.types.responses.response_refusal_done_event import ResponseRefusalDoneEvent
 from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
 from openai.types.responses.response_text_done_event import ResponseTextDoneEvent
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from pytest import param
 
 from agent_framework_openai import (
@@ -2244,6 +2248,7 @@ async def test_stateless_reasoning_group_without_encrypted_content_is_rejected_b
     assert "call_one" in message
     assert "call_two" in message
     assert "required reasoning replay data is missing or invalid" in message
+    assert "encrypted reasoning content" in message
     assert "service-side continuation" in message
     assert "atomic compaction" in message
     create.assert_not_awaited()
@@ -4062,6 +4067,332 @@ def test_parse_response_from_openai_with_file_search_call() -> None:
     assert result_content.tool_name == "file_search"
     assert result_content.status == "completed"
     assert result_content.result == {"results": mock_search_item.results}
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+def test_native_search_history_replays_as_one_provider_item_after_serialization(tool_name: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    item_type = f"{tool_name}_call"
+    item_id = "search_1"
+    if tool_name == "file_search":
+        added = SimpleNamespace(type=item_type, id=item_id, status="in_progress", queries=[])
+        done = SimpleNamespace(
+            type=item_type,
+            id=item_id,
+            status="completed",
+            queries=["complete query"],
+            results=[{"file_id": "file_1", "filename": "notes.txt", "score": 0.9, "text": "Result"}],
+        )
+        expected = {
+            "type": item_type,
+            "id": item_id,
+            "status": "completed",
+            "queries": ["complete query"],
+            "results": done.results,
+        }
+    else:
+        added = SimpleNamespace(type=item_type, id=item_id, status="in_progress", action={"type": "search"})
+        action = {"type": "search", "query": "complete query", "sources": [{"type": "url", "url": "https://x.test"}]}
+        done = SimpleNamespace(type=item_type, id=item_id, status="completed", action=action)
+        expected = {"type": item_type, "id": item_id, "status": "completed", "action": action}
+    call = Content.from_dict(client._parse_search_tool_call_content(added).to_dict())
+    result = Content.from_dict(client._parse_search_tool_result_content(done).to_dict())
+    messages = [
+        Message("assistant", [Content.from_text("before"), call]),
+        Message("assistant", [result, Content.from_text("after")]),
+    ]
+
+    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+    continuation = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=True)
+
+    assert [item["type"] for item in replay] == ["message", item_type, "message"]
+    assert replay[1] == expected
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[1])
+    assert [item["type"] for item in continuation] == ["message", "message"]
+
+
+def test_native_search_result_alone_retains_queries_after_serialization() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    item = SimpleNamespace(type="file_search_call", id="fs_1", status="completed", queries=["kestrel"], results=[])
+    result = Content.from_dict(client._parse_search_tool_result_content(item).to_dict())
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [result])], request_uses_service_side_storage=False
+    )
+
+    assert replay == [
+        {"type": "file_search_call", "id": "fs_1", "status": "completed", "queries": ["kestrel"], "results": []}
+    ]
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+
+
+@pytest.mark.parametrize("known_queries", [["known query"], []], ids=["known", "empty"])
+def test_native_search_replay_preserves_call_queries_when_result_metadata_is_empty(known_queries: list[str]) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    call = Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": known_queries})
+    result = Content.from_search_tool_result(
+        "fs_1",
+        tool_name="file_search",
+        result={"results": []},
+        additional_properties={"openai": {"search_queries": []}},
+    )
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [call, result])], request_uses_service_side_storage=False
+    )
+
+    assert replay[0]["queries"] == known_queries
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+
+
+@pytest.mark.parametrize("arguments", [{}, ""], ids=["empty-object", "malformed-json"])
+def test_stateless_web_search_replay_omits_item_without_a_valid_action(arguments: dict[str, Any] | str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    contents = [
+        Content.from_text_reasoning(id="rs_missing", text="reasoning"),
+        Content.from_search_tool_call("ws_1", tool_name="web_search", arguments=arguments),
+        Content.from_search_tool_result("ws_1", tool_name="web_search", result={"action": {}}),
+        Content.from_text("answer"),
+    ]
+    messages = [Message("assistant", contents)]
+
+    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    assert [item["type"] for item in replay] == ["message"]
+    assert "answer" in str(replay[0]["content"])
+    assert messages[0].contents == contents
+
+
+def test_stateless_web_search_replay_uses_valid_call_action_when_result_action_is_invalid() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    call = Content.from_search_tool_call("ws_1", tool_name="web_search", arguments=action)
+    result = Content.from_search_tool_result("ws_1", tool_name="web_search", result={"action": {"type": "invalid"}})
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [call, result])], request_uses_service_side_storage=False
+    )
+
+    assert replay == [{"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action}]
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+
+
+@pytest.mark.parametrize("action_source", ["result", "raw_call"])
+def test_stateless_web_search_replay_falls_back_from_malformed_arguments(action_source: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    call = Content.from_search_tool_call(
+        "ws_1",
+        tool_name="web_search",
+        arguments="{",
+        raw_representation={"action": action} if action_source == "raw_call" else None,
+    )
+    result = Content.from_search_tool_result(
+        "ws_1", tool_name="web_search", result={"action": action if action_source == "result" else {}}
+    )
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [call, result])], request_uses_service_side_storage=False
+    )
+
+    assert replay == [{"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action}]
+
+
+def test_stateless_search_reasoning_validation_distinguishes_tools_with_the_same_call_id() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message(
+            "assistant",
+            [
+                Content.from_text_reasoning(id="rs_missing", text="reasoning"),
+                Content.from_search_tool_call("search_1", tool_name="web_search", arguments={}),
+            ],
+        ),
+        Message("user", "Search these files instead."),
+        Message(
+            "assistant",
+            [
+                Content.from_search_tool_result(
+                    "search_1", tool_name="file_search", result={"queries": [], "results": []}
+                )
+            ],
+        ),
+    ]
+
+    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    assert [item["type"] for item in replay] == ["message", "file_search_call"]
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+def test_stateless_search_replay_serializes_shared_provider_item_once(tool_name: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    arguments: dict[str, Any] = (
+        {"queries": ["kestrel"]} if tool_name == "file_search" else {"type": "search", "query": "kestrel"}
+    )
+    result_payload: dict[str, Any] = {"results": []} if tool_name == "file_search" else {"action": arguments}
+    raw_item = {"type": f"{tool_name}_call", "id": "search_1", "status": "completed", **result_payload}
+    call = Content.from_search_tool_call(
+        "search_1", tool_name=tool_name, arguments=arguments, raw_representation=raw_item
+    )
+    result = Content.from_search_tool_result(
+        "search_1", tool_name=tool_name, result=result_payload, raw_representation=raw_item
+    )
+
+    with patch.object(client, "_serialize_provider_payload", wraps=client._serialize_provider_payload) as serialize:
+        replay = client._prepare_messages_for_openai(
+            [Message("assistant", [call, result])], request_uses_service_side_storage=False
+        )
+
+    assert replay == [{**raw_item, **({"queries": ["kestrel"]} if tool_name == "file_search" else {})}]
+    assert sum(invocation.args[0] is raw_item for invocation in serialize.call_args_list) == 1
+
+
+def test_stateless_file_search_replay_rejects_malformed_arguments_even_with_valid_result() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    call = Content.from_search_tool_call("fs_1", tool_name="file_search", arguments="{")
+    result = Content.from_search_tool_result(
+        "fs_1", tool_name="file_search", result={"queries": ["kestrel"], "results": []}
+    )
+
+    with pytest.raises(ChatClientInvalidRequestException, match="arguments must be a JSON object"):
+        client._prepare_messages_for_openai(
+            [Message("assistant", [call, result])], request_uses_service_side_storage=False
+        )
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+@pytest.mark.parametrize("content_type", ["call", "result"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_stateless_reasoning_group_with_native_search_requires_replayable_reasoning(
+    tool_name: str, content_type: str, stream: bool
+) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    if content_type == "call":
+        arguments: dict[str, Any] = {"queries": ["kestrel"]} if tool_name == "file_search" else action
+        search = Content.from_search_tool_call("search_1", tool_name=tool_name, arguments=arguments)
+    else:
+        value: dict[str, Any] = (
+            {"queries": ["kestrel"], "results": []} if tool_name == "file_search" else {"action": action}
+        )
+        search = Content.from_search_tool_result("search_1", tool_name=tool_name, result=value)
+    messages = [Message("assistant", [Content.from_text_reasoning(id="rs_missing", text="reasoning"), search])]
+    create = AsyncMock()
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ChatClientInvalidRequestException, match="rs_missing.*search_1"),
+    ):
+        if stream:
+            await client.get_response(messages, options={"store": False}, stream=True).get_final_response()
+        else:
+            await client.get_response(messages, options={"store": False})
+
+    create.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "result_shape"),
+    [("file_search", "missing"), ("file_search", "null"), ("file_search", "empty"), ("web_search", "missing")],
+)
+def test_stateless_native_search_replays_with_its_protected_reasoning(tool_name: str, result_shape: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    arguments = {"queries": ["kestrel"]} if tool_name == "file_search" else action
+    result: dict[str, Any] = {"action": action} if tool_name == "web_search" else {}
+    if tool_name == "file_search" and result_shape != "missing":
+        result["results"] = None if result_shape == "null" else []
+    messages = [
+        Message("assistant", [Content.from_text_reasoning(id="rs_1", text="reasoning", protected_data="encrypted")]),
+        Message(
+            "assistant",
+            [
+                Content.from_search_tool_call("search_1", tool_name=tool_name, arguments=arguments),
+                Content.from_search_tool_result("search_1", tool_name=tool_name, result=result),
+            ],
+        ),
+    ]
+
+    original = [message.to_dict() for message in messages]
+    restored = [Message.from_dict(message) for message in original]
+    replay = client._prepare_messages_for_openai(restored, request_uses_service_side_storage=False)
+
+    informational = tool_name == "file_search" and result_shape in ("missing", "null")
+    assert [item["type"] for item in replay] == ["reasoning", "message" if informational else f"{tool_name}_call"]
+    assert replay[0]["encrypted_content"] == "encrypted"
+    if informational:
+        assert replay[1]["role"] == "assistant"
+        context = json.loads(replay[1]["content"])
+        assert context == {
+            "type": "file_search_call",
+            "id": "search_1",
+            "status": "completed",
+            "queries": ["kestrel"],
+            **result,
+        }
+    for item in replay:
+        TypeAdapter(ResponseInputItemParam).validate_python(item)
+    assert [message.to_dict() for message in restored] == original
+
+
+async def test_stateless_search_replay_keeps_search_pair_after_sliding_window_compaction() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message("user", "older turn"),
+        Message("assistant", [Content.from_text_reasoning(id="rs_1", text="thinking", protected_data="encrypted")]),
+        Message(
+            "assistant",
+            [Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["kestrel"]})],
+        ),
+        Message(
+            "assistant",
+            [Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})],
+        ),
+        Message("user", "next turn"),
+    ]
+    annotate_message_groups(messages)
+
+    await SlidingWindowStrategy(keep_last_groups=2, preserve_system=False)(messages)
+
+    replay = client._prepare_messages_for_openai(included_messages(messages), request_uses_service_side_storage=False)
+
+    assert [message.role for message in included_messages(messages)] == ["assistant", "assistant", "assistant", "user"]
+    assert [item["type"] for item in replay] == ["reasoning", "file_search_call", "message"]
+    assert replay[0]["encrypted_content"] == "encrypted"
+    assert replay[1]["id"] == "fs_1"
+
+
+def test_native_search_replay_rejects_missing_queries_and_ambiguous_calls() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    incomplete = Content.from_search_tool_call("fs_1", tool_name="file_search")
+    duplicate = Content.from_search_tool_call("fs_2", tool_name="file_search", arguments={"queries": ["x"]})
+
+    with pytest.raises(ChatClientInvalidRequestException, match="requires the original queries"):
+        client._prepare_messages_for_openai(
+            [Message("assistant", [incomplete])], request_uses_service_side_storage=False
+        )
+    with pytest.raises(ChatClientInvalidRequestException, match="duplicate file_search call ID"):
+        client._prepare_messages_for_openai(
+            [Message("assistant", [duplicate, duplicate])], request_uses_service_side_storage=False
+        )
+
+
+@pytest.mark.parametrize(
+    "continuation",
+    [{"previous_response_id": "resp_1"}, {"conversation": "conv_1"}, {"conversation": {"id": "conv_1"}}],
+)
+async def test_native_search_is_not_replayed_with_service_continuation(continuation: dict[str, Any]) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    call = Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["x"]})
+    result = Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})
+    messages = [Message("assistant", [call, result]), Message("user", "next")]
+
+    options = await client._prepare_options(messages, continuation)
+
+    assert len(options["input"]) == 1
+    assert options["input"][0]["role"] == "user"
+    assert "reasoning.encrypted_content" not in options.get("include", [])
 
 
 def test_prepare_content_for_opentool_approval_response() -> None:
@@ -11574,6 +11905,41 @@ def test_prepare_messages_for_openai_serializes_mcp_server_tool_call_as_mcp_call
     assert item["name"] == "search"
     assert item["arguments"] == '{"q": "cats"}'
     assert "output" not in item or item["output"] is None
+
+
+@pytest.mark.parametrize(
+    ("additional_properties", "raw_representation", "expected"),
+    [
+        ({"approval_request_id": "mcpr_native"}, None, "mcpr_native"),
+        (None, MagicMock(approval_request_id="mcpr_raw"), "mcpr_raw"),
+        (None, {"approval_request_id": "mcpr_raw_dict"}, "mcpr_raw_dict"),
+        (None, None, None),
+    ],
+)
+def test_prepare_messages_for_openai_serializes_mcp_call_approval_request_id(
+    additional_properties: dict[str, Any] | None, raw_representation: Any, expected: str | None
+) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message(
+            role="assistant",
+            contents=[
+                Content.from_mcp_server_tool_call(
+                    call_id="mcp_abc123",
+                    tool_name="search",
+                    server_name="api_specs",
+                    arguments='{"q": "cats"}',
+                    additional_properties=additional_properties,
+                    raw_representation=raw_representation,
+                )
+            ],
+        ),
+    ]
+
+    result = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    [item] = [item for item in result if isinstance(item, dict) and item.get("type") == "mcp_call"]
+    assert item.get("approval_request_id") == expected
 
 
 def test_prepare_messages_for_openai_coalesces_mcp_call_and_result_into_single_item() -> None:

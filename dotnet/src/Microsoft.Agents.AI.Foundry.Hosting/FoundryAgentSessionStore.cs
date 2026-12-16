@@ -34,7 +34,7 @@ namespace Microsoft.Agents.AI.Foundry.Hosting;
 /// </para>
 /// <para>
 /// Sessions an earlier release saved under a legacy agent identity are still read, see
-/// <see cref="FoundryHostingAgent.GetLegacySessionStorageIdentity(string)"/>. Such a session is read only when
+/// <see cref="FoundrySessionIdentity.GetLegacy(string)"/>. Such a session is read only when
 /// nothing is saved under the current identity, is saved back under the current identity, and is deleted
 /// together with it.
 /// </para>
@@ -49,9 +49,8 @@ namespace Microsoft.Agents.AI.Foundry.Hosting;
 /// store), so it deliberately does not happen per request.
 /// </para>
 /// <para>
-/// Direct callers must provide an agent with a stable <see cref="AIAgent.Name"/>. The Foundry
-/// response handler supplies keyed and default registration identities explicitly, including for
-/// unnamed agents.
+/// Every key must carry the <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition, which selects the
+/// agent component of the item key. The Foundry response handler adds it to every key, including for unnamed agents.
 /// </para>
 /// </remarks>
 internal sealed partial class FoundryAgentSessionStore : AgentSessionStore
@@ -143,11 +142,10 @@ internal sealed partial class FoundryAgentSessionStore : AgentSessionStore
         _ = Throw.IfNull(key);
         _ = Throw.IfNull(session);
 
-        string agentIdentity = FoundryHostingAgent.GetSessionStorageIdentity(agent);
+        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey(key);
         JsonElement serialized = await agent.SerializeSessionAsync(session, cancellationToken: cancellationToken).ConfigureAwait(false);
         BinaryData sessionData = ToBinaryData(serialized);
 
-        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey(agentIdentity, key);
         FoundryStateStore store = await this.GetStoreAsync(cancellationToken).ConfigureAwait(false);
 
         await store.SetItemAsync(
@@ -169,19 +167,18 @@ internal sealed partial class FoundryAgentSessionStore : AgentSessionStore
         _ = Throw.IfNull(agent);
         _ = Throw.IfNull(key);
 
-        string agentIdentity = FoundryHostingAgent.GetSessionStorageIdentity(agent);
+        AgentSessionStoreKey? legacyKey = GetLegacyKey(key);
         FoundryStateStore store = await this.GetStoreAsync(cancellationToken).ConfigureAwait(false);
 
         // GetItemAsync already answers null for an item that is not there, which is exactly the
         // "nothing stored" result this method contracts to return.
-        StateStoreItem? item = await GetItemAsync(store, agentIdentity, key, cancellationToken).ConfigureAwait(false);
-        if (item is null
-            && FoundryHostingAgent.GetLegacySessionStorageIdentity(agentIdentity) is { } legacyIdentity)
+        StateStoreItem? item = await GetItemAsync(store, key, cancellationToken).ConfigureAwait(false);
+        if (item is null && legacyKey is not null)
         {
             // A session saved by a release through 1.28.0 may sit under the legacy identity. It is read only
             // when nothing is saved under the current identity, and the next save stores it under the current
             // identity, so this read-through stops being reached for that session after one turn.
-            item = await GetItemAsync(store, legacyIdentity, key, cancellationToken).ConfigureAwait(false);
+            item = await GetItemAsync(store, legacyKey, cancellationToken).ConfigureAwait(false);
             if (item is not null)
             {
                 LogSessionReadFromLegacyIdentity(this._logger, key.SessionId, this.StoreName);
@@ -209,16 +206,16 @@ internal sealed partial class FoundryAgentSessionStore : AgentSessionStore
         _ = Throw.IfNull(agent);
         _ = Throw.IfNull(key);
 
-        string agentIdentity = FoundryHostingAgent.GetSessionStorageIdentity(agent);
+        AgentSessionStoreKey? legacyKey = GetLegacyKey(key);
         FoundryStateStore store = await this.GetStoreAsync(cancellationToken).ConfigureAwait(false);
 
-        if (FoundryHostingAgent.GetLegacySessionStorageIdentity(agentIdentity) is { } legacyIdentity)
+        if (legacyKey is not null)
         {
             // Delete the fallback first. If cancellation interrupts the second delete, the authoritative
             // current copy remains readable instead of the older fallback bringing the session back.
             try
             {
-                await DeleteItemAsync(store, legacyIdentity, key, cancellationToken).ConfigureAwait(false);
+                await DeleteItemAsync(store, legacyKey, cancellationToken).ConfigureAwait(false);
             }
             catch (FoundryStorageNotFoundException)
             {
@@ -228,7 +225,7 @@ internal sealed partial class FoundryAgentSessionStore : AgentSessionStore
 
         try
         {
-            await DeleteItemAsync(store, agentIdentity, key, cancellationToken).ConfigureAwait(false);
+            await DeleteItemAsync(store, key, cancellationToken).ConfigureAwait(false);
         }
         catch (FoundryStorageNotFoundException ex)
         {
@@ -237,22 +234,29 @@ internal sealed partial class FoundryAgentSessionStore : AgentSessionStore
         }
     }
 
+    /// <summary>
+    /// Gets the same key with the agent identity that releases through 1.28.0 may have used instead, or
+    /// <see langword="null"/> when there is none. Every other part of the key, including the user partition, is kept.
+    /// </summary>
+    private static AgentSessionStoreKey? GetLegacyKey(AgentSessionStoreKey key)
+        => FoundrySessionIdentity.GetLegacy(FoundryAgentSessionKeyEncoder.GetAgentIdentity(key)) is { } legacyIdentity
+            ? key.WithPartition(AgentSessionStoreKey.AgentIdPartitionName, legacyIdentity)
+            : null;
+
     private static Task<StateStoreItem?> GetItemAsync(
         FoundryStateStore store,
-        string agentIdentity,
         AgentSessionStoreKey key,
         CancellationToken cancellationToken)
         => store.GetItemAsync(
-            FoundryAgentSessionKeyEncoder.BuildStorageKey(FoundryAgentSessionKeyEncoder.BuildLogicalKey(agentIdentity, key)),
+            FoundryAgentSessionKeyEncoder.BuildStorageKey(FoundryAgentSessionKeyEncoder.BuildLogicalKey(key)),
             cancellationToken);
 
     private static Task<DeletedStateStoreItem> DeleteItemAsync(
         FoundryStateStore store,
-        string agentIdentity,
         AgentSessionStoreKey key,
         CancellationToken cancellationToken)
         => store.DeleteItemAsync(
-            FoundryAgentSessionKeyEncoder.BuildStorageKey(FoundryAgentSessionKeyEncoder.BuildLogicalKey(agentIdentity, key)),
+            FoundryAgentSessionKeyEncoder.BuildStorageKey(FoundryAgentSessionKeyEncoder.BuildLogicalKey(key)),
             cancellationToken: cancellationToken);
 
     /// <summary>

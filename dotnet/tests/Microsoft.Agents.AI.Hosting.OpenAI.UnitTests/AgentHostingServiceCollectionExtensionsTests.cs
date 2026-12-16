@@ -35,9 +35,9 @@ public sealed class AgentHostingServiceCollectionExtensionsTests
             .AsIChatClientWithStoredOutputDisabled(model: "test-model");
 
         var services = new ServiceCollection();
-        services
-            .AddAIAgent("test-agent", "You are a helpful assistant.", chatClient)
-            .WithAITool(new HostedWebSearchTool());
+        services.AddAIAgent(
+            "test-agent",
+            (sp, name) => new ChatClientAgent(chatClient, "You are a helpful assistant.", name, tools: [new HostedWebSearchTool()], services: sp));
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
         AIAgent agent = serviceProvider.GetRequiredKeyedService<AIAgent>("test-agent");
 

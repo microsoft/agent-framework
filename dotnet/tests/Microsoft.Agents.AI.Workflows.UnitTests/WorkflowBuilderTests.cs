@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
+using System.Threading;
 
 namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
@@ -83,6 +84,26 @@ public partial class WorkflowBuilderTests
         Assert.Equal(typeof(NoOpExecutor), workflow.ExecutorBindings["start"].ExecutorType);
     }
 
+    /// <summary>A placeholder cannot be registered as the concrete binding, and the builder can still bind it correctly.</summary>
+    [Fact]
+    public void BindExecutor_RejectsPlaceholderWithoutPreventingConcreteBinding()
+    {
+        // Arrange
+        var placeholder = new ExecutorPlaceholder("start");
+        var builder = new WorkflowBuilder(placeholder.Id);
+        var executor = new NoOpExecutor(placeholder.Id);
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => builder.BindExecutor(placeholder));
+        var workflow = builder.BindExecutor(executor).Build();
+
+        // Assert
+        Assert.Contains("placeholder registration", exception.Message, StringComparison.Ordinal);
+        var binding = Assert.Single(workflow.ReflectExecutors());
+        Assert.Equal(placeholder.Id, binding.Key);
+        Assert.False(binding.Value.IsPlaceholder);
+    }
+
     [Fact]
     public void Test_LateImplicitBinding_Executor()
     {
@@ -128,6 +149,79 @@ public partial class WorkflowBuilderTests
         Assert.Single(workflow.ExecutorBindings);
         Assert.Contains("start", workflow.ExecutorBindings!);
         Assert.Equal(typeof(NoOpExecutor), workflow.ExecutorBindings["start"].ExecutorType);
+    }
+
+    /// <summary>A duplicate instance with the same ID cannot silently replace the executor already bound to the workflow.</summary>
+    [Fact]
+    public void RebindExecutor_WithDifferentInstanceOfSameType_RejectsReplacement()
+    {
+        // Arrange
+        NoOpExecutor original = new("start");
+        NoOpExecutor replacement = new("start");
+        ExecutorBinding binding = original.BindExecutor();
+        WorkflowBuilder builder = new(binding);
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => builder.BindExecutor(replacement));
+        Workflow workflow = builder.Build();
+
+        // Assert
+        Assert.Contains("different instance", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("start", exception.Message, StringComparison.Ordinal);
+        Assert.Same(binding, workflow.ExecutorBindings["start"]);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void RebindFunction_WithConflictingSharingDeclarations_Throws(bool returnsOutput, bool firstThreadsafe)
+    {
+        // Arrange
+        (ExecutorBinding first, ExecutorBinding second) = CreateFunctionBindings(returnsOutput, firstThreadsafe, !firstThreadsafe);
+        WorkflowBuilder builder = new(first);
+
+        // Act
+        InvalidOperationException exception = Assert.Throws<InvalidOperationException>(() => builder.BindExecutor(second));
+
+        // Assert
+        Assert.Contains("different sharing or reset capabilities", exception.Message);
+        Assert.Contains("function", exception.Message);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void RebindFunction_WithMatchingSharingDeclarations_PreservesBinding(bool returnsOutput, bool threadsafe)
+    {
+        // Arrange
+        (ExecutorBinding first, ExecutorBinding second) = CreateFunctionBindings(returnsOutput, threadsafe, threadsafe);
+        WorkflowBuilder builder = new(first);
+
+        // Act
+        Workflow workflow = builder.BindExecutor(second).Build();
+
+        // Assert
+        Assert.Single(workflow.ExecutorBindings);
+        Assert.Same(first, workflow.ExecutorBindings["function"]);
+    }
+
+    private static (ExecutorBinding First, ExecutorBinding Second) CreateFunctionBindings(
+        bool returnsOutput, bool firstThreadsafe, bool secondThreadsafe)
+    {
+        if (returnsOutput)
+        {
+            Func<string, IWorkflowContext, CancellationToken, string> handler = (message, _, _) => message;
+            return (handler.BindAsExecutor("function", threadsafe: firstThreadsafe),
+                    handler.BindAsExecutor("function", threadsafe: secondThreadsafe));
+        }
+
+        Action<string, IWorkflowContext, CancellationToken> action = (_, _, _) => { };
+        return (action.BindAsExecutor("function", threadsafe: firstThreadsafe),
+                action.BindAsExecutor("function", threadsafe: secondThreadsafe));
     }
 
     [Fact]
@@ -181,6 +275,7 @@ public partial class WorkflowBuilderTests
         Assert.Equal(target.Id, edge.DirectEdgeData!.SinkId);
         Assert.NotNull(edge.DirectEdgeData.Condition);
         Assert.True(edge.DirectEdgeData.Condition!("message"));
+        Assert.True(edge.DirectEdgeData.Condition(new PortableValue("message")));
         Assert.False(edge.DirectEdgeData.Condition!(42));
         Assert.False(edge.DirectEdgeData.Condition!(null));
     }
@@ -206,6 +301,8 @@ public partial class WorkflowBuilderTests
         Assert.Equal([target1.Id, target2.Id], edge.FanOutEdgeData!.SinkIds);
         Assert.NotNull(edge.FanOutEdgeData.EdgeAssigner);
         Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner!("match", 2));
+        Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner(new PortableValue("match"), 2));
+        Assert.Empty(edge.FanOutEdgeData.EdgeAssigner(new PortableValue("other"), 2) ?? []);
         Assert.Empty(edge.FanOutEdgeData.EdgeAssigner!("other", 2) ?? []);
         Assert.Empty(edge.FanOutEdgeData.EdgeAssigner!(42, 2) ?? []);
     }
@@ -230,6 +327,8 @@ public partial class WorkflowBuilderTests
         Assert.Equal(target.Id, edge.DirectEdgeData!.SinkId);
         Assert.NotNull(edge.DirectEdgeData.Condition);
         Assert.False(edge.DirectEdgeData.Condition!("message"));
+        Assert.False(edge.DirectEdgeData.Condition(new PortableValue("message")));
+        Assert.True(edge.DirectEdgeData.Condition(new PortableValue(42)));
         Assert.True(edge.DirectEdgeData.Condition!(42));
         Assert.True(edge.DirectEdgeData.Condition!(null));
     }
@@ -255,6 +354,8 @@ public partial class WorkflowBuilderTests
         Assert.Equal([target1.Id, target2.Id], edge.FanOutEdgeData!.SinkIds);
         Assert.NotNull(edge.FanOutEdgeData.EdgeAssigner);
         Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner!(42, 2));
+        Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner(new PortableValue(42), 2));
+        Assert.Empty(edge.FanOutEdgeData.EdgeAssigner(new PortableValue("message"), 2) ?? []);
         Assert.Empty(edge.FanOutEdgeData.EdgeAssigner!("message", 2) ?? []);
     }
 
