@@ -209,7 +209,8 @@ public static class ChatClientBuilderExtensions
     /// Binding applies to responses for every tool category, including tools that do not require human approval. A
     /// response takes effect only when its matching request was recorded in the current <see cref="AgentSession"/> by
     /// the framework. Request content supplied or replayed by the caller does not establish that binding, so hosts must
-    /// persist the agent session across requests that participate in the same continuation.
+    /// persist the agent session across requests that participate in the same continuation. A recorded request can
+    /// be answered only once per session branch.
     /// </para>
     /// <para>
     /// This extension method is intended for use with custom chat client stacks when

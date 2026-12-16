@@ -1205,7 +1205,7 @@ async def test_tool_invoke_rejects_unexpected_runtime_kwargs() -> None:
         """Echo tool."""
         return message.upper()
 
-    args = simple_tool.input_model(message="hello world")  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    args = simple_tool.input_model(message="hello world")  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
 
     with pytest.raises(TypeError, match="Unexpected keyword argument"):
         await simple_tool.invoke(
@@ -1227,7 +1227,7 @@ async def test_tool_invoke_telemetry_with_pydantic_args(span_exporter: InMemoryS
         return x + y
 
     # Create arguments as Pydantic model instance
-    args_model = pydantic_test_tool.input_model(x=5, y=10)  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    args_model = pydantic_test_tool.input_model(x=5, y=10)  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
 
     mock_histogram = Mock()
     pydantic_test_tool._invocation_duration_histogram = mock_histogram
@@ -1596,13 +1596,13 @@ async def test_ai_function_with_kwargs_rejects_runtime_invoke_kwargs():
 
     with pytest.raises(TypeError, match="Unexpected keyword argument"):
         await tool_with_kwargs.invoke(
-            arguments=tool_with_kwargs.input_model(x=5),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+            arguments=tool_with_kwargs.input_model(x=5),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
             user_id="user2",
         )
 
     # Verify invoke works without injected args (uses default)
     result_default = await tool_with_kwargs.invoke(
-        arguments=tool_with_kwargs.input_model(x=10),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+        arguments=tool_with_kwargs.input_model(x=10),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
     )
     assert isinstance(result_default, list)
     assert result_default[0].text == "x=10, user=unknown"
@@ -1626,7 +1626,7 @@ async def test_ai_function_with_explicit_invocation_context():
 
     context = FunctionInvocationContext(
         function=tool_with_context,
-        arguments=tool_with_context.input_model(x=7),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+        arguments=tool_with_context.input_model(x=7),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
         kwargs={"user_id": "ctx-user"},
     )
 
@@ -1653,7 +1653,7 @@ async def test_ai_function_with_typed_context_parameter_using_custom_name():
 
     context = FunctionInvocationContext(
         function=tool_with_runtime_context,
-        arguments=tool_with_runtime_context.input_model(x=8),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+        arguments=tool_with_runtime_context.input_model(x=8),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
         kwargs={"user_id": "runtime-user"},
     )
 

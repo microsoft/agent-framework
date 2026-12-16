@@ -416,6 +416,26 @@ public sealed class SandboxExecutorTests
     }
 
     [Fact]
+    public void Fingerprint_OrderInsensitive_OnMultipleConfigurationsForSameDomain()
+    {
+        // Arrange
+        const string Target = "https://example.invalid";
+        var unspecified = new AllowedDomain(Target);
+        var getOnly = new AllowedDomain(Target, ["GET"]);
+        var getAndPost = new AllowedDomain(Target, ["GET", "POST"]);
+        var postOnly = new AllowedDomain(Target, ["POST"]);
+
+        // Act
+        var firstFingerprint = SandboxExecutor.RunSnapshot.ComputeFingerprint(
+            [], [], [getAndPost, unspecified, postOnly, getOnly], hostInputDirectory: null);
+        var reorderedFingerprint = SandboxExecutor.RunSnapshot.ComputeFingerprint(
+            [], [], [postOnly, getOnly, getAndPost, unspecified], hostInputDirectory: null);
+
+        // Assert
+        Assert.Equal(firstFingerprint, reorderedFingerprint);
+    }
+
+    [Fact]
     public void Fingerprint_OrderInsensitive_OnMountsDomainsAndMethods()
     {
         // Arrange

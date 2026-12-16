@@ -26,7 +26,7 @@ public sealed class AgentCardExtensionsTests
         {
             Name = "Test Agent",
             Description = "A test agent for unit testing",
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         };
     }
 
@@ -34,7 +34,7 @@ public sealed class AgentCardExtensionsTests
     public void AsAIAgent_ReturnsA2AAgent()
     {
         // Act
-        A2AAgent agent = this._agentCard.AsAIAgent();
+        A2AAgent agent = this._agentCard.AsAIAgent(allowedHosts: null);
 
         // Assert
         Assert.NotNull(agent);
@@ -56,14 +56,14 @@ public sealed class AgentCardExtensionsTests
             Parts = [Part.FromText("Response")],
         });
 
-        var agent = this._agentCard.AsAIAgent(httpClient: httpClient);
+        var agent = this._agentCard.AsAIAgent(allowedHosts: null, httpClient: httpClient);
 
         // Act
         await agent.RunAsync("Test input");
 
         // Assert
         Assert.Single(handler.CapturedUris);
-        Assert.Equal(new Uri("http://test-endpoint/agent"), handler.CapturedUris[0]);
+        Assert.Equal(new Uri("https://test-endpoint/agent"), handler.CapturedUris[0]);
     }
 
     [Fact]
@@ -76,8 +76,8 @@ public sealed class AgentCardExtensionsTests
             Description = "An agent with multiple interfaces",
             SupportedInterfaces =
             [
-                new AgentInterface { Url = "http://first/agent", ProtocolBinding = ProtocolBindingNames.HttpJson },
-                new AgentInterface { Url = "http://second/agent", ProtocolBinding = ProtocolBindingNames.JsonRpc },
+                new AgentInterface { Url = "https://first/agent", ProtocolBinding = ProtocolBindingNames.HttpJson },
+                new AgentInterface { Url = "https://second/agent", ProtocolBinding = ProtocolBindingNames.JsonRpc },
             ]
         };
 
@@ -95,14 +95,14 @@ public sealed class AgentCardExtensionsTests
             PreferredBindings = [ProtocolBindingNames.JsonRpc]
         };
 
-        var agent = card.AsAIAgent(httpClient, options: options);
+        var agent = card.AsAIAgent(allowedHosts: null, httpClient, options: options);
 
         // Act
         await agent.RunAsync("Test input");
 
         // Assert
         Assert.Single(handler.CapturedUris);
-        Assert.Equal(new Uri("http://second/agent"), handler.CapturedUris[0]);
+        Assert.Equal(new Uri("https://second/agent"), handler.CapturedUris[0]);
     }
 
     [Fact]
@@ -115,12 +115,12 @@ public sealed class AgentCardExtensionsTests
             Description = "Tests default A2AClientOptions behavior",
             SupportedInterfaces =
             [
-                new AgentInterface { Url = "http://default/agent" },
+                new AgentInterface { Url = "https://default/agent" },
             ]
         };
 
         // Act - null options should use defaults (HTTP+JSON first, JSON-RPC as fallback)
-        var agent = card.AsAIAgent(options: null);
+        var agent = card.AsAIAgent(allowedHosts: null, options: null);
 
         // Assert
         Assert.NotNull(agent);
@@ -138,7 +138,7 @@ public sealed class AgentCardExtensionsTests
             Description = "Agent with unsupported binding only",
             SupportedInterfaces =
             [
-                new AgentInterface { Url = "http://grpc/agent", ProtocolBinding = "GRPC" },
+                new AgentInterface { Url = "https://grpc/agent", ProtocolBinding = "GRPC" },
             ]
         };
 
@@ -148,7 +148,7 @@ public sealed class AgentCardExtensionsTests
         };
 
         // Act & Assert - factory should throw when no matching binding exists
-        Assert.ThrowsAny<Exception>(() => card.AsAIAgent(options: options));
+        Assert.ThrowsAny<Exception>(() => card.AsAIAgent(allowedHosts: null, options: options));
     }
 
     [Fact]
@@ -162,7 +162,7 @@ public sealed class AgentCardExtensionsTests
         };
 
         // Act & Assert
-        Assert.ThrowsAny<Exception>(() => card.AsAIAgent());
+        Assert.ThrowsAny<Exception>(() => card.AsAIAgent(allowedHosts: null));
     }
 
     [Fact]
@@ -173,7 +173,7 @@ public sealed class AgentCardExtensionsTests
         {
             Name = "Card Agent",
             Description = "Card description",
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         };
 
         var agentOptions = new A2AAgentOptions
@@ -184,7 +184,7 @@ public sealed class AgentCardExtensionsTests
         };
 
         // Act
-        A2AAgent agent = card.AsAIAgent(agentOptions);
+        A2AAgent agent = card.AsAIAgent(allowedHosts: null, agentOptions);
 
         // Assert
         Assert.NotNull(agent);
@@ -202,7 +202,7 @@ public sealed class AgentCardExtensionsTests
         {
             Name = "Card Agent",
             Description = "Card description",
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         };
 
         var agentOptions = new A2AAgentOptions
@@ -211,7 +211,7 @@ public sealed class AgentCardExtensionsTests
         };
 
         // Act
-        var agent = card.AsAIAgent(agentOptions);
+        var agent = card.AsAIAgent(allowedHosts: null, agentOptions);
 
         // Assert
         Assert.NotNull(agent);
@@ -228,16 +228,167 @@ public sealed class AgentCardExtensionsTests
         {
             Name = "Card Agent",
             Description = "Card description",
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         };
 
         // Act
-        var agent = card.AsAIAgent(new A2AAgentOptions());
+        var agent = card.AsAIAgent(allowedHosts: null, new A2AAgentOptions());
 
         // Assert
         Assert.NotNull(agent);
         Assert.Equal("Card Agent", agent.Name);
         Assert.Equal("Card description", agent.Description);
+    }
+
+    [Theory]
+    [InlineData("http://test-endpoint/agent", false, null)]
+    [InlineData("/relative/agent", true, null)]
+    [InlineData("ftp://test-endpoint/agent", true, null)]
+    [InlineData("https://other-host/agent", false, "test-endpoint")]
+    [InlineData("https://test-endpoint.other-host/agent", false, "test-endpoint")]
+    [InlineData("https://test-endpoint:8443/agent", false, "test-endpoint:443")]
+    public void AsAIAgent_WithOnlyDisallowedAddresses_ThrowsInvalidOperationException(string url, bool allowInsecureHttp, string? allowedHost)
+    {
+        // Arrange
+        var card = new AgentCard
+        {
+            Name = "Card Agent",
+            SupportedInterfaces = [new AgentInterface { Url = url }]
+        };
+
+        var agentOptions = new A2AAgentOptions
+        {
+            AllowAgentCardHostsInsecureHttp = allowInsecureHttp
+        };
+
+        // Act & Assert
+        Assert.Throws<InvalidOperationException>(() => card.AsAIAgent(allowedHost is null ? null : [allowedHost], agentOptions));
+    }
+
+    [Fact]
+    public void CreateDefaultHttpMessageHandler_DisablesRedirectsAndCookiesAndChecksRevocation()
+    {
+        // Act
+        using var handler = AgentCardExtensions.CreateDefaultHttpMessageHandler();
+
+        // Assert
+        Assert.False(handler.AllowAutoRedirect);
+        Assert.False(handler.UseCookies);
+        Assert.Equal(System.Security.Cryptography.X509Certificates.X509RevocationMode.Online, handler.SslOptions.CertificateRevocationCheckMode);
+    }
+
+    [Fact]
+    public void AsAIAgent_WithEmptyAllowedHosts_ThrowsInvalidOperationException()
+    {
+        // Act & Assert
+        Assert.Throws<InvalidOperationException>(() => this._agentCard.AsAIAgent(allowedHosts: []));
+    }
+
+    [Theory]
+    [InlineData("https://test-endpoint")]
+    [InlineData("*.test-endpoint")]
+    [InlineData("test-endpoint:99999")]
+    [InlineData("test-endpoint/agent")]
+    public void AsAIAgent_WithInvalidAllowedHostsEntry_ThrowsArgumentException(string allowedHost)
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => this._agentCard.AsAIAgent(allowedHosts: [allowedHost]));
+    }
+
+    [Theory]
+    [InlineData("https://trusted-host:8443/agent", "trusted-host", false)]
+    [InlineData("https://trusted-host:8443/agent", "trusted-host:8443", false)]
+    [InlineData("http://trusted-host/agent", "trusted-host", true)]
+    [InlineData("http://trusted-host:5000/agent", "trusted-host:5000", true)]
+    public async Task AsAIAgent_WithAllowedHostAndPort_SendsRequestToAddressAsync(string url, string allowedHost, bool allowInsecureHttp)
+    {
+        // Arrange
+        using var handler = new HttpMessageHandlerStub();
+        using var httpClient = new HttpClient(handler, false);
+
+        handler.ResponsesToReturn.Enqueue(new Message
+        {
+            Role = Role.Agent,
+            Parts = [Part.FromText("Response")],
+        });
+
+        var card = new AgentCard
+        {
+            Name = "Card Agent",
+            SupportedInterfaces = [new AgentInterface { Url = url }]
+        };
+
+        var agentOptions = new A2AAgentOptions { AllowAgentCardHostsInsecureHttp = allowInsecureHttp };
+
+        var agent = card.AsAIAgent([allowedHost], agentOptions, httpClient);
+
+        // Act
+        await agent.RunAsync("Test input");
+
+        // Assert
+        Assert.Equal(new Uri(url), Assert.Single(handler.CapturedUris));
+    }
+
+    [Fact]
+    public async Task AsAIAgent_WithAllowAgentCardHostsInsecureHttp_SendsRequestToHttpAddressAsync()
+    {
+        // Arrange
+        using var handler = new HttpMessageHandlerStub();
+        using var httpClient = new HttpClient(handler, false);
+
+        handler.ResponsesToReturn.Enqueue(new Message
+        {
+            Role = Role.Agent,
+            Parts = [Part.FromText("Response")],
+        });
+
+        var card = new AgentCard
+        {
+            Name = "Card Agent",
+            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+        };
+
+        var agent = card.AsAIAgent(allowedHosts: null, new A2AAgentOptions { AllowAgentCardHostsInsecureHttp = true }, httpClient);
+
+        // Act
+        await agent.RunAsync("Test input");
+
+        // Assert
+        Assert.Equal(new Uri("http://test-endpoint/agent"), Assert.Single(handler.CapturedUris));
+    }
+
+    [Fact]
+    public async Task AsAIAgent_WithMixedAddresses_SkipsDisallowedAddressesAsync()
+    {
+        // Arrange
+        using var handler = new HttpMessageHandlerStub();
+        using var httpClient = new HttpClient(handler, false);
+
+        handler.ResponsesToReturn.Enqueue(new Message
+        {
+            Role = Role.Agent,
+            Parts = [Part.FromText("Response")],
+        });
+
+        var card = new AgentCard
+        {
+            Name = "Card Agent",
+            SupportedInterfaces =
+            [
+                new AgentInterface { Url = "http://trusted-host/agent" },
+                new AgentInterface { Url = "https://other-host/agent" },
+                new AgentInterface { Url = "https://Trusted-Host/agent" },
+            ]
+        };
+
+        var agent = card.AsAIAgent(["trusted-host"], httpClient: httpClient);
+
+        // Act
+        await agent.RunAsync("Test input");
+
+        // Assert
+        Assert.Equal(new Uri("https://trusted-host/agent"), Assert.Single(handler.CapturedUris));
+        Assert.Equal(3, card.SupportedInterfaces.Count);
     }
 
     internal sealed class HttpMessageHandlerStub : HttpMessageHandler

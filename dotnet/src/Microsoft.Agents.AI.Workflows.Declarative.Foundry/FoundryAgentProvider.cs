@@ -294,7 +294,7 @@ public sealed class FoundryAgentProvider(Uri projectEndpoint, TokenCredential pr
         bool newestFirst = false,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        AgentListOrder order = newestFirst ? AgentListOrder.Ascending : AgentListOrder.Descending;
+        AgentListOrder order = newestFirst ? AgentListOrder.Descending : AgentListOrder.Ascending;
 
         await foreach (ResponseItem responseItem in this.GetConversationClient().GetProjectConversationItemsAsync(conversationId, null, limit, order.ToString(), after, before, include: null, cancellationToken).ConfigureAwait(false))
         {
