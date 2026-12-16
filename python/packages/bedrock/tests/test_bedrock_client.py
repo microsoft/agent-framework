@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -1359,7 +1360,7 @@ def test_prepare_options_prompt_cleanup_uses_overridden_model_id() -> None:
     assert "toolConfig" not in request
 
 
-def _embedding_client_owning(runtime: MagicMock) -> BedrockEmbeddingClient:
+def _embedding_client_owning(runtime: Any) -> BedrockEmbeddingClient:
     """A client that owns the given runtime stub, so close() acts on the stub."""
     with patch("agent_framework_bedrock._embedding_client.Boto3Session") as session_cls:
         session_cls.return_value.client.return_value = runtime
@@ -1398,13 +1399,17 @@ async def _busy_default_executor() -> AsyncGenerator[threading.Event]:
         executor.shutdown(wait=True)
 
 
-def _signal_to_thread(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
-    """Report when the teardown reaches ``asyncio.to_thread``, which queues it before suspending."""
+def _signal_to_thread(monkeypatch: pytest.MonkeyPatch, called: Callable[..., object] | None = None) -> asyncio.Event:
+    """Report when ``asyncio.to_thread`` is first asked to run ``called``, which queues it before suspending.
+
+    Every call counts when ``called`` is omitted.
+    """
     reached = asyncio.Event()
     real_to_thread = asyncio.to_thread
 
     async def tracking_to_thread(func: Callable[..., object], /, *args: object, **kwargs: object) -> object:
-        reached.set()
+        if called is None or func == called:
+            reached.set()
         return await real_to_thread(func, *args, **kwargs)
 
     monkeypatch.setattr(asyncio, "to_thread", tracking_to_thread)
@@ -1428,6 +1433,7 @@ async def test_bedrock_embedding_client_context_ownership(injected: bool) -> Non
     assert "_owns_client" not in client.to_dict()
     assert "_close_requested" not in client.to_dict()
     assert "_close_task" not in client.to_dict()
+    assert "_sdk_calls" not in client.to_dict()
 
 
 @pytest.mark.parametrize("injected", [False, True])
@@ -1518,4 +1524,114 @@ async def test_bedrock_embedding_client_close_reruns_a_teardown_cancelled_before
 
         release_worker.set()
         await client.close()
+    assert runtime.close.call_count == 1
+
+
+def _embedding_response() -> dict[str, Any]:
+    return {"body": BytesIO(json.dumps({"embedding": [0.1, 0.2], "inputTextTokenCount": 1}).encode())}
+
+
+class _SteeredEmbeddingRuntime:
+    """A runtime stub that records the order of SDK calls; one input blocks until released.
+
+    ``close`` stands in for clearing the connection pools: a call that returns after it
+    has run leaves an open connection behind that nothing closes afterwards.
+    """
+
+    def __init__(self, *, blocking: str, failing: str | None = None) -> None:
+        self.blocking = blocking
+        self.failing = failing
+        self.started = asyncio.Event()
+        self.release = threading.Event()
+        self.events: list[str] = []
+        self.close_calls = 0
+        self.meta = SimpleNamespace(endpoint_url="https://bedrock-runtime.test")
+        self._loop = asyncio.get_running_loop()
+
+    def invoke_model(self, **request: Any) -> dict[str, Any]:
+        text = json.loads(request["body"])["inputText"]
+        if text == self.failing:
+            self.events.append("failed")
+            raise RuntimeError("throttled")
+        if text == self.blocking:
+            self._loop.call_soon_threadsafe(self.started.set)
+            self.release.wait(10)
+        self.events.append("returned")
+        return _embedding_response()
+
+    def close(self) -> None:
+        self.events.append("closed")
+        self.close_calls += 1
+
+
+async def test_bedrock_embedding_client_close_waits_for_the_sibling_of_a_failed_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sibling call that outlives a failed batch returns before the connection pools are cleared."""
+    runtime = _SteeredEmbeddingRuntime(failing="fails", blocking="still running")
+    client = _embedding_client_owning(runtime)
+    reached_close = _signal_to_thread(monkeypatch, runtime.close)
+
+    with pytest.raises(RuntimeError, match="throttled"):
+        await client.get_embeddings(["fails", "still running"])
+    await runtime.started.wait()
+    try:
+        closing = asyncio.create_task(client.close())
+        for _ in range(10):
+            await asyncio.sleep(0)
+        # The sibling call is still in progress, so the teardown has not reached the SDK close.
+        assert not reached_close.is_set()
+        assert runtime.close_calls == 0
+        with pytest.raises(RuntimeError, match="is closed"):
+            await client.get_embeddings(["after close"])
+    finally:
+        runtime.release.set()
+    await closing
+    assert runtime.events == ["failed", "returned", "closed"]
+    await client.close()
+    assert runtime.close_calls == 1
+
+
+async def test_bedrock_embedding_client_close_waits_for_a_call_left_by_a_cancelled_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call whose batch was cancelled keeps running in its thread; close() waits for that thread."""
+    runtime = _SteeredEmbeddingRuntime(blocking="slow")
+    client = _embedding_client_owning(runtime)
+    reached_close = _signal_to_thread(monkeypatch, runtime.close)
+
+    batch = asyncio.create_task(client.get_embeddings(["slow"]))
+    await runtime.started.wait()
+    try:
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+
+        closing = asyncio.create_task(client.close())
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not reached_close.is_set()
+        assert runtime.close_calls == 0
+    finally:
+        runtime.release.set()
+    await closing
+    assert runtime.events == ["returned", "closed"]
+    assert runtime.close_calls == 1
+
+
+async def test_bedrock_embedding_client_rejects_batch_items_that_reach_the_sdk_after_close() -> None:
+    """A batch item that has not reached the SDK when close() is requested fails instead of calling it."""
+    runtime = MagicMock()
+    runtime.invoke_model.side_effect = lambda **_: _embedding_response()
+    client = _embedding_client_owning(runtime)
+
+    batch = asyncio.create_task(client.get_embeddings(["first", "second"]))
+    # Both tasks get one step before the batch items do: the batch passes its first check and
+    # creates an item per value, then close() is requested, and only then the items run.
+    closing = asyncio.create_task(client.close())
+
+    with pytest.raises(RuntimeError, match="is closed"):
+        await batch
+    await closing
+    runtime.invoke_model.assert_not_called()
     assert runtime.close.call_count == 1
