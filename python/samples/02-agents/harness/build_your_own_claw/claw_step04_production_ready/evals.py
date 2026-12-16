@@ -1,9 +1,9 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-core",
 #     "agent-framework-foundry",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "agent-framework-purview",
 #     "agent-framework-tools",
 #     "agent-framework-monty",

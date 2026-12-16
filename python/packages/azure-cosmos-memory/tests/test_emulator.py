@@ -25,13 +25,9 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
-
-# The Agent Memory Toolkit requires Python 3.11+, so it is not installed on the 3.10 CI
-# leg. Skip this module there (mirrors the github_copilot package's importorskip guard).
-pytest.importorskip("azure.cosmos.agent_memory")
-
 from agent_framework import Message  # noqa: E402
 from agent_framework._sessions import AgentSession, SessionContext  # noqa: E402
 from azure.cosmos.agent_memory.aio import AsyncCosmosMemoryClient  # noqa: E402
@@ -158,6 +154,8 @@ async def emulator_provider(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Co
         memory_types=["fact"],
     )
     try:
+        # The caller owns an injected client, so it provisions the store before entering the provider.
+        await client.create_memory_store()
         await provider.__aenter__()
     except Exception as exc:  # noqa: BLE001 - surface a clear skip for any connectivity/setup failure
         await client.close()
@@ -261,6 +259,7 @@ class TestEmulatorTransparentExtraction:
             memory_types=["fact"],
         )
         try:
+            await client.create_memory_store()
             await provider.__aenter__()
         except Exception as exc:  # noqa: BLE001 - clear skip on any connectivity/setup failure
             await client.close()
@@ -341,8 +340,19 @@ class TestEmulatorCustomExtractionPrompt:
 
         chat = _FakeChat()
         client = _build_emulator_client(monkeypatch, chat)
+
+        # Keep the real emulator-backed toolkit client, but let the provider create and own it
+        # so its prompts_dir option applies. Foundry calls still use the deterministic fakes.
+        monkeypatch.setattr(
+            "agent_framework_azure_cosmos_memory._context_provider.AsyncCosmosMemoryClient",
+            MagicMock(return_value=client),
+        )
         provider = CosmosMemoryContextProvider(
-            memory_client=client,
+            cosmos_endpoint=_EMULATOR_ENDPOINT,
+            cosmos_database="test_af_mem",
+            foundry_endpoint="https://test.ai.azure.com",
+            embedding_model="test-embedding",
+            chat_model="test-chat",
             top_k=5,
             min_confidence=0.0,
             memory_types=["fact"],
@@ -351,7 +361,7 @@ class TestEmulatorCustomExtractionPrompt:
         try:
             await provider.__aenter__()
         except Exception as exc:  # noqa: BLE001 - clear skip on any connectivity/setup failure
-            await client.close()
+            await provider.memory_client.close()
             pytest.skip(f"Cosmos DB emulator not reachable or vector search unavailable at {_EMULATOR_ENDPOINT}: {exc}")
 
         try:
@@ -377,4 +387,3 @@ class TestEmulatorCustomExtractionPrompt:
         # in the overridden template, so its presence proves prompts_dir was honored end to end.
         sent = "\n".join(str(msg.get("content", "")) for call in chat.calls for msg in call)
         assert marker in sent, "custom extract_memories.prompty was not used by the extraction pipeline"
-        await client.close()

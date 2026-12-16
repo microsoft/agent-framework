@@ -2,15 +2,101 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Execution;
+using Microsoft.Agents.AI.Workflows.Observability;
 
 namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
 public class EdgeRunnerTests
 {
+    /// <summary>Edge telemetry distinguishes successful delivery from target, condition, and type mismatches.</summary>
+    [Theory]
+    [InlineData("test", "sink", true, "delivered", true)]
+    [InlineData("test", "other", true, "dropped target mismatch", false)]
+    [InlineData("test", "sink", false, "dropped condition false", false)]
+    [InlineData(42, "sink", true, "dropped type mismatch", false)]
+    public async Task DirectEdge_RecordsDeliveryOutcomeAsync(object message, string target, bool condition, string status, bool delivered)
+    {
+        // Arrange
+        using ActivitySource source = new(nameof(DirectEdge_RecordsDeliveryOutcomeAsync));
+        List<Activity> activities = [];
+        using ActivityListener listener = ListenTo(source, activities);
+        TestRunContext context = new() { TelemetryContext = new(new(), source) };
+        context.ConfigureExecutor(new ForwardMessageExecutor<string>("sink"));
+        DirectEdgeRunner runner = new(context, new("sender", "sink", new EdgeId(0), _ => condition));
+
+        // Act
+        DeliveryMapping? mapping = await runner.ChaseEdgeAsync(new(message, "sender", targetId: target), stepTracer: null, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(delivered, mapping is not null);
+        Activity activity = Assert.Single(activities);
+        Assert.Equal(status, activity.GetTagItem(Tags.EdgeGroupDeliveryStatus));
+        Assert.Equal(delivered, activity.GetTagItem(Tags.EdgeGroupDelivered));
+        Assert.Equal("sender", activity.GetTagItem(Tags.MessageSourceId));
+        Assert.Equal("sink", activity.GetTagItem(Tags.MessageTargetId));
+    }
+
+    /// <summary>A throwing edge condition preserves the exception and records it as a failed delivery.</summary>
+    [Fact]
+    public async Task DirectEdge_RecordsConditionExceptionAsync()
+    {
+        // Arrange
+        using ActivitySource source = new(nameof(DirectEdge_RecordsConditionExceptionAsync));
+        List<Activity> activities = [];
+        using ActivityListener listener = ListenTo(source, activities);
+        TestRunContext context = new() { TelemetryContext = new(new(), source) };
+        var exception = new InvalidOperationException("The edge condition failed.");
+        DirectEdgeRunner runner = new(context, new("sender", "sink", new EdgeId(0), _ => throw exception));
+
+        // Act
+        var observed = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await runner.ChaseEdgeAsync(new("test", "sender"), stepTracer: null, CancellationToken.None));
+
+        // Assert
+        Assert.Same(exception, observed);
+        Activity activity = Assert.Single(activities);
+        Assert.Equal("exception", activity.GetTagItem(Tags.EdgeGroupDeliveryStatus));
+        Assert.Equal(false, activity.GetTagItem(Tags.EdgeGroupDelivered));
+    }
+
+    /// <summary>A join waiting for another source reports buffered rather than dropped or delivered.</summary>
+    [Fact]
+    public async Task FanInEdge_RecordsBufferedDeliveryAsync()
+    {
+        // Arrange
+        using ActivitySource source = new(nameof(FanInEdge_RecordsBufferedDeliveryAsync));
+        List<Activity> activities = [];
+        using ActivityListener listener = ListenTo(source, activities);
+        TestRunContext context = new() { TelemetryContext = new(new(), source) };
+        FanInEdgeRunner runner = new(context, new(["first", "second"], "sink", new EdgeId(0), null));
+
+        // Act
+        DeliveryMapping? mapping = await runner.ChaseEdgeAsync(new("first value", "first"), stepTracer: null, CancellationToken.None);
+
+        // Assert
+        Assert.Null(mapping);
+        Activity activity = Assert.Single(activities);
+        Assert.Equal("buffered", activity.GetTagItem(Tags.EdgeGroupDeliveryStatus));
+        Assert.Equal(false, activity.GetTagItem(Tags.EdgeGroupDelivered));
+    }
+
+    private static ActivityListener ListenTo(ActivitySource source, List<Activity> activities)
+    {
+        ActivityListener listener = new()
+        {
+            ShouldListenTo = candidate => ReferenceEquals(source, candidate),
+            Sample = (ref options) => ActivitySamplingResult.AllData,
+            ActivityStopped = activities.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        return listener;
+    }
+
     private static async Task CreateAndRunDirectedEdgeTestAsync(bool? conditionMatch = null, bool? targetMatch = null)
     {
         const string MessageVariant1 = "test";
@@ -149,6 +235,85 @@ public class EdgeRunnerTests
         await CreateAndRunFanOutEdgeTestAsync(assignerSelectsEmpty: false, targetMatch: false); // Assigner(includes output), Targeted(not matching)
         await CreateAndRunFanOutEdgeTestAsync(assignerSelectsEmpty: true, targetMatch: true); // Assigner(does not include output), Targeted(matching)
         await CreateAndRunFanOutEdgeTestAsync(assignerSelectsEmpty: true, targetMatch: false); // Assigner(does not include output), Targeted(not matching) 
+    }
+
+    [Fact]
+    public async Task Test_FanOutEdgeRunner_DeduplicatesAssignedTargetsAsync()
+    {
+        // Arrange
+        TestRunContext runContext = new();
+        runContext.ConfigureExecutors([
+                new ForwardMessageExecutor<string>("executor1"),
+                new ForwardMessageExecutor<string>("executor2"),
+                new ForwardMessageExecutor<string>("executor3")
+            ]);
+
+        // The assigner names executor3 twice, and names it before executor2.
+        FanOutEdgeData edgeData = new("executor1", ["executor2", "executor3"], new EdgeId(0), (message, count) => [1, 0, 1]);
+        FanOutEdgeRunner runner = new(runContext, edgeData);
+
+        // Act
+        DeliveryMapping? mapping = await runner.ChaseEdgeAsync(new("test", "executor1"), stepTracer: null, CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(mapping);
+        Assert.Equal(["executor3", "executor2"], mapping.Deliveries.Select(delivery => delivery.TargetId));
+    }
+
+    [Fact]
+    public async Task Test_FanOutEdgeRunner_DeduplicatesRepeatedSinksAsync()
+    {
+        // Arrange
+        TestRunContext runContext = new();
+        runContext.ConfigureExecutors([
+                new ForwardMessageExecutor<string>("executor1"),
+                new ForwardMessageExecutor<string>("executor2")
+            ]);
+
+        // No assigner, and the target list names executor2 twice.
+        FanOutEdgeData edgeData = new("executor1", ["executor2", "executor2"], new EdgeId(0));
+        FanOutEdgeRunner runner = new(runContext, edgeData);
+
+        // Act
+        DeliveryMapping? mapping = await runner.ChaseEdgeAsync(new("test", "executor1"), stepTracer: null, CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(mapping);
+        Assert.Equal(["executor2"], mapping.Deliveries.Select(delivery => delivery.TargetId));
+    }
+
+    [Fact]
+    public async Task Test_FanOutEdge_TargetAssignedTwiceRunsOnceAsync()
+    {
+        // Arrange
+        int billingCalls = 0;
+        int techCalls = 0;
+
+        ForwardMessageExecutor<string> triage = new("triage");
+        Func<string, ValueTask> billingHandler = _ =>
+        {
+            Interlocked.Increment(ref billingCalls);
+            return default;
+        };
+        Func<string, ValueTask> techHandler = _ =>
+        {
+            Interlocked.Increment(ref techCalls);
+            return default;
+        };
+        ExecutorBinding billing = billingHandler.BindAsExecutor("billing");
+        ExecutorBinding tech = techHandler.BindAsExecutor("tech");
+
+        // The selector names the billing executor twice, as when two tags on a message route to it.
+        Workflow workflow = new WorkflowBuilder(triage)
+            .AddFanOutEdge<string>(triage, [billing, tech], (message, count) => [0, 0])
+            .Build();
+
+        // Act
+        await using Run run = await InProcessExecution.RunAsync(workflow, "charged twice, want my money back");
+
+        // Assert
+        Assert.Equal(1, billingCalls);
+        Assert.Equal(0, techCalls);
     }
 
     [Fact]

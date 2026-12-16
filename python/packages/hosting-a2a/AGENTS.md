@@ -36,6 +36,10 @@ constructs.
 content-level metadata, while applications own A2A message and artifact
 boundaries plus message-level metadata.
 
+Inbound A2A message metadata is stored canonically under
+`Message.additional_properties["a2a"]` and dual-written to the legacy
+`a2a_metadata` key for compatibility.
+
 Card builders return native A2A protobuf values; do not create a parallel card
 model or subclass. `AgentA2AAdapter` infers built-in Agent Framework skills from
 the resolved agent's `SkillsProvider` instances by default; `infer_skills=False`
@@ -57,6 +61,9 @@ pass-through concrete media types (with wildcard validation such as
 data parts; structured workflow output becomes a data part, or JSON text when
 only `text` is advertised. Custom modes are accepted when a native part already
 carries that media type, and otherwise raise instead of guessing a serializer.
+Input URL parts without a media type validate as their `data:` URI media type
+or `application/octet-stream`; they never skip input-mode validation. URL
+scheme and host policy is application-owned.
 
 Workflow mode inference is conservative: string schemas map to `text`, binary
 strings to `application/octet-stream`, and JSON-compatible schemas to

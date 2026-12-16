@@ -90,8 +90,8 @@ public sealed class HarnessAgent : DelegatingAIAgent
 
         - Think through the task before acting. Break complex work into clear steps.
         - Use the tools available to you to gather information, perform actions, and verify results.
-        - Explain decisions, actions, results, and important trade-offs at a high level. Do not expose private chain-of-thought or hidden reasoning.
-        - Keep the user informed with concise progress updates between tool calls, summarizing what you learned and what you will do next.
+        - Explain your reasoning and thought process as you work through tasks.
+        - Explain what you learned and what you are going to do next between tool calls, so the user can follow along with your thought process.
         - Avoid making more than 4 tool calls in a row without explaining what you are doing.
         - If a tool call fails or returns unexpected results, adapt your approach rather than repeating the same call.
         - When you have completed the task, present a clear and concise summary of what you did and what you found.
@@ -273,6 +273,15 @@ public sealed class HarnessAgent : DelegatingAIAgent
         if (compactionProvider is not null)
         {
             chatClientBuilder = chatClientBuilder.UseAIContextProviders(compactionProvider);
+        }
+
+        // Registered below per-service-call persistence and compaction so each service response is normalized (such as
+        // stamping AuthorName) as soon as the model returns it. This keeps in-loop messages identical to messages replayed
+        // from chat history on later turns so provider prompt caches stay valid, and prevents persistence/compaction clones
+        // from losing AuthorName. HarnessAgent uses UseProvidedChatClientAsIs, so this is added directly here.
+        if (options?.Name is not null && chatClient.GetService<PromptCachePreservingChatClient>() is null)
+        {
+            chatClientBuilder = chatClientBuilder.Use(innerClient => new PromptCachePreservingChatClient(innerClient));
         }
 
         if (options?.DisableOpenTelemetry is not true)
