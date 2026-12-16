@@ -24,9 +24,9 @@ Each script is fully async and the `main()` routine runs both implementations ba
 
 - Python 3.11–3.15, subject to AutoGen's dependency requirements.
 - Access to the necessary model endpoints (Azure OpenAI, OpenAI, etc.).
-- Installed SDKs: Install AutoGen and the Microsoft Agent Framework with:
+- Installed SDKs: Install AutoGen and the Agent Framework distributions these samples use (the OpenAI provider and orchestrations) with:
   ```bash
-  pip install autogen-agentchat "autogen-ext[openai]" agent-framework
+  pip install autogen-agentchat "autogen-ext[openai]" agent-framework-openai agent-framework-orchestrations
   ```
 - Service credentials exposed through environment variables (e.g., `OPENAI_API_KEY`).
 
