@@ -234,6 +234,12 @@ If you want the framework to set up providers / exporters for you via `configure
 pip install opentelemetry-sdk
 ```
 
+With OpenTelemetry SDK 1.46 or later, configuring Python log export (including the manual console sample) also requires `opentelemetry-instrumentation-logging`:
+
+```bash
+pip install opentelemetry-instrumentation-logging
+```
+
 If `opentelemetry-sdk` is missing, those helper functions raise a clear `ImportError` telling you to install it. Day-to-day instrumentation still works without the SDK as long as some other component (e.g. `azure-monitor-opentelemetry`, your application bootstrap, an APM agent) has configured the global OpenTelemetry providers.
 
 Exporters are **not** installed by default — install only what you need:

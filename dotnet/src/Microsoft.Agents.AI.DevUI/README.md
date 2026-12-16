@@ -25,7 +25,7 @@ using Microsoft.Agents.AI.Hosting.OpenAI;
 var builder = WebApplication.CreateBuilder(args);
 
 // Register your agents
-builder.AddAIAgent("assistant", "You are a helpful assistant.");
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.");
 
 // Register DevUI services
 if (builder.Environment.IsDevelopment())
@@ -60,10 +60,10 @@ request so the decision can be matched to the exact function call shown in DevUI
 rather than trusting function details supplied by the caller.
 
 Configure a session store on every agent that exposes an
-`ApprovalRequiredAIFunction`:
+`ApprovalRequiredAIFunction` or a `HostedMcpServerTool` that requires approval:
 
 ```csharp
-builder.AddAIAgent("assistant", "You are a helpful assistant.")
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.")
     .WithInMemorySessionStore();
 ```
 
@@ -102,6 +102,8 @@ In the default local mode, DevUI:
 - Optionally requires a shared bearer token on the endpoints mapped by `MapDevUI()`.
 
 Local-access and browser-request failures return HTTP 403. Missing or invalid configured tokens return HTTP 401 with `WWW-Authenticate: Bearer`. The `/meta` endpoint remains unauthenticated so the frontend can discover whether a token is required.
+
+Responses from the endpoints mapped by `MapDevUI()` and from the standard `/v1/responses` and `/v1/conversations` paths, including rejected responses, always include `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY` so other sites cannot embed DevUI in a frame (clickjacking). This applies even when `AllowRemoteAccess` is enabled. The policy is added alongside any `Content-Security-Policy` the host already sets, and other host endpoints are not affected.
 
 Configure via `DevUIOptions`:
 
