@@ -38,9 +38,9 @@ async def main() -> None:
     for skill in skills.data:
         print(f"{skill.source}: {skill.id} (version: {skill.latest_version_id})")
 
-    # Create a agent with the pptx skill enabled
+    # Create an agent with the pptx skill enabled
     # Skills also need the code interpreter tool to function
-    agent = Agent(
+    agent = Agent[AnthropicChatOptions](
         client=client,
         name="DocsAgent",
         instructions="You are a helpful agent for creating powerpoint presentations.",
