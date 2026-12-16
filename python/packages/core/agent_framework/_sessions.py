@@ -1893,6 +1893,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         response: ChatResponse,
     ) -> None:
         """Persist a single model-call response through the configured history providers."""
+        if not self._service_stores_history:
+            from ._tools import (
+                _ensure_function_call_identity,  # pyright: ignore[reportPrivateUsage]
+                _is_actionable_function_call,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            # A serializing provider cannot see IDs assigned later by the function loop.
+            for message in response.messages:
+                for content in message.contents:
+                    if _is_actionable_function_call(content):
+                        _ensure_function_call_identity(content)
         service_call_context._response = _build_agent_response_from_chat_response(  # type: ignore[assignment]
             response,
             suppress_response_id=True,
@@ -1904,6 +1915,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 context=service_call_context,
                 state=self._session.state.setdefault(provider.source_id, {}),
             )
+            if provider.store_inputs:
+                from ._tools import (
+                    _commit_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    self._session,
+                    service_call_context.get_messages(include_input=True, include_response=True),
+                ):
+                    _commit_pending_function_settlement(self._session)
 
     def _strip_local_conversation_id(self, context: ChatContext) -> None:
         """Remove the local sentinel before the leaf chat client is invoked."""

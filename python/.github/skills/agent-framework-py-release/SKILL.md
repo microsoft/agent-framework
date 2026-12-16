@@ -343,12 +343,22 @@ uv run --directory python --group tool-runtime poe prepare-python-release --base
 This command only generates and validates the manifest. It does not create commits, tags, or releases, and it
 does not publish packages.
 
-The generator reuses the release validator's changed-`pyproject.toml` selection, then includes only packages whose
-version increased (or new workspace packages). Compare package identity by canonical distribution name, not directory:
-a move does not make an existing version new, and a renamed distribution is a new identity. Dependency-only metadata
-edits remain part of dependency validation but do not select an unchanged version for publication. The generator
-rejects a Core release without a version increase for root `agent-framework`; the explicit cohort decision above
-still determines other bumps. The excluded standalone Lab workspace is not part of this batch.
+The generator reuses the release validator's changed-`pyproject.toml` selection for version increases and new
+workspace packages. Compare package identity by canonical distribution name, not directory: a move does not make
+an existing version new, and a renamed distribution is a new identity. If a new distribution already merged to
+main with its first release version, keep that version. Generate the manifest with one
+`--first-release <distribution>` per such package:
+
+```bash
+uv run --directory python --group tool-runtime python -m scripts.prepare_release \
+  --base-ref "$RELEASE_BASE" --tag "$RELEASE_TAG" --first-release "$DISTRIBUTION"
+```
+
+The manifest records this explicit selection. Generation and PR validation reject unchanged
+versions of distributions already listed in an earlier batch. Dependency-only metadata edits remain part of
+dependency validation but do not automatically select an unchanged version for publication. The generator rejects a
+Core release without a version increase for root `agent-framework`; the explicit cohort decision above still
+determines other bumps. The excluded standalone Lab workspace is not part of this batch.
 
 Commit **`python/.github/release-${RELEASE_TAG}.json` in this same PR**, together with the version and lockfile changes.
 The filename includes the full tag: `python-1.24.0` produces `python/.github/release-python-1.24.0.json`.
@@ -408,9 +418,10 @@ uv run --directory python --group tool-runtime python -m scripts.prepare_release
 ```
 
 For version increases of existing distributions or an explicit manifest change, PR CI requires exactly one new
-per-tag manifest and enforces agreement between its filename, JSON tag, and version changes. Ordinary development
-PRs that only add new distribution identities do not need to choose a release tag or add a manifest. Explicit
-release preparation still includes all selected new packages, and a supplied manifest is always validated.
+per-tag manifest and enforces agreement between its filename, JSON tag, version changes, and first-release eligibility.
+Ordinary development PRs that only add new distribution identities do not need to choose a release tag or add a
+manifest. Explicit release preparation still includes all selected new packages, and a supplied manifest is always
+validated.
 Changes or deletions of historical manifests fail the check. Earlier files remain browsable on `main`;
 their old package versions are not revalidated against current metadata. PRs without version or manifest changes
 (including dependency maintenance) do not need to add a manifest. These files record reviewed intended batches,
@@ -425,7 +436,10 @@ when that is the authoritative release base). Must exit 0. This task first regen
 package `pyproject.toml` files changed from that base and runs their published runtime dependencies and
 non-development extras through lock-independent `lowest-direct` and `highest` import probes. The probes run in
 parallel, derive the minimum supported Python minor from each package's internal editable closure, and share a hard
-300-second deadline. Use `--python` only when the release requires an explicit interpreter override.
+300-second deadline. Use `--python` only when the release requires an explicit interpreter override. If an explicitly
+selected first release has no metadata diff, probe it separately using
+`python -m scripts.dependencies.validate_dependency_bounds --mode release --package "$DISTRIBUTION"` with the same
+`uv run` prefix.
 
 This is the release safety net for selective bumping: the lower probe catches unresolvable or unimportable external
 floors, internal constraints that reject co-released package versions, and the upper probe catches caps that exclude
