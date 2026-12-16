@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- https://learn.microsoft.com/dotnet/fundamentals/package-validation/diagnostic-ids -->
+<!--
+  Intentional preview API reduction and package split prior to RC1:
+  - https://github.com/microsoft/agent-framework/pull/10132 reduced the preview API surface.
+  - https://github.com/microsoft/agent-framework/pull/10494 split the Responses protocol integration
+    into Microsoft.Agents.AI.Foundry.Hosting.Responses (ADR 0057).
+  Remove these baseline-only suppressions when PackageValidationBaselineVersion is updated to an RC or GA release.
+-->
+<Suppressions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.AgentFrameworkResponseHandler</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FileSystemAgentSessionStore</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryAgentSessionStore</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryAIToolExtensions</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryHostingExtensions</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryJsonCheckpointStore</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryResponsesOptions</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryToolboxOptions</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryToolboxService</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.FoundryToolboxStartupStatus</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.HostedFoundryMemoryProviderScopes</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.HostedFoundryMemoryProviderServiceCollectionExtensions</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.HostedSessionContext</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.HostedSessionContextExtensions</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.HostedSessionIsolationKeyProvider</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0001</DiagnosticId>
+    <Target>T:Microsoft.Agents.AI.Foundry.Hosting.InMemoryAgentSessionStore</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+</Suppressions>

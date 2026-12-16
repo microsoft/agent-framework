@@ -11,7 +11,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
+using Azure.AI.Extensions.OpenAI;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.TestHost;
@@ -21,6 +21,7 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
@@ -130,7 +131,7 @@ public sealed class FoundryAgentLifetimeTests
         var services = new ServiceCollection();
         services.AddSingleton<AgentSessionStore>(new TestAgentSessionStore());
         AgentFrameworkResponseHandler handler = CreateHandler(services, _ => new TrackingAgent(log), ServiceLifetime.Scoped);
-        IAsyncEnumerator<ResponseStreamEvent> enumerator = handler
+        IAsyncEnumerator<StreamingResponseUpdate> enumerator = handler
             .CreateAsync(CreateRequest(), CreateContext(), CancellationToken.None)
             .GetAsyncEnumerator();
 
@@ -916,22 +917,15 @@ public sealed class FoundryAgentLifetimeTests
             services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true })
                 .GetRequiredService<ResponseHandler>());
 
-    private static CreateResponse CreateRequest(string? agentName = null)
+    private static CreateResponseOptions CreateRequest(string? agentName = null)
     {
-        var request = agentName is null
-            ? new CreateResponse { Model = "test" }
-            : new CreateResponse { Model = "test", AgentReference = new AgentReference(agentName) };
-        request.Input = BinaryData.FromObjectAsJson(new[]
+        var request = new CreateResponseOptions { Model = "test" };
+        if (agentName is not null)
         {
-            new
-            {
-                type = "message",
-                id = "msg_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text = "Hello" } },
-            },
-        });
+            request.AgentReference = new AgentReference(agentName);
+        }
+
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
         return request;
     }
 
@@ -939,15 +933,15 @@ public sealed class FoundryAgentLifetimeTests
     {
         var context = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         return context.Object;
     }
 
-    private static async Task DrainAsync(AgentFrameworkResponseHandler handler, CreateResponse? request = null)
+    private static async Task DrainAsync(AgentFrameworkResponseHandler handler, CreateResponseOptions? request = null)
     {
-        await foreach (ResponseStreamEvent _ in handler.CreateAsync(request ?? CreateRequest(), CreateContext(), CancellationToken.None))
+        await foreach (StreamingResponseUpdate _ in handler.CreateAsync(request ?? CreateRequest(), CreateContext(), CancellationToken.None))
         {
         }
     }

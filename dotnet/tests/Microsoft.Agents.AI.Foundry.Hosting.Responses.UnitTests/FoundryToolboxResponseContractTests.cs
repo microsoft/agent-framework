@@ -6,12 +6,12 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.Agents.AI.Foundry.Hosting.TestUtilities;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -53,41 +53,31 @@ public sealed class FoundryToolboxResponseContractTests
             NullLogger<AgentFrameworkResponseHandler>.Instance,
             new FoundryResponsesServerOptions(),
             toolboxService);
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text = "Get the weather" } }
-            }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Get the weather"));
         var context = new Mock<ResponseContext>("resp_" + new string('8', 46)) { CallBase = true };
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var responseEvent in handler.CreateAsync(request, context.Object, CancellationToken.None))
         {
             events.Add(responseEvent);
         }
 
         // Assert
-        var mcpCall = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemDoneEvent>(), e => e.Item is OutputItemMcpToolCall).Item);
+        var mcpCall = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>(), e => e.Item is McpToolCallItem).Item);
         Assert.Equal("weather", mcpCall.ServerLabel);
-        Assert.Equal("get_weather", mcpCall.Name);
-        Assert.Contains("Sunny", mcpCall.Output, StringComparison.Ordinal);
+        Assert.Equal("get_weather", mcpCall.ToolName);
+        Assert.Contains("Sunny", mcpCall.ToolOutput, StringComparison.Ordinal);
         Assert.Equal(1, toolbox.InvocationCount);
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemDoneEvent>(),
-            e => e.Item is OutputItemFunctionToolCall or OutputItemFunctionToolCallOutput);
+            events.OfType<StreamingResponseOutputItemDoneUpdate>(),
+            e => e.Item is FunctionCallResponseItem or FunctionCallOutputResponseItem);
     }
 
     [Fact]
@@ -119,40 +109,30 @@ public sealed class FoundryToolboxResponseContractTests
             provider,
             new FoundryHostedAgentSource(agent),
             NullLogger<AgentFrameworkResponseHandler>.Instance);
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text = "Search locally" } }
-            }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Search locally"));
         var context = new Mock<ResponseContext>("resp_" + new string('a', 46)) { CallBase = true };
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var responseEvent in handler.CreateAsync(request, context.Object, CancellationToken.None))
         {
             events.Add(responseEvent);
         }
 
         // Assert
-        var mcpCall = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemDoneEvent>(), e => e.Item is OutputItemMcpToolCall).Item);
+        var mcpCall = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>(), e => e.Item is McpToolCallItem).Item);
         Assert.Equal("local-mcp", mcpCall.ServerLabel);
-        Assert.Equal("local_search", mcpCall.Name);
-        Assert.Equal("local MCP result", mcpCall.Output);
+        Assert.Equal("local_search", mcpCall.ToolName);
+        Assert.Equal("local MCP result", mcpCall.ToolOutput);
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemDoneEvent>(),
-            e => e.Item is OutputItemFunctionToolCall or OutputItemFunctionToolCallOutput);
+            events.OfType<StreamingResponseOutputItemDoneUpdate>(),
+            e => e.Item is FunctionCallResponseItem or FunctionCallOutputResponseItem);
     }
 
     [Fact]
@@ -192,40 +172,30 @@ public sealed class FoundryToolboxResponseContractTests
             provider,
             new FoundryHostedAgentSource(agent),
             NullLogger<AgentFrameworkResponseHandler>.Instance);
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text = "Search locally" } }
-            }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Search locally"));
         var context = new Mock<ResponseContext>("resp_" + new string('b', 46)) { CallBase = true };
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var responseEvent in handler.CreateAsync(request, context.Object, CancellationToken.None))
         {
             events.Add(responseEvent);
         }
 
         // Assert
-        var mcpCall = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemDoneEvent>(), e => e.Item is OutputItemMcpToolCall).Item);
+        var mcpCall = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>(), e => e.Item is McpToolCallItem).Item);
         Assert.Equal("local-mcp", mcpCall.ServerLabel);
-        Assert.Equal("remote_search", mcpCall.Name);
-        Assert.Equal("auto-approved MCP result", mcpCall.Output);
+        Assert.Equal("remote_search", mcpCall.ToolName);
+        Assert.Equal("auto-approved MCP result", mcpCall.ToolOutput);
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemDoneEvent>(),
-            e => e.Item is OutputItemFunctionToolCall or OutputItemFunctionToolCallOutput);
+            events.OfType<StreamingResponseOutputItemDoneUpdate>(),
+            e => e.Item is FunctionCallResponseItem or FunctionCallOutputResponseItem);
     }
 
     [Fact]
@@ -265,23 +235,13 @@ public sealed class FoundryToolboxResponseContractTests
             NullLogger<AgentFrameworkResponseHandler>.Instance,
             new FoundryResponsesServerOptions(),
             toolboxService);
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text = "Get the weather" } }
-            }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Get the weather"));
         var context = new Mock<ResponseContext>("resp_" + new string('9', 46)) { CallBase = true };
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
         async Task InvokeAsync()

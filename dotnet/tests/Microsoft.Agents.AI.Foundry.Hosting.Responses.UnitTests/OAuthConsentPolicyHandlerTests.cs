@@ -8,13 +8,14 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
+using Azure.AI.Extensions.OpenAI;
 using Azure.Core;
 using Microsoft.Agents.AI.Foundry.Hosting.TestUtilities;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
@@ -166,19 +167,19 @@ public class OAuthConsentPolicyHandlerTests
         }
     }
 
-    private static void AssertFailedWithoutLink(List<ResponseStreamEvent> events, string rejectedLink)
+    private static void AssertFailedWithoutLink(List<StreamingResponseUpdate> events, string rejectedLink)
     {
-        Assert.DoesNotContain(events, e => e is ResponseOutputItemAddedEvent { Item: OAuthConsentRequestOutputItem });
-        var failed = Assert.IsType<ResponseFailedEvent>(events[^1]);
+        Assert.DoesNotContain(events, e => e is StreamingResponseOutputItemAddedUpdate { Item: OAuthConsentRequestResponseItem });
+        var failed = Assert.IsType<StreamingResponseFailedUpdate>(events[^1]);
         Assert.Contains("consent link policy", failed.Response.Error.Message);
         Assert.DoesNotContain(rejectedLink, failed.Response.Error.Message);
     }
 
-    private static void AssertConsentSurfaced(List<ResponseStreamEvent> events, string consentLink)
+    private static void AssertConsentSurfaced(List<StreamingResponseUpdate> events, string consentLink)
     {
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>(), e => e.Item is OAuthConsentRequestOutputItem);
-        Assert.Equal(consentLink, Assert.IsType<OAuthConsentRequestOutputItem>(added.Item).ConsentLink);
-        Assert.IsType<ResponseIncompleteEvent>(events[^1]);
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>(), e => e.Item is OAuthConsentRequestResponseItem);
+        Assert.Equal(new Uri(consentLink), Assert.IsType<OAuthConsentRequestResponseItem>(added.Item).ConsentLink);
+        Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]);
     }
 
     private static Task<FoundryToolboxService> CreatePendingConsentServiceAsync(string consentLink, ISet<Uri>? allowedOrigins)
@@ -213,21 +214,17 @@ public class OAuthConsentPolicyHandlerTests
         return service;
     }
 
-    private static CreateResponse CreateRequest()
+    private static CreateResponseOptions CreateRequest()
     {
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
         return request;
     }
 
-    private static async Task<List<ResponseStreamEvent>> RunAsync(
+    private static async Task<List<StreamingResponseUpdate>> RunAsync(
         AIAgent agent,
         FoundryToolboxService toolboxService,
-        CreateResponse? request = null,
+        CreateResponseOptions? request = null,
         AgentSessionStore? sessionStore = null,
         bool stopAfterFirstOutput = false)
     {
@@ -241,14 +238,14 @@ public class OAuthConsentPolicyHandlerTests
             toolboxService);
 
         var context = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
-        context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<OutputItem>());
-        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
+        context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
+        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request ?? CreateRequest(), context.Object, CancellationToken.None))
         {
             events.Add(evt);
-            if (stopAfterFirstOutput && evt is ResponseOutputItemAddedEvent)
+            if (stopAfterFirstOutput && evt is StreamingResponseOutputItemAddedUpdate)
             {
                 break;
             }

@@ -5,14 +5,13 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
+using Azure.AI.AgentServer.Responses;
 using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.Extensions.AI;
 using OpenAI.Chat;
 using OpenAI.Responses;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
-using MessageRole = Azure.AI.AgentServer.Responses.Models.MessageRole;
-using SdkTextContent = Azure.AI.AgentServer.Responses.Models.TextContent;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
@@ -21,13 +20,15 @@ namespace Microsoft.Agents.AI.Foundry.Hosting;
 /// </summary>
 internal static class InputConverter
 {
+    private static readonly UTF8Encoding s_strictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     /// <summary>
-    /// Converts the SDK <see cref="CreateResponse"/> request input items into a list of <see cref="ChatMessage"/>.
+    /// Converts the SDK <see cref="CreateResponseOptions"/> request input items into a list of <see cref="ChatMessage"/>.
     /// </summary>
     /// <param name="request">The create response request from the SDK.</param>
     /// <param name="stateBag">Optional session state bag carrying the tool-approval id mapping.</param>
     /// <returns>A list of chat messages representing the request input.</returns>
-    public static List<ChatMessage> ConvertInputToMessages(CreateResponse request, AgentSessionStateBag? stateBag = null)
+    public static List<ChatMessage> ConvertInputToMessages(CreateResponseOptions request, AgentSessionStateBag? stateBag = null)
     {
         var messages = new List<ChatMessage>();
 
@@ -38,7 +39,6 @@ internal static class InputConverter
             {
                 messages.Add(message);
             }
-
         }
 
         return messages;
@@ -70,12 +70,12 @@ internal static class InputConverter
     }
 
     /// <summary>
-    /// Converts resolved SDK <see cref="Item"/> input items into <see cref="ChatMessage"/> instances.
+    /// Converts resolved SDK <see cref="ResponseItem"/> input items into <see cref="ChatMessage"/> instances.
     /// </summary>
     /// <param name="items">The resolved input items from the SDK context.</param>
     /// <param name="stateBag">Optional session state bag carrying the tool-approval id mapping.</param>
     /// <returns>A list of chat messages.</returns>
-    public static List<ChatMessage> ConvertItemsToMessages(IReadOnlyList<Item> items, AgentSessionStateBag? stateBag = null)
+    public static List<ChatMessage> ConvertItemsToMessages(IReadOnlyList<ResponseItem> items, AgentSessionStateBag? stateBag = null)
     {
         var messages = new List<ChatMessage>();
 
@@ -86,25 +86,24 @@ internal static class InputConverter
             {
                 messages.Add(message);
             }
-
         }
 
         return messages;
     }
 
     /// <summary>
-    /// Converts resolved SDK <see cref="OutputItem"/> history/input items into <see cref="ChatMessage"/> instances.
+    /// Converts resolved SDK <see cref="ResponseItem"/> history items into <see cref="ChatMessage"/> instances.
     /// </summary>
-    /// <param name="items">The resolved output items from the SDK context.</param>
+    /// <param name="items">The resolved history items from the SDK context.</param>
     /// <param name="stateBag">Optional session state bag carrying the tool-approval id mapping.</param>
     /// <returns>A list of chat messages.</returns>
-    public static List<ChatMessage> ConvertOutputItemsToMessages(IReadOnlyList<OutputItem> items, AgentSessionStateBag? stateBag = null)
+    public static List<ChatMessage> ConvertOutputItemsToMessages(IReadOnlyList<ResponseItem> items, AgentSessionStateBag? stateBag = null)
     {
         var messages = new List<ChatMessage>();
 
         foreach (var item in items)
         {
-            if (item is OutputItemMcpToolCall mcpCall)
+            if (item is McpToolCallItem mcpCall)
             {
                 AppendMcpCallMessages(messages, mcpCall, stateBag);
                 continue;
@@ -116,7 +115,7 @@ internal static class InputConverter
                 messages.Add(message);
             }
 
-            if (item is OutputItemMcpApprovalResponseResource { Approve: false } approvalResponse)
+            if (item is McpToolCallApprovalResponseItem { Approved: false } approvalResponse)
             {
                 AppendRejectedMcpApprovalResult(messages, approvalResponse.ApprovalRequestId, stateBag);
             }
@@ -139,15 +138,15 @@ internal static class InputConverter
     /// </param>
     /// <returns>A configured <see cref="ChatOptions"/> instance.</returns>
     public static ChatOptions ConvertToChatOptions(
-        CreateResponse request,
+        CreateResponseOptions request,
         Func<IChatClient, object?>? agentRawRepresentationFactory = null,
         FoundryResponsesServerOptions? hostingOptions = null)
     {
         var options = new ChatOptions
         {
-            Temperature = (float?)request.Temperature,
-            TopP = (float?)request.TopP,
-            MaxOutputTokens = (int?)request.MaxOutputTokens,
+            Temperature = request.Temperature,
+            TopP = request.TopP,
+            MaxOutputTokens = request.MaxOutputTokenCount,
             // Note: We intentionally do NOT set ModelId from request.Model here.
             // The hosted agent already has its own model configured, and passing
             // the client-provided model would override it (causing failures when
@@ -229,60 +228,61 @@ internal static class InputConverter
         }
     }
 
-    private static ChatMessage? ConvertInputItemToMessage(Item item, AgentSessionStateBag? stateBag)
+    private static ChatMessage? ConvertInputItemToMessage(ResponseItem item, AgentSessionStateBag? stateBag)
     {
         return item switch
         {
-            ItemMessage msg => ConvertItemMessage(msg),
-            FunctionCallOutputItemParam funcOutput => ConvertFunctionCallOutput(funcOutput),
-            ItemFunctionToolCall funcCall => ConvertItemFunctionToolCall(funcCall),
-            ItemMcpApprovalRequest approvalRequest => ConvertMcpApprovalRequest(
+            MessageResponseItem msg => ConvertMessageItem(msg),
+            FunctionCallOutputResponseItem funcOutput => ConvertFunctionCallOutput(funcOutput),
+            FunctionCallResponseItem funcCall => ConvertFunctionToolCall(funcCall),
+            McpToolCallApprovalRequestItem approvalRequest => ConvertMcpApprovalRequest(
                 approvalRequest.Id,
                 approvalRequest.ServerLabel,
-                approvalRequest.Name,
-                approvalRequest.Arguments,
+                approvalRequest.ToolName,
+                approvalRequest.ToolArguments?.ToString(),
                 stateBag),
-            MCPApprovalResponse approvalResponse => ConvertMcpApprovalResponse(
+            McpToolCallApprovalResponseItem approvalResponse => ConvertMcpApprovalResponse(
                 approvalResponse.ApprovalRequestId,
-                approvalResponse.Approve,
+                approvalResponse.Approved,
                 stateBag,
                 recordDecision: true),
-            ItemComputerToolCall computerCall => ComputerToolItemConverter.ToChatMessage(computerCall),
-            ComputerCallOutputItemParam computerCallOutput => ComputerToolItemConverter.ToChatMessage(computerCallOutput),
-            ItemReferenceParam => null,
+            ComputerCallResponseItem computerCall => ComputerToolItemConverter.ToChatMessage(computerCall),
+            ComputerCallOutputResponseItem computerCallOutput => ComputerToolItemConverter.ToChatMessage(computerCallOutput),
+            ReferenceResponseItem => null,
             _ => null
         };
     }
 
-    private static ChatMessage ConvertItemMessage(ItemMessage msg)
+    private static ChatMessage ConvertMessageItem(MessageResponseItem msg)
     {
         var role = ConvertMessageRole(msg.Role);
         var contents = new List<AIContent>();
 
-        foreach (var content in msg.GetContentExpanded())
+        foreach (var content in msg.Content)
         {
-            switch (content)
+            switch (content.Kind)
             {
-                case MessageContentInputTextContent textContent:
-                    contents.Add(new MeaiTextContent(textContent.Text));
+                case ResponseContentPartKind.InputText:
+                case ResponseContentPartKind.OutputText:
+                    contents.Add(new MeaiTextContent(content.Text));
                     break;
-                case SdkTextContent textContent:
-                    contents.Add(new MeaiTextContent(textContent.Text));
+                case ResponseContentPartKind.Refusal:
+                    contents.Add(new MeaiTextContent($"[Refusal: {content.Refusal}]"));
                     break;
-                case SummaryTextContent summary:
-                    contents.Add(new MeaiTextContent(summary.Text));
+                case ResponseContentPartKind.InputImage:
+                    AppendImageContent(contents, content.InputImageUri, content.InputImageFileId);
                     break;
-                case MessageContentReasoningTextContent reasoning:
-                    contents.Add(new TextReasoningContent(reasoning.Text));
+                case ResponseContentPartKind.InputFile:
+                    AppendFileContent(
+                        contents,
+                        content.InputFileUri,
+                        content.InputFileBytes,
+                        content.InputFileBytesMediaType,
+                        content.InputFileId,
+                        content.InputFilename);
                     break;
-                case MessageContentInputImageContent imageContent:
-                    AppendImageContent(contents, imageContent.ImageUrl, imageContent.FileId);
-                    break;
-                case MessageContentInputFileContent fileContent:
-                    AppendFileContent(contents, fileContent.FileUrl, fileContent.FileData, fileContent.FileId, fileContent.Filename);
-                    break;
-                case ComputerScreenshotContent screenshot:
-                    AppendImageContent(contents, screenshot.ImageUrl, screenshot.FileId);
+                case ResponseContentPartKind.Unknown:
+                    AppendUnknownContentPart(contents, content);
                     break;
             }
         }
@@ -295,39 +295,75 @@ internal static class InputConverter
         return new ChatMessage(role, contents);
     }
 
-    private static ChatMessage ConvertFunctionCallOutput(FunctionCallOutputItemParam funcOutput)
+    private static void AppendUnknownContentPart(List<AIContent> contents, ResponseContentPart content)
     {
-        var output = DecodeFunctionResultPayload(funcOutput.Output);
+#pragma warning disable SCME0001
+        if (!content.Patch.TryGetValue("$.type"u8, out string? partType))
+        {
+            return;
+        }
+
+        switch (partType)
+        {
+            case "text":
+            case "summary_text":
+                if (content.Patch.TryGetValue("$.text"u8, out string? text) && text is not null)
+                {
+                    contents.Add(new MeaiTextContent(text));
+                }
+
+                break;
+
+            case "reasoning_text":
+                if (content.Patch.TryGetValue("$.text"u8, out string? reasoningText) && reasoningText is not null)
+                {
+                    contents.Add(new TextReasoningContent(reasoningText));
+                }
+
+                break;
+
+            case "computer_screenshot":
+                _ = content.Patch.TryGetValue("$.image_url"u8, out string? imageUrl);
+                _ = content.Patch.TryGetValue("$.file_id"u8, out string? fileId);
+                AppendImageContent(contents, imageUrl, fileId);
+                break;
+        }
+#pragma warning restore SCME0001
+    }
+
+    private static ChatMessage ConvertFunctionCallOutput(FunctionCallOutputResponseItem funcOutput)
+    {
         return new ChatMessage(
             ChatRole.Tool,
-            [new FunctionResultContent(funcOutput.CallId, output)]);
+            [new FunctionResultContent(funcOutput.CallId, funcOutput.FunctionOutput ?? string.Empty)]);
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Deserializing function call arguments from SDK input.")]
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Deserializing function call arguments from SDK input.")]
-    private static ChatMessage ConvertItemFunctionToolCall(ItemFunctionToolCall funcCall)
+    private static ChatMessage ConvertFunctionToolCall(FunctionCallResponseItem funcCall)
     {
         IDictionary<string, object?>? arguments = null;
-        if (funcCall.Arguments is not null)
+        string? rawArguments = funcCall.FunctionArguments?.ToString();
+        if (rawArguments is not null)
         {
             try
             {
-                arguments = JsonSerializer.Deserialize<Dictionary<string, object?>>(funcCall.Arguments);
+                arguments = JsonSerializer.Deserialize<Dictionary<string, object?>>(rawArguments);
             }
             catch (JsonException)
             {
-                arguments = new Dictionary<string, object?> { ["_raw"] = funcCall.Arguments };
+                arguments = new Dictionary<string, object?> { ["_raw"] = rawArguments };
             }
         }
 
         return new ChatMessage(
             ChatRole.Assistant,
-            [new FunctionCallContent(funcCall.CallId, funcCall.Name, arguments)]);
+            [new FunctionCallContent(funcCall.CallId, funcCall.FunctionName, arguments)]);
     }
 
     /// <summary>
     /// Converts an inbound <c>mcp_approval_request</c> wire item (from history replay
-    /// or fresh-input) to a <see cref="ToolApprovalRequestContent"/> wrapping a
+    /// or fresh-input) to a <see cref="ToolApprovalRequestContent"/> wrapping
     /// the original function or MCP tool call.
     /// </summary>
     private static ChatMessage ConvertMcpApprovalRequest(
@@ -402,19 +438,20 @@ internal static class InputConverter
 
     private static void AppendMcpCallMessages(
         List<ChatMessage> messages,
-        OutputItemMcpToolCall mcpCall,
+        McpToolCallItem mcpCall,
         AgentSessionStateBag? stateBag)
     {
-        var arguments = ParseFunctionArgumentsObject(mcpCall.Arguments);
-        bool hasTerminalResult = mcpCall.Status is MCPToolCallStatus.Completed
-            or MCPToolCallStatus.Failed
-            or MCPToolCallStatus.Incomplete;
+        var arguments = ParseFunctionArgumentsObject(mcpCall.ToolArguments?.ToString());
+        bool hasTerminalResult = mcpCall.Status is McpToolCallStatus.Completed
+            or McpToolCallStatus.Failed
+            or McpToolCallStatus.Incomplete;
         string? failureMessage = GetMcpFailureMessage(mcpCall);
+        string output = mcpCall.ToolOutput ?? string.Empty;
 
         if (LocalMcpCallIdMap.ResolveEntry(stateBag, mcpCall.Id) is { } localMcpEntry)
         {
             if (!string.Equals(localMcpEntry.ServerLabel, mcpCall.ServerLabel, StringComparison.Ordinal)
-                || !string.Equals(localMcpEntry.ToolName, mcpCall.Name, StringComparison.Ordinal))
+                || !string.Equals(localMcpEntry.ToolName, mcpCall.ToolName, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
                     $"Local MCP mapping for wire id '{mcpCall.Id}' does not match the replayed MCP call.");
@@ -425,7 +462,7 @@ internal static class InputConverter
                 [new FunctionCallContent(localMcpEntry.CallId, localMcpEntry.FunctionName, arguments)]));
             if (hasTerminalResult)
             {
-                var result = new FunctionResultContent(localMcpEntry.CallId, mcpCall.Output);
+                var result = new FunctionResultContent(localMcpEntry.CallId, output);
                 if (failureMessage is not null)
                 {
                     result.Exception = new InvalidOperationException(failureMessage);
@@ -442,7 +479,7 @@ internal static class InputConverter
         if (NativeMcpCallIdMap.ResolveEntry(stateBag, mcpCall.Id) is { } nativeMcpEntry)
         {
             if (!string.Equals(nativeMcpEntry.ServerLabel, mcpCall.ServerLabel, StringComparison.Ordinal)
-                || !string.Equals(nativeMcpEntry.ToolName, mcpCall.Name, StringComparison.Ordinal))
+                || !string.Equals(nativeMcpEntry.ToolName, mcpCall.ToolName, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
                     $"Native MCP mapping for wire id '{mcpCall.Id}' does not match the replayed MCP call.");
@@ -454,7 +491,7 @@ internal static class InputConverter
                 nativeMcpEntry.ToolName,
                 nativeMcpEntry.ServerLabel,
                 arguments,
-                mcpCall.Output,
+                output,
                 hasTerminalResult,
                 failureMessage);
             return;
@@ -463,10 +500,10 @@ internal static class InputConverter
         AppendNativeMcpMessages(
             messages,
             mcpCall.Id,
-            mcpCall.Name,
+            mcpCall.ToolName,
             mcpCall.ServerLabel,
             arguments,
-            mcpCall.Output,
+            output,
             hasTerminalResult,
             failureMessage);
     }
@@ -501,22 +538,30 @@ internal static class InputConverter
         }
     }
 
-    private static string? GetMcpFailureMessage(OutputItemMcpToolCall mcpCall)
+    private static string? GetMcpFailureMessage(McpToolCallItem mcpCall)
     {
-        if (mcpCall.Status is not (MCPToolCallStatus.Failed or MCPToolCallStatus.Incomplete))
+        if (mcpCall.Status is not (McpToolCallStatus.Failed or McpToolCallStatus.Incomplete))
         {
             return null;
         }
 
-        if (mcpCall.Error.TryGetValue("message", out BinaryData? errorData))
+        if (mcpCall.Error is { } errorData && !errorData.ToMemory().IsEmpty)
         {
             try
             {
                 using JsonDocument document = JsonDocument.Parse(errorData);
-                if (document.RootElement.ValueKind == JsonValueKind.String
-                    && document.RootElement.GetString() is { Length: > 0 } message)
+                if (document.RootElement.ValueKind == JsonValueKind.Object
+                    && document.RootElement.TryGetProperty("message", out JsonElement messageElement)
+                    && messageElement.ValueKind == JsonValueKind.String
+                    && messageElement.GetString() is { Length: > 0 } objectMessage)
                 {
-                    return message;
+                    return objectMessage;
+                }
+
+                if (document.RootElement.ValueKind == JsonValueKind.String
+                    && document.RootElement.GetString() is { Length: > 0 } stringMessage)
+                {
+                    return stringMessage;
                 }
             }
             catch (JsonException)
@@ -547,90 +592,42 @@ internal static class InputConverter
         }
     }
 
-    private static ChatMessage? ConvertOutputItemToMessage(OutputItem item, AgentSessionStateBag? stateBag)
+    private static ChatMessage? ConvertOutputItemToMessage(ResponseItem item, AgentSessionStateBag? stateBag)
     {
         return item switch
         {
-            OutputItemMessage msg => ConvertOutputItemMessageToChat(msg),
-            OutputItemFunctionToolCall funcCall => ConvertOutputItemFunctionCall(funcCall),
-            OutputItemFunctionToolCallOutput funcOutput => ConvertFunctionToolCallOutput(funcOutput),
-            OutputItemMcpApprovalRequest approvalRequest => ConvertMcpApprovalRequest(
+            MessageResponseItem msg => ConvertMessageItem(msg),
+            FunctionCallResponseItem funcCall => ConvertFunctionToolCall(funcCall),
+            FunctionCallOutputResponseItem funcOutput => ConvertFunctionCallOutput(funcOutput),
+            McpToolCallApprovalRequestItem approvalRequest => ConvertMcpApprovalRequest(
                 approvalRequest.Id,
                 approvalRequest.ServerLabel,
-                approvalRequest.Name,
-                approvalRequest.Arguments,
+                approvalRequest.ToolName,
+                approvalRequest.ToolArguments?.ToString(),
                 stateBag),
-            OutputItemMcpApprovalResponseResource approvalResponse => ConvertMcpApprovalResponse(
+            McpToolCallApprovalResponseItem approvalResponse => ConvertMcpApprovalResponse(
                 approvalResponse.ApprovalRequestId,
-                approvalResponse.Approve,
+                approvalResponse.Approved,
                 stateBag,
                 recordDecision: false),
-            OutputItemComputerToolCall computerCall => ComputerToolItemConverter.ToChatMessage(computerCall),
-            OutputItemComputerToolCallOutput computerCallOutput => ComputerToolItemConverter.ToChatMessage(computerCallOutput),
-            OutputItemReasoningItem => null,
+            ComputerCallResponseItem computerCall => ComputerToolItemConverter.ToChatMessage(computerCall),
+            ComputerCallOutputResponseItem computerCallOutput => ComputerToolItemConverter.ToChatMessage(computerCallOutput),
+            ReasoningResponseItem => null,
             _ => null
         };
     }
 
-    private static ChatMessage ConvertOutputItemMessageToChat(OutputItemMessage msg)
+    private static void AppendImageContent(List<AIContent> contents, string? imageUrl, string? fileId)
     {
-        var role = ConvertMessageRole(msg.Role);
-        var contents = new List<AIContent>();
-
-        foreach (var content in msg.Content)
+        if (!string.IsNullOrEmpty(imageUrl))
         {
-            switch (content)
+            if (imageUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
             {
-                case MessageContentInputTextContent textContent:
-                    contents.Add(new MeaiTextContent(textContent.Text));
-                    break;
-                case MessageContentOutputTextContent textContent:
-                    contents.Add(new MeaiTextContent(textContent.Text));
-                    break;
-                case SdkTextContent textContent:
-                    contents.Add(new MeaiTextContent(textContent.Text));
-                    break;
-                case SummaryTextContent summary:
-                    contents.Add(new MeaiTextContent(summary.Text));
-                    break;
-                case MessageContentReasoningTextContent reasoning:
-                    contents.Add(new TextReasoningContent(reasoning.Text));
-                    break;
-                case MessageContentRefusalContent refusal:
-                    contents.Add(new MeaiTextContent($"[Refusal: {refusal.Refusal}]"));
-                    break;
-                case MessageContentInputImageContent imageContent:
-                    AppendImageContent(contents, imageContent.ImageUrl, imageContent.FileId);
-                    break;
-                case MessageContentInputFileContent fileContent:
-                    AppendFileContent(contents, fileContent.FileUrl, fileContent.FileData, fileContent.FileId, fileContent.Filename);
-                    break;
-                case ComputerScreenshotContent screenshot:
-                    AppendImageContent(contents, screenshot.ImageUrl, screenshot.FileId);
-                    break;
+                contents.Add(new DataContent(imageUrl, "image/*"));
             }
-        }
-
-        if (contents.Count == 0)
-        {
-            contents.Add(new MeaiTextContent(string.Empty));
-        }
-
-        return new ChatMessage(role, contents);
-    }
-
-    private static void AppendImageContent(List<AIContent> contents, Uri? imageUrl, string? fileId)
-    {
-        if (imageUrl is not null)
-        {
-            var url = imageUrl.ToString();
-            if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            else if (Uri.TryCreate(imageUrl, UriKind.Absolute, out Uri? parsedUri))
             {
-                contents.Add(new DataContent(url, "image/*"));
-            }
-            else
-            {
-                contents.Add(new UriContent(imageUrl, "image/*"));
+                contents.Add(new UriContent(parsedUri, "image/*"));
             }
         }
         else if (!string.IsNullOrEmpty(fileId))
@@ -639,7 +636,13 @@ internal static class InputConverter
         }
     }
 
-    private static void AppendFileContent(List<AIContent> contents, Uri? fileUrl, string? fileData, string? fileId, string? filename)
+    private static void AppendFileContent(
+        List<AIContent> contents,
+        Uri? fileUrl,
+        BinaryData? fileBytes,
+        string? mediaType,
+        string? fileId,
+        string? filename)
     {
         if (fileUrl is not null)
         {
@@ -648,28 +651,34 @@ internal static class InputConverter
             {
                 content.AdditionalProperties = new AdditionalPropertiesDictionary { ["filename"] = filename };
             }
+
             contents.Add(content);
             return;
         }
 
-        if (!string.IsNullOrEmpty(fileData))
+        if (fileBytes is not null)
         {
-            // If the data URI carries text/* content, decode it inline as TextContent so
-            // {System.LastMessageText} (and other text-only consumers) sees the file's
+            // If the inline file carries text/* content within the decode cap, decode it inline as
+            // TextContent so {System.LastMessageText} (and other text-only consumers) sees the file's
             // body rather than an opaque blob.
-            if (TryDecodeTextDataUri(fileData, filename, out var decodedText))
+            if (TryDecodeInlineTextFile(fileBytes, mediaType, filename, out var decodedText))
             {
                 contents.Add(new MeaiTextContent(decodedText));
             }
             else
             {
-                var dataContent = new DataContent(fileData, "application/octet-stream");
+                string effectiveMediaType = string.IsNullOrWhiteSpace(mediaType)
+                    ? "application/octet-stream"
+                    : mediaType;
+                var dataContent = new DataContent(fileBytes.ToMemory(), effectiveMediaType);
                 if (!string.IsNullOrEmpty(filename))
                 {
                     dataContent.AdditionalProperties = new AdditionalPropertiesDictionary { ["filename"] = filename };
                 }
+
                 contents.Add(dataContent);
             }
+
             return;
         }
 
@@ -680,6 +689,7 @@ internal static class InputConverter
             {
                 hosted.AdditionalProperties = new AdditionalPropertiesDictionary { ["filename"] = filename };
             }
+
             contents.Add(hosted);
             return;
         }
@@ -690,127 +700,34 @@ internal static class InputConverter
         }
     }
 
-    private static bool TryDecodeTextDataUri(string dataUri, string? filename, out string text)
+    private static bool TryDecodeInlineTextFile(BinaryData fileBytes, string? mediaType, string? filename, out string text)
     {
-        // Cap the encoded payload so an oversized client-supplied data URI cannot
-        // trigger an unbounded allocation in Convert.FromBase64String. 16 MiB
-        // encoded → ~12 MiB decoded, well above any realistic text/* file we'd
-        // want to inline as content while still bounding the worst case.
-        const int MaxEncodedLength = 16 * 1024 * 1024;
+        // Cap the decoded payload at 12 MiB (equivalent to the previous 16 MiB base64 cap) so an
+        // oversized client-supplied attachment cannot trigger an unbounded UTF-8 string allocation.
+        const int MaxDecodedBytes = 12 * 1024 * 1024;
 
         text = string.Empty;
-        if (!dataUri.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(mediaType)
+            || !mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        const string Marker = ";base64,";
-        int markerIndex = dataUri.IndexOf(Marker, StringComparison.OrdinalIgnoreCase);
-        if (markerIndex < 0)
-        {
-            return false;
-        }
-
-        string mediaType = dataUri.Substring("data:".Length, markerIndex - "data:".Length);
-        if (!mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        string encoded = dataUri.Substring(markerIndex + Marker.Length);
-        if (encoded.Length > MaxEncodedLength)
+        ReadOnlyMemory<byte> memory = fileBytes.ToMemory();
+        if (memory.Length > MaxDecodedBytes)
         {
             return false;
         }
 
         try
         {
-            byte[] bytes = Convert.FromBase64String(encoded);
-            string decoded = Encoding.UTF8.GetString(bytes);
+            string decoded = s_strictUtf8.GetString(memory.Span);
             text = string.IsNullOrEmpty(filename) ? decoded : $"[File: {filename}]\n{decoded}";
             return true;
-        }
-        catch (FormatException)
-        {
-            return false;
         }
         catch (DecoderFallbackException)
         {
             return false;
-        }
-    }
-
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Deserializing function call arguments from SDK output history.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Deserializing function call arguments from SDK output history.")]
-    private static ChatMessage ConvertOutputItemFunctionCall(OutputItemFunctionToolCall funcCall)
-    {
-        IDictionary<string, object?>? arguments = null;
-        if (funcCall.Arguments is not null)
-        {
-            try
-            {
-                arguments = JsonSerializer.Deserialize<Dictionary<string, object?>>(funcCall.Arguments);
-            }
-            catch (JsonException)
-            {
-                arguments = new Dictionary<string, object?> { ["_raw"] = funcCall.Arguments };
-            }
-        }
-
-        return new ChatMessage(
-            ChatRole.Assistant,
-            [new FunctionCallContent(funcCall.CallId, funcCall.Name, arguments)]);
-    }
-
-    private static ChatMessage ConvertFunctionToolCallOutput(OutputItemFunctionToolCallOutput funcOutput)
-    {
-        var output = DecodeFunctionResultPayload(funcOutput.Output);
-        return new ChatMessage(
-            ChatRole.Tool,
-            [new FunctionResultContent(funcOutput.CallId, output)]);
-    }
-
-    /// <summary>
-    /// Decodes the wire payload of a <c>function_call_output.output</c> field back into the
-    /// underlying tool-result text suitable for replay as <see cref="FunctionResultContent.Result"/>.
-    /// </summary>
-    /// <remarks>
-    /// Mirrors <c>OutputConverter.EncodeFunctionResultAsJsonStringPayload</c>. Per the OpenAI
-    /// Responses spec, <c>output</c> is a JSON string; we extract its underlying value. Legacy
-    /// producers that emitted raw JSON values (arrays/objects) are tolerated by passing the raw
-    /// bytes through unchanged.
-    /// </remarks>
-    private static string DecodeFunctionResultPayload(BinaryData? rawOutput)
-    {
-        if (rawOutput is null)
-        {
-            return string.Empty;
-        }
-
-        var raw = rawOutput.ToString();
-        if (string.IsNullOrEmpty(raw))
-        {
-            return string.Empty;
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(raw);
-            if (doc.RootElement.ValueKind == JsonValueKind.String)
-            {
-                return doc.RootElement.GetString() ?? string.Empty;
-            }
-
-            // Legacy/non-conforming producers may have emitted a raw JSON value
-            // (array/object/number/bool/null). Pass the raw text through as the
-            // payload so the replayed FunctionResultContent.Result preserves the
-            // original tool output shape.
-            return raw;
-        }
-        catch (JsonException)
-        {
-            // Not valid JSON — treat the bytes as a literal string payload.
-            return raw;
         }
     }
 

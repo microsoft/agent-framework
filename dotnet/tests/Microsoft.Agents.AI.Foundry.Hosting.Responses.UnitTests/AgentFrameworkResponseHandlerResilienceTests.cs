@@ -15,6 +15,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
@@ -101,8 +102,8 @@ public class AgentFrameworkResponseHandlerResilienceTests
         // Assert: the failed incremental save was swallowed and the turn still reached a completed
         // terminal event (it did not escape as a handler failure that leaves the response stuck).
         Assert.True(store.SaveAttempts >= 1, "Expected at least one session save attempt.");
-        Assert.Contains(events, e => e is ResponseCompletedEvent);
-        Assert.DoesNotContain(events, e => e is ResponseFailedEvent);
+        Assert.Contains(events, e => e is StreamingResponseCompletedUpdate);
+        Assert.DoesNotContain(events, e => e is StreamingResponseFailedUpdate);
     }
 
     [Fact]
@@ -111,9 +112,14 @@ public class AgentFrameworkResponseHandlerResilienceTests
         // Arrange: AgentServer supplied a durable snapshot that happens to contain two output items.
         // This regular test agent has no workflow checkpoint metadata; the test verifies how the
         // handler consumes the available response snapshot on recovery.
-        var persisted = new ResponseObject("resp_" + new string('0', 46), "test");
-        persisted.Output.Add(NewMessageItem("prior_1", "prior item one"));
-        persisted.Output.Add(NewMessageItem("prior_2", "prior item two"));
+        var persisted = ResponsesModelFactory.ResponseObject(
+            id: "resp_" + new string('0', 46),
+            model: "test",
+            output:
+            [
+                NewMessageItem("prior_1", "prior item one"),
+                NewMessageItem("prior_2", "prior item two"),
+            ]);
 
         var recording = new RecordingAgent();
         var handler = CreateHandler(recording, new TestAgentSessionStore(), resilient: true);
@@ -125,14 +131,14 @@ public class AgentFrameworkResponseHandlerResilienceTests
 
         // Assert: new items start after the output watermark carried by the available snapshot. The
         // handler does not treat that watermark as the workflow checkpoint or re-emit seeded items.
-        var addedIndexes = events.OfType<ResponseOutputItemAddedEvent>().Select(e => e.OutputIndex).ToList();
+        var addedIndexes = events.OfType<StreamingResponseOutputItemAddedUpdate>().Select(e => e.OutputIndex).ToList();
         Assert.NotEmpty(addedIndexes);
         Assert.All(addedIndexes, i => Assert.True(i >= 2, $"New output item index {i} collided with a seeded item (0 or 1)."));
 
         // The final response retains the two items supplied by AgentServer and appends the newly
         // emitted item. This does not assert that normal workflow recovery produces such a snapshot.
-        var completed = events.OfType<ResponseCompletedEvent>().Single();
-        Assert.Equal(3, completed.Response.Output.Count);
+        var completed = events.OfType<StreamingResponseCompletedUpdate>().Single();
+        Assert.Equal(3, completed.Response.OutputItems.Count);
     }
 
     [Fact]
@@ -149,7 +155,7 @@ public class AgentFrameworkResponseHandlerResilienceTests
             store,
             resilient: true);
         var request = NewBackgroundStoreRequest("start");
-        request.Store = null;
+        request.StoredOutputEnabled = null;
         var context = CreateContext(isRecovery: false);
 
         // Act
@@ -159,9 +165,9 @@ public class AgentFrameworkResponseHandlerResilienceTests
         Assert.Equal(2, events.Count(e => e.GetType().Name == "ResponseCheckpointEvent"));
         Assert.Equal(3, store.SaveAttempts);
 
-        var completed = events.OfType<ResponseCompletedEvent>().Single();
+        var completed = events.OfType<StreamingResponseCompletedUpdate>().Single();
         Assert.NotNull(completed.Response.Metadata);
-        string metadataJson = completed.Response.Metadata.AdditionalProperties["_internal_metadata"];
+        string metadataJson = completed.Response.Metadata["_internal_metadata"];
         using JsonDocument metadata = JsonDocument.Parse(metadataJson);
         Assert.Equal(
             "checkpoint-2",
@@ -189,9 +195,9 @@ public class AgentFrameworkResponseHandlerResilienceTests
         Assert.DoesNotContain(events, e => e.GetType().Name == "ResponseCheckpointEvent");
         Assert.Equal(2, store.SaveAttempts);
 
-        var completed = events.OfType<ResponseCompletedEvent>().Single();
+        var completed = events.OfType<StreamingResponseCompletedUpdate>().Single();
         Assert.True(
-            completed.Response.Metadata?.AdditionalProperties.ContainsKey("_internal_metadata") is not true);
+            completed.Response.Metadata?.ContainsKey("_internal_metadata") is not true);
     }
 
     [Fact]
@@ -210,7 +216,7 @@ public class AgentFrameworkResponseHandlerResilienceTests
         var events = await CollectEventsAsync(handler, request, context);
 
         // Assert: only the lifecycle prefix was emitted, so advanced session state must not be saved.
-        Assert.DoesNotContain(events, responseEvent => responseEvent is ResponseOutputItemDoneEvent);
+        Assert.DoesNotContain(events, responseEvent => responseEvent is StreamingResponseOutputItemDoneUpdate);
         Assert.Equal(0, store.SaveAttempts);
     }
 
@@ -246,7 +252,7 @@ public class AgentFrameworkResponseHandlerResilienceTests
         using ServiceProvider provider = services.BuildServiceProvider();
         var handler = Assert.IsType<AgentFrameworkResponseHandler>(
             provider.GetRequiredService<ResponseHandler>());
-        CreateResponse request = NewBackgroundStoreRequest("input");
+        CreateResponseOptions request = NewBackgroundStoreRequest("input");
         ResponseContext context = CreateContext(isRecovery: false);
 
         // Act
@@ -271,26 +277,16 @@ public class AgentFrameworkResponseHandlerResilienceTests
             options);
     }
 
-    private static CreateResponse NewBackgroundStoreRequest(string text)
+    private static CreateResponseOptions NewBackgroundStoreRequest(string text)
     {
-        var request = new CreateResponse { Model = "test", Background = true, Store = true };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_in_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text } }
-            }
-        });
+        var request = new CreateResponseOptions { Model = "test", BackgroundModeEnabled = true, StoredOutputEnabled = true };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem(text));
         return request;
     }
 
     private static ResponseContext CreateContext(
         bool isRecovery,
-        ResponseObject? persistedResponse = null,
+        ResponseResult? persistedResponse = null,
         bool shutdownRequested = false)
     {
         var mock = new Mock<ResponseContext>(ResponseId) { CallBase = true };
@@ -299,9 +295,9 @@ public class AgentFrameworkResponseHandlerResilienceTests
         mock.Setup(x => x.ExitForRecoveryAsync(It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         mock.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mock.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         if (shutdownRequested)
         {
             mock.Setup(x => x.IsShutdownRequested).Returns(true);
@@ -310,19 +306,19 @@ public class AgentFrameworkResponseHandlerResilienceTests
         return mock.Object;
     }
 
-    private static OutputItemMessage NewMessageItem(string id, string text) =>
-        new(
-            id: id,
-            role: MessageRole.Assistant,
-            content: [new MessageContentOutputTextContent(text, Array.Empty<Annotation>(), Array.Empty<LogProb>())],
-            status: MessageStatus.Completed);
+    private static MessageResponseItem NewMessageItem(string id, string text)
+    {
+        var msg = ResponseItem.CreateAssistantMessageItem(text);
+        msg.Id = id;
+        return msg;
+    }
 
-    private static async Task<List<ResponseStreamEvent>> CollectEventsAsync(
+    private static async Task<List<StreamingResponseUpdate>> CollectEventsAsync(
         AgentFrameworkResponseHandler handler,
-        CreateResponse request,
+        CreateResponseOptions request,
         ResponseContext context)
     {
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request, context, CancellationToken.None))
         {
             events.Add(evt);

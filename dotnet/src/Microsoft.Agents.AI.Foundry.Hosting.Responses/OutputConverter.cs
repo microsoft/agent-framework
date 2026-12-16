@@ -14,36 +14,27 @@ using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
 using Azure.AI.AgentServer.Responses.Models;
+using Azure.AI.Extensions.OpenAI;
 using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.AI;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
-using OpenAIComputerCallOutputResponseItem = OpenAI.Responses.ComputerCallOutputResponseItem;
-using OpenAIComputerCallResponseItem = OpenAI.Responses.ComputerCallResponseItem;
-using OpenAIContainerFileCitationMessageAnnotation = OpenAI.Responses.ContainerFileCitationMessageAnnotation;
-using OpenAIFileCitationMessageAnnotation = OpenAI.Responses.FileCitationMessageAnnotation;
-using OpenAIFilePathMessageAnnotation = OpenAI.Responses.FilePathMessageAnnotation;
-using OpenAIMessageResponseItem = OpenAI.Responses.MessageResponseItem;
-using OpenAIStreamingResponseOutputItemAddedUpdate = OpenAI.Responses.StreamingResponseOutputItemAddedUpdate;
-using OpenAIStreamingResponseOutputItemDoneUpdate = OpenAI.Responses.StreamingResponseOutputItemDoneUpdate;
-using OpenAIStreamingResponseOutputTextAnnotationAddedUpdate = OpenAI.Responses.StreamingResponseOutputTextAnnotationAddedUpdate;
-using OpenAIStreamingResponseOutputTextDeltaUpdate = OpenAI.Responses.StreamingResponseOutputTextDeltaUpdate;
-using OpenAIStreamingResponseUpdate = OpenAI.Responses.StreamingResponseUpdate;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
 internal abstract record OutputConverterItem
 {
-    public sealed record ResponseEvent(ResponseStreamEvent Event) : OutputConverterItem;
+    public sealed record ResponseEvent(StreamingResponseUpdate Event) : OutputConverterItem;
 
     public sealed record WorkflowCheckpoint(CheckpointInfo Checkpoint) : OutputConverterItem;
 
-    public static implicit operator OutputConverterItem(ResponseStreamEvent value) =>
+    public static implicit operator OutputConverterItem(StreamingResponseUpdate value) =>
         new ResponseEvent(value);
 }
 
 /// <summary>
 /// Converts agent-framework <see cref="AgentResponseUpdate"/> streams into
-/// Responses Server SDK <see cref="ResponseStreamEvent"/> sequences using the
+/// Responses Server SDK <see cref="StreamingResponseUpdate"/> sequences using the
 /// <see cref="ResponseEventStream"/> builder pattern.
 /// </summary>
 internal static class OutputConverter
@@ -67,7 +58,7 @@ internal static class OutputConverter
 
     /// <summary>
     /// Converts a stream of <see cref="AgentResponseUpdate"/> into a stream of
-    /// <see cref="ResponseStreamEvent"/> using the SDK builder pattern.
+    /// <see cref="StreamingResponseUpdate"/> using the SDK builder pattern.
     /// </summary>
     /// <param name="updates">The agent response updates to convert.</param>
     /// <param name="stream">The SDK event stream builder.</param>
@@ -77,7 +68,7 @@ internal static class OutputConverter
     /// <returns>
     /// An async enumerable of SDK response stream events. Workflow checkpoint boundaries are omitted.
     /// </returns>
-    public static async IAsyncEnumerable<ResponseStreamEvent> ConvertUpdatesToEventsAsync(
+    public static async IAsyncEnumerable<StreamingResponseUpdate> ConvertUpdatesToEventsAsync(
         IAsyncEnumerable<AgentResponseUpdate> updates,
         ResponseEventStream stream,
         AgentSessionStateBag? stateBag = null,
@@ -117,11 +108,11 @@ internal static class OutputConverter
         IReadOnlyDictionary<string, LocalMcpExecutionContract>? localMcpFunctions = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        ResponseUsage? accumulatedUsage = null;
+        ResponseTokenUsage? accumulatedUsage = null;
         OutputItemMessageBuilder? currentMessageBuilder = null;
         TextContentBuilder? currentTextBuilder = null;
         StringBuilder? accumulatedText = null;
-        List<Annotation>? accumulatedAnnotations = null;
+        List<ResponseMessageAnnotation>? accumulatedAnnotations = null;
         string? previousMessageId = null;
         bool hasTerminalEvent = false;
         var executorItemIds = new Dictionary<string, string>();
@@ -169,7 +160,7 @@ internal static class OutputConverter
             string? currentMessageId = ResolveMessageId(update);
             // Completed messages retain independent text parts in one update. Provider streaming
             // spans already address the generated text, including when a chunk has multiple parts.
-            bool isStreamingUpdate = update.RawRepresentation is ChatResponseUpdate or OpenAIStreamingResponseUpdate;
+            bool isStreamingUpdate = update.RawRepresentation is ChatResponseUpdate or StreamingResponseUpdate;
             int textPartOffset = 0;
             foreach (var content in update.Contents)
             {
@@ -337,7 +328,7 @@ internal static class OutputConverter
                     // The MEAI OpenAI Responses client has no dedicated content type for computer calls: it yields a
                     // base ToolCallContent carrying the OpenAI item. Without this case the caller would never see the
                     // call it is expected to execute.
-                    case ToolCallContent { RawRepresentation: OpenAIComputerCallResponseItem computerCall } computerCallContent:
+                    case ToolCallContent { RawRepresentation: ComputerCallResponseItem computerCall } computerCallContent:
                     {
                         if (computerCallContent.CallId is not { Length: > 0 })
                         {
@@ -366,7 +357,7 @@ internal static class OutputConverter
 
                     // Only an agent that runs the actions itself produces this; the usual caller-executed loop receives
                     // the output as request input instead. Emitting it keeps the AgentServer history complete.
-                    case ToolResultContent { RawRepresentation: OpenAIComputerCallOutputResponseItem computerCallOutput } computerCallOutputContent:
+                    case ToolResultContent { RawRepresentation: ComputerCallOutputResponseItem computerCallOutput } computerCallOutputContent:
                     {
                         if (computerCallOutputContent.CallId is not { Length: > 0 })
                         {
@@ -457,13 +448,13 @@ internal static class OutputConverter
                             localMcpFunction?.ServerLabel,
                             localMcpFunction?.ToolName);
 
-                        var approvalItem = new OutputItemMcpApprovalRequest(
+                        var approvalItem = new McpToolCallApprovalRequestItem(
                             wireId,
                             localMcpFunction?.ServerLabel ?? "agent_framework",
                             localMcpFunction?.ToolName ?? approvalFunctionCall.Name,
-                            approvalArguments);
+                            BinaryData.FromString(approvalArguments));
 
-                        var approvalBuilder = stream.AddOutputItem<OutputItemMcpApprovalRequest>(wireId);
+                        var approvalBuilder = stream.AddOutputItem<McpToolCallApprovalRequestItem>(wireId);
                         yield return approvalBuilder.EmitAdded(approvalItem);
                         yield return approvalBuilder.EmitDone(approvalItem);
                         break;
@@ -498,12 +489,12 @@ internal static class OutputConverter
                             approvalMcpCall.Name,
                             isMcpToolCall: true);
 
-                        var approvalItem = new OutputItemMcpApprovalRequest(
+                        var approvalItem = new McpToolCallApprovalRequestItem(
                             wireId,
                             serverLabel,
                             approvalMcpCall.Name,
-                            arguments);
-                        var approvalBuilder = stream.AddOutputItem<OutputItemMcpApprovalRequest>(wireId);
+                            BinaryData.FromString(arguments));
+                        var approvalBuilder = stream.AddOutputItem<McpToolCallApprovalRequestItem>(wireId);
                         yield return approvalBuilder.EmitAdded(approvalItem);
                         yield return approvalBuilder.EmitDone(approvalItem);
                         break;
@@ -542,17 +533,14 @@ internal static class OutputConverter
                         foreach (var pending in pendingMcpCalls.Values)
                         {
                             yield return pending.Builder.EmitFailed();
-                            var item = new OutputItemMcpToolCall(
+                            var item = CreateMcpToolCallItem(
                                 pending.Builder.ItemId,
                                 pending.Contract.ServerLabel,
                                 pending.Contract.ToolName,
-                                pending.Arguments)
-                            {
-                                Output = string.Empty,
-                                Status = MCPToolCallStatus.Failed,
-                            };
-                            item.Error["message"] = BinaryData.FromObjectAsJson(
-                                errorContent.Message ?? "An error occurred during agent execution.");
+                                pending.Arguments,
+                                output: string.Empty,
+                                status: McpToolCallStatus.Failed,
+                                errorMessage: errorContent.Message ?? "An error occurred during agent execution.");
                             yield return pending.Builder.EmitDone(item);
                         }
 
@@ -691,19 +679,14 @@ internal static class OutputConverter
                                 ? pendingMcpCall.Builder.EmitFailed()
                                 : pendingMcpCall.Builder.EmitCompleted();
 
-                            var item = new OutputItemMcpToolCall(
+                            var item = CreateMcpToolCallItem(
                                 pendingMcpCall.Builder.ItemId,
                                 pendingMcpCall.Contract.ServerLabel,
                                 pendingMcpCall.Contract.ToolName,
-                                pendingMcpCall.Arguments)
-                            {
-                                Output = output,
-                                Status = failed ? MCPToolCallStatus.Failed : MCPToolCallStatus.Completed,
-                            };
-                            if (functionResult.Exception is not null)
-                            {
-                                item.Error["message"] = BinaryData.FromObjectAsJson(functionResult.Exception.Message);
-                            }
+                                pendingMcpCall.Arguments,
+                                output: output,
+                                status: failed ? McpToolCallStatus.Failed : McpToolCallStatus.Completed,
+                                errorMessage: functionResult.Exception?.Message);
 
                             yield return pendingMcpCall.Builder.EmitDone(item);
                             break;
@@ -805,15 +788,13 @@ internal static class OutputConverter
 
                         string output = ConvertMcpResultToText(mcpResult.Outputs);
                         yield return pendingMcpCall.Builder.EmitCompleted();
-                        var item = new OutputItemMcpToolCall(
+                        var item = CreateMcpToolCallItem(
                             pendingMcpCall.Builder.ItemId,
                             pendingMcpCall.Contract.ServerLabel,
                             pendingMcpCall.Contract.ToolName,
-                            pendingMcpCall.Arguments)
-                        {
-                            Output = output,
-                            Status = MCPToolCallStatus.Completed,
-                        };
+                            pendingMcpCall.Arguments,
+                            output: output,
+                            status: McpToolCallStatus.Completed);
                         yield return pendingMcpCall.Builder.EmitDone(item);
                         break;
                     }
@@ -859,16 +840,14 @@ internal static class OutputConverter
         foreach (var pending in pendingMcpCalls.Values)
         {
             yield return pending.Builder.EmitFailed();
-            var item = new OutputItemMcpToolCall(
+            var item = CreateMcpToolCallItem(
                 pending.Builder.ItemId,
                 pending.Contract.ServerLabel,
                 pending.Contract.ToolName,
-                pending.Arguments)
-            {
-                Output = string.Empty,
-                Status = MCPToolCallStatus.Failed,
-            };
-            item.Error["message"] = BinaryData.FromObjectAsJson("Tool execution did not produce a result.");
+                pending.Arguments,
+                output: string.Empty,
+                status: McpToolCallStatus.Failed,
+                errorMessage: "Tool execution did not produce a result.");
             yield return pending.Builder.EmitDone(item);
         }
 
@@ -878,11 +857,43 @@ internal static class OutputConverter
         }
     }
 
-    private static IEnumerable<ResponseStreamEvent> CloseCurrentMessage(
+    private static McpToolCallItem CreateMcpToolCallItem(
+        string itemId,
+        string serverLabel,
+        string toolName,
+        string arguments,
+        string output,
+        McpToolCallStatus status,
+        string? errorMessage = null)
+    {
+        var item = new McpToolCallItem(serverLabel, toolName, BinaryData.FromString(arguments))
+        {
+            Id = itemId,
+            ToolOutput = output,
+            Error = errorMessage is null ? null : CreateMcpErrorPayload(errorMessage),
+        };
+        item.Status = status;
+        return item;
+    }
+
+    private static BinaryData CreateMcpErrorPayload(string message)
+    {
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("message"u8, message);
+            writer.WriteEndObject();
+        }
+
+        return BinaryData.FromBytes(buffer.WrittenMemory.ToArray());
+    }
+
+    private static IEnumerable<StreamingResponseUpdate> CloseCurrentMessage(
         OutputItemMessageBuilder? messageBuilder,
         TextContentBuilder? textBuilder,
         StringBuilder? accumulatedText,
-        List<Annotation>? annotations = null)
+        List<ResponseMessageAnnotation>? annotations = null)
     {
         if (messageBuilder is null)
         {
@@ -930,43 +941,43 @@ internal static class OutputConverter
 
         return rawRepresentation switch
         {
-            OpenAIStreamingResponseOutputTextAnnotationAddedUpdate annotationAdded => annotationAdded.ItemId,
-            OpenAIStreamingResponseOutputTextDeltaUpdate textDelta => textDelta.ItemId,
-            OpenAIStreamingResponseOutputItemAddedUpdate { Item: OpenAIMessageResponseItem message } => message.Id,
-            OpenAIStreamingResponseOutputItemDoneUpdate { Item: OpenAIMessageResponseItem message } => message.Id,
+            StreamingResponseOutputTextAnnotationAddedUpdate annotationAdded => annotationAdded.ItemId,
+            StreamingResponseOutputTextDeltaUpdate textDelta => textDelta.ItemId,
+            StreamingResponseOutputItemAddedUpdate { Item: MessageResponseItem message } => message.Id,
+            StreamingResponseOutputItemDoneUpdate { Item: MessageResponseItem message } => message.Id,
             _ => null,
         };
     }
 
-    private static bool AreEquivalentAnnotations(Annotation left, Annotation right) =>
+    private static bool AreEquivalentAnnotations(ResponseMessageAnnotation left, ResponseMessageAnnotation right) =>
         (left, right) switch
         {
-            (UrlCitationBody leftUrl, UrlCitationBody rightUrl) =>
-                leftUrl.Url == rightUrl.Url &&
+            (UriCitationMessageAnnotation leftUrl, UriCitationMessageAnnotation rightUrl) =>
+                leftUrl.Uri == rightUrl.Uri &&
                 leftUrl.StartIndex == rightUrl.StartIndex &&
                 leftUrl.EndIndex == rightUrl.EndIndex &&
                 leftUrl.Title == rightUrl.Title,
-            (FileCitationBody leftFile, FileCitationBody rightFile) =>
+            (FileCitationMessageAnnotation leftFile, FileCitationMessageAnnotation rightFile) =>
                 leftFile.FileId == rightFile.FileId &&
                 leftFile.Index == rightFile.Index &&
                 leftFile.Filename == rightFile.Filename,
-            (ContainerFileCitationBody leftContainerFile, ContainerFileCitationBody rightContainerFile) =>
+            (ContainerFileCitationMessageAnnotation leftContainerFile, ContainerFileCitationMessageAnnotation rightContainerFile) =>
                 leftContainerFile.ContainerId == rightContainerFile.ContainerId &&
                 leftContainerFile.FileId == rightContainerFile.FileId &&
                 leftContainerFile.StartIndex == rightContainerFile.StartIndex &&
                 leftContainerFile.EndIndex == rightContainerFile.EndIndex &&
                 leftContainerFile.Filename == rightContainerFile.Filename,
-            (FilePath leftFilePath, FilePath rightFilePath) =>
+            (FilePathMessageAnnotation leftFilePath, FilePathMessageAnnotation rightFilePath) =>
                 leftFilePath.FileId == rightFilePath.FileId &&
                 leftFilePath.Index == rightFilePath.Index,
             _ => false,
         };
 
     /// <summary>
-    /// Converts MEAI <see cref="AIAnnotation"/> instances to Responses SDK <see cref="Annotation"/> objects.
+    /// Converts MEAI <see cref="AIAnnotation"/> instances to OpenAI Responses <see cref="ResponseMessageAnnotation"/> objects.
     /// Only supported <see cref="CitationAnnotation"/> shapes are converted; all others are skipped.
     /// </summary>
-    private static IEnumerable<Annotation> ConvertToSdkAnnotations(IList<AIAnnotation> annotations, int textPartOffset)
+    private static IEnumerable<ResponseMessageAnnotation> ConvertToSdkAnnotations(IList<AIAnnotation> annotations, int textPartOffset)
     {
         foreach (var ann in annotations)
         {
@@ -975,9 +986,9 @@ internal static class OutputConverter
                 continue;
             }
 
-            if (citation.RawRepresentation is OpenAIContainerFileCitationMessageAnnotation containerFileCitation)
+            if (citation.RawRepresentation is ContainerFileCitationMessageAnnotation containerFileCitation)
             {
-                yield return new ContainerFileCitationBody(
+                yield return new ContainerFileCitationMessageAnnotation(
                     containerFileCitation.ContainerId,
                     containerFileCitation.FileId,
                     containerFileCitation.StartIndex,
@@ -986,15 +997,15 @@ internal static class OutputConverter
                 continue;
             }
 
-            if (citation.RawRepresentation is OpenAIFileCitationMessageAnnotation fileCitation)
+            if (citation.RawRepresentation is FileCitationMessageAnnotation fileCitation)
             {
-                yield return new FileCitationBody(fileCitation.FileId, fileCitation.Index, fileCitation.Filename);
+                yield return new FileCitationMessageAnnotation(fileCitation.FileId, fileCitation.Index, fileCitation.Filename);
                 continue;
             }
 
-            if (citation.RawRepresentation is OpenAIFilePathMessageAnnotation filePath)
+            if (citation.RawRepresentation is FilePathMessageAnnotation filePath)
             {
-                yield return new FilePath(filePath.FileId, filePath.Index);
+                yield return new FilePathMessageAnnotation(filePath.FileId, filePath.Index);
                 continue;
             }
 
@@ -1015,7 +1026,7 @@ internal static class OutputConverter
 
             foreach (var region in regions)
             {
-                yield return new UrlCitationBody(
+                yield return new UriCitationMessageAnnotation(
                     citation.Url,
                     region.StartIndex!.Value + textPartOffset,
                     region.EndIndex!.Value + textPartOffset,
@@ -1024,7 +1035,7 @@ internal static class OutputConverter
         }
     }
 
-    private static ResponseUsage ConvertUsage(UsageDetails details, ResponseUsage? existing)
+    private static ResponseTokenUsage ConvertUsage(UsageDetails details, ResponseTokenUsage? existing)
     {
         var inputTokens = details.InputTokenCount ?? 0;
         var outputTokens = details.OutputTokenCount ?? 0;
@@ -1038,22 +1049,24 @@ internal static class OutputConverter
 
         if (existing is not null)
         {
-            inputTokens += existing.InputTokens;
-            outputTokens += existing.OutputTokens;
-            totalTokens += existing.TotalTokens;
-            cachedTokens += existing.InputTokensDetails?.CachedTokens ?? 0;
-            reasoningTokens += existing.OutputTokensDetails?.ReasoningTokens ?? 0;
+            inputTokens += existing.InputTokenCount;
+            outputTokens += existing.OutputTokenCount;
+            totalTokens += existing.TotalTokenCount;
+            cachedTokens += existing.InputTokenDetails?.CachedTokenCount ?? 0;
+            reasoningTokens += existing.OutputTokenDetails?.ReasoningTokenCount ?? 0;
         }
 
-        return new ResponseUsage(
-            inputTokens: inputTokens,
-            inputTokensDetails: new ResponseUsageInputTokensDetails(cachedTokens),
-            outputTokens: outputTokens,
-            outputTokensDetails: new ResponseUsageOutputTokensDetails(reasoningTokens),
-            totalTokens: totalTokens);
+        return new ResponseTokenUsage
+        {
+            InputTokenCount = (int)inputTokens,
+            InputTokenDetails = new ResponseInputTokenUsageDetails { CachedTokenCount = (int)cachedTokens },
+            OutputTokenCount = (int)outputTokens,
+            OutputTokenDetails = new ResponseOutputTokenUsageDetails { ReasoningTokenCount = (int)reasoningTokens },
+            TotalTokenCount = (int)totalTokens,
+        };
     }
 
-    private static IEnumerable<ResponseStreamEvent> EmitWorkflowEvent(
+    private static IEnumerable<StreamingResponseUpdate> EmitWorkflowEvent(
         ResponseEventStream stream,
         WorkflowEvent workflowEvent,
         Dictionary<string, string> executorItemIds)
@@ -1065,13 +1078,15 @@ internal static class OutputConverter
                 var itemId = GenerateItemId("wfa");
                 executorItemIds[invokedEvent.ExecutorId] = itemId;
 
-                var item = new WorkflowActionOutputItem(
+                var item = new AgentWorkflowPreviewActionResponseItem(
                     kind: "InvokeExecutor",
                     actionId: invokedEvent.ExecutorId,
-                    status: WorkflowActionOutputItemStatus.InProgress,
-                    id: itemId);
+                    status: AgentWorkflowPreviewActionStatus.InProgress)
+                {
+                    Id = itemId,
+                };
 
-                var builder = stream.AddOutputItem<WorkflowActionOutputItem>(itemId);
+                var builder = stream.AddOutputItem<AgentWorkflowPreviewActionResponseItem>(itemId);
                 yield return builder.EmitAdded(item);
                 yield return builder.EmitDone(item);
                 break;
@@ -1081,13 +1096,15 @@ internal static class OutputConverter
             {
                 var itemId = GenerateItemId("wfa");
 
-                var item = new WorkflowActionOutputItem(
+                var item = new AgentWorkflowPreviewActionResponseItem(
                     kind: "InvokeExecutor",
                     actionId: completedEvent.ExecutorId,
-                    status: WorkflowActionOutputItemStatus.Completed,
-                    id: itemId);
+                    status: AgentWorkflowPreviewActionStatus.Completed)
+                {
+                    Id = itemId,
+                };
 
-                var builder = stream.AddOutputItem<WorkflowActionOutputItem>(itemId);
+                var builder = stream.AddOutputItem<AgentWorkflowPreviewActionResponseItem>(itemId);
                 yield return builder.EmitAdded(item);
                 yield return builder.EmitDone(item);
                 executorItemIds.Remove(completedEvent.ExecutorId);
@@ -1098,13 +1115,15 @@ internal static class OutputConverter
             {
                 var itemId = GenerateItemId("wfa");
 
-                var item = new WorkflowActionOutputItem(
+                var item = new AgentWorkflowPreviewActionResponseItem(
                     kind: "InvokeExecutor",
                     actionId: failedEvent.ExecutorId,
-                    status: WorkflowActionOutputItemStatus.Failed,
-                    id: itemId);
+                    status: AgentWorkflowPreviewActionStatus.Failed)
+                {
+                    Id = itemId,
+                };
 
-                var builder = stream.AddOutputItem<WorkflowActionOutputItem>(itemId);
+                var builder = stream.AddOutputItem<AgentWorkflowPreviewActionResponseItem>(itemId);
                 yield return builder.EmitAdded(item);
                 yield return builder.EmitDone(item);
                 executorItemIds.Remove(failedEvent.ExecutorId);
@@ -1125,7 +1144,7 @@ internal static class OutputConverter
         }
     }
 
-    private static IEnumerable<ResponseStreamEvent> EmitFunctionCall(
+    private static IEnumerable<StreamingResponseUpdate> EmitFunctionCall(
         ResponseEventStream stream,
         string functionName,
         string callId,
@@ -1170,7 +1189,7 @@ internal static class OutputConverter
     /// </summary>
     /// <remarks>
     /// The OpenAI Responses spec requires <c>output</c> to be a JSON string. The Responses
-    /// SDK's <see cref="OutputItemFunctionToolCallOutput"/> accepts a <see cref="BinaryData"/>
+    /// SDK's <see cref="ResponseEventStream.OutputItemFunctionCallOutput"/> accepts a <see cref="BinaryData"/>
     /// containing the *raw JSON value* for the field, so the returned text is always a JSON
     /// string literal (quoted, with escapes). This avoids two bugs:
     /// <list type="bullet">

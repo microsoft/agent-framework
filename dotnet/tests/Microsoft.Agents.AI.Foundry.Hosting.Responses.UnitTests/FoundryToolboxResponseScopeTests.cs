@@ -9,13 +9,13 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
 using Azure.Core;
 using Microsoft.Agents.AI.Foundry.Hosting.TestUtilities;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -125,7 +125,7 @@ public sealed class FoundryToolboxResponseScopeTests
 
         // Act: an agent failure is an early terminal path. The handler may translate the exception
         // to a failed response or propagate it, but the response-owned toolbox client must be released.
-        List<ResponseStreamEvent>? failedEvents = null;
+        List<StreamingResponseUpdate>? failedEvents = null;
         var exception = await Record.ExceptionAsync(
             async () => failedEvents = await RunAsync(
                 handler,
@@ -135,26 +135,16 @@ public sealed class FoundryToolboxResponseScopeTests
         // Assert
         Assert.True(
             exception is InvalidOperationException
-            || failedEvents?.LastOrDefault() is ResponseFailedEvent);
+            || failedEvents?.LastOrDefault() is StreamingResponseFailedUpdate);
         Assert.Equal(3, openCount);
         Assert.Equal(3, handlers.Count);
         Assert.All(handlers, static item => Assert.True(item.IsDisposed));
     }
 
-    private static CreateResponse CreateRequest()
+    private static CreateResponseOptions CreateRequest()
     {
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text = "Hello" } },
-            },
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
         return request;
     }
 
@@ -163,18 +153,18 @@ public sealed class FoundryToolboxResponseScopeTests
         var context = new Mock<ResponseContext>(s_sharedResponseId) { CallBase = true };
         context.Setup(x => x.PlatformContext).Returns(new PlatformContext("user", callId));
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         return context.Object;
     }
 
-    private static async Task<List<ResponseStreamEvent>> RunAsync(
+    private static async Task<List<StreamingResponseUpdate>> RunAsync(
         AgentFrameworkResponseHandler handler,
-        CreateResponse request,
+        CreateResponseOptions request,
         ResponseContext context)
     {
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var responseEvent in handler.CreateAsync(request, context, CancellationToken.None))
         {
             events.Add(responseEvent);

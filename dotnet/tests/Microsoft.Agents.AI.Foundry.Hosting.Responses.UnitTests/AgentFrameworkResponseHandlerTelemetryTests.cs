@@ -9,11 +9,11 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 using OpenTelemetry;
 using OpenTelemetry.Trace;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
@@ -331,15 +331,10 @@ public class AgentFrameworkResponseHandlerTelemetryTests
         await foreach (var _ in handler.CreateAsync(request, context, CancellationToken.None)) { }
     }
 
-    private static (CreateResponse request, ResponseContext context) BuildRequest()
+    private static (CreateResponseOptions request, ResponseContext context) BuildRequest()
     {
-        var request = new CreateResponse { Model = "test" };
-
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))

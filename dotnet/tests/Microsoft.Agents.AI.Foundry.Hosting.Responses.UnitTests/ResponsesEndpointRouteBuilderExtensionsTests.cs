@@ -109,8 +109,11 @@ public class ResponsesEndpointRouteBuilderExtensionsTests
         // wraps handler exceptions and would otherwise turn the intended 501 into a generic 500.
         Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
         Assert.Equal("upstream", response.Headers.GetValues("x-platform-error-source").Single());
-        Assert.Contains(HostedProtocolCompatibility.UnsupportedProtocolErrorCode, body, StringComparison.Ordinal);
-        Assert.Contains("2.0.0", body, StringComparison.Ordinal);
+        using var document = JsonDocument.Parse(body);
+        JsonElement error = document.RootElement.GetProperty("error");
+        Assert.Equal("server_error", error.GetProperty("type").GetString());
+        Assert.Equal(HostedProtocolCompatibility.UnsupportedProtocolErrorCode, error.GetProperty("code").GetString());
+        Assert.Contains("2.0.0", error.GetProperty("message").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]

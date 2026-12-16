@@ -2,6 +2,7 @@
 
 using Azure.AI.AgentServer.Responses;
 using Azure.AI.AgentServer.Responses.Models;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
@@ -72,8 +73,8 @@ internal static class HostedProtocolCompatibility
         }
 
         return new ResponsesApiException(
-            new Error(
-                UnsupportedProtocolErrorCode,
+            ResponsesModelFactory.ResponseErrorInfo(
+                new ResponseErrorCode(UnsupportedProtocolErrorCode),
                 "Unsupported responses protocol version. This agent requires responses protocol v2.0.0"),
             UnsupportedProtocolStatusCode);
     }

@@ -1,14 +1,15 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
-using System.ClientModel.Primitives;
+using System.Buffers;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
-using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Shared.Diagnostics;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
@@ -60,16 +61,31 @@ internal sealed partial class HostedProtocolCompatibilityFilter : IEndpointFilte
 
         LogUnsupportedResponsesProtocol(this._logger);
 
-        BinaryData responseData =
-            ((IPersistableModel<ApiErrorResponse>)new ApiErrorResponse(unsupportedProtocolError.Error))
-                .Write(ModelReaderWriterOptions.Json);
+        string responseJson = SerializeApiErrorResponse(unsupportedProtocolError.Error);
         context.HttpContext.Response.Headers[ErrorSourceHeaderName] = UpstreamErrorSource;
         return ValueTask.FromResult<object?>(
             Results.Text(
-                responseData.ToString(),
+                responseJson,
                 contentType: "application/json",
                 contentEncoding: Encoding.UTF8,
                 statusCode: unsupportedProtocolError.StatusCode));
+    }
+
+    private static string SerializeApiErrorResponse(ResponseError error)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteStartObject("error"u8);
+            writer.WriteString("type"u8, "server_error"u8);
+            writer.WriteString("code"u8, error.Code.ToString());
+            writer.WriteString("message"u8, error.Message);
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
     private static bool IsCreateResponseRequest(HttpRequest request)

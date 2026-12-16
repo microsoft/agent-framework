@@ -4,7 +4,6 @@ using System;
 using System.ClientModel.Primitives;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using Azure.AI.AgentServer.Core.Tasks;
 using Azure.AI.AgentServer.Responses;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -397,11 +396,6 @@ public static class ResponsesServiceCollectionExtensions
                     options.ResponseAcceptor = configuredOptions.ResponseAcceptor;
                 }
             });
-        }
-
-        if (configuredOptions.SteerableConversations)
-        {
-            services.SetResilientTasksEnabled();
         }
     }
 

@@ -9,7 +9,6 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.TestHost;
@@ -17,6 +16,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -228,36 +228,32 @@ public class HostedUserIdTests
         return new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
     }
 
-    private static (CreateResponse Request, Mock<ResponseContext> Context) BuildFreshRequest(
+    private static (CreateResponseOptions Request, Mock<ResponseContext> Context) BuildFreshRequest(
         string? userId = TestUserId)
     {
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.PlatformContext).Returns(
             userId is null ? PlatformContext.Empty : new PlatformContext(userId, null));
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         return (request, mockContext);
     }
 
-    private static (CreateResponse Request, Mock<ResponseContext> Context) BuildResumeRequest(
+    private static (CreateResponseOptions Request, Mock<ResponseContext> Context) BuildResumeRequest(
         string conversationId,
         string? userId = TestUserId)
     {
         var (request, mockContext) = BuildFreshRequest(userId);
-        request.Conversation = BinaryData.FromString($"\"{conversationId}\"");
+        request.ConversationOptions = new ResponseConversationOptions(conversationId);
         return (request, mockContext);
     }
 
-    private static async Task DrainAsync(IAsyncEnumerable<ResponseStreamEvent> stream)
+    private static async Task DrainAsync(IAsyncEnumerable<StreamingResponseUpdate> stream)
     {
         await foreach (var _ in stream)
         {
@@ -282,7 +278,7 @@ public class HostedUserIdTests
             return ToAsyncEnumerableAsync(new AgentResponseUpdate
             {
                 MessageId = "resp_msg_1",
-                Contents = [new Extensions.AI.TextContent("ok")]
+                Contents = [new TextContent("ok")]
             });
         }
 
