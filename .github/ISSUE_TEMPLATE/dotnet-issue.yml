@@ -1,6 +1,5 @@
 name: .NET Bug Report
 description: Report a reproducible bug in the Agent Framework .NET SDK
-title: ".NET: [Bug]: "
 labels: [".NET"]
 type: bug
 body:
