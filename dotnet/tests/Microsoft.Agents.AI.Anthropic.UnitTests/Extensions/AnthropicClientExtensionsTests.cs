@@ -301,13 +301,12 @@ public sealed class AnthropicClientExtensionsTests
     {
         // Arrange
         int capturedMaxTokens = 0;
-        var handler = new CapturingHttpHandler(request =>
+        var handler = new CapturingHttpHandler(async request =>
         {
             // Parse the request body to capture max_tokens
-            var content = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
-            if (content is not null)
+            if (request.Content is not null)
             {
-                var json = System.Text.Json.JsonDocument.Parse(content);
+                using var json = System.Text.Json.JsonDocument.Parse(await request.Content.ReadAsStringAsync());
                 if (json.RootElement.TryGetProperty("max_tokens", out var maxTokens))
                 {
                     capturedMaxTokens = maxTokens.GetInt32();
@@ -347,20 +346,20 @@ public sealed class AnthropicClientExtensionsTests
     /// </summary>
     private sealed class CapturingHttpHandler : HttpMessageHandler
     {
-        private readonly Action<HttpRequestMessage> _captureRequest;
+        private readonly Func<HttpRequestMessage, Task> _captureRequestAsync;
 
-        public CapturingHttpHandler(Action<HttpRequestMessage> captureRequest)
+        public CapturingHttpHandler(Func<HttpRequestMessage, Task> captureRequestAsync)
         {
-            this._captureRequest = captureRequest;
+            this._captureRequestAsync = captureRequestAsync;
         }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            this._captureRequest(request);
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            await this._captureRequestAsync(request);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
             {
                 Content = new StringContent("{\"error\": \"test\"}")
-            });
+            };
         }
     }
 

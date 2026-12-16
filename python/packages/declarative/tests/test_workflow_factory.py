@@ -2,6 +2,7 @@
 
 """Unit tests for WorkflowFactory."""
 
+import logging
 import os
 import warnings
 from collections import UserDict
@@ -1275,6 +1276,28 @@ actions:
 
 class TestWorkflowFactoryYamlErrors:
     """Tests for YAML parsing error handling."""
+
+    def test_agent_file_parse_error_does_not_log_file_content(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        agent_file = tmp_path / "agent.yaml"
+        private_content = "private-instructions-value"
+        agent_file.write_text(f"instructions: [{private_content}\n", encoding="utf-8")
+
+        with (
+            caplog.at_level(logging.ERROR, logger="agent_framework.declarative"),
+            pytest.raises(DeclarativeWorkflowError) as error,
+        ):
+            WorkflowFactory().create_workflow_from_definition({
+                "agents": {"Writer": {"file": str(agent_file)}},
+                "actions": [{"kind": "SendActivity", "activity": "Hello"}],
+            })
+
+        assert isinstance(error.value.__cause__, yaml.YAMLError)
+        assert caplog.records
+        assert "Writer" in caplog.text
+        assert private_content not in caplog.text
+        assert type(error.value.__cause__).__name__ in caplog.text
 
     def test_invalid_yaml_raises(self):
         """Test that invalid YAML raises DeclarativeWorkflowError."""

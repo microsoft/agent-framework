@@ -56,6 +56,29 @@ public sealed class FoundryToolboxServiceOptions
     public ISet<Uri>? AllowedOAuthConsentOrigins { get; set; }
 
     /// <summary>
+    /// Gets or sets the maximum decoded size of an HTTP response other than an SSE stream, in bytes.
+    /// </summary>
+    /// <value>A positive byte count. The default is 4 MiB.</value>
+    public int MaxResponseBodyBytes
+    {
+        get;
+        set => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    } = McpResponseLimitHandler.DefaultMaxResponseBodyBytes;
+
+    /// <summary>
+    /// Gets or sets the maximum decoded size of an individual SSE event, including its framing, in bytes.
+    /// </summary>
+    /// <value>
+    /// A positive byte count. The default is 4 MiB. The limit resets at each empty line and does not
+    /// limit the aggregate size of a stream containing multiple events.
+    /// </value>
+    public int MaxSseEventBytes
+    {
+        get;
+        set => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    } = McpResponseLimitHandler.DefaultMaxSseEventBytes;
+
+    /// <summary>
     /// For testing only: overrides the toolbox proxy base URL (skipping the
     /// <c>FOUNDRY_PROJECT_ENDPOINT</c>-derived default). When set, the proxy URL
     /// becomes <c>{EndpointOverride}/toolboxes/{toolboxName}/mcp?api-version=v1</c>.

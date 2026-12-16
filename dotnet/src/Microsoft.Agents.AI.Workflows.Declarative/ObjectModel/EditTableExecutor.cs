@@ -21,11 +21,8 @@ internal sealed class EditTableExecutor(EditTable model, WorkflowFormulaState st
         PropertyPath variablePath = Throw.IfNull(this.Model.ItemsVariable?.Path, $"{nameof(this.Model)}.{nameof(this.Model.ItemsVariable)}");
 
         FormulaValue table = context.ReadState(variablePath);
-        if (table is not TableValue tableValue)
-        {
-            throw this.Exception($"Require '{variablePath}' to be a table, not: '{table.GetType().Name}'.");
-        }
         SensitivityLevel tableSensitivity = this.GetSensitivity(variablePath);
+        TableValue tableValue = this.GetTableValue(table, variablePath, tableSensitivity);
 
         TableChangeType changeType = this.Model.ChangeType.Value;
         switch (this.Model.ChangeType.Value)
@@ -61,6 +58,11 @@ internal sealed class EditTableExecutor(EditTable model, WorkflowFormulaState st
                     await tableValue.RemoveAsync(removeItemTable?.Values.Select(row => row.ToRecordValue()), all: true, cancellationToken).ConfigureAwait(false);
                     await this.AssignAsync(variablePath, tableValue, context, removeSensitivity).ConfigureAwait(false);
                     await this.AssignAsync(this.Model.ResultVariable?.Path, RecordValue.Empty(), context, removeSensitivity).ConfigureAwait(false);
+                }
+                else
+                {
+                    await this.PropagateSensitivityAsync(variablePath, context, removeSensitivity, cancellationToken).ConfigureAwait(false);
+                    await this.PropagateSensitivityAsync(this.Model.ResultVariable?.Path, context, removeSensitivity, cancellationToken).ConfigureAwait(false);
                 }
                 break;
             case TableChangeType.Clear:
