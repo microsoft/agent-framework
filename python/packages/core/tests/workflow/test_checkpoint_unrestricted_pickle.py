@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from agent_framework import WorkflowCheckpointException, register_checkpoint_type
+from agent_framework import Content, WorkflowCheckpointException, register_checkpoint_type
 from agent_framework._workflows._checkpoint import FileCheckpointStorage
 from agent_framework._workflows._checkpoint_encoding import (
     _PICKLE_MARKER,
@@ -767,6 +767,17 @@ def test_restricted_decode_allows_openai_types():
     assert isinstance(decoded, ChatCompletion)
     assert decoded.id == "chatcmpl-test"
     assert decoded.choices[0].message.content == "hello"
+
+
+def test_restricted_decode_allows_generic_aliases_but_checks_type_arguments() -> None:
+    """Generic aliases are inert, but their nested classes still require checkpoint approval."""
+    encoded = encode_checkpoint_value(list[Content])
+    decoded = decode_checkpoint_value(encoded, allowed_types=frozenset())
+    assert decoded == list[Content]
+
+    encoded_untrusted = encode_checkpoint_value(list[MaliciousPayload])
+    with pytest.raises(WorkflowCheckpointException, match="Checkpoint deserialization blocked"):
+        decode_checkpoint_value(encoded_untrusted, allowed_types=frozenset())
 
 
 def test_restricted_decode_allows_openai_response_types():
