@@ -605,6 +605,7 @@ def test_function_span_attributes_reduce_supplied_server_url_to_origin(
         "https://mcp.example.com:99999/mcp",
         "https://[::1/mcp",
         "https://[::1]junk:8443/mcp",
+        "https://[fe80::1%25en0\\name]/mcp",
         "https://host with space/mcp",
         "https://host\tname/mcp",
         "https://host\\name/mcp",

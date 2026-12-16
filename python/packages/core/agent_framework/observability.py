@@ -2787,7 +2787,7 @@ def _mcp_server_endpoint(url: object) -> tuple[str, str, int] | None:
         return None
     # Inspect the raw host and port before urlparse can remove embedded control characters.
     authority = re.split(r"[/#?]", remainder, maxsplit=1)[0].rpartition("@")[2]
-    if any(char.isspace() or not char.isprintable() for char in authority):
+    if "\\" in authority or any(char.isspace() or not char.isprintable() for char in authority):
         return None
     try:
         parts = urlparse(url)
