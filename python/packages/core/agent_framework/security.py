@@ -4406,8 +4406,12 @@ class SecureAgentConfig(ContextProvider):
             message_labeler: Optional application-owned classifier for messages added by context providers.
                 The synchronous callback receives the authoritative ``source_id`` from the
                 ``SessionContext.context_messages`` bucket and the message in that bucket. It must return the
-                authoritative ``ContentLabel`` for that exact message. FIDES caches the result for the run without
-                mutating or stamping the message. Register ``SecureAgentConfig`` as the last context provider.
+                authoritative ``ContentLabel`` for that exact message. For summaries created by
+                ``CompactionProvider`` before this provider in the same run, FIDES combines labels from the
+                original messages instead. If compaction adds messages whose inputs cannot be verified,
+                the run fails. This labeling does not apply to the summarizer's own model call.
+                FIDES caches labels for the run without mutating or stamping messages.
+                Register ``SecureAgentConfig`` as the last context provider.
             max_pending_approvals: Maximum pending policy approvals retained per session.
             pending_approval_ttl: Maximum age of an unconsumed approval. ``None`` disables expiry.
         """
@@ -4792,21 +4796,46 @@ class SecureAgentConfig(ContextProvider):
                 if isinstance(getattr(provider, "source_id", None), str)
             }
         message_labels: dict[int, tuple[Message, ContentLabel]] = {}
+        source_labels: dict[tuple[str, int], tuple[Message, ContentLabel]] = {}
+        compaction_inputs = context._compaction_inputs  # pyright: ignore[reportPrivateUsage]
 
         def cached_provider_label(_: str, message: Message) -> ContentLabel | None:
             binding = message_labels.get(_builtin_id(message))
             return binding[1] if binding is not None and binding[0] is message else None
 
-        def classify_provider_message(source_id: str, message: Message) -> ContentLabel | None:
-            cached = cached_provider_label(source_id, message)
-            if cached is not None or configured_labeler is None or source_id not in provider_source_ids:
-                return cached
-            label = configured_labeler(source_id, message)
+        def label_original(
+            labeler: Callable[[str, Message], ContentLabel], source: str, original: Message
+        ) -> ContentLabel:
+            key = (source, _builtin_id(original))
+            binding = source_labels.get(key)
+            if binding is not None:
+                return binding[1]
+            label = labeler(source, original)
             if not isinstance(label, ContentLabel):
                 raise TypeError(
-                    f"message_labeler must return ContentLabel for source {source_id!r}, got {type(label).__name__}."
+                    f"message_labeler must return ContentLabel for source {source!r}, got {type(label).__name__}."
                 )
-            authoritative_label = ContentLabel.from_dict(deepcopy(label.to_dict()))
+            snapshot = ContentLabel.from_dict(deepcopy(label.to_dict()))
+            source_labels[key] = (original, snapshot)
+            return snapshot
+
+        def classify_provider_message(source_id: str, message: Message) -> ContentLabel | None:
+            cached = cached_provider_label(source_id, message)
+            if cached is not None or configured_labeler is None:
+                return cached
+
+            compacted = compaction_inputs.get(_builtin_id(message))
+            if compacted is not None:
+                origins = compacted[1]
+                if not origins or any(source not in provider_source_ids for source, _ in origins):
+                    raise ValueError("Cannot label a compacted message without verified context provider inputs.")
+                authoritative_label = combine_labels(
+                    *(label_original(configured_labeler, source, original) for source, original in origins)
+                )
+            elif source_id in provider_source_ids:
+                authoritative_label = label_original(configured_labeler, source_id, message)
+            else:
+                return None
             message_labels[_builtin_id(message)] = (message, authoritative_label)
             return authoritative_label
 
@@ -4824,6 +4853,12 @@ class SecureAgentConfig(ContextProvider):
                     state=state,
                 )
             source_ids = provider_source_ids | history_source_ids
+            if configured_labeler is not None and compaction_inputs:
+                source_ids.update(
+                    source
+                    for source, messages in context.context_messages.items()
+                    if any(_builtin_id(message) in compaction_inputs for message in messages)
+                )
             if not source_ids:
                 return
             self._fold_provider_message_map(

@@ -588,6 +588,7 @@ class SessionContext:
         self._response: AgentResponse | None = None
         self.options: dict[str, Any] = options or {}
         self.metadata: dict[str, Any] = metadata or {}
+        self._compaction_inputs: dict[int, tuple[Message, tuple[tuple[str, Message], ...] | None]] = {}
 
     @property
     def response(self) -> AgentResponse | None:

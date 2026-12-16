@@ -6,6 +6,7 @@ import json
 import logging
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -19,7 +20,7 @@ from typing import (
 )
 
 from ._feature_stage import ExperimentalFeature, experimental
-from ._sessions import ContextProvider
+from ._sessions import ContextProvider, SessionContext
 from ._telemetry import FeatureIndex, mark_feature_used
 from ._types import (
     _APPROVAL_REJECTION_RESULT_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -57,6 +58,17 @@ _SKILL_CONTEXT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"load_skill", "rea
 
 
 logger = logging.getLogger("agent_framework")
+
+# Record actual inputs only during provider compaction, not in serialized message annotations.
+_SUMMARY_INPUTS: ContextVar[dict[int, tuple[Message, tuple[Message, ...]]] | None] = ContextVar(
+    "_SUMMARY_INPUTS", default=None
+)
+
+
+def _record_summary_inputs(summary: Message, inputs: Iterable[Message]) -> None:
+    if (bindings := _SUMMARY_INPUTS.get()) is not None:
+        bindings[id(summary)] = (summary, tuple(inputs))
+
 
 _TOOL_CALL_CONTENT_TYPES: Final[set[str]] = {
     "function_call",
@@ -2053,11 +2065,10 @@ class ToolResultCompactionStrategy:
             if group_id in keep_ids:
                 continue
             group_msgs = grouped.get(group_id, [])
+            included_group_msgs = [msg for msg in group_msgs if not msg.additional_properties.get(EXCLUDED_KEY)]
             # Build a call_id -> tool-name map from tool-call contents.
             call_id_to_name: dict[str, str] = {}
-            for msg in group_msgs:
-                if msg.additional_properties.get(EXCLUDED_KEY, False):
-                    continue
+            for msg in included_group_msgs:
                 for content in msg.contents:
                     if content.type == "function_call" and content.call_id and content.name:
                         call_id_to_name[content.call_id] = content.name
@@ -2070,9 +2081,7 @@ class ToolResultCompactionStrategy:
 
             # Collect tool results with the tool name for context.
             tool_results: list[str] = []
-            for msg in group_msgs:
-                if msg.additional_properties.get(EXCLUDED_KEY, False):
-                    continue
+            for msg in included_group_msgs:
                 for content in msg.contents:
                     if content.type == "function_result":
                         result_text = content.result if isinstance(content.result, str) else str(content.result)
@@ -2122,6 +2131,7 @@ class ToolResultCompactionStrategy:
                 message_id=summary_id,
                 additional_properties=summary_additional_properties,
             )
+            _record_summary_inputs(summary_message, included_group_msgs)
             messages.insert(insertion_index, summary_message)
             annotate_message_groups(messages, from_index=insertion_index, force_reannotate=False)
             starts = _group_start_indices(messages)
@@ -2560,6 +2570,7 @@ class SummarizationStrategy:
             message_id=summary_id,
             additional_properties=summary_additional_properties,
         )
+        _record_summary_inputs(summary_message, messages_to_summarize)
 
         for message in messages_to_summarize:
             _set_group_summarized_by_summary_id(message, summary_id)
@@ -2854,14 +2865,43 @@ class CompactionProvider(ContextProvider):
             id(message): sid for sid, msgs in context.context_messages.items() for message in msgs
         }
 
-        await _run_compaction_strategy(
-            all_messages,
-            strategy=self.before_strategy,
-            tokenizer=self.tokenizer,
-            phase="before_run",
-        )
+        summary_inputs: dict[int, tuple[Message, tuple[Message, ...]]] = {}
+        token = _SUMMARY_INPUTS.set(summary_inputs)
+        try:
+            await _run_compaction_strategy(
+                all_messages,
+                strategy=self.before_strategy,
+                tokenizer=self.tokenizer,
+                phase="before_run",
+            )
+        finally:
+            _SUMMARY_INPUTS.reset(token)
 
         projected = project_included_messages(all_messages)
+        if isinstance(context, SessionContext):
+            bindings = context._compaction_inputs  # pyright: ignore[reportPrivateUsage]
+
+            def original_inputs(message: Message) -> tuple[tuple[str, Message], ...] | None:
+                message_identity = id(message)
+                if message_identity in bindings:
+                    return bindings[message_identity][1]
+                if message_identity in source_by_id:
+                    return ((source_by_id[message_identity], message),)
+
+                inputs: dict[tuple[str, int], Message] = {}
+                if message_identity in summary_inputs:
+                    for child in summary_inputs[message_identity][1]:
+                        if not (origins := original_inputs(child)):
+                            inputs.clear()
+                            break
+                        inputs.update(((source, id(original)), original) for source, original in origins)
+                resolved = tuple((source, original) for (source, _), original in inputs.items()) or None
+                bindings[message_identity] = (message, resolved)
+                return resolved
+
+            for message in projected:
+                if id(message) not in source_by_id:
+                    original_inputs(message)
 
         # Synthetic messages inherit a source only when everything they replace came from that one
         # source; otherwise they go to this provider's own bucket so source-filtered history
