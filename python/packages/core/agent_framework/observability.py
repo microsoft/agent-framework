@@ -21,6 +21,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import sys
 import weakref
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
@@ -2780,18 +2781,36 @@ def _mcp_server_endpoint(url: object) -> tuple[str, str, int] | None:
     """
     if not isinstance(url, str) or not url:
         return None
+    url = url.strip()
+    scheme, _, remainder = url.partition("://")
+    if scheme.lower() not in {"http", "https"}:
+        return None
+    # Inspect the raw host and port before urlparse can remove embedded control characters.
+    authority = re.split(r"[/#?]", remainder, maxsplit=1)[0].rpartition("@")[2]
+    if any(char.isspace() or not char.isprintable() for char in authority):
+        return None
     try:
-        parts = urlparse(url.strip())
+        parts = urlparse(url)
         host = parts.hostname
         port = parts.port
+        if not host:
+            return None
+        if "[" in authority or "]" in authority:
+            # urlparse validates the address inside the brackets but can ignore text outside them.
+            if not re.fullmatch(r"\[[^\[\]]+\](?::[0-9]*)?", authority):
+                return None
+            netloc = f"[{host}]"
+        elif re.fullmatch(rb"[a-zA-Z0-9._~-]+", host.encode("idna")):
+            netloc = host
+        else:
+            return None
     except ValueError:
         return None
-    if parts.scheme not in {"http", "https"} or not host:
-        return None
-    netloc = f"[{host}]" if ":" in host else host
-    if port is not None:
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    else:
         netloc = f"{netloc}:{port}"
-    return f"{parts.scheme}://{netloc}", host, port or (443 if parts.scheme == "https" else 80)
+    return f"{parts.scheme}://{netloc}", host, port
 
 
 def get_function_span_attributes(function: FunctionTool, tool_call_id: str | None = None) -> dict[str, Any]:

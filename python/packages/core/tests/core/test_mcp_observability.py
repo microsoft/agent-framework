@@ -524,8 +524,12 @@ async def test_mcp_spans_not_created_when_observability_disabled(span_exporter: 
             ("https://mcp.example.com:8443", "mcp.example.com", 8443),
         ),
         ("http://localhost/mcp", ("http://localhost", "localhost", 80)),
+        ("http://localhost:0/mcp", ("http://localhost:0", "localhost", 0)),
         ("HTTPS://MCP.Example.com/mcp", ("https://mcp.example.com", "mcp.example.com", 443)),
+        ("https://mcp.example.com./mcp", ("https://mcp.example.com.", "mcp.example.com.", 443)),
+        ("https://m\u00fcnchen.example/mcp", ("https://m\u00fcnchen.example", "m\u00fcnchen.example", 443)),
         ("https://[::1]:9000/mcp?x=1", ("https://[::1]:9000", "::1", 9000)),
+        ("https://[fe80::1%25en0]/mcp", ("https://[fe80::1%25en0]", "fe80::1%25en0", 443)),
         ("https://mcp.example.com:99999/mcp", None),
         ("https://[::1/mcp", None),
         ("ftp://example.com/mcp", None),
@@ -595,7 +599,19 @@ def test_function_span_attributes_reduce_supplied_server_url_to_origin(
         assert secret not in exported
 
 
-@pytest.mark.parametrize("server_url", ["https://mcp.example.com:99999/mcp", "https://[::1/mcp", "ftp://host", 42])
+@pytest.mark.parametrize(
+    "server_url",
+    [
+        "https://mcp.example.com:99999/mcp",
+        "https://[::1/mcp",
+        "https://[::1]junk:8443/mcp",
+        "https://host with space/mcp",
+        "https://host\tname/mcp",
+        "https://host\\name/mcp",
+        "ftp://host",
+        42,
+    ],
+)
 def test_function_span_attributes_omit_malformed_server_url(server_url: object):
     from agent_framework import FunctionTool
     from agent_framework.observability import (
@@ -668,6 +684,51 @@ async def test_discovered_mcp_function_emits_server_identity_on_execute_tool_spa
     exported = "".join(str(value) for value in attributes.values())
     assert "private-token" not in exported
     assert "secret" not in exported
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_origin"),
+    [
+        (
+            "https://private-user:private-password@mcp.example.com:8443/private-path?key=private-query#private-fragment",
+            "https://mcp.example.com:8443",
+        ),
+        ("https://host with space/mcp", None),
+    ],
+)
+@pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
+async def test_discovered_mcp_prompt_emits_server_identity_on_execute_tool_span(
+    span_exporter: InMemorySpanExporter, enable_sensitive_data: bool, url: str, expected_origin: str | None
+) -> None:
+    tool = MCPStreamableHTTPTool(name="analysis-server", url=url)
+    session = AsyncMock()
+    session.list_prompts.return_value = _make_prompt_list_result()
+    session.get_prompt.return_value = _make_get_prompt_result("code analysis")
+    tool.session = session
+    tool._require_connection().is_framework_owned = True
+    tool.is_connected = True
+    tool._supports_prompts = True
+    tool._bind_session_headers({})
+
+    await tool.load_prompts()
+    function = next(func for func in tool.functions if func.name == "analyze-code")
+    span_exporter.clear()
+    await function.invoke(arguments={}, tool_call_id="call-1")
+
+    session.get_prompt.assert_awaited_once_with("analyze-code", arguments={})
+    spans = [span for span in span_exporter.get_finished_spans() if span.name == "execute_tool analyze-code"]
+    assert len(spans) == 1
+    attributes = dict(spans[0].attributes or {})
+    assert attributes[OtelAttr.TOOL_SERVER_NAME] == "analysis-server"
+    if expected_origin is None:
+        assert OtelAttr.URL_FULL not in attributes
+        assert OtelAttr.ADDRESS not in attributes
+        assert OtelAttr.PORT not in attributes
+    else:
+        assert attributes[OtelAttr.URL_FULL] == expected_origin
+        assert attributes[OtelAttr.ADDRESS] == "mcp.example.com"
+        assert attributes[OtelAttr.PORT] == 8443
+        assert "private-" not in str(attributes)
 
 
 async def test_mcp_server_identity_is_built_once_per_tool_discovery():

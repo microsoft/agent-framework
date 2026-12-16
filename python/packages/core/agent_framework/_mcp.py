@@ -3452,6 +3452,7 @@ class MCPTool:
         new_functions: list[FunctionTool] = []
         prompt_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
+        server_identity = _mcp_server_identity_properties(self)
 
         def stage_prompt_page(prompt_list: types.ListPromptsResult) -> None:
             nonlocal items_loaded
@@ -3489,6 +3490,7 @@ class MCPTool:
                     additional_properties={
                         _MCP_REMOTE_NAME_KEY: prompt.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
+                        **server_identity,
                     },
                 )
                 existing_names.add(local_name)
