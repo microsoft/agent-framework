@@ -26,8 +26,8 @@ https://learn.microsoft.com/rest/api/data-plane/containerapps/code-execution/exe
 
 import asyncio
 import os
+import re
 from typing import Annotated, Any
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -39,17 +39,22 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+# Python code-interpreter pools are served from https://<region>.dynamicsessions.io/subscriptions/...
+POOL_ENDPOINT_PATTERN = re.compile(
+    r"https://[a-z0-9-]+\.dynamicsessions\.io"
+    r"/subscriptions/[\w-]+/resourceGroups/[\w.()-]+/sessionPools/[\w-]+",
+    re.IGNORECASE,
+)
+
+
 async def main() -> None:
     pool_endpoint = os.environ["POOL_MANAGEMENT_ENDPOINT"].rstrip("/")
-    endpoint = urlsplit(pool_endpoint)
-    if (
-        endpoint.scheme != "https"
-        or not endpoint.netloc
-        or "?" in pool_endpoint
-        or "#" in pool_endpoint
-        or endpoint.username is not None
-    ):
-        raise ValueError("POOL_MANAGEMENT_ENDPOINT must be a trusted HTTPS pool URL without credentials or a query.")
+    # The tool sends an access token to this endpoint, so reject any other host before requesting one.
+    if not POOL_ENDPOINT_PATTERN.fullmatch(pool_endpoint):
+        raise ValueError(
+            "POOL_MANAGEMENT_ENDPOINT must be a code-interpreter pool endpoint: https://<region>.dynamicsessions.io"
+            "/subscriptions/<subscription>/resourceGroups/<resource-group>/sessionPools/<pool>"
+        )
     session_id = str(uuid4())
 
     async with AzureCliCredential() as credential, httpx.AsyncClient(timeout=70, follow_redirects=False) as http_client:
@@ -75,10 +80,11 @@ async def main() -> None:
                 )
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
-                # HTTPX errors include the request URL, which contains the session identifier.
-                raise RuntimeError(f"Session execution failed (HTTP {exc.response.status_code}).") from None
+                # Return the status instead of raising: the function loop hides exception details from the
+                # model, and HTTPX errors include the request URL, which contains the session identifier.
+                return {"status": "Failed", "error": f"The session pool returned HTTP {exc.response.status_code}."}
             except httpx.RequestError:
-                raise RuntimeError("Session execution request failed.") from None
+                return {"status": "Failed", "error": "The session pool could not be reached."}
             execution = response.json()
             # Session and operation identifiers belong to the application, not the model.
             return {"status": execution.get("status"), "result": execution.get("result")}
@@ -89,7 +95,10 @@ async def main() -> None:
                 model=os.environ["FOUNDRY_MODEL"],
                 credential=credential,
             ),
-            instructions="Use execute_python for calculations. Check its status and errors before reporting a result.",
+            instructions=(
+                "Use execute_python for calculations. Check its status and errors before reporting a result. "
+                "If it returns an error, report that error to the user."
+            ),
             tools=[execute_python],
         ) as agent:
             result = await agent.run("Use Python to calculate the total of 19.95, 42.50, and 8.75, then add 8% tax.")
