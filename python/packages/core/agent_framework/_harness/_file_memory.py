@@ -142,7 +142,7 @@ def _requires_digest_sidecar(file_name: str) -> bool:
     """
     if _is_reserved_digest_name(file_name):
         return True
-    return len(f"{file_name}{_NEW_DESCRIPTION_SUFFIX}".encode("utf-8")) > _MAX_DESCRIPTION_FILE_NAME_BYTES
+    return len(f"{file_name}{_NEW_DESCRIPTION_SUFFIX}".encode()) > _MAX_DESCRIPTION_FILE_NAME_BYTES
 
 
 def _description_file_name(file_name: str) -> str:
