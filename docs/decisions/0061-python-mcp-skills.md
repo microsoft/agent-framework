@@ -69,7 +69,9 @@ Toolbox, the last user of the index, now discovers skills through the Skills ext
   `TypeError`, because it can't use extensions (see [ADR 0050](0050-python-mcp-v2-client-lifecycle.md)).
 - **From an MCP tool.** `MCPTool.skills_source()` and `SecureMCPToolProxy.skills_source()` create a source that
   uses the tool's connection. On HTTP tools, each skill request uses the same request headers and connection
-  checks as other tool calls. The security proxy adds its labels to skill content.
+  checks as other tool calls. Its `header_provider` gets the current agent run's `function_invocation_kwargs`, for
+  both skill discovery and the skill tools, so a shared tool lists and reads skills as the current caller. The
+  security proxy adds its labels to skill content.
 
 ### Differences from .NET
 
