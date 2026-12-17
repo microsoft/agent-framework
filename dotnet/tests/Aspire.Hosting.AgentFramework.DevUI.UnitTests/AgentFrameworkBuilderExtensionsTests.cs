@@ -2,6 +2,9 @@
 
 using System;
 using System.Linq;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Aspire.Hosting.ApplicationModel;
 using Moq;
 
@@ -541,7 +544,136 @@ public class AgentFrameworkBuilderExtensionsTests
 
     #endregion
 
+    #region ATS Export Tests
+
+    /// <summary>
+    /// Verifies that AddDevUI is exported for Aspire Type System (ATS) usage using the convention-derived ID.
+    /// </summary>
+    [Fact]
+    public void AddDevUI_HasAspireExportAttribute()
+    {
+        // Arrange
+        var method = typeof(AgentFrameworkBuilderExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(m => string.Equals(m.Name, nameof(AgentFrameworkBuilderExtensions.AddDevUI), StringComparison.Ordinal));
+
+        // Act
+        var exportAttribute = method.GetCustomAttribute<AspireExportAttribute>();
+
+        // Assert
+        Assert.NotNull(exportAttribute);
+        Assert.Null(exportAttribute.Id);
+    }
+
+    /// <summary>
+    /// Verifies that AddDevUI marks the name parameter as a resource name for ATS tooling.
+    /// </summary>
+    [Fact]
+    public void AddDevUI_NameParameter_HasResourceNameAttribute()
+    {
+        // Arrange
+        var method = typeof(AgentFrameworkBuilderExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(m => string.Equals(m.Name, nameof(AgentFrameworkBuilderExtensions.AddDevUI), StringComparison.Ordinal));
+        var nameParameter = method.GetParameters()
+            .Single(p => string.Equals(p.Name, "name", StringComparison.Ordinal));
+
+        // Act
+        var resourceNameAttribute = nameParameter.GetCustomAttribute<ResourceNameAttribute>();
+
+        // Assert
+        Assert.NotNull(resourceNameAttribute);
+    }
+
+    /// <summary>
+    /// Verifies that WithAgentService is exported for Aspire Type System (ATS) usage using the convention-derived ID.
+    /// </summary>
+    [Fact]
+    public void WithAgentService_HasAspireExportAttribute()
+    {
+        // Arrange
+        var method = typeof(AgentFrameworkBuilderExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(m => string.Equals(m.Name, nameof(AgentFrameworkBuilderExtensions.WithAgentService), StringComparison.Ordinal)
+                && m.IsGenericMethodDefinition
+                && m.GetGenericArguments().Length == 1);
+
+        // Act
+        var exportAttribute = method.GetCustomAttribute<AspireExportAttribute>();
+
+        // Assert
+        Assert.NotNull(exportAttribute);
+        Assert.Null(exportAttribute.Id);
+    }
+
+    /// <summary>
+    /// Verifies that WithAgentService rejects null agent entries or agents with missing or whitespace IDs.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void WithAgentService_AgentWithMissingOrWhitespaceId_ThrowsArgumentException(string? invalidId)
+    {
+        // Arrange
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var devuiBuilder = appBuilder.AddDevUI("devui");
+        var agentService = CreateMockAgentServiceBuilder(appBuilder, "writer-agent");
+        var agents = new[] { new AgentEntityInfo(invalidId!) };
+
+        // Act & Assert
+        var exception = Assert.Throws<ArgumentException>(
+            () => devuiBuilder.WithAgentService(agentService, agents: agents));
+        Assert.Equal("agents", exception.ParamName);
+    }
+
+    /// <summary>
+    /// Verifies that WithAgentService rejects a null agent element in the agents list.
+    /// </summary>
+    [Fact]
+    public void WithAgentService_NullAgentElement_ThrowsArgumentException()
+    {
+        // Arrange
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var devuiBuilder = appBuilder.AddDevUI("devui");
+        var agentService = CreateMockAgentServiceBuilder(appBuilder, "writer-agent");
+        var agents = new AgentEntityInfo[] { null! };
+
+        // Act & Assert
+        var exception = Assert.Throws<ArgumentException>(
+            () => devuiBuilder.WithAgentService(agentService, agents: agents));
+        Assert.Equal("agents", exception.ParamName);
+    }
+
+    /// <summary>
+    /// Verifies that WithAgentService rejects an AgentEntityInfo deserialized from an empty JSON object
+    /// as can occur when a polyglot AppHost omits the optional id field.
+    /// </summary>
+    [Fact]
+    public void WithAgentService_DeserializedEmptyDtoObject_ThrowsArgumentException()
+    {
+        // Arrange
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var devuiBuilder = appBuilder.AddDevUI("devui");
+        var agentService = CreateMockAgentServiceBuilder(appBuilder, "writer-agent");
+        var deserialized = JsonSerializer.Deserialize<AgentEntityInfo>("{}", s_atsJsonOptions)!;
+
+        // Act & Assert
+        var exception = Assert.Throws<ArgumentException>(
+            () => devuiBuilder.WithAgentService(agentService, agents: [deserialized]));
+        Assert.Equal("agents", exception.ParamName);
+    }
+
+    #endregion
+
     #region Helper Methods
+
+    private static readonly JsonSerializerOptions s_atsJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PreferredObjectCreationHandling = JsonObjectCreationHandling.Replace,
+    };
 
     /// <summary>
     /// Creates a mock agent service builder for testing.

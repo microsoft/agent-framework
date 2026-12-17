@@ -15,6 +15,7 @@ from mcp import MCPError, types
 from pydantic import TypeAdapter, ValidationError
 
 from ._conversion import mcp_from_run
+from ._errors import json_path, logger, tool_error_result, tool_execution_error
 from ._feature_usage import FeatureIndex
 
 WorkflowT = TypeVar("WorkflowT", bound=Workflow)
@@ -67,11 +68,15 @@ class WorkflowMCPTool(Generic[WorkflowT]):
         input_adapter = self._input_adapter(workflow)
         input_schema = input_adapter.json_schema()
         if input_schema.get("type") != "object":
+            # Keep $defs at the root, where the schema's "#/$defs/..." references point. A schema with
+            # its own $id is a separate resource whose references resolve inside it, so leave it alone.
+            defs = input_schema.pop("$defs", None) if input_schema.get("$id") in (None, "", "#") else None
             input_schema = {
                 "type": "object",
                 "properties": {self.argument_name: input_schema},
                 "required": [self.argument_name],
                 "additionalProperties": False,
+                **({"$defs": defs} if defs is not None else {}),
             }
 
         return types.Tool(
@@ -105,8 +110,13 @@ class WorkflowMCPTool(Generic[WorkflowT]):
         try:
             return input_adapter.validate_python(input_value)
         except ValidationError as exc:
-            # We raise MCPError only for validation errors which pertain to the input
-            raise MCPError(types.INVALID_PARAMS, str(exc)) from exc
+            # Report locations and error types only; pydantic messages echo input values.
+            prefix: tuple[int | str, ...] = () if input_schema.get("type") == "object" else (self.argument_name,)
+            details = "; ".join(
+                f"{json_path((*prefix, *error['loc']))} (failed '{error['type']}')"
+                for error in exc.errors(include_url=False, include_input=False, include_context=False)
+            )
+            raise MCPError(types.INVALID_PARAMS, f"Invalid MCP tool arguments: {details}.") from exc
 
     def mcp_from_run(self, result: WorkflowRunResult) -> list[types.ContentBlock]:
         """Convert completed workflow outputs into native MCP content blocks."""
@@ -143,16 +153,38 @@ class WorkflowMCPTool(Generic[WorkflowT]):
             arguments: Native MCP tool arguments.
 
         Returns:
-            Native MCP content blocks for the completed workflow result.
+            Native MCP content blocks for the completed workflow result. If
+            target resolution, input adaptation, or the workflow run fails, or
+            the workflow requests external input, the result has
+            ``is_error=True`` and a fixed message; the exception is logged, not
+            sent to the client.
 
         Raises:
-            ValueError: If the tool name or workflow input contract is invalid.
+            MCPError: If the tool name or arguments are invalid.
         """
         mark_feature_used(FeatureIndex.HOSTING_MCP)
-        workflow = await self.state.get_target()
-        tool = self._tool_for_workflow(workflow)
-        if name != tool.name:
-            raise MCPError(types.INVALID_PARAMS, f"Unknown MCP tool: {name}")
+        tool_name = self._name or name
+        try:
+            workflow = await self.state.get_target()
+            tool = self._tool_for_workflow(workflow)
+            tool_name = tool.name
+            if name != tool.name:
+                raise MCPError(types.INVALID_PARAMS, f"Unknown MCP tool: {name}")
 
-        result = await workflow.run(self._workflow_input(workflow, arguments), stream=False)
-        return types.CallToolResult(content=self.mcp_from_run(result))
+            workflow_input = self._workflow_input(workflow, arguments)
+            result = await workflow.run(workflow_input, stream=False)
+            if result.get_request_info_events():
+                logger.warning(
+                    "MCP tool %s stopped: the workflow requested external input, which WorkflowMCPTool "
+                    "does not manage.",
+                    tool.name,
+                )
+                return tool_error_result(
+                    f"Error executing tool {tool.name}: the workflow requires external input, "
+                    "which this tool does not support."
+                )
+            return types.CallToolResult(content=self.mcp_from_run(result))
+        except MCPError:
+            raise
+        except Exception as exc:
+            return tool_execution_error(tool_name, exc)

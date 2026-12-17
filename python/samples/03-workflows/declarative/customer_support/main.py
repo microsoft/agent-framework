@@ -39,7 +39,7 @@ from agent_framework.openai import OpenAIChatOptions
 from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
-from ticketing_plugin import TicketingPlugin  # ty: ignore[unresolved-import]  # pyrefly: ignore[missing-import]
+from ticketing_plugin import TicketingPlugin  # ty: ignore[import-not-found]  # pyrefly: ignore[missing-import]
 
 logging.basicConfig(level=logging.ERROR)
 
