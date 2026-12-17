@@ -2281,6 +2281,63 @@ async def test_chat_agent_as_tool_return_last_without_final_text(response_update
     assert result[0].text == ""
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming-parent", "streaming-parent"])
+@pytest.mark.parametrize(
+    ("final_message_id", "usage_only", "expected"),
+    [
+        ("final", True, ""),
+        ("final", False, ""),
+        ("progress", True, "Searching..."),
+    ],
+    ids=["usage-only-final-turn", "empty-final-turn", "usage-for-existing-turn"],
+)
+async def test_chat_agent_as_tool_return_last_preserves_final_turn(
+    stream: bool, final_message_id: str, usage_only: bool, expected: str
+) -> None:
+    child_client = MockBaseChatClient()
+    child_client.streaming_responses = [
+        [
+            ChatResponseUpdate(role="assistant", message_id="progress", contents=[Content.from_text("Searching...")]),
+            ChatResponseUpdate(
+                role="assistant",
+                message_id=final_message_id,
+                contents=[Content.from_usage({"output_token_count": 1})] if usage_only else [],
+            ),
+        ]
+    ]
+    child_agent = Agent(client=child_client, name="ChildAgent")
+    parent_client = MockBaseChatClient()
+    parent_call = Content.from_function_call(call_id="delegate-call", name="delegate", arguments={"task": "Search"})
+    parent_answer = Content.from_text("Parent completed.")
+    if stream:
+        parent_client.streaming_responses = [
+            [ChatResponseUpdate(role="assistant", contents=[parent_call])],
+            [ChatResponseUpdate(role="assistant", contents=[parent_answer])],
+        ]
+    else:
+        parent_client.run_responses = [
+            ChatResponse(messages=Message(role="assistant", contents=[parent_call])),
+            ChatResponse(messages=Message(role="assistant", contents=[parent_answer])),
+        ]
+    parent_agent = Agent(
+        client=parent_client, name="ParentAgent", tools=[child_agent.as_tool(name="delegate", return_mode="last")]
+    )
+
+    if stream:
+        response = await parent_agent.run("Delegate the task.", stream=True).get_final_response()
+    else:
+        response = await parent_agent.run("Delegate the task.", stream=False)
+
+    delegated_result = next(
+        content
+        for message in response.messages
+        for content in message.contents
+        if content.type == "function_result" and content.call_id == "delegate-call"
+    )
+    assert delegated_result.exception is None
+    assert delegated_result.result == expected
+
+
 class _CoroutineExtractor:
     @staticmethod
     async def __call__(response: AgentResponse) -> str:

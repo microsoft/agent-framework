@@ -689,8 +689,9 @@ class BaseAgent(SerializationMixin):
                 private to this invocation.
             return_mode: How to extract the completed tool result. "all" (default) returns the response's
                 concatenated text. "last" returns the last assistant message's text, or an empty string if no
-                assistant message exists. An empty or non-text final assistant message does not fall back to
-                earlier text. A synchronous callable receives the complete AgentResponse and must return a str.
+                assistant message exists. An empty or non-text final assistant message (including a distinct
+                usage-only message) does not fall back to earlier text. A synchronous callable receives the
+                complete AgentResponse and must return a str.
                 Pending human-input requests retain their existing behavior and are not passed to the callable.
 
         Returns:
@@ -898,6 +899,8 @@ class BaseAgent(SerializationMixin):
                         raise TypeError("return_mode callable must return a str.")
                     return result
                 if return_mode == "last":
+                    if final_response._last_assistant_message_was_empty:  # pyright: ignore[reportPrivateUsage]
+                        return ""
                     return next(
                         (message.text for message in reversed(final_response.messages) if message.role == "assistant"),
                         "",
