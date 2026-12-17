@@ -2338,6 +2338,83 @@ async def test_chat_agent_as_tool_return_last_preserves_final_turn(
     assert delegated_result.result == expected
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming-parent", "streaming-parent"])
+async def test_chat_agent_as_tool_extractor_cannot_mutate_propagated_history(stream: bool) -> None:
+    @tool
+    def lookup() -> str:
+        return "Found it"
+
+    history = InMemoryHistoryProvider("child_history")
+    child_client = MockBaseChatClient()
+    child_client.streaming_responses = [
+        [
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(call_id="lookup-call", name="lookup", raw_representation=object())
+                ],
+            )
+        ],
+        [ChatResponseUpdate(role="assistant", contents=[Content.from_text("Child completed.")])],
+    ]
+    child_agent = Agent(client=child_client, name="ChildAgent", tools=[lookup], context_providers=[history])
+
+    def extract_result(response: AgentResponse) -> str:
+        assert response.raw_representation is None
+        contents = [content for message in response.messages for content in message.contents]
+        assert any(content.type == "function_call" for content in contents)
+        assert all(message.raw_representation is None for message in response.messages)
+        assert all(content.raw_representation is None for content in contents)
+        for message in response.messages:
+            message.contents[:] = [content for content in message.contents if content.type != "function_call"]
+            for content in message.contents:
+                if content.type == "function_result":
+                    content.call_id = "modified"
+        return response.text
+
+    parent_client = MockBaseChatClient()
+    replies = [
+        ChatResponse(
+            messages=Message(
+                "assistant",
+                [Content.from_function_call(call_id="delegate-call", name="delegate", arguments={"task": "Search"})],
+            )
+        ),
+        ChatResponse(messages=Message("assistant", ["Parent completed."])),
+    ]
+    if stream:
+        parent_client.streaming_responses = [reply.to_updates() for reply in replies]
+    else:
+        parent_client.run_responses = replies
+    parent_agent = Agent(
+        client=parent_client,
+        name="ParentAgent",
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True, return_mode=extract_result)],
+    )
+    session = AgentSession()
+
+    if stream:
+        result = await parent_agent.run("Delegate the task.", session=session, stream=True).get_final_response()
+    else:
+        result = await parent_agent.run("Delegate the task.", session=session, stream=False)
+
+    delegated_result = next(
+        content
+        for message in result.messages
+        for content in message.contents
+        if content.type == "function_result" and content.call_id == "delegate-call"
+    )
+    assert delegated_result.exception is None
+    assert delegated_result.result == "Child completed."
+    saved_messages = await history.get_messages(session.session_id, state=session.state[history.source_id])
+    assert [
+        (content.type, content.call_id)
+        for message in saved_messages
+        for content in message.contents
+        if content.type in ("function_call", "function_result")
+    ] == [("function_call", "lookup-call"), ("function_result", "lookup-call")]
+
+
 class _CoroutineExtractor:
     @staticmethod
     async def __call__(response: AgentResponse) -> str:

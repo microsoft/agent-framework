@@ -690,8 +690,9 @@ class BaseAgent(SerializationMixin):
             return_mode: How to extract the completed tool result. "all" (default) returns the response's
                 concatenated text. "last" returns the last assistant message's text, or an empty string if no
                 assistant message exists. An empty or non-text final assistant message (including a distinct
-                usage-only message) does not fall back to earlier text. A synchronous callable receives the
-                complete AgentResponse and must return a str.
+                usage-only message) does not fall back to earlier text. A synchronous callable receives a
+                detached copy of the complete AgentResponse, without raw provider representations, and must
+                return a str. Mutating the copy does not change session history.
                 Pending human-input requests retain their existing behavior and are not passed to the callable.
 
         Returns:
@@ -894,7 +895,12 @@ class BaseAgent(SerializationMixin):
                 if other_input_requests:
                     raise UserInputRequiredException(contents=other_input_requests)
                 if callable(return_mode):
-                    result = return_mode(final_response)
+                    extractor_response = deepcopy(final_response)
+                    # Deep copies preserve raw provider handles on responses and messages by reference.
+                    extractor_response.raw_representation = None
+                    for message in extractor_response.messages:
+                        message.raw_representation = None
+                    result = return_mode(extractor_response)
                     if not isinstance(result, str):
                         raise TypeError("return_mode callable must return a str.")
                     return result
