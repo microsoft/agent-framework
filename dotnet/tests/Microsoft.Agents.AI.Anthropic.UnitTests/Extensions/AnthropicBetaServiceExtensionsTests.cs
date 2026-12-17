@@ -1,10 +1,12 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 #pragma warning disable IDE0052 // Remove unread private members
+#pragma warning disable MAAIANTHROPIC001 // Tests exercise experimental Anthropic beta service extensions.
 
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +25,22 @@ namespace Microsoft.Agents.AI.Anthropic.UnitTests.Extensions;
 /// </summary>
 public sealed class AnthropicBetaServiceExtensionsTests
 {
+    [Fact]
+    public void PublicSurface_OnlyBetaExtensionsAreExperimental()
+    {
+        // Arrange
+        Type betaExtensionsType = typeof(AnthropicBetaServiceExtensions);
+        Type stableExtensionsType = typeof(global::Anthropic.AnthropicClientExtensions);
+
+        // Act
+        string? betaDiagnosticId = GetExperimentalDiagnosticId(betaExtensionsType);
+        string? stableDiagnosticId = GetExperimentalDiagnosticId(stableExtensionsType);
+
+        // Assert
+        Assert.Equal("MAAIANTHROPIC001", betaDiagnosticId);
+        Assert.Null(stableDiagnosticId);
+    }
+
     /// <summary>
     /// Verify that CreateAIAgent with clientFactory parameter correctly applies the factory.
     /// </summary>
@@ -225,13 +243,12 @@ public sealed class AnthropicBetaServiceExtensionsTests
     {
         // Arrange
         int capturedMaxTokens = 0;
-        var handler = new CapturingHttpHandler(request =>
+        var handler = new CapturingHttpHandler(async request =>
         {
             // Parse the request body to capture max_tokens
-            var content = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
-            if (content is not null)
+            if (request.Content is not null)
             {
-                var json = System.Text.Json.JsonDocument.Parse(content);
+                using var json = System.Text.Json.JsonDocument.Parse(await request.Content.ReadAsStringAsync());
                 if (json.RootElement.TryGetProperty("max_tokens", out var maxTokens))
                 {
                     capturedMaxTokens = maxTokens.GetInt32();
@@ -271,20 +288,20 @@ public sealed class AnthropicBetaServiceExtensionsTests
     /// </summary>
     private sealed class CapturingHttpHandler : HttpMessageHandler
     {
-        private readonly Action<HttpRequestMessage> _captureRequest;
+        private readonly Func<HttpRequestMessage, Task> _captureRequestAsync;
 
-        public CapturingHttpHandler(Action<HttpRequestMessage> captureRequest)
+        public CapturingHttpHandler(Func<HttpRequestMessage, Task> captureRequestAsync)
         {
-            this._captureRequest = captureRequest;
+            this._captureRequestAsync = captureRequestAsync;
         }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            this._captureRequest(request);
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            await this._captureRequestAsync(request);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
             {
                 Content = new StringContent("{\"error\": \"test\"}")
-            });
+            };
         }
     }
 
@@ -425,6 +442,19 @@ public sealed class AnthropicBetaServiceExtensionsTests
         public void Dispose() => this._innerClient.Dispose();
     }
 
+    private static string? GetExperimentalDiagnosticId(Type type)
+    {
+        foreach (CustomAttributeData attribute in type.GetCustomAttributesData())
+        {
+            if (attribute.AttributeType.FullName == "System.Diagnostics.CodeAnalysis.ExperimentalAttribute")
+            {
+                return attribute.ConstructorArguments[0].Value as string;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>
     /// Creates a test ChatClient implementation for testing.
     /// </summary>
@@ -454,6 +484,8 @@ public sealed class AnthropicBetaServiceExtensionsTests
         public IFileService Files => throw new NotImplementedException();
 
         public ISkillService Skills => throw new NotImplementedException();
+
+        public IOrganizationService Organization => throw new NotImplementedException();
 
         public IBetaService Beta => this.BetaService;
 

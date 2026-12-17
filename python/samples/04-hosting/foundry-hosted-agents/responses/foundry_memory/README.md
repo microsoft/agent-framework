@@ -16,7 +16,7 @@ The agent uses `FoundryChatClient` from the Agent Framework to create a Response
 2. **Searches for contextual memories** matching the current user message and injects them into the model context.
 3. **Updates the store** with new facts inferred from the conversation.
 
-The zero-argument `create_agent` factory builds a new agent, credential, project
+The request-aware `create_agent` factory builds a new agent, credential, project
 client and Memory provider **inside each request**. Chat and Memory share that
 request's project client, not a process-wide client. Its headers capture the
 current platform call ID for both Memory and model calls; raw user IDs are not
@@ -38,7 +38,7 @@ name is deliberately not part of the hash. Configure separate Memory Stores
 when agents must not share a user's long-term memories; do not assume sandbox
 or agent names provide that boundary.
 
-`history_source="agent_server"` supplies conversation history from the outer
+`history_source="host_managed"` supplies conversation history from the outer
 Responses service and disables inner model storage. This is separate from
 application-owned long-term Memory: outer `store=false` disables host-managed
 state, **not** the Memory provider's deliberate read/write side effects. Apply
@@ -74,8 +74,8 @@ From this directory, with the venv activated and `az login` done:
 
 ```bash
 export FOUNDRY_PROJECT_ENDPOINT="https://<account>.services.ai.azure.com/api/projects/<project>"
-export AZURE_AI_MODEL_DEPLOYMENT_NAME="gpt-4.1-mini"
-export AZURE_AI_EMBEDDING_MODEL_DEPLOYMENT_NAME="text-embedding-3-small"
+export FOUNDRY_MODEL="gpt-4.1-mini"
+export FOUNDRY_EMBEDDING_MODEL="text-embedding-3-small"
 export MEMORY_STORE_NAME="agent_framework_memory"
 python provision_memory_store.py
 ```
@@ -84,11 +84,14 @@ Or in PowerShell:
 
 ```powershell
 $env:FOUNDRY_PROJECT_ENDPOINT="https://<account>.services.ai.azure.com/api/projects/<project>"
-$env:AZURE_AI_MODEL_DEPLOYMENT_NAME="gpt-4.1-mini"
-$env:AZURE_AI_EMBEDDING_MODEL_DEPLOYMENT_NAME="text-embedding-3-small"
+$env:FOUNDRY_MODEL="gpt-4.1-mini"
+$env:FOUNDRY_EMBEDDING_MODEL="text-embedding-3-small"
 $env:MEMORY_STORE_NAME="agent_framework_memory"
 python provision_memory_store.py
 ```
+
+Existing configurations can continue using `AZURE_AI_MODEL_DEPLOYMENT_NAME` and
+`AZURE_AI_EMBEDDING_MODEL_DEPLOYMENT_NAME` as compatibility fallbacks.
 
 Expected output (first run):
 
@@ -152,13 +155,13 @@ curl -X POST http://localhost:8088/responses -H "Content-Type: application/json"
 
 To host the agent on Foundry, follow the instructions in the [Deploying the Agent to Foundry](../../README.md#deploying-the-agent-to-foundry) section of the README in the parent directory.
 
-When deploying, make sure `MEMORY_STORE_NAME` is set in your `azd` environment so it gets injected into the hosted container per [`agent.manifest.yaml`](agent.manifest.yaml):
+When deploying, make sure `MEMORY_STORE_NAME` is set in your `azd` environment so it gets passed to the hosted container by [`azure.yaml`](azure.yaml):
 
 ```bash
 azd env set MEMORY_STORE_NAME "agent_framework_memory"
 ```
 
-If these are not set, running `azd ai agent init -m <agent.manifest.yaml>` will prompt you to enter them interactively.
+Initialization from this sample's `azure.yaml` prompts for unresolved values.
 
 Provision the Memory Store in the **same project** and grant the deployed managed
 identity the project-scoped role above. Provisioning, live Memory calls and

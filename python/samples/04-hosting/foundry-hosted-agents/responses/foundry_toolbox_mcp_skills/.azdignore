@@ -1,6 +1,12 @@
-agent.manifest.yaml
-agent.yaml
-.env.example
+.azure/
+.agent_configs/
+.git/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
 .env
-toolbox.yaml
-skills
+.env.*
+!.env.example

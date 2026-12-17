@@ -1,5 +1,10 @@
 # /// script
-# dependencies = ["agent-framework-foundry-hosting", "agent-framework-foundry", "azure-identity", "python-dotenv"]
+# dependencies = [
+#     "agent-framework-foundry-hosting-responses",
+#     "agent-framework-foundry",
+#     "azure-identity",
+#     "python-dotenv",
+# ]
 # ///
 # Copyright (c) Microsoft. All rights reserved.
 
@@ -18,16 +23,17 @@ from agent_framework import (
     WorkflowContext,
     handler,
 )
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import (
+from agent_framework.foundry import (
     CheckpointStoreProvider,
-    HostedResponseRequest,
-    ResponsesHostServer,
+    FoundryChatClient,
+    InvalidHostedRequest,
+    ResponsesRequest,
+    ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 
 class SloganRequest(BaseModel):
@@ -40,7 +46,7 @@ class SloganAgent(Agent):
 
     def __init__(self, name: str, instructions: str) -> None:
         endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
-        model = os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"]
+        model = os.environ.get("FOUNDRY_MODEL") or os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"]
         self.credential = DefaultAzureCredential()
         try:
             client = FoundryChatClient(project_endpoint=endpoint, model=model, credential=self.credential)
@@ -74,7 +80,7 @@ class StartExecutor(Executor):
         )
 
 
-def build_workflow(request: HostedResponseRequest) -> Workflow:
+def build_workflow(request: ResponsesRequest) -> Workflow:
     """Build fresh graphs, executors, agents, clients, and credentials with stable graph IDs."""
     start = StartExecutor()
     writer = AgentExecutor(
@@ -99,16 +105,23 @@ def build_workflow(request: HostedResponseRequest) -> Workflow:
     )
 
 
-async def parse_response(request: HostedResponseRequest) -> WorkflowTurn[SloganRequest]:
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[SloganRequest]:
     """Parse only this turn's Responses text; history and checkpoint selection belong to the host."""
-    return WorkflowTurn(input=SloganRequest.model_validate_json(await request.get_input_text() or ""))
+    try:
+        slogan_request = SloganRequest.model_validate_json(request.get_input_text() or "")
+    except ValidationError as ex:
+        # InvalidHostedRequest becomes a caller-visible `invalid_prompt`; other exceptions are `server_error`.
+        raise InvalidHostedRequest(
+            'Input must be JSON text such as {"topic": "an electric SUV", "style": "retro"}.'
+        ) from ex
+    return WorkflowTurn(input=slogan_request)
 
 
 def main() -> None:
     load_dotenv()
-    ResponsesHostServer(
+    ResponsesWorkflowHostServer(
         workflow=build_workflow,
-        parse_response=parse_response,
+        parse_input=parse_input,
         checkpoint_store_provider=CheckpointStoreProvider(
             allowed_checkpoint_types=[f"{SloganRequest.__module__}:{SloganRequest.__qualname__}"],
         ),

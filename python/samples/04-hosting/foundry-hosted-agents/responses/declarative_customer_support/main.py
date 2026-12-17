@@ -1,7 +1,7 @@
 # /// script
 # dependencies = [
 #   "agent-framework-declarative",
-#   "agent-framework-foundry-hosting",
+#   "agent-framework-foundry-hosting-responses",
 #   "agent-framework-foundry",
 #   "agent-framework-openai",
 #   "azure-identity",
@@ -21,14 +21,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent_framework import Agent, Message, Workflow
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_declarative import WorkflowFactory
-from agent_framework_foundry_hosting import (
-    HostedResponseRequest,
-    ResponsesHostServer,
+from agent_framework.foundry import (
+    FoundryChatClient,
+    ResponsesRequest,
+    ResponsesWorkflowHostServer,
     WorkflowTurn,
-    response_input_messages,
 )
+from agent_framework_declarative import WorkflowFactory
 from agent_framework_openai import OpenAIChatOptions
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
@@ -58,7 +57,7 @@ class SupportAgent(Agent):
         try:
             client = FoundryChatClient(
                 project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
-                model=os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"],
+                model=os.environ.get("FOUNDRY_MODEL") or os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"],
                 credential=self.credential,
             )
         except BaseException:
@@ -80,7 +79,7 @@ class SupportAgent(Agent):
             self.credential.close()
 
 
-def build_workflow(request: HostedResponseRequest) -> Workflow:
+def build_workflow(request: ResponsesRequest) -> Workflow:
     """Load a fresh declarative graph with fresh request-owned agents and stable YAML IDs."""
     triage = SupportAgent(
         "TriageAgent",
@@ -105,14 +104,14 @@ def build_workflow(request: HostedResponseRequest) -> Workflow:
     return factory.create_workflow_from_yaml_path(str(Path(__file__).parent / "workflow.yaml"))
 
 
-async def parse_response(request: HostedResponseRequest) -> WorkflowTurn[list[Message]]:
-    """Use the explicit current-turn message migration helper; checkpoints retain prior workflow state."""
-    return WorkflowTurn(input=await response_input_messages(request))
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
+    """Accept only caller user messages; checkpoints retain prior workflow state."""
+    return WorkflowTurn(input=request.get_input_messages(allowed_roles={"user"}))
 
 
 def main() -> None:
     load_dotenv()
-    ResponsesHostServer(workflow=build_workflow, parse_response=parse_response).run()
+    ResponsesWorkflowHostServer(workflow=build_workflow, parse_input=parse_input).run()
 
 
 if __name__ == "__main__":

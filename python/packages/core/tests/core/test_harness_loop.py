@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable, Awaitable, Mapping, Sequence
 from typing import Any
 
@@ -29,6 +30,7 @@ from agent_framework import (
     ResponseStream,
     TodoItem,
     TodoProvider,
+    UsageDetails,
     background_tasks_running,
     background_tasks_running_message,
     set_agent_mode,
@@ -42,6 +44,7 @@ from agent_framework._harness._loop import (
     DEFAULT_NEXT_MESSAGE,
     AgentLoopMiddleware,
 )
+from agent_framework._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
 
 from .conftest import MockBaseChatClient
 
@@ -53,6 +56,9 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
     ``STORES_BY_DEFAULT=True``, records the ``conversation_id`` threaded into each call
     (``received_conversation_ids``) and stamps every response with a fresh ``conversation_id``
     (``conv-<n>``) so the agent propagates it onto the session.
+
+    When ``replace_usage=True`` each streamed call ends with one native ``replace`` usage
+    snapshot, as Bedrock, Gemini or Ollama do.
     """
 
     def __init__(
@@ -61,6 +67,7 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
         texts: list[str] | None = None,
         honor_response_format: bool = False,
         service_mode: bool = False,
+        replace_usage: bool = False,
     ) -> None:
         super().__init__()
         self.call_count: int = 0
@@ -70,6 +77,7 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
         self._texts = list(texts) if texts is not None else []
         self._honor_response_format = honor_response_format
         self.service_mode = service_mode
+        self._replace_usage = replace_usage
         if service_mode:
             object.__setattr__(self, "STORES_BY_DEFAULT", True)
         self._conv_counter = 0
@@ -121,9 +129,17 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
             yield ChatResponseUpdate(
                 contents=[Content.from_text(text)],
                 role="assistant",
-                finish_reason="stop",
+                finish_reason=None if self._replace_usage else "stop",
                 conversation_id=conversation_id,
             )
+            if self._replace_usage:
+                usage: UsageDetails = {
+                    "input_token_count": 10 * self.call_count,
+                    "output_token_count": self.call_count,
+                }
+                yield ChatResponseUpdate(
+                    contents=[Content.from_usage(usage, merge_mode="replace")], finish_reason="stop"
+                )
 
         def _finalize(updates: Sequence[ChatResponseUpdate]) -> ChatResponse:
             return ChatResponse.from_updates(updates)
@@ -132,6 +148,26 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
 
 
 # region construction / validation
+
+
+def test_fresh_context_restore_preserves_live_function_settlement_state() -> None:
+    """A committed record is not resurrected, and a newer pending record is not discarded."""
+    session = AgentSession()
+    session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = {"runs": ["committed"]}
+    committed_snapshot = session.to_dict()
+    session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
+
+    AgentLoopMiddleware._restore_session(session, committed_snapshot)
+
+    assert _PENDING_FUNCTION_SETTLEMENT_STATE_KEY not in session.state
+
+    pending_snapshot = session.to_dict()
+    pending_record = {"runs": ["pending"]}
+    session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_record
+
+    AgentLoopMiddleware._restore_session(session, pending_snapshot)
+
+    assert session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] is pending_record
 
 
 def always_continue(**kwargs: Any) -> bool:
@@ -336,6 +372,32 @@ async def test_non_streaming_return_final_only_returns_last_response() -> None:
     assert isinstance(response, AgentResponse)
     assert response.text == "second answer"
     assert "first answer" not in response.text
+
+
+@pytest.mark.parametrize("return_final_only", [False, True])
+async def test_non_streaming_loop_preserves_namespaced_metadata(
+    chat_client_base: MockBaseChatClient, return_final_only: bool
+) -> None:
+    first_metadata = {"custom": {"first": 1, "shared": {"old": True}}, "status": "first"}
+    final_metadata = {"custom": {"last": 2, "shared": {"new": True}}, "status": "last"}
+    chat_client_base.run_responses = [
+        ChatResponse(messages=[Message("assistant", ["First"])], additional_properties=first_metadata),
+        ChatResponse(messages=[Message("assistant", ["Last"])], additional_properties=final_metadata),
+    ]
+    agent = Agent(
+        client=chat_client_base,
+        middleware=[AgentLoopMiddleware(always_continue, max_iterations=2, return_final_only=return_final_only)],
+    )
+
+    response = await agent.run("Test")
+
+    expected = {"last": 2, "shared": {"new": True}}
+    if not return_final_only:
+        expected["first"] = 1
+    assert response.additional_properties["custom"] == expected
+    assert response.additional_properties["status"] == "last"
+    assert first_metadata == {"custom": {"first": 1, "shared": {"old": True}}, "status": "first"}
+    assert final_metadata == {"custom": {"last": 2, "shared": {"new": True}}, "status": "last"}
 
 
 # region feedback loop
@@ -1292,6 +1354,24 @@ async def test_streaming_reyields_updates_and_final_is_last_iteration() -> None:
     assert client.call_count == 2
 
 
+async def test_streaming_keeps_earlier_iteration_usage_when_snapshots_replace() -> None:
+    client = RecordingChatClient(texts=["first", "second"], replace_usage=True)
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(always_continue, max_iterations=2)])
+
+    stream = agent.run("go", stream=True)
+    updates = [update async for update in stream]
+    final = await stream.get_final_response()
+
+    usage = [(c.merge_mode, c.usage_details) for u in updates for c in u.contents if c.type == "usage"]
+    assert usage == [
+        ("replace", {"input_token_count": 10, "output_token_count": 1}),
+        ("replace", {"input_token_count": 30, "output_token_count": 3}),
+    ]
+    assert AgentResponse.from_updates(updates).usage_details == {"input_token_count": 30, "output_token_count": 3}
+    # The finalized response is still the last iteration's own response.
+    assert final.usage_details == {"input_token_count": 20, "output_token_count": 2}
+
+
 async def test_streaming_injects_nudge_messages_as_user_updates() -> None:
     client = RecordingChatClient(texts=["first", "second"])
     agent = Agent(client=client, middleware=[AgentLoopMiddleware(always_continue, max_iterations=2)])
@@ -1567,6 +1647,54 @@ async def test_turn_scoped_after_run_fires_once_per_loop_streaming() -> None:
     assert run_scoped.after_calls == 3
 
 
+@pytest.mark.parametrize("stop_mode", ["full_consumption", "early_close", "cancellation"])
+async def test_streaming_loop_releases_active_inner_stream(stop_mode: str) -> None:
+    cleanup_calls = 0
+    block_second_update = asyncio.Event()
+
+    class CleanupRecordingClient(RecordingChatClient):
+        def _stream(
+            self, messages: Sequence[Message], conversation_id: str | None = None
+        ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                yield ChatResponseUpdate(contents=[Content.from_text("first")], role="assistant")
+                if stop_mode == "cancellation":
+                    await block_second_update.wait()
+                yield ChatResponseUpdate(contents=[Content.from_text("second")], role="assistant")
+
+            async def _cleanup() -> None:
+                nonlocal cleanup_calls
+                cleanup_calls += 1
+
+            return ResponseStream(
+                _gen(),
+                finalizer=ChatResponse.from_updates,
+                cleanup_hooks=[_cleanup],
+            )
+
+    agent = Agent(
+        client=CleanupRecordingClient(),
+        middleware=[AgentLoopMiddleware(always_continue, max_iterations=1)],
+    )
+
+    stream = agent.run("start", stream=True)
+    if stop_mode == "early_close":
+        await anext(stream)
+        await stream.close()
+    elif stop_mode == "cancellation":
+        await anext(stream)
+        next_update = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        next_update.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await next_update
+    else:
+        _ = [update async for update in stream]
+        await stream.get_final_response()
+
+    assert cleanup_calls == 1
+
+
 async def test_turn_scoped_after_run_fires_normally_without_loop() -> None:
     client = RecordingChatClient()
     turn_scoped = _TurnScopedRecordingProvider()
@@ -1575,6 +1703,128 @@ async def test_turn_scoped_after_run_fires_normally_without_loop() -> None:
     await agent.run("start")
 
     assert turn_scoped.after_calls == 1
+
+
+class _RaiseOnSecondIterationClient(RecordingChatClient):
+    """Succeeds on the first loop iteration and raises on the second.
+
+    By the time the second iteration fails, a prior-iteration final response already
+    exists, which is the condition under which a loop could erroneously run the
+    turn-scoped ``after_run`` with a stale response.
+    """
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool = False,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        if stream:
+
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                self.call_count += 1
+                if self.call_count >= 2:
+                    raise RuntimeError("boom on iteration 2")
+                yield ChatResponseUpdate(contents=[Content.from_text("first")], role="assistant", finish_reason="stop")
+
+            return ResponseStream(_gen(), finalizer=ChatResponse.from_updates)
+
+        async def _get() -> ChatResponse:
+            self.call_count += 1
+            if self.call_count >= 2:
+                raise RuntimeError("boom on iteration 2")
+            return ChatResponse(messages=Message(role="assistant", contents=["first"]))
+
+        return _get()
+
+
+async def test_turn_scoped_after_run_skipped_on_loop_exception_non_streaming() -> None:
+    """A loop iteration that raises must not fire turn-scoped after_run (non-streaming).
+
+    Matches the normal (non-loop) run contract, where after_run does not fire when the
+    run raises.
+    """
+    client = _RaiseOnSecondIterationClient()
+    turn_scoped = _TurnScopedRecordingProvider()
+    agent = Agent(
+        client=client,
+        middleware=[AgentLoopMiddleware(always_continue, max_iterations=5)],
+        context_providers=[turn_scoped],
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await agent.run("start")
+
+    assert turn_scoped.after_calls == 0
+
+
+async def test_turn_scoped_after_run_skipped_on_loop_exception_streaming() -> None:
+    """A loop iteration that raises must not fire turn-scoped after_run (streaming).
+
+    Regression: the streaming loop previously fired the turn-scoped after-providers from a
+    ``finally`` block, so an exception on a later iteration ran them with the prior
+    iteration's stale final response - diverging from both the non-streaming path and the
+    normal (non-loop) run contract.
+    """
+    client = _RaiseOnSecondIterationClient()
+    turn_scoped = _TurnScopedRecordingProvider()
+    agent = Agent(
+        client=client,
+        middleware=[AgentLoopMiddleware(always_continue, max_iterations=5)],
+        context_providers=[turn_scoped],
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        stream = agent.run("start", stream=True)
+        _ = [update async for update in stream]
+        await stream.get_final_response()
+
+    assert turn_scoped.after_calls == 0
+
+
+async def test_turn_scoped_after_run_skipped_on_streaming_early_close() -> None:
+    """Dropping a streaming loop early (GeneratorExit) must not fire turn-scoped after_run."""
+
+    class _TwoUpdatesPerIterationClient(RecordingChatClient):
+        def _inner_get_response(
+            self,
+            *,
+            messages: Sequence[Message],
+            stream: bool = False,
+            options: Mapping[str, Any],
+            **kwargs: Any,
+        ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                self.call_count += 1
+                yield ChatResponseUpdate(contents=[Content.from_text("a")], role="assistant")
+                yield ChatResponseUpdate(contents=[Content.from_text("b")], role="assistant", finish_reason="stop")
+
+            return ResponseStream(_gen(), finalizer=ChatResponse.from_updates)
+
+    client = _TwoUpdatesPerIterationClient()
+    turn_scoped = _TurnScopedRecordingProvider()
+    agent = Agent(
+        client=client,
+        middleware=[AgentLoopMiddleware(always_continue, max_iterations=5)],
+        context_providers=[turn_scoped],
+    )
+
+    stream = agent.run("start", stream=True)
+    # Pull until iteration 2's client call has started: that guarantees iteration 1 fully
+    # finalized (so a prior-iteration final response exists) before we drop the stream.
+    pulled = 0
+    async for _update in stream:
+        pulled += 1
+        if client.call_count >= 2:
+            break
+        if pulled > 100:  # pragma: no cover - safety bound against hanging the test
+            pytest.fail("second loop iteration never started")
+    assert client.call_count >= 2
+    await stream.close()
+
+    assert turn_scoped.after_calls == 0
 
 
 def test_compaction_provider_defers_to_turn_boundary() -> None:
@@ -1605,7 +1855,7 @@ async def test_turn_scoped_after_run_sees_run_options() -> None:
 
     await agent.run(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
         "start",
-        options={"custom_flag": "yes"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-key]
+        options={"custom_flag": "yes"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[unknown-typed-dict-constructor-key]
     )
 
     assert provider.seen_options == [{"custom_flag": "yes"}]

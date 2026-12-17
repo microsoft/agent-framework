@@ -1,9 +1,12 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import json
+from typing import Literal
 
+import pytest
 from agent_framework import AgentResponse, Content, Message
 from mcp import types
+from mcp.shared.exceptions import MCPError
 from pytest import raises
 
 from agent_framework_hosting_mcp import mcp_from_run, mcp_to_run
@@ -34,12 +37,12 @@ def test_mcp_to_run_converts_selected_argument() -> None:
 
 
 def test_mcp_to_run_rejects_missing_argument() -> None:
-    with raises(ValueError, match="'task' string"):
+    with raises(MCPError, match="'task' string"):
         mcp_to_run({})
 
 
 def test_mcp_to_run_rejects_non_string_argument() -> None:
-    with raises(ValueError, match="'task' must be a string"):
+    with raises(MCPError, match="'task' must be a string"):
         mcp_to_run({"task": 42})
 
 
@@ -71,11 +74,11 @@ def test_mcp_from_run_converts_final_response() -> None:
     assert blocks[1].name == "image.png"
     assert isinstance(blocks[2], types.ImageContent)
     assert blocks[2].data == "aW1hZ2U="
-    assert blocks[2].mimeType == "image/png"
+    assert blocks[2].mime_type == "image/png"
     assert blocks[2].meta == {"source": "image"}
     assert isinstance(blocks[3], types.AudioContent)
     assert blocks[3].data == "YXVkaW8="
-    assert blocks[3].mimeType == "audio/wav"
+    assert blocks[3].mime_type == "audio/wav"
     assert isinstance(blocks[4], types.EmbeddedResource)
     assert isinstance(blocks[4].resource, types.BlobResourceContents)
     assert str(blocks[4].resource.uri) == "af://binary"
@@ -134,6 +137,38 @@ def test_mcp_from_run_omits_content_not_supported_in_tool_results() -> None:
 
 def test_mcp_from_run_omits_user_messages() -> None:
     assert mcp_from_run(AgentResponse(messages=[Message("user", ["omit me"])])) == []
+
+
+@pytest.mark.parametrize(
+    "request_type", ["function_approval_request", "function_call", "oauth_consent_request", "text"]
+)
+@pytest.mark.parametrize("include_text", [False, True])
+@pytest.mark.parametrize("as_response", [False, True])
+def test_mcp_from_run_rejects_user_input_requests(
+    request_type: Literal["function_approval_request", "function_call", "oauth_consent_request", "text"],
+    include_text: bool,
+    as_response: bool,
+) -> None:
+    request = Content(request_type, user_input_request=True, text="Input required" if request_type == "text" else None)
+    if request_type == "function_approval_request":
+        function_call = Content.from_function_call(call_id="call-1", id="call-1", name="gated", arguments="{}")
+        request = Content.from_function_approval_request(id="call-1", function_call=function_call)
+    elif request_type == "oauth_consent_request":
+        request = Content.from_oauth_consent_request("https://example.com/consent")
+    contents = [Content.from_text("Waiting for input"), request] if include_text else [request]
+    message = Message("assistant", contents)
+    result = AgentResponse(messages=[message]) if as_response else message
+
+    with raises(ValueError, match="requires external input"):
+        mcp_from_run(result)
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_mcp_from_run_rejects_user_input_requests_before_role_filtering(role: str) -> None:
+    message = Message(role, [Content.from_oauth_consent_request("https://example.com/consent")])
+
+    with raises(ValueError, match="requires external input"):
+        mcp_from_run(message)
 
 
 def test_mcp_from_run_rejects_invalid_data_uri() -> None:

@@ -1,9 +1,9 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-core",
 #     "agent-framework-foundry",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "azure-ai-agentserver-core>=2.1.0,<3",
 #     "azure-ai-projects>=2.2.0,<2.8.0",
 #     "azure-identity",
@@ -25,8 +25,13 @@ from contextlib import AsyncExitStack
 from types import TracebackType
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient, FoundryMemoryProvider
-from agent_framework_foundry_hosting import FoundryRequestScope, ResponsesHostServer
+from agent_framework.foundry import (
+    FoundryChatClient,
+    FoundryMemoryProvider,
+    FoundryRequestScope,
+    ResponsesHostServer,
+    ResponsesRequest,
+)
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext, get_request_context
 from azure.ai.projects.aio import AIProjectClient
 from azure.identity.aio import AzureCliCredential, ManagedIdentityCredential
@@ -50,12 +55,12 @@ def memory_scope(config: AgentConfig, context: FoundryAgentRequestContext) -> st
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
-def create_agent() -> Agent:
+def create_agent(*, request: ResponsesRequest) -> Agent:
     """Bind a fresh provider and first-party project client to this request."""
     config, context = AgentConfig.from_env(), get_request_context()
     scope = memory_scope(config, context)
     endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
-    model = os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"]
+    model = os.environ.get("FOUNDRY_MODEL") or os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"]
     store_name = os.environ["MEMORY_STORE_NAME"]
     headers = context.platform_headers()
     credential = (
@@ -92,7 +97,7 @@ def create_agent() -> Agent:
 
 async def main() -> None:
     load_dotenv()
-    server = ResponsesHostServer(agent=create_agent, history_source="agent_server")
+    server = ResponsesHostServer(agent=create_agent, history_source="host_managed")
     await server.run_async()
 
 

@@ -1,5 +1,5 @@
 # Copyright (c) Microsoft. All rights reserved.
-# ruff: noqa: S404, S603
+# ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true]
 
 """Raise dependency upper bounds, validate, and persist the latest passing set."""
 
@@ -21,12 +21,12 @@ from pathlib import Path
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
-import tomli
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 from rich import print
 
+from scripts._toml import tomllib
 from scripts.dependencies._dependency_bounds_runtime import (
     extend_command_with_runtime_tools,
     extend_command_with_task,
@@ -34,6 +34,7 @@ from scripts.dependencies._dependency_bounds_runtime import (
     next_zero_major_minor_boundary,
     resolve_internal_editables,
 )
+from scripts.dependencies._development_versions import DevelopmentVersionCatalog, VersionSource
 from scripts.task_runner import discover_projects, extract_poe_tasks, project_filter_matches
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ logger = logging.getLogger(__name__)
 CHECK_TASK_PRIORITY = ("dependency-pyright", "check", "typing", "pyright", "mypy", "lint")
 AZURE_MONITOR_OPENTELEMETRY = "azure-monitor-opentelemetry"
 OPENTELEMETRY_SDK = "opentelemetry-sdk"
-VALIDATION_TOOL_DEV_PINS = frozenset({"mypy", "pyrefly", "pyright", "ruff", "ty", "zuban"})
+MANUALLY_MANAGED_DEV_PINS = frozenset({"mypy", "pyrefly", "pyright", "ruff", "ty", "uv", "zuban"})
 REQ_PATTERN = r"^\s*([A-Za-z0-9_.-]+(?:\[[^\]]+\])?)\s*(.*?)\s*$"
 SECTION_HEADER_PATTERN = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 INLINE_ARRAY_ASSIGNMENT_PATTERN = re.compile(
@@ -258,10 +259,10 @@ def _exact_pin_version(requirement: Requirement) -> Version | None:
 def _collect_development_pin_replacements(
     pyproject_file: Path,
     *,
-    catalog: VersionCatalog,
+    catalog: VersionSource,
 ) -> dict[str, str]:
     with pyproject_file.open("rb") as f:
-        data = tomli.load(f)
+        data = tomllib.load(f)
     project = data.get("project", {}) or {}
     optional_dependencies = project.get("optional-dependencies", {}) or {}
     dependency_groups = data.get("dependency-groups", {}) or {}
@@ -311,21 +312,27 @@ def _collect_development_pin_replacements(
                 pyproject_file,
             )
             continue
-        # Dev-tool refreshes should follow the selected version source (PyPI by default)
-        # instead of being pinned by the current lockfile. VersionCatalog already falls
-        # back to lock data when PyPI cannot be reached or --version-source=lock is used.
-        latest_version = _select_latest_dev_version(catalog.get(dependency_name))
-        if latest_version is None:
-            continue
         current_exact_version = _exact_pin_version(parsed_requirement)
         if current_exact_version is None:
             continue
-        if dependency_name in VALIDATION_TOOL_DEV_PINS:
+        if dependency_name in MANUALLY_MANAGED_DEV_PINS:
             logger.info(
-                "Skipping %s in %s because validation tool upgrades should be handled separately.",
+                "Skipping %s in %s because its version must be coordinated separately.",
                 dependency_name,
                 pyproject_file,
             )
+            continue
+        if dependency_name == OPENTELEMETRY_SDK and AZURE_MONITOR_OPENTELEMETRY in parsed_development_requirements:
+            logger.info(
+                "Skipping %s in %s because %s currently pins the SDK version.",
+                dependency_name,
+                pyproject_file,
+                AZURE_MONITOR_OPENTELEMETRY,
+            )
+            continue
+        # Use the same uv index and cutoff rules as the direct development-pin updater.
+        latest_version = _select_latest_dev_version(catalog.get(parsed_requirement))
+        if latest_version is None:
             continue
         if latest_version < current_exact_version:
             logger.info(
@@ -334,18 +341,6 @@ def _collect_development_pin_replacements(
                 pyproject_file,
                 latest_version,
                 current_exact_version,
-            )
-            continue
-        if (
-            dependency_name == OPENTELEMETRY_SDK
-            and AZURE_MONITOR_OPENTELEMETRY in parsed_development_requirements
-            and latest_version != current_exact_version
-        ):
-            logger.info(
-                "Skipping %s in %s because %s currently pins the SDK version.",
-                dependency_name,
-                pyproject_file,
-                AZURE_MONITOR_OPENTELEMETRY,
             )
             continue
 
@@ -447,7 +442,7 @@ def _load_lock_versions(workspace_root: Path) -> dict[str, list[Version]]:
     if not lock_file.exists():
         return {}
     with lock_file.open("rb") as f:
-        lock_data = tomli.load(f)
+        lock_data = tomllib.load(f)
     versions_by_name: dict[str, set[Version]] = {}
     for package_data in lock_data.get("package", []):
         package_name = str(package_data.get("name", "")).lower()
@@ -555,7 +550,7 @@ def _upload_is_not_newer(file_info: dict[str, object], *, exclude_newer: datetim
 
 def _load_package_name(pyproject_file: Path) -> str:
     with pyproject_file.open("rb") as f:
-        data = tomli.load(f)
+        data = tomllib.load(f)
     return str(data["project"]["name"])
 
 
@@ -575,7 +570,7 @@ def _collect_targets(
     dependency_filters: set[str] | None,
 ) -> tuple[list[DependencyTarget], list[str]]:
     with pyproject_file.open("rb") as f:
-        data = tomli.load(f)
+        data = tomllib.load(f)
     project = data.get("project", {})
     dependencies: list[str] = list(project.get("dependencies", []) or [])
 
@@ -765,7 +760,7 @@ def _run_tasks(
         if dependency_pin is not None:
             dependency_name, dependency_version = dependency_pin
             command.extend(["--with", f"{dependency_name}=={dependency_version}"])
-        extend_command_with_task(command, task_name, workspace_root=workspace_root)
+        extend_command_with_task(command, task_name)
         try:
             result = subprocess.run(
                 command,
@@ -951,6 +946,7 @@ def _process_package(
     *,
     workspace_root: Path,
     catalog: VersionCatalog,
+    dev_catalog: VersionSource,
     dependency_filters: set[str] | None,
     dry_run: bool,
     max_candidates: int,
@@ -1009,7 +1005,7 @@ def _process_package(
             if candidate.exists():
                 temp_internal_editables.append(candidate)
 
-        development_replacements = _collect_development_pin_replacements(temp_pyproject, catalog=catalog)
+        development_replacements = _collect_development_pin_replacements(temp_pyproject, catalog=dev_catalog)
         if development_replacements:
             _replace_requirements(temp_pyproject, list(development_replacements.items()))
             print(
@@ -1165,6 +1161,11 @@ def main() -> None:
     workspace_packages = load_workspace_package_configs(workspace_root)
     lock_versions = _load_lock_versions(workspace_root)
     catalog = VersionCatalog(lock_versions=lock_versions, source=args.version_source)
+    dev_catalog = DevelopmentVersionCatalog(
+        workspace_root=workspace_root,
+        lock_versions=lock_versions,
+        source=args.version_source,
+    )
 
     plans: list[PackagePlan] = []
     for project_path in sorted(set(discover_projects(workspace_pyproject))):
@@ -1207,7 +1208,7 @@ def main() -> None:
 
     root_package_name = _load_package_name(workspace_pyproject)
     with workspace_pyproject.open("rb") as f:
-        root_config = tomli.load(f)
+        root_config = tomllib.load(f)
     root_project_section = root_config.get("project", {})
     root_optional_dependencies = root_project_section.get("optional-dependencies", {}) or {}
     root_dependency_groups = root_config.get("dependency-groups", {}) or {}
@@ -1258,6 +1259,7 @@ def main() -> None:
                 plan,
                 workspace_root=workspace_root,
                 catalog=catalog,
+                dev_catalog=dev_catalog,
                 dependency_filters=dependency_filters,
                 dry_run=args.dry_run,
                 max_candidates=args.max_candidates,
