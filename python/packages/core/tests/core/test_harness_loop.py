@@ -2030,7 +2030,9 @@ async def test_streaming_loop_budget_aborts_without_releasing_partial_approval(s
                 if stall == "consumer" and response._stream_error is None:  # pyright: ignore[reportPrivateUsage]
                     await response.get_final_response()
 
-            response = ResponseStream(_gen(), finalizer=_finalize, cleanup_hooks=[_cleanup])
+            response: ResponseStream[ChatResponseUpdate, ChatResponse] = ResponseStream(
+                _gen(), finalizer=_finalize, cleanup_hooks=[_cleanup]
+            )
             return response
 
     def price(response: AgentResponse) -> float:
@@ -2072,6 +2074,84 @@ async def test_streaming_loop_budget_aborts_without_releasing_partial_approval(s
     with pytest.raises(AgentLoopBudgetTimeoutError) as repeated:
         await response_stream.get_final_response()
     assert repeated.value is raised.value
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_budget_keeps_unreported_counts_unknown_across_function_rounds(stream: bool) -> None:
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        """Return a fixed value."""
+        return "value"
+
+    def round_usage(inputs: int | None, outputs: int | None) -> UsageDetails:
+        return {"input_token_count": inputs, "output_token_count": outputs, "total_token_count": None}
+
+    def responses(first: UsageDetails, final: UsageDetails) -> list[ChatResponse]:
+        call = Content.from_function_call(call_id="call-1", name="lookup", arguments="{}")
+        return [
+            ChatResponse(messages=Message("assistant", [call]), usage_details=first),
+            ChatResponse(messages=Message("assistant", ["done"]), usage_details=final),
+        ]
+
+    async def run(first: UsageDetails, final: UsageDetails) -> AgentResponse:
+        client = MockBaseChatClient[ChatOptions[None]]()
+        client.run_responses.extend(responses(first, final))
+        client.streaming_responses.extend(response.to_updates() for response in responses(first, final))
+        budget = AgentBudget(max_tokens=1_000)
+        agent = Agent(
+            client=client,
+            tools=[lookup],
+            middleware=[AgentLoopMiddleware(always_continue, budget=budget, max_iterations=1)],
+        )
+        if stream:
+            return await agent.run("start", stream=True).get_final_response()
+        return await agent.run("start")
+
+    # Unreported totals must not count as zero; input plus output is used instead.
+    result = await run(round_usage(100, 20), round_usage(10, 5))
+    assert result.additional_properties["loop_budget"]["run_tokens"] == 135
+
+    # Rounds that report no counts cannot be metered, even after aggregation turns them into zeros.
+    with pytest.raises(AgentInvalidResponseException, match="Cannot evaluate max_tokens"):
+        await run(round_usage(None, None), round_usage(None, None))
+
+
+async def test_streaming_loop_budget_timeout_reaches_provider_through_function_invocation() -> None:
+    cleanup_errors: list[BaseException | None] = []
+    finalizations = 0
+    blocker = asyncio.Event()
+
+    class SlowFunctionClient(MockBaseChatClient[ChatOptions[None]]):
+        def _get_streaming_response(self, **kwargs: Any) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                yield ChatResponseUpdate(contents=[Content.from_text("started")])
+                await blocker.wait()
+
+            def _finalize(updates: Sequence[ChatResponseUpdate]) -> ChatResponse:
+                nonlocal finalizations
+                finalizations += 1
+                return ChatResponse.from_updates(updates)
+
+            async def _cleanup() -> None:
+                cleanup_errors.append(response._stream_error)  # pyright: ignore[reportPrivateUsage]
+
+            response: ResponseStream[ChatResponseUpdate, ChatResponse] = ResponseStream(
+                _gen(), finalizer=_finalize, cleanup_hooks=[_cleanup]
+            )
+            return response
+
+    duration = 0.2
+    loop = AgentLoopMiddleware(always_continue, budget=AgentBudget(max_duration=duration))
+    agent = Agent(client=SlowFunctionClient(), middleware=[loop])
+    response_stream = agent.run("start", stream=True)
+    with pytest.raises(AgentLoopBudgetTimeoutError):
+        async for _ in response_stream:
+            # Pause the consumer so the deadline is detected while the provider stream is suspended.
+            await asyncio.sleep(duration + 0.05)
+
+    assert len(cleanup_errors) == 1
+    assert cleanup_errors[0] is not None
+    assert finalizations == 0
 
 
 async def test_streaming_loop_budget_closes_stream_installed_during_timed_out_setup() -> None:

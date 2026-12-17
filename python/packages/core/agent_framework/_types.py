@@ -2285,6 +2285,50 @@ class Content:
         return self.arguments  # type: ignore[return-value]
 
 
+@overload
+def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails: ...
+
+
+@overload
+def _with_unreported_counts(usage: None, unmeasured: set[str]) -> None: ...
+
+
+@overload
+def _with_unreported_counts(usage: UsageDetails | None, unmeasured: set[str]) -> UsageDetails | None: ...
+
+
+def _with_unreported_counts(  # pyright: ignore[reportUnusedFunction]
+    usage: UsageDetails | None, unmeasured: set[str]
+) -> UsageDetails | None:
+    """Return ``usage`` with the never-reported counts in ``unmeasured`` restored to ``None``."""
+    if usage is None or not unmeasured.intersection(usage):
+        return usage
+    return cast(UsageDetails, {key: None if key in unmeasured else value for key, value in usage.items()})
+
+
+def _add_usage_with_provenance(
+    previous: UsageDetails | None,
+    unmeasured: set[str],
+    incoming: UsageDetails | None,
+) -> UsageDetails:
+    """Add usage like ``add_usage_details`` and update which counts were never reported.
+
+    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps the keys
+    whose combined value is zero only because no addend reported a count, so metering can tell an
+    unknown count from a real zero without changing the public totals.
+    """
+    previous_usage = previous or UsageDetails()
+    incoming_usage = incoming or UsageDetails()
+    combined = add_usage_details(previous_usage, incoming_usage)
+    unmeasured.intersection_update(combined)
+    for key in combined:
+        if incoming_usage.get(key) is not None:
+            unmeasured.discard(key)
+        elif previous_usage.get(key) is None:
+            unmeasured.add(key)
+    return combined
+
+
 def _combine_additional_props(
     self_additional_properties: dict[str, Any], other_additional_properties: dict[str, Any]
 ) -> dict[str, Any]:
@@ -2655,22 +2699,14 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
                 case "usage":
                     if content.merge_mode == "replace":
                         response.usage_details = deepcopy(content.usage_details)
-                        if isinstance(response, AgentResponse):
-                            response._unmeasured_usage_counts.clear()  # pyright: ignore[reportPrivateUsage]
+                        response._unmeasured_usage_counts.clear()  # pyright: ignore[reportPrivateUsage]
                     else:
-                        previous = response.usage_details or UsageDetails()
-                        incoming = content.usage_details or UsageDetails()
-                        combined = add_usage_details(previous, incoming)
-                        if isinstance(response, AgentResponse):
-                            # Keep metering provenance without changing the public usage totals.
-                            unmeasured = response._unmeasured_usage_counts  # pyright: ignore[reportPrivateUsage]
-                            unmeasured.intersection_update(combined)
-                            for key in combined:
-                                if incoming.get(key) is not None:
-                                    unmeasured.discard(key)
-                                elif previous.get(key) is None:
-                                    unmeasured.add(key)
-                        response.usage_details = combined
+                        # Keep metering provenance without changing the public usage totals.
+                        response.usage_details = _add_usage_with_provenance(
+                            response.usage_details,
+                            response._unmeasured_usage_counts,  # pyright: ignore[reportPrivateUsage]
+                            content.usage_details,
+                        )
                 case _:
                     message.contents.append(content)
     # Incorporate the update's properties into the response.
@@ -3341,6 +3377,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         self.finish_reason = finish_reason
         self.usage_details = usage_details
         self._value: ResponseModelT | None = value
+        self._unmeasured_usage_counts: set[str] = set()
         self._response_format: StructuredResponseFormat = response_format
         self._value_parsed: bool = value is not None
         self.additional_properties = (
@@ -4069,6 +4106,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
     if response._value_parsed:  # pyright: ignore[reportPrivateUsage]
         agent_response._value = response._value  # pyright: ignore[reportPrivateUsage]
         agent_response._value_parsed = True  # pyright: ignore[reportPrivateUsage]
+    agent_response._unmeasured_usage_counts = set(response._unmeasured_usage_counts)  # pyright: ignore[reportPrivateUsage]
     _copy_operation_state(response, agent_response)
     return agent_response
 
@@ -4409,6 +4447,7 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
         self._cleanup_hooks: list[Callable[[], Awaitable[None] | None]] = list(cleanup_hooks or ())
         self._cleanup_run: bool = False
         self._stream_error: BaseException | None = None
+        self._closing_error: BaseException | None = None
         self._stream_updates = stream_updates
         self._result_to_updates = result_to_updates
         self._terminal_result_to_updates: Callable[[FinalT], Sequence[UpdateT]] | None = None
@@ -5036,6 +5075,8 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
             exc: The error that ended the stream, recorded on this and nested streams while cleanup hooks run.
         """
         iterator_failed = False
+        # A source that owns nested streams reads this while it closes, so it can forward the failure.
+        self._closing_error = exc
         try:
             source = self._iterator if self._iterator is not None else self._stream
             if source is not None:
@@ -5049,6 +5090,7 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
             iterator_failed = True
             raise
         finally:
+            self._closing_error = None
             self._consumed = True
             try:
                 if exc is None:
