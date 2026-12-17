@@ -1414,32 +1414,65 @@ class TestMCPSkillsSourceExtensionDiscovery:
             assert "skills/list failed on an MCP server that advertises the Skills extension (MCPError)." in caplog.text
             assert not any(record.exc_info for record in caplog.records)
 
-    @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
-    async def test_duplicate_listed_skill_names_keep_the_first_and_warn(
-        self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize(
+        ("roots", "labels"),
+        [
+            (
+                ("skill://catalog/sales/team-a/unit-converter", "skill://catalog/sales/team-b/unit-converter"),
+                ("team-a/unit-converter", "team-b/unit-converter"),
+            ),
+            (
+                ("https://one.example/unit-converter", "https://two.example/unit-converter"),
+                ("https://one.example/unit-converter/SKILL.md", "https://two.example/unit-converter/SKILL.md"),
+            ),
+        ],
+    )
+    async def test_duplicate_listed_skill_names_have_distinct_selection_labels(
+        self, roots: tuple[str, str], labels: tuple[str, str]
     ) -> None:
         from mcp.client.extensions.skills import Skills, SkillsClient
 
-        def nested(prefix: str) -> MCPListedSkill:
-            uri = f"skill://{prefix}/unit-converter/SKILL.md"
-            return MCPListedSkill(
-                uri=uri,
-                frontmatter={"name": "unit-converter", "description": f"From {prefix}."},
-                resources=[MCPListedSkillResource(uri=uri, digest="sha256:" + "0" * 64, size=1)],
+        catalog = [make_listed_skill("other")]
+        resources: dict[str, str] = {}
+        for index, root in enumerate(roots):
+            uri = f"{root}/SKILL.md"
+            resource_uri = f"{root}/reference.md"
+            description = f"Instructions from team {index}."
+            resources[uri] = f"---\nname: unit-converter\ndescription: {description}\n---\n\nTeam {index}.\n"
+            resources[resource_uri] = f"Reference from team {index}."
+            catalog.append(
+                MCPListedSkill(
+                    uri=uri,
+                    frontmatter={"name": "unit-converter", "description": description},
+                    resources=[
+                        MCPListedSkillResource(
+                            uri=entry_uri,
+                            digest=f"sha256:{hashlib.sha256(resources[entry_uri].encode()).hexdigest()}",
+                            size=len(resources[entry_uri].encode()),
+                        )
+                        for entry_uri in (uri, resource_uri)
+                    ],
+                )
             )
-
-        server, _ = make_skills_server(self._RESOURCES)
-        list_skills = AsyncMock(return_value=[nested("team-a"), make_listed_skill("other"), nested("team-b")])
+        server, reads = make_skills_server(resources)
         async with Client(server, extensions=[Skills()]) as client:
-            with patch.object(SkillsClient, "list_skills", list_skills), caplog.at_level("WARNING"):
-                skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
-
-        assert [(skill.frontmatter.name, cast(_ListedMCPSkill, skill).skill_uri) for skill in skills] == [
-            ("unit-converter", "skill://team-a/unit-converter/SKILL.md"),
-            ("other", "skill://other/SKILL.md"),
-        ]
-        assert "Duplicate MCP skill name" in caplog.text
-        assert ("skill://team-b/unit-converter/SKILL.md" in caplog.text) is enable_sensitive_data
+            with patch.object(SkillsClient, "list_skills", AsyncMock(return_value=catalog)):
+                provider = SkillsProvider(MCPSkillsSource(client=client))
+                skills, instructions, skill_tools = await provider._create_context(_SOURCE_CTX)
+            assert instructions is not None
+            assert "<name>other</name>" in instructions
+            assert "<name>unit-converter</name>" not in instructions
+            assert [skill.frontmatter.name for skill in skills] == ["other", "unit-converter", "unit-converter"]
+            tools = {tool.name: tool for tool in skill_tools}
+            for root, label in zip(roots, labels, strict=True):
+                assert f"<name>{label}</name>" in instructions
+                loaded = await _invoke_skill_tool(tools["load_skill"], skill_name=label)
+                resource = await _invoke_skill_tool(
+                    tools["read_skill_resource"], skill_name=label, resource_name="reference.md"
+                )
+                assert loaded[0].text == resources[f"{root}/SKILL.md"]
+                assert resource[0].text == resources[f"{root}/reference.md"]
+        assert reads == list(resources)
 
     @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
     async def test_non_conformant_listed_skill_propagates_without_partial_catalog(
