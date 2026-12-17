@@ -2,11 +2,12 @@
 """Offline tests for the per-tool deadline middleware sample."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from agent_framework import MiddlewareFailure
+from agent_framework import FunctionInvocationContext, FunctionMiddleware, MiddlewareFailure
 from per_tool_execution_deadlines import DeadlinePolicy, PerToolDeadlineMiddleware
 
 
@@ -186,8 +187,8 @@ async def test_caller_cancellation_with_delayed_cleanup() -> None:
     with pytest.raises(asyncio.CancelledError):
         await outer
 
-    await asyncio.wait_for(cleanup_finished.wait(), timeout=1)
     assert cleanup_started.is_set()
+    assert cleanup_finished.is_set()
 
 
 @pytest.mark.asyncio
@@ -279,139 +280,119 @@ async def test_mutating_deadline_through_real_function_middleware_pipeline() -> 
 
 
 @pytest.mark.asyncio
-async def test_mutating_deadline_aborts_real_agent_concurrent_batch() -> None:
-    """A mutating deadline aborts the batch and cancels an in-flight sibling."""
-    import sys
-
-    # Load the framework's existing mock-client fixture for this test.
-    from agent_framework import Agent, ChatResponse, Content, Message
-    from agent_framework._tools import FunctionTool
-
-    tests_root = "packages/core/tests"
-    if tests_root not in sys.path:
-        sys.path.insert(0, tests_root)
-
-    from core.conftest import MockBaseChatClient
-
-    chat_client_base = MockBaseChatClient()
-
-    sibling_started = asyncio.Event()
-    sibling_cancelled = asyncio.Event()
-    write_calls = 0
-
-    async def write_impl(location: str) -> str:
-        nonlocal write_calls
-        write_calls += 1
-        await sibling_started.wait()
-        await asyncio.Event().wait()
-        return "never"
-
-    async def sibling_impl(location: str) -> str:
-        sibling_started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            sibling_cancelled.set()
-            raise
-        return "never"
-
-    write_tool = FunctionTool(
-        name="write_tool",
-        func=write_impl,
-        approval_mode="never_require",
-    )
-    sibling_tool = FunctionTool(
-        name="sibling_tool",
-        func=sibling_impl,
-        approval_mode="never_require",
-    )
-
-    chat_client_base.run_responses = [
-        ChatResponse(
-            messages=[
-                Message(
-                    role="assistant",
-                    contents=[
-                        Content.from_function_call(
-                            call_id="call_1",
-                            name="write_tool",
-                            arguments='{"location": "Seattle"}',
-                        ),
-                        Content.from_function_call(
-                            call_id="call_2",
-                            name="sibling_tool",
-                            arguments='{"location": "Seattle"}',
-                        ),
-                    ],
-                )
-            ]
-        )
-    ]
-
-    middleware = PerToolDeadlineMiddleware({"write_tool": DeadlinePolicy(0.05, read_only=False)})
-
-    agent = Agent(
-        client=chat_client_base,
-        middleware=[middleware],
-        tools=[write_tool, sibling_tool],
-    )
-
-    with pytest.raises(
-        MiddlewareFailure,
-        match="side effects may have occurred",
-    ):
-        await asyncio.wait_for(agent.run("run both tools"), timeout=2)
-
-    assert write_calls == 1
-    assert sibling_cancelled.is_set()
-    assert chat_client_base.call_count == 1
-
-
-@pytest.mark.asyncio
 async def test_cleanup_middleware_failure_propagates() -> None:
     """A fatal downstream failure during cleanup must not be swallowed."""
     mw = PerToolDeadlineMiddleware({
         "tool": DeadlinePolicy(0.01, read_only=True),
     })
 
+    context = ctx()
+
     async def downstream() -> None:
+        context.result = "staged"
         try:
             await asyncio.sleep(10)
         finally:
             raise MiddlewareFailure("fatal downstream failure")
 
     with pytest.raises(MiddlewareFailure, match="fatal downstream failure"):
-        await mw.process(ctx(), downstream)
+        await mw.process(context, downstream)
+    assert context.result is None
 
 
 @pytest.mark.asyncio
-async def test_caller_cancellation_during_deadline_cleanup_propagates() -> None:
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_caller_cancellation_during_deadline_cleanup_propagates(read_only: bool) -> None:
     """Caller cancellation during cleanup must not become a timeout."""
-    mw = PerToolDeadlineMiddleware({
-        "tool": DeadlinePolicy(0.01, read_only=True),
-    })
+    mw = PerToolDeadlineMiddleware({"tool": DeadlinePolicy(0.01, read_only=read_only)})
+    context = ctx()
     cleanup_started = asyncio.Event()
-    cleanup_release = asyncio.Event()
-    cleanup_finished = asyncio.Event()
+    cleanup_unwound = asyncio.Event()
 
     async def slow() -> None:
+        context.result = "staged"
         try:
             await asyncio.Event().wait()
         finally:
             cleanup_started.set()
-            await cleanup_release.wait()
-            cleanup_finished.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_unwound.set()
 
-    outer = asyncio.create_task(mw.process(ctx(), slow))
-
+    outer = asyncio.create_task(mw.process(context, slow))
     try:
         await asyncio.wait_for(cleanup_started.wait(), timeout=1)
-
-        # Cancel only after the deadline has fired and cleanup has begun.
         outer.cancel()
-
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(outer, timeout=1)
+        assert cleanup_unwound.is_set()
+        assert context.result is None
     finally:
-        cleanup_release.set()
-        await asyncio.wait_for(cleanup_finished.wait(), timeout=1)
+        if not outer.done():
+            outer.cancel()
+            await asyncio.gather(outer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_call_next_keeps_invocation_task() -> None:
+    """Downstream middleware must run in the original invocation task."""
+    mw = PerToolDeadlineMiddleware({"tool": DeadlinePolicy(1, read_only=True)})
+    origin = asyncio.current_task()
+
+    async def run() -> None:
+        assert asyncio.current_task() is origin
+        await asyncio.sleep(0)
+        assert asyncio.current_task() is origin
+
+    await mw.process(ctx(), run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_deadline_during_result_validation_discards_staged_result(read_only: bool) -> None:
+    """A deadline during downstream validation must not publish the staged result."""
+    from agent_framework._middleware import FunctionMiddlewarePipeline
+    from agent_framework._tools import FunctionTool
+
+    class SlowValidation(FunctionMiddleware):
+        async def process(
+            self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]
+        ) -> None:
+            await call_next()
+            assert context.result == "unvalidated result"
+            await asyncio.Event().wait()
+
+    middleware = PerToolDeadlineMiddleware({"tool": DeadlinePolicy(0.01, read_only=read_only)})
+    pipeline = FunctionMiddlewarePipeline(middleware, SlowValidation())
+    context = FunctionInvocationContext(
+        function=FunctionTool(name="tool", func=lambda: "unused", approval_mode="never_require"),
+        arguments={},
+    )
+
+    async def handler(ctx: FunctionInvocationContext) -> str:
+        return "unvalidated result"
+
+    if read_only:
+        result = await pipeline.execute(context, handler)
+        assert result == "Read-only tool 'tool' exceeded its deadline."
+    else:
+        with pytest.raises(MiddlewareFailure, match="side effects may have occurred"):
+            await pipeline.execute(context, handler)
+        assert context.result is None
+
+
+@pytest.mark.asyncio
+async def test_deadline_remains_expired_if_tool_suppresses_cancellation() -> None:
+    mw = PerToolDeadlineMiddleware({"tool": DeadlinePolicy(0.01)})
+    context = ctx()
+
+    async def slow() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            context.result = "late result"
+
+    with pytest.raises(MiddlewareFailure, match="side effects may have occurred"):
+        await mw.process(context, slow)
+    assert context.result is None

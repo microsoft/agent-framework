@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 """Per-tool cooperative async deadlines using FunctionMiddleware.
 
-Run this sample with Python 3.10 or later.
+The SDK and this sample require Python 3.11 or later (asyncio.timeout).
 """
 
 import asyncio
@@ -9,7 +9,7 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from agent_framework import FunctionInvocationContext, FunctionMiddleware, MiddlewareFailure
+from agent_framework import FunctionInvocationContext, FunctionMiddleware, FunctionTool, MiddlewareFailure
 
 
 @dataclass(frozen=True)
@@ -34,12 +34,6 @@ class PerToolDeadlineMiddleware(FunctionMiddleware):
     def __init__(self, policies: dict[str, DeadlinePolicy]) -> None:
         self._policies = dict(policies)
 
-    @staticmethod
-    def _observe_task_completion(task: asyncio.Task[None]) -> None:
-        """Retrieve exceptions from a task finishing after cancellation."""
-        if not task.cancelled():
-            task.exception()
-
     async def process(
         self,
         context: FunctionInvocationContext,
@@ -50,61 +44,44 @@ class PerToolDeadlineMiddleware(FunctionMiddleware):
             await call_next()
             return
 
-        task = asyncio.create_task(call_next())
-        deadline_cancel_requested = False
+        # A timeout scope cancels the current invocation task. Keeping call_next
+        # on that task also preserves framework task-local invocation state and
+        # ensures cancellation unwinds the downstream middleware before we return.
+        deadline = asyncio.timeout(policy.seconds)
         try:
-            done, _ = await asyncio.wait({task}, timeout=policy.seconds)
-
-            if done:
-                # Propagates tool-raised TimeoutError and other exceptions.
-                await task
-                return
-
-            # The deadline expired while the tool task was pending.
-            deadline_cancel_requested = True
-            task.cancel()
-
-            # Wait for cooperative cleanup without suppressing
-            # cancellation of the calling middleware task.
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if not task.done():
-                    # Caller cancellation during cleanup must propagate.
-                    raise
-                if not task.cancelled():
-                    # A completed child may itself have raised cancellation.
-                    raise
-            except MiddlewareFailure:
-                # Preserve fatal downstream middleware failures.
-                raise
-            except Exception:
-                # Ordinary cleanup errors do not establish that the
-                # timed-out operation completed successfully.
-                pass
-
-            if policy.read_only:
-                context.result = f"Read-only tool '{context.function.name}' exceeded its deadline."
-                return
-
-            raise MiddlewareFailure(
-                f"Tool '{context.function.name}' exceeded its deadline; remote side effects may have occurred."
-            )
-
+            async with deadline:
+                await call_next()
         except asyncio.CancelledError:
-            # Avoid cancelling the child a second time while it is
-            # already performing deadline-triggered cleanup.
-            if not deadline_cancel_requested:
-                task.cancel()
-            task.add_done_callback(self._observe_task_completion)
-            # Preserve caller cancellation. The tool may continue cleanup.
+            # A cancellation from outside the timeout scope must propagate.
+            context.result = None
             raise
+        except MiddlewareFailure:
+            if deadline.expired():
+                context.result = None
+            raise
+        except Exception:
+            # A tool's own TimeoutError (or another error before the deadline)
+            # is not a middleware-enforced timeout.
+            if not deadline.expired():
+                raise
+
+        if not deadline.expired():
+            return
+
+        # A downstream middleware can stage a result before validating it.
+        # Discard that result if the full pipeline did not finish in time.
+        context.result = None
+        if policy.read_only:
+            context.result = f"Read-only tool '{context.function.name}' exceeded its deadline."
+            return
+
+        raise MiddlewareFailure(
+            f"Tool '{context.function.name}' exceeded its deadline; remote side effects may have occurred."
+        )
 
 
 async def main() -> None:
     """Demonstrate recoverable and uncertain deadline expiry."""
-
-    from types import SimpleNamespace
 
     middleware = PerToolDeadlineMiddleware({
         "lookup": DeadlinePolicy(0.01, read_only=True),
@@ -115,9 +92,9 @@ async def main() -> None:
         await asyncio.sleep(0.05)
 
     for name in ("lookup", "update"):
-        context = SimpleNamespace(
-            function=SimpleNamespace(name=name),
-            result=None,
+        context = FunctionInvocationContext(
+            function=FunctionTool(name=name, func=slow_tool, approval_mode="never_require"),
+            arguments={},
         )
         try:
             await middleware.process(context, slow_tool)
