@@ -114,7 +114,13 @@ from azure.ai.agentserver.responses.models import (
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
 from mcp import MCPError
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
-from openai.types.responses import ResponseTextDeltaEvent, ResponseTextDoneEvent
+from openai.types.responses import (
+    ResponseOutputItemDoneEvent,
+    ResponseReasoningSummaryTextDeltaEvent,
+    ResponseReasoningSummaryTextDoneEvent,
+    ResponseTextDeltaEvent,
+    ResponseTextDoneEvent,
+)
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from openai.types.responses.response_usage import ResponseUsage as OpenAIResponseUsage
 from pydantic import TypeAdapter
@@ -3738,18 +3744,36 @@ class TestAgentSessionPersistence:
         assert response.to_dict() == original
 
     @pytest.mark.parametrize("annotate_prefix", [False, True])
-    async def test_provider_background_preserves_completed_text_part_citation_offsets(
+    async def test_provider_background_preserves_completed_parts_and_citation_offsets(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, annotate_prefix: bool
     ) -> None:
+        reasoning_id = IdGenerator.new_id("rs")
         response = AgentResponse(
             messages=[
                 Message(
                     role="assistant",
                     contents=[
-                        Content.from_text(
-                            "See ", annotations=[_url_citation(end_index=3)] if annotate_prefix else None
+                        Content.from_text_reasoning(
+                            id=reasoning_id,
+                            text="First.",
+                            protected_data="opaque",
+                            additional_properties={"openai": {"item_id": reasoning_id, "summary_index": 0}},
                         ),
-                        Content.from_text("Python", annotations=[_url_citation()]),
+                        Content.from_text_reasoning(
+                            id=reasoning_id,
+                            text="Second.",
+                            additional_properties={"openai": {"item_id": reasoning_id, "summary_index": 1}},
+                        ),
+                        Content.from_text(
+                            "See ",
+                            annotations=[_url_citation(end_index=3)] if annotate_prefix else None,
+                            additional_properties={"openai": {"item_id": "msg_first", "content_index": 0}},
+                        ),
+                        Content.from_text(
+                            "Python",
+                            annotations=[_url_citation()],
+                            additional_properties={"openai": {"item_id": "msg_second", "content_index": 0}},
+                        ),
                     ],
                 )
             ],
@@ -3783,6 +3807,9 @@ class TestAgentSessionPersistence:
             ]
 
         completed = next(event["response"] for event in events if event["type"] == "response.completed")
+        reasoning = next(item for item in completed["output"] if item["type"] == "reasoning")
+        assert [part["text"] for part in reasoning["summary"]] == ["First.", "Second."]
+        assert reasoning["encrypted_content"] == "opaque"
         message = next(item for item in completed["output"] if item["type"] == "message")
         parts = [part for part in message["content"] if part["type"] == "output_text"]
         assert len(parts) == len(message["content"])
@@ -3796,7 +3823,11 @@ class TestAgentSessionPersistence:
             event for event in events if event["type"] == "response.content_part.done" and event["content_index"] == 1
         )
         assert content_done["part"] == parts[1]
-        output_done = next(event for event in events if event["type"] == "response.output_item.done")
+        output_done = next(
+            event
+            for event in events
+            if event["type"] == "response.output_item.done" and event["item"]["type"] == "message"
+        )
         assert output_done["item"] == message
         assert response.to_dict() == original_response
 
@@ -7117,16 +7148,168 @@ class TestStreaming:
         assert deltas == ["Hello ", "world"]
         assert done["data"]["text"] == "Hello world"
 
+    async def test_indexed_responses_parts_keep_snapshots_and_late_citations_separate(self) -> None:
+        reasoning_id = IdGenerator.new_id("rs")
+        message_id = IdGenerator.new_id("msg")
+        citation = {
+            "type": "url_citation",
+            "url": "https://example.com/",
+            "title": "Source",
+            "start_index": 0,
+            "end_index": 5,
+        }
+        upstream = [
+            ResponseReasoningSummaryTextDeltaEvent(
+                type="response.reasoning_summary_text.delta",
+                item_id=reasoning_id,
+                output_index=0,
+                summary_index=0,
+                delta="First.",
+                sequence_number=1,
+            ),
+            ResponseReasoningSummaryTextDoneEvent(
+                type="response.reasoning_summary_text.done",
+                item_id=reasoning_id,
+                output_index=0,
+                summary_index=0,
+                text="First.",
+                sequence_number=2,
+            ),
+            ResponseReasoningSummaryTextDeltaEvent(
+                type="response.reasoning_summary_text.delta",
+                item_id=reasoning_id,
+                output_index=0,
+                summary_index=1,
+                delta="Second.",
+                sequence_number=3,
+            ),
+            ResponseReasoningSummaryTextDoneEvent(
+                type="response.reasoning_summary_text.done",
+                item_id=reasoning_id,
+                output_index=0,
+                summary_index=1,
+                text="Second.",
+                sequence_number=4,
+            ),
+            ResponseOutputItemDoneEvent.model_validate({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "sequence_number": 5,
+                "item": {"type": "reasoning", "id": reasoning_id, "summary": [], "encrypted_content": "opaque"},
+            }),
+            ResponseTextDeltaEvent(
+                type="response.output_text.delta",
+                item_id=message_id,
+                content_index=0,
+                output_index=1,
+                delta="First answer.",
+                sequence_number=6,
+                logprobs=[],
+            ),
+            ResponseTextDoneEvent(
+                type="response.output_text.done",
+                item_id=message_id,
+                content_index=0,
+                output_index=1,
+                text="First answer.",
+                sequence_number=7,
+                logprobs=[],
+            ),
+            ResponseTextDeltaEvent(
+                type="response.output_text.delta",
+                item_id=message_id,
+                content_index=1,
+                output_index=1,
+                delta="Second answer.",
+                sequence_number=8,
+                logprobs=[],
+            ),
+            ResponseTextDoneEvent(
+                type="response.output_text.done",
+                item_id=message_id,
+                content_index=1,
+                output_index=1,
+                text="Second answer.",
+                sequence_number=9,
+                logprobs=[],
+            ),
+            ResponseOutputItemDoneEvent.model_validate({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "sequence_number": 10,
+                "item": {
+                    "type": "message",
+                    "id": message_id,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "First answer.", "annotations": [citation]},
+                        {"type": "output_text", "text": "Second answer.", "annotations": []},
+                    ],
+                },
+            }),
+        ]
+        client = OpenAIChatClient(model="test-model", api_key="test-key")
+        updates = [
+            client._parse_chunk_from_openai(event, {}, {})  # pyright: ignore[reportPrivateUsage]
+            for event in upstream
+        ]
+        agent = _make_agent(
+            stream_updates=[
+                AgentResponseUpdate(contents=update.contents, role="assistant", message_id=update.message_id)
+                for update in updates
+            ]
+        )
+        events = _parse_sse_events((await _post(_make_server(agent), stream=True)).text)
+        assert events[-1]["event"] == "response.completed"
+        reasoning, answer = events[-1]["data"]["response"]["output"]
+        assert reasoning["encrypted_content"] == "opaque"
+        assert [p["text"] for p in reasoning["summary"]] == ["First.", "Second."]
+        assert [p["text"] for p in answer["content"]] == ["First answer.", "Second answer."]
+        assert answer["content"][0]["annotations"] == [citation]
+        assert answer["content"][1]["annotations"] == []
+        for event_type, index_key, parts in (
+            ("reasoning_summary_text", "summary_index", reasoning["summary"]),
+            ("output_text", "content_index", answer["content"]),
+        ):
+            for index, part in enumerate(parts):
+                deltas = [
+                    e["data"]["delta"]
+                    for e in events
+                    if e["event"] == f"response.{event_type}.delta" and e["data"][index_key] == index
+                ]
+                done = [
+                    e["data"]["text"]
+                    for e in events
+                    if e["event"] == f"response.{event_type}.done" and e["data"][index_key] == index
+                ]
+                assert ["".join(deltas)] == done == [part["text"]]
+        assert [
+            (e["data"]["content_index"], e["data"]["annotation"])
+            for e in events
+            if e["event"] == "response.output_text.annotation.added"
+        ] == [(0, citation)]
+
+        aggregated = ChatResponse.from_updates(updates)
+        parts = [part for message in aggregated.messages for part in message.contents]
+        assert [p.text for p in parts if p.type == "text_reasoning" and p.text] == ["First.", "Second."]
+        texts = [p for p in parts if p.type == "text"]
+        assert [p.text for p in texts] == ["First answer.", "Second answer."]
+        assert texts[0].annotations and texts[0].annotations[0]["url"] == citation["url"]
+        assert not texts[1].annotations
+
     @pytest.mark.parametrize("replacement", ["Goodbye", "Hello"])
-    async def test_divergent_or_shrinking_text_snapshot_fails_stream(self, replacement: str) -> None:
+    @pytest.mark.parametrize("indexed", [False, True])
+    async def test_divergent_or_shrinking_text_snapshot_fails_stream(self, replacement: str, indexed: bool) -> None:
+        properties = {"openai": {"item_id": "msg_test", "content_index": 0}} if indexed else None
         agent = _make_agent(
             stream_updates=[
                 AgentResponseUpdate(
-                    contents=[Content.from_text("Hello world", merge_mode="append")],
+                    contents=[Content.from_text("Hello world", merge_mode="append", additional_properties=properties)],
                     role="assistant",
                 ),
                 AgentResponseUpdate(
-                    contents=[Content.from_text(replacement, merge_mode="replace")],
+                    contents=[Content.from_text(replacement, merge_mode="replace", additional_properties=properties)],
                     role="assistant",
                 ),
             ]

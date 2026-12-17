@@ -2897,49 +2897,81 @@ def _coalesce_text_content(contents: list[Content], type_str: Literal["text", "t
     """
     if not contents:
         return
-    coalesced_contents: list[Content] = []
+    coalesced_contents: list[Content | list[Content]] = []
+    indexed_runs: dict[tuple[str, str, int], list[Content]] = {}
+    last_reasoning_part: dict[str, list[Content]] = {}
     run: list[Content] = []
     run_id: str | None = None
     run_has_text = False
     run_has_reasoning_text = False
 
     def flush() -> None:
-        nonlocal run_id, run_has_text, run_has_reasoning_text
+        nonlocal run, run_id, run_has_text, run_has_reasoning_text
         if run:
-            coalesced_contents.append(deepcopy(run[0]) if len(run) == 1 else _merge_content_run(run, type_str))
-            run.clear()
+            coalesced_contents.append(run)
+            run = []
         run_id = None
         run_has_text = run_has_reasoning_text = False
 
     for content in contents:
         if content.type != type_str:
             flush()
+            indexed_runs.clear()
+            last_reasoning_part.clear()
             coalesced_contents.append(content)
             continue
-        if run:
-            if type_str == "text":
-                # A folded run keeps the first chunk's value for this key, so the
-                # run head alone decides whether the next chunk joins or splits.
-                if _model_output_kind(run[0].additional_properties) != _model_output_kind(
-                    content.additional_properties
-                ):
-                    flush()
-            else:
-                other_id: str | None = getattr(content, "id", None)
-                if (run_id and other_id and run_id != other_id) or (
-                    run_has_text
-                    and getattr(content, "text", None)
-                    and (run_has_reasoning_text != _has_reasoning_text_marker(content.additional_properties))
-                ):
-                    flush()
-        run.append(content)
-        if type_str == "text_reasoning":
-            run_id = run_id or getattr(content, "id", None)
-            run_has_text = run_has_text or bool(getattr(content, "text", None))
-            run_has_reasoning_text = run_has_reasoning_text or _has_reasoning_text_marker(content.additional_properties)
+        props = content.additional_properties
+        item_id = get_namespaced_value(props, "openai", "item_id")
+        for index_key in ("summary_index", "content_index") if type_str == "text_reasoning" else ("content_index",):
+            part_index = get_namespaced_value(props, "openai", index_key)
+            if isinstance(item_id, str) and item_id and type(part_index) is int:
+                key = (item_id, index_key, part_index)
+                marker_updates: list[Content] = []
+                if type_str == "text_reasoning" and run_id == item_id and not run_has_text:
+                    marker_updates, run = run, []
+                flush()
+                if key not in indexed_runs:
+                    indexed_runs[key] = marker_updates
+                    coalesced_contents.append(indexed_runs[key])
+                indexed_runs[key].append(content)
+                if type_str == "text_reasoning":
+                    last_reasoning_part[item_id] = indexed_runs[key]
+                break
+        else:
+            if (
+                type_str == "text_reasoning"
+                and content.id
+                and not content.text
+                and content.merge_mode != "replace"
+                and (reasoning_part := last_reasoning_part.get(content.id)) is not None
+            ):
+                # Preserve the item-level marker on existing reasoning content, not as a blank part.
+                reasoning_part.append(content)
+                continue
+            if run:
+                if type_str == "text":
+                    if _model_output_kind(run[0].additional_properties) != _model_output_kind(props):
+                        flush()
+                else:
+                    other_id: str | None = getattr(content, "id", None)
+                    if (run_id and other_id and run_id != other_id) or (
+                        run_has_text
+                        and getattr(content, "text", None)
+                        and (run_has_reasoning_text != _has_reasoning_text_marker(props))
+                    ):
+                        flush()
+            run.append(content)
+            if type_str == "text_reasoning":
+                run_id = run_id or getattr(content, "id", None)
+                run_has_text = run_has_text or bool(getattr(content, "text", None))
+                run_has_reasoning_text = run_has_reasoning_text or _has_reasoning_text_marker(props)
     flush()
     contents.clear()
-    contents.extend(coalesced_contents)
+    for entry in coalesced_contents:
+        if isinstance(entry, Content):
+            contents.append(entry)
+        else:
+            contents.append(deepcopy(entry[0]) if len(entry) == 1 else _merge_content_run(entry, type_str))
 
 
 def _content_items_text(items: Any) -> str | None:
