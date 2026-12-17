@@ -5970,25 +5970,55 @@ class TestResponseStreamCleanupHooks:
             await asyncio.wait_for(started.wait(), timeout=5)
             with pytest.raises(RuntimeError, match="already running"):
                 await stream.close()
-            assert events == (["inner", "outer"] if wrapped else ["inner"])
+            assert events == []
 
             if finalize_while_pulling:
                 with pytest.raises(RuntimeError, match="already running"):
                     await stream.get_final_response()
                 assert not pull.done()
+                assert events == []
 
             release.set()
             assert await asyncio.wait_for(pull, timeout=5) == ("FIRST" if wrapped else "first")
             expected = "FIRSTSECOND" if wrapped else "firstsecond"
             assert await stream.get_final_response() == expected
             assert await stream.get_final_response() == expected
-            assert events == (["inner", "outer", "iterator"] if wrapped else ["inner", "iterator"])
+            assert events == (["iterator", "inner", "outer"] if wrapped else ["iterator", "inner"])
         finally:
             release.set()
             if not pull.done():
                 pull.cancel()
             await asyncio.gather(pull, return_exceptions=True)
             await stream.close()
+
+    @pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+    async def test_terminal_close_error_does_not_replay_pending_updates(self, error_type: type[Exception]) -> None:
+        events: list[str] = []
+        failure = error_type("teardown failed")
+
+        async def updates() -> AsyncIterable[str]:
+            try:
+                yield "input"
+            finally:
+                events.append("iterator")
+                raise failure
+
+        source: ResponseStream[str, str] = ResponseStream(updates(), finalizer="".join)
+        stream = source.flat_map(lambda _: ["first", "second"], "".join)
+        stream.with_transform_hook(lambda item: events.append(item))
+        stream.with_cleanup_hook(lambda: events.append("cleanup"))
+
+        assert await anext(stream) == "first"
+        with pytest.raises(error_type) as exc_info:
+            await stream.close()
+        assert exc_info.value is failure
+        assert events == ["first", "iterator", "cleanup"]
+
+        assert await stream.get_final_response() == "first"
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+        await stream.close()
+        assert events == ["first", "iterator", "cleanup"]
 
     async def test_close_closes_iterator_and_runs_cleanup_once(self) -> None:
         """Closing a partially consumed stream releases its iterator and cleanup hooks."""

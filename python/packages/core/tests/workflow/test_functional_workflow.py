@@ -2657,6 +2657,7 @@ class TestConcurrencyGuard:
         release = asyncio.Event()
         stopped = asyncio.Event()
         calls: list[int] = []
+        cleanups: list[str] = []
         storage = InMemoryCheckpointStorage()
 
         @built_workflow(checkpoint_storage=storage)
@@ -2671,7 +2672,7 @@ class TestConcurrencyGuard:
             return f"result: {value}"
 
         runner = wf.as_agent() if as_agent else wf
-        stream = runner.run(1, stream=True)
+        stream = runner.run(1, stream=True).with_cleanup_hook(lambda: cleanups.append("caller"))
 
         async def pull_output() -> None:
             async for event in stream:
@@ -2684,6 +2685,7 @@ class TestConcurrencyGuard:
             with pytest.raises(RuntimeError, match="already running"):
                 await stream.close()
             assert not stopped.is_set()
+            assert cleanups == []
             with pytest.raises(RuntimeError, match="Workflow is already running"):
                 await runner.run(2)
             assert calls == [1]
@@ -2691,6 +2693,7 @@ class TestConcurrencyGuard:
             if finalize:
                 with pytest.raises(RuntimeError, match="already running"):
                     await stream.get_final_response()
+                assert cleanups == []
                 with pytest.raises(RuntimeError, match="Workflow is already running"):
                     await runner.run(2)
 
@@ -2716,12 +2719,14 @@ class TestConcurrencyGuard:
             else:
                 # Retry close after the pending pull settles, without draining the stream.
                 await stream.close()
+            assert cleanups == ["caller"]
             await runner.run(2)
             assert calls == [1, 2]
 
             newer_stream = runner.run(3, stream=True)
             try:
                 await stream.close()
+                assert cleanups == ["caller"]
                 with pytest.raises(RuntimeError, match="Workflow is already running"):
                     await runner.run(4)
             finally:
