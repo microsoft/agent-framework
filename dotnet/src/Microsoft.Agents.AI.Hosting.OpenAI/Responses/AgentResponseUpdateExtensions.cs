@@ -50,15 +50,16 @@ internal static class AgentResponseUpdateExtensions
         // Track active item IDs by executor ID to pair invoked/completed/failed events
         Dictionary<string, string> executorItemIds = [];
 
-        // Track CallIds of server-executed (InformationalOnly) function calls so matching
-        // FunctionResultContent items are omitted instead of emitted as function_call_output.
-        HashSet<string>? informationalCallIds = null;
+        // Track server-executed (InformationalOnly) function calls and pair them with their
+        // FunctionResultContent items in document order.
+        var suppressionTracker = new InformationalFunctionCallTracker();
 
         // FunctionInvokingChatClient yields a FunctionCallContent before invoking the tool locally
         // and flips InformationalOnly to true in place once executed, before yielding its result.
-        // Hold updates starting at a non-informational FunctionCallContent until either all buffered
-        // calls become InformationalOnly (allowing them to be dropped and live streaming to resume)
-        // or the stream ends (confirming they are client-executable calls).
+        // It can also yield a server-handled FunctionResultContent before its matching call.
+        // Buffer updates while any buffered call is still non-informational or any buffered result
+        // is still unmatched, then flush as soon as all buffered items resolve (resuming live
+        // streaming) or when the stream ends (confirming client-executable calls / orphan results).
         List<AgentResponseUpdate>? bufferedUpdates = null;
 
         AgentResponseUpdate? previousUpdate = null;
@@ -68,68 +69,95 @@ internal static class AgentResponseUpdateExtensions
             cancellationToken.ThrowIfCancellationRequested();
             var update = updateEnumerator.Current;
 
-            if (bufferedUpdates is not null && !ContainsNonInformationalFunctionCall(bufferedUpdates))
+            if (bufferedUpdates is not null && suppressionTracker.CanFlush(bufferedUpdates))
             {
-                foreach (var evt in FlushBufferedUpdates())
+                foreach (var evt in FlushBufferedUpdates(isEndOfStream: false))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     yield return evt;
                 }
             }
 
-            if (bufferedUpdates is not null || ContainsNonInformationalFunctionCall(update))
+            if (bufferedUpdates is not null ||
+                (update.RawRepresentation is not WorkflowEvent && InformationalFunctionCallTracker.ContainsTrackedFunctionContent(update.Contents)))
             {
                 (bufferedUpdates ??= []).Add(update);
+
+                // Immediately flush when this update resolves all buffered function calls/results
+                // (e.g., an already-informational call, a matched result, or a reversed pair).
+                if (suppressionTracker.CanFlush(bufferedUpdates))
+                {
+                    foreach (var evt in FlushBufferedUpdates(isEndOfStream: false))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        yield return evt;
+                    }
+                }
+
                 continue;
             }
 
-            foreach (var evt in ProcessUpdate(update))
+            foreach (var evt in ProcessUpdate(update, listIndex: -1, suppressedResults: null))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 yield return evt;
             }
         }
 
         if (bufferedUpdates is not null)
         {
-            foreach (var evt in FlushBufferedUpdates())
+            foreach (var evt in FlushBufferedUpdates(isEndOfStream: true))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 yield return evt;
             }
         }
 
         // Finalize the active generator.
+        cancellationToken.ThrowIfCancellationRequested();
         foreach (var evt in generator?.Complete() ?? [])
         {
+            cancellationToken.ThrowIfCancellationRequested();
             OnEvent(evt);
             yield return evt;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         yield return new StreamingResponseCompleted { SequenceNumber = seq.Increment(), Response = CreateResponse(status: ResponseStatus.Completed, outputs: items) };
 
-        IEnumerable<StreamingResponseEvent> FlushBufferedUpdates()
+        IEnumerable<StreamingResponseEvent> FlushBufferedUpdates(bool isEndOfStream)
         {
             List<AgentResponseUpdate> toFlush = bufferedUpdates!;
             bufferedUpdates = null;
 
-            // Pre-scan buffered updates so informational CallIds are recorded even when a
-            // FunctionResultContent appears before its matching InformationalOnly FunctionCallContent.
-            foreach (AgentResponseUpdate buffered in toFlush)
+            IList<AIContent>?[] contentLists = new IList<AIContent>?[toFlush.Count];
+            for (int i = 0; i < toFlush.Count; i++)
             {
-                if (buffered.RawRepresentation is not WorkflowEvent)
+                if (toFlush[i].RawRepresentation is not WorkflowEvent)
                 {
-                    AgentResponseExtensions.CollectInformationalFunctionCallIds(buffered.Contents, ref informationalCallIds);
+                    contentLists[i] = toFlush[i].Contents;
                 }
             }
 
-            foreach (AgentResponseUpdate buffered in toFlush)
+            HashSet<(int ListIndex, int ContentIndex)>? suppressedResults = suppressionTracker.EvaluateBatch(
+                contentLists,
+                isEndOfStream);
+
+            for (int i = 0; i < toFlush.Count; i++)
             {
-                foreach (StreamingResponseEvent evt in ProcessUpdate(buffered))
+                cancellationToken.ThrowIfCancellationRequested();
+                foreach (StreamingResponseEvent evt in ProcessUpdate(toFlush[i], listIndex: i, suppressedResults))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     yield return evt;
                 }
             }
         }
 
-        IEnumerable<StreamingResponseEvent> ProcessUpdate(AgentResponseUpdate update)
+        IEnumerable<StreamingResponseEvent> ProcessUpdate(
+            AgentResponseUpdate update,
+            int listIndex,
+            HashSet<(int ListIndex, int ContentIndex)>? suppressedResults)
         {
             // Special-case for agent framework workflow events.
             if (update.RawRepresentation is WorkflowEvent workflowEvent)
@@ -230,32 +258,27 @@ internal static class AgentResponseUpdateExtensions
             }
             else if (!IsSameMessage(update, previousUpdate))
             {
-                // Finalize the current generator when moving to a new message.
-                foreach (var evt in generator?.Complete() ?? [])
-                {
-                    OnEvent(evt);
-                    yield return evt;
-                }
-
-                // Only advance outputIndex when the previous message actually emitted an output item;
-                // omitted informational-only tool messages must not leave gaps in output_index.
+                // Finalize the current generator and derive outputIndex from completed output items
+                // so updates that emit no output item (omitted informational-only tool messages,
+                // local DevUI approval events, or usage-only updates) do not leave gaps in output_index.
                 if (generator is not null)
                 {
+                    foreach (var evt in generator.Complete())
+                    {
+                        OnEvent(evt);
+                        yield return evt;
+                    }
+
                     generator = null;
-                    outputIndex++;
+                    outputIndex = items.Count;
                 }
 
                 previousUpdate = update;
             }
 
-            // Record informational CallIds from this update first so same-update call/result pairs
-            // suppress the result regardless of content order.
-            AgentResponseExtensions.CollectInformationalFunctionCallIds(update.Contents, ref informationalCallIds);
-
-            using var contentEnumerator = update.Contents.GetEnumerator();
-            while (contentEnumerator.MoveNext())
+            for (int contentIndex = 0; contentIndex < update.Contents.Count; contentIndex++)
             {
-                var content = contentEnumerator.Current;
+                var content = update.Contents[contentIndex];
 
                 // Usage content is handled separately.
                 if (content is UsageContent usageContent && usageContent.Details != null)
@@ -264,15 +287,14 @@ internal static class AgentResponseUpdateExtensions
                     continue;
                 }
 
-                // Server-executed function calls and their paired results are internal notifications,
-                // not client-executable Responses function_call / function_call_output items.
-                if (content is FunctionCallContent { InformationalOnly: true })
+                // Server-executed function calls (and already-informational approval requests) plus their
+                // paired results are internal notifications, not client-executable Responses items.
+                if (InformationalFunctionCallTracker.IsInformationalFunctionCall(content))
                 {
                     continue;
                 }
 
-                if (content is FunctionResultContent functionResult &&
-                    AgentResponseExtensions.IsInformationalFunctionResult(functionResult, informationalCallIds))
+                if (content is FunctionResultContent && suppressedResults?.Contains((listIndex, contentIndex)) == true)
                 {
                     continue;
                 }
@@ -296,16 +318,17 @@ internal static class AgentResponseUpdateExtensions
                 if (generator?.IsSupported(content) != true)
                 {
                     // Finalize the current generator, if there is one.
-                    foreach (var evt in generator?.Complete() ?? [])
-                    {
-                        OnEvent(evt);
-                        yield return evt;
-                    }
-
-                    // Increment output index when switching generators
                     if (generator is not null)
                     {
-                        outputIndex++;
+                        foreach (var evt in generator.Complete())
+                        {
+                            OnEvent(evt);
+                            yield return evt;
+                        }
+
+                        // Derive the next output index from completed output items so generators that emit
+                        // only custom DevUI events (such as local function approvals) do not leave gaps.
+                        outputIndex = items.Count;
                     }
 
                     // Create a new generator based on the content type.
@@ -388,37 +411,6 @@ internal static class AgentResponseUpdateExtensions
 #pragma warning restore CS0618 // Type or member is obsolete
             };
         }
-    }
-
-    private static bool ContainsNonInformationalFunctionCall(AgentResponseUpdate update)
-    {
-        if (update.RawRepresentation is WorkflowEvent)
-        {
-            return false;
-        }
-
-        foreach (AIContent content in update.Contents)
-        {
-            if (content is FunctionCallContent { InformationalOnly: false })
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool ContainsNonInformationalFunctionCall(List<AgentResponseUpdate> updates)
-    {
-        foreach (AgentResponseUpdate update in updates)
-        {
-            if (ContainsNonInformationalFunctionCall(update))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static bool IsSameMessage(AgentResponseUpdate? first, AgentResponseUpdate? second)

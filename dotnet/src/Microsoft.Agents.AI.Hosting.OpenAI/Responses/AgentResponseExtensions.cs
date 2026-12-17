@@ -40,15 +40,24 @@ internal static class AgentResponseExtensions
             });
         }
 
-        HashSet<string>? informationalCallIds = null;
-        foreach (ChatMessage message in agentResponse.Messages)
+        IList<AIContent>?[] messageContents = new IList<AIContent>?[agentResponse.Messages.Count];
+        for (int i = 0; i < agentResponse.Messages.Count; i++)
         {
-            CollectInformationalFunctionCallIds(message.Contents, ref informationalCallIds);
+            messageContents[i] = agentResponse.Messages[i].Contents;
         }
 
-        foreach (ChatMessage message in agentResponse.Messages)
+        var suppressionTracker = new InformationalFunctionCallTracker();
+        HashSet<(int ListIndex, int ContentIndex)>? suppressedResults = suppressionTracker.EvaluateBatch(
+            messageContents,
+            isEndOfStream: true);
+
+        for (int i = 0; i < agentResponse.Messages.Count; i++)
         {
-            output.AddRange(message.ToItemResourceCore(context.IdGenerator, context.JsonSerializerOptions, informationalCallIds));
+            output.AddRange(agentResponse.Messages[i].ToItemResourceCore(
+                context.IdGenerator,
+                context.JsonSerializerOptions,
+                listIndex: i,
+                suppressedResults));
         }
 
         return new Response
@@ -98,50 +107,35 @@ internal static class AgentResponseExtensions
     /// <returns>An enumerable of ItemResource objects.</returns>
     public static IEnumerable<ItemResource> ToItemResource(this ChatMessage message, IdGenerator idGenerator, JsonSerializerOptions jsonSerializerOptions)
     {
-        HashSet<string>? informationalCallIds = null;
-        CollectInformationalFunctionCallIds(message.Contents, ref informationalCallIds);
-        return message.ToItemResourceCore(idGenerator, jsonSerializerOptions, informationalCallIds);
+        var suppressionTracker = new InformationalFunctionCallTracker();
+        HashSet<(int ListIndex, int ContentIndex)>? suppressedResults = suppressionTracker.EvaluateBatch(
+            [message.Contents],
+            isEndOfStream: true);
+        return message.ToItemResourceCore(idGenerator, jsonSerializerOptions, listIndex: 0, suppressedResults);
     }
-
-    internal static void CollectInformationalFunctionCallIds(
-        IEnumerable<AIContent> contents,
-        ref HashSet<string>? informationalCallIds)
-    {
-        foreach (AIContent content in contents)
-        {
-            if (content is FunctionCallContent { InformationalOnly: true } functionCall &&
-                !string.IsNullOrEmpty(functionCall.CallId))
-            {
-                (informationalCallIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(functionCall.CallId);
-            }
-        }
-    }
-
-    internal static bool IsInformationalFunctionResult(
-        FunctionResultContent functionResult,
-        HashSet<string>? informationalCallIds) =>
-        !string.IsNullOrEmpty(functionResult.CallId) &&
-        informationalCallIds?.Contains(functionResult.CallId) == true;
 
     private static IEnumerable<ItemResource> ToItemResourceCore(
         this ChatMessage message,
         IdGenerator idGenerator,
         JsonSerializerOptions jsonSerializerOptions,
-        HashSet<string>? informationalCallIds)
+        int listIndex,
+        HashSet<(int ListIndex, int ContentIndex)>? suppressedResults)
     {
         List<ItemContent> contents = [];
-        foreach (AIContent content in message.Contents)
+        for (int contentIndex = 0; contentIndex < message.Contents.Count; contentIndex++)
         {
+            AIContent content = message.Contents[contentIndex];
             switch (content)
             {
                 case FunctionCallContent { InformationalOnly: true }:
+                case ToolApprovalRequestContent { ToolCall: FunctionCallContent { InformationalOnly: true } }:
                     // Server-executed calls are notifications rather than client execution requests,
                     // so they must not be emitted as OpenAI Responses function_call items.
                     break;
                 case FunctionCallContent functionCallContent:
                     yield return functionCallContent.ToFunctionToolCallItemResource(idGenerator.GenerateFunctionCallId(), jsonSerializerOptions);
                     break;
-                case FunctionResultContent functionResultContent when IsInformationalFunctionResult(functionResultContent, informationalCallIds):
+                case FunctionResultContent when suppressedResults?.Contains((listIndex, contentIndex)) == true:
                     // Omit results paired with a suppressed server-executed function call.
                     break;
                 case FunctionResultContent functionResultContent:

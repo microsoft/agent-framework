@@ -18,7 +18,8 @@ internal sealed class ToolApprovalRequestEventGenerator(
         int outputIndex,
         JsonSerializerOptions jsonSerializerOptions) : StreamingEventGenerator
 {
-    public override bool IsSupported(AIContent content) => content is ToolApprovalRequestContent;
+    public override bool IsSupported(AIContent content) =>
+        content is ToolApprovalRequestContent { ToolCall: FunctionCallContent { InformationalOnly: false } };
 
     public override IEnumerable<StreamingResponseEvent> ProcessContent(AIContent content)
     {
@@ -27,7 +28,7 @@ internal sealed class ToolApprovalRequestEventGenerator(
             throw new InvalidOperationException("ToolApprovalRequestEventGenerator only supports ToolApprovalRequestContent.");
         }
 
-        if (approvalRequest.ToolCall is not FunctionCallContent functionCall)
+        if (approvalRequest.ToolCall is not FunctionCallContent { InformationalOnly: false } functionCall)
         {
             yield break;
         }
