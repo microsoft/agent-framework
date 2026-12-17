@@ -244,6 +244,9 @@ public static partial class AIProjectClientExtensions
         IServiceProvider? services)
     {
         IChatClient chatClient = new FoundryChatClient(aiProjectClient, agentVersion, agentOptions.ChatOptions);
+        // Register Foundry request policies before clientFactory wraps FoundryChatClient so a
+        // forwarding decorator that omits OpenAIRequestPolicies from GetService cannot skip them.
+        FoundryAgent.RegisterFoundryRequestPolicies(chatClient);
 
         if (clientFactory is not null)
         {
@@ -293,6 +296,7 @@ public static partial class AIProjectClientExtensions
         IServiceProvider? services)
     {
         IChatClient chatClient = new FoundryChatClient(aiProjectClient, agentRecord, agentOptions.ChatOptions);
+        FoundryAgent.RegisterFoundryRequestPolicies(chatClient);
 
         if (clientFactory is not null)
         {
@@ -311,6 +315,7 @@ public static partial class AIProjectClientExtensions
         IServiceProvider? services)
     {
         IChatClient chatClient = new FoundryChatClient(aiProjectClient, agentReference, defaultModelId: null, agentOptions.ChatOptions);
+        FoundryAgent.RegisterFoundryRequestPolicies(chatClient);
 
         if (clientFactory is not null)
         {

@@ -50,19 +50,48 @@ internal sealed class HostedSessionIdCapturePolicy : PipelinePolicy
             return;
         }
 
-        if (message.Response.Headers.TryGetValue(SessionIdHeader, out string? sessionId)
-            && !string.IsNullOrWhiteSpace(sessionId))
+        // Read individual header values instead of TryGetValue, which in System.ClientModel
+        // comma-joins multiple headers (fabricating "a,b" on conflicts and causing false switch
+        // errors when duplicate identical headers arrive).
+        if (!message.Response.Headers.TryGetValues(SessionIdHeader, out IEnumerable<string>? rawValues)
+            || rawValues is null)
         {
-            sessionId = sessionId.Trim();
-            if (!string.IsNullOrWhiteSpace(box.Value)
-                && !string.Equals(box.Value, sessionId, StringComparison.Ordinal))
+            return;
+        }
+
+        string? capturedSessionId = null;
+        foreach (string? rawValue in rawValues)
+        {
+            if (rawValue is null || string.IsNullOrWhiteSpace(rawValue))
             {
-                throw new InvalidOperationException(
-                    $"Unexpected Foundry hosted session switch. The run is pinned to hosted session '{box.Value}' " +
-                    $"but the response returned '{sessionId}'.");
+                continue;
             }
 
-            box.Value = sessionId;
+            string candidate = rawValue.Trim();
+            if (capturedSessionId is null)
+            {
+                capturedSessionId = candidate;
+            }
+            else if (!string.Equals(capturedSessionId, candidate, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Conflicting '{SessionIdHeader}' response headers received: '{capturedSessionId}' and '{candidate}'.");
+            }
         }
+
+        if (capturedSessionId is null)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(box.Value)
+            && !string.Equals(box.Value, capturedSessionId, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Unexpected Foundry hosted session switch. The run is pinned to hosted session '{box.Value}' " +
+                $"but the response returned '{capturedSessionId}'.");
+        }
+
+        box.Value = capturedSessionId;
     }
 }
