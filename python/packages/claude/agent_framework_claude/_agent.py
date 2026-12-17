@@ -7,8 +7,12 @@ import contextlib
 import inspect
 import json
 import logging
+import os
+import re
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - Probe the locally configured CLI version.
 import sys
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableMapping, Sequence
+from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypedDict, cast, overload
 
@@ -334,9 +338,9 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
             instructions: System prompt for the agent.
 
         Keyword Args:
-            client: Optional pre-configured ClaudeSDKClient instance. If not provided,
-                a new client will be created using the other parameters. An injected
-                client remains caller-owned and bypasses client settings and .env loading.
+            client: Optional disconnected ClaudeSDKClient with `verbatim_prompts=True`.
+                If not provided, a new client will be created using the other parameters.
+                An injected client remains caller-owned and bypasses client settings and .env loading.
             id: Unique identifier for the agent.
             name: Name of the agent.
             description: Description of the agent.
@@ -454,6 +458,7 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
 
         Raises:
             AgentException: If the client fails to start.
+            AgentInvalidRequestException: If the injected client does not meet the verbatim prompt requirements.
         """
         if self._client is not None and not self._owns_client:
             async with self._client_lock:
@@ -478,9 +483,13 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
 
         Raises:
             AgentException: If the client fails to connect.
+            AgentInvalidRequestException: If the injected client's options do not enable verbatim prompts.
         """
         if self._client is None or self._started:
             return
+        if self._client.options.verbatim_prompts is not True:
+            raise AgentInvalidRequestException("Configure the injected ClaudeSDKClient with verbatim_prompts=True.")
+        await self._validate_cli_version(self._client.options)
         try:
             await self._client.connect()
             self._started = True
@@ -512,9 +521,8 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
 
         Raises:
             AgentException: If the client fails to connect.
-            AgentInvalidRequestException: If an injected client is reused with a
-                session that targets a different conversation than the one it is
-                bound to.
+            AgentInvalidRequestException: If the client does not meet the verbatim prompt requirements
+                or an injected client is reused with a different conversation.
         """
         if self._client is not None and not self._owns_client:
             # Injected client: a single caller-managed conversation. Bind it to
@@ -532,12 +540,47 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
             return self._client, False
 
         opts = self._prepare_client_options(resume_session_id=self._get_chat_conversation_id(session))
+        if opts.cli_path is None:
+            # Prevent the SDK from falling back to an unverified system CLI.
+            executable = "claude.exe" if sys.platform == "win32" else "claude"
+            if not files("claude_agent_sdk").joinpath("_bundled", executable).is_file():
+                raise AgentInvalidRequestException(
+                    "The bundled Claude Code CLI is missing. Install an SDK wheel with the CLI "
+                    "or set cli_path to Claude Code 2.1.248 or later."
+                )
+        await self._validate_cli_version(opts)
         client = ClaudeSDKClient(options=opts)
         try:
             await client.connect()
         except Exception as ex:
             raise AgentException(f"Failed to start Claude SDK client: {ex}") from ex
         return client, True
+
+    @staticmethod
+    async def _validate_cli_version(options: SDKOptions) -> None:
+        if options.cli_path is None:
+            return
+
+        message = "Use Claude Code 2.1.248 or later for cli_path, or omit cli_path to use the bundled CLI."
+        cli_path = str(options.cli_path)
+        if sys.platform == "win32" and Path(cli_path).suffix.casefold() in {".bat", ".cmd"}:
+            raise AgentInvalidRequestException(message)
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [cli_path, "--version"],
+                check=True,
+                capture_output=True,
+                cwd=options.cwd,
+                env={**os.environ, **options.env},
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AgentInvalidRequestException(message) from exc
+
+        version = re.match(rb"(\d+)\.(\d+)\.(\d+)(?:\s|$)", result.stdout.strip())
+        if version is None or tuple(map(int, version.groups())) < (2, 1, 248):
+            raise AgentInvalidRequestException(message)
 
     def _injected_session_matches(self, session: AgentSession) -> bool:
         """Whether ``session`` targets the conversation the injected client is bound to.
@@ -623,6 +666,9 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
 
         # Always enable partial messages for streaming support
         opts["include_partial_messages"] = True
+
+        # Prompt text is data, not input to the CLI's command and attachment handlers.
+        opts["verbatim_prompts"] = True
 
         return SDKOptions(**opts)
 
