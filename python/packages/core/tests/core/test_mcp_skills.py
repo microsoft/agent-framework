@@ -2734,6 +2734,24 @@ class TestMCPSkillsSourceExtensionDiscovery:
         with pytest.raises(ValueError, match=message):
             MCPSkillsSourceOptions(**options)
 
+    @pytest.mark.parametrize(
+        "option",
+        [
+            "max_discovery_items",
+            "max_skill_resources",
+            "max_skill_size_bytes",
+            "archive_resource_search_depth",
+            "archive_max_file_count",
+            "archive_max_size_bytes",
+            "archive_max_uncompressed_size_bytes",
+        ],
+    )
+    @pytest.mark.parametrize("value", [True, 1.0, 1.5, float("inf"), float("nan")])
+    def test_limits_reject_non_integers(self, option: str, value: bool | float) -> None:
+        options: dict[str, Any] = {option: value}
+        with pytest.raises(ValueError, match=option):
+            MCPSkillsSourceOptions(**options)
+
     @pytest.mark.parametrize("value", [0, -1, 0.5, float("nan"), float("inf"), True])
     def test_skill_discovery_timeout_must_be_positive_integer_or_none(self, value: Any) -> None:
         with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be a positive integer or None"):
