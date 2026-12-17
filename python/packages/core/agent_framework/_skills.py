@@ -62,8 +62,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from functools import lru_cache, partial
-from itertools import takewhile
 from html import escape as xml_escape
+from itertools import takewhile
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import (
@@ -892,10 +892,6 @@ class Skill(ABC):
     allowed_tools, metadata) is exposed via the :attr:`frontmatter`
     property, which returns a :class:`SkillFrontmatter` instance.
     """
-
-    @property
-    def _selection_name(self) -> str:
-        return self.frontmatter.name
 
     @property
     @abstractmethod
@@ -2645,9 +2641,9 @@ class SkillsProvider(ContextProvider):
 
         lines: list[str] = []
         # Sort by name for deterministic output
-        for skill in sorted(skills, key=lambda s: s._selection_name):
+        for skill in sorted(skills, key=_skill_selection_name):
             lines.append("  <skill>")
-            lines.append(f"    <name>{xml_escape(skill._selection_name)}</name>")
+            lines.append(f"    <name>{xml_escape(_skill_selection_name(skill))}</name>")
             lines.append(f"    <description>{xml_escape(skill.frontmatter.description)}</description>")
             lines.append("  </skill>")
 
@@ -2913,7 +2909,7 @@ class SkillsProvider(ContextProvider):
         """Find a skill by selection name; URI labels require an exact match."""
         name_lower = name.lower()
         for skill in skills:
-            label = skill._selection_name
+            label = _skill_selection_name(skill)
             if label == name or (":" not in label and label.lower() == name_lower):
                 return skill
         return None
@@ -2936,7 +2932,7 @@ class SkillsProvider(ContextProvider):
             )
             context.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = carrier
 
-        carrier.additional_properties[SKILL_CONTEXT_NAME_KEY] = skill._selection_name
+        carrier.additional_properties[SKILL_CONTEXT_NAME_KEY] = _skill_selection_name(skill)
         if result_adapter is not None:
             carrier.result_adapter = result_adapter
 
@@ -4290,7 +4286,7 @@ class DeduplicatingSkillsSource(DelegatingSkillsSource):
         result: list[Skill] = []
 
         for skill in skills:
-            label = skill._selection_name
+            label = _skill_selection_name(skill)
             key = label if ":" in label else label.lower()
             if key in seen:
                 logger.warning(
@@ -5011,6 +5007,12 @@ class MCPSkill(Skill):
         return skill_md_uri + "/"
 
 
+def _skill_selection_name(skill: Skill) -> str:
+    if isinstance(skill, _ListedMCPSkill) and skill.selection_alias is not None:
+        return skill.selection_alias
+    return skill.frontmatter.name
+
+
 def _drop_current_directory_segments(normalized: str) -> str:
     """Remove literal ``.`` path segments from a validated relative name, leaving any query or fragment unchanged."""
     match = re.search(r"[?#]", normalized)
@@ -5032,11 +5034,7 @@ class _ListedMCPSkill(MCPSkill):
     allowed-tools: server metadata never grants tool permissions.
     """
 
-    _selection_alias: str | None = None
-
-    @property
-    def _selection_name(self) -> str:
-        return self._selection_alias if self._selection_alias is not None else self.frontmatter.name
+    selection_alias: str | None = None
 
     def __init__(
         self,
@@ -5920,7 +5918,7 @@ class MCPSkillsSource(SkillsSource):
                     pairs = zip(keys, candidates[neighbor][2], strict=False)
                     shared = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], pairs))
                     width = max(width, shared + 1)
-            skill._selection_alias = "/".join(reversed(parts[:width])) if width <= len(parts) else skill.skill_uri
+            skill.selection_alias = "/".join(reversed(parts[:width])) if width <= len(parts) else skill.skill_uri
 
     async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
         """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
