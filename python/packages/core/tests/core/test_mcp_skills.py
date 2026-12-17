@@ -1330,6 +1330,60 @@ class TestListedMCPSkill:
             await skill.get_content()
         assert client.read_resource.await_count == 2
 
+    async def test_invalid_cached_blocks_are_replaced_by_one_refresh_read(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        uri = "skill://unit-converter/references/checklist.md"
+        client.read_resource.side_effect = [
+            ReadResourceResult(
+                contents=[
+                    TextResourceContents(uri=uri, text="Check"),
+                    TextResourceContents(uri=uri, text="list"),
+                ]
+            ),
+            _make_text_result("Checklist"),
+        ]
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        resource = await skill.get_resource("references/checklist.md")
+        assert resource is not None
+        assert await resource.read() == "Checklist"
+        assert client.read_resource.await_args_list == [
+            call(uri, cache_mode="use"),
+            call(uri, cache_mode="refresh"),
+        ]
+
+    async def test_persistent_invalid_blocks_fail_after_one_refresh_read(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        client.read_resource.return_value = ReadResourceResult(contents=[])
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="exactly one"):
+            await skill.get_resource("references/checklist.md")
+        assert client.read_resource.await_count == 2
+
+    async def test_transport_and_adapter_errors_are_not_retried(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        client.read_resource.side_effect = ValueError("transport failed")
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="transport failed"):
+            await skill.get_resource("references/checklist.md")
+        assert client.read_resource.await_count == 1
+
+        def failing_adapter(_result: ReadResourceResult) -> Any:
+            raise ValueError("adapter failed")
+
+        adapter_client = AsyncMock(
+            spec=Client, read_resource=_RequestedURIReadMock(return_value=_make_text_result("Checklist"))
+        )
+        _echo_requested_uri(adapter_client)
+        adapted = _ListedMCPSkill(
+            descriptor, server_name="origin", client=adapter_client, _result_adapter_factory=failing_adapter
+        )
+        with pytest.raises(ValueError, match="adapter failed"):
+            await adapted.get_resource("references/checklist.md")
+        assert adapter_client.read_resource.await_count == 1
+
     async def test_stale_sdk_response_is_replaced_by_one_refresh_read(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:
