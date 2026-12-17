@@ -2219,6 +2219,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         from mcp.shared.skills import ReadDirectoryResult
 
         calls: list[tuple[str, str | None]] = []
+        guide_uri = "skill://unit-converter/templates/quick%20start.md"
 
         async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
             calls.append((params.uri, params.cursor))
@@ -2253,8 +2254,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return ReadDirectoryResult(
                 resources=[
                     Resource(
-                        uri="skill://unit-converter/templates/basic.md",
-                        name="basic.md",
+                        uri=guide_uri,
+                        name="quick start.md",
                         mime_type="text/markdown",
                         size=6,
                     )
@@ -2262,7 +2263,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             )
 
         server, reads = make_skills_server(
-            self._RESOURCES,
+            {**self._RESOURCES, guide_uri: "Guide!"},
             dynamic_skills=True,
             read_directory=read_directory,
         )
@@ -2282,9 +2283,17 @@ class TestMCPSkillsSourceExtensionDiscovery:
                 skill_name="unit-converter",
                 directory_path="templates",
             )
+            nested_listing = json.loads(nested[0].text)
+            assert nested_listing["entries"] == [{"path": "templates/quick%20start.md", "type": "file", "size": 6}]
+            assert reads == []
+            guide = await _invoke_skill_tool(
+                tools["read_skill_resource"],
+                skill_name="unit-converter",
+                resource_name=nested_listing["entries"][0]["path"],
+            )
+            assert guide[0].text == "Guide!"
 
         root_listing = json.loads(root[0].text)
-        nested_listing = json.loads(nested[0].text)
         assert root_listing == {
             "server": "catalog",
             "skill": "unit-converter",
@@ -2295,13 +2304,12 @@ class TestMCPSkillsSourceExtensionDiscovery:
                 {"path": "README.md", "type": "file", "size": 4},
             ],
         }
-        assert nested_listing["entries"] == [{"path": "templates/basic.md", "type": "file", "size": 6}]
         assert calls == [
             ("skill://unit-converter", None),
             ("skill://unit-converter", "root-next"),
             ("skill://unit-converter/templates", None),
         ]
-        assert reads == []
+        assert reads == [guide_uri]
         call_content = Content.from_function_call(
             call_id="list-call",
             name=SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME,
