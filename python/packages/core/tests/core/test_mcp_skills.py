@@ -150,6 +150,23 @@ def _echo_requested_uri(client: AsyncMock) -> None:
     read_resource.side_effect = _read
 
 
+class _RequestedURIReadMock(AsyncMock):
+    """Tag result blocks that carry the helpers' placeholder URI with the requested URI, as a conformant server does."""
+
+    async def _execute_mock_call(self, /, *args: Any, **kwargs: Any) -> Any:
+        result = await super()._execute_mock_call(*args, **kwargs)  # type: ignore[misc]
+        if not isinstance(result, ReadResourceResult) or not args:
+            return result
+        return result.model_copy(
+            update={
+                "contents": [
+                    content.model_copy(update={"uri": args[0]}) if content.uri == "skill://test" else content
+                    for content in result.contents
+                ]
+            }
+        )
+
+
 def _legacy_resource_not_found(uri: str) -> MCPError:
     return MCPError(-32002, f"Resource not found: {uri}")
 
@@ -712,7 +729,9 @@ class TestListedMCPSkill:
 
     @pytest.fixture
     def client(self) -> AsyncMock:
-        client = AsyncMock(spec=Client, read_resource=AsyncMock(return_value=_make_text_result(LISTED_SKILL_MD)))
+        client = AsyncMock(
+            spec=Client, read_resource=_RequestedURIReadMock(return_value=_make_text_result(LISTED_SKILL_MD))
+        )
         _echo_requested_uri(client)
         return client
 
@@ -988,7 +1007,7 @@ class TestListedMCPSkill:
         client.read_resource.side_effect = None
         client.read_resource.return_value = ReadResourceResult(
             contents=[
-                TextResourceContents(uri=block_uri.format(uri=descriptor.uri), text=SAMPLE_SKILL_MD)
+                TextResourceContents(uri=block_uri.format(uri=descriptor.uri), text=LISTED_SKILL_MD)
                 for block_uri in block_uris
             ]
         )
@@ -996,9 +1015,9 @@ class TestListedMCPSkill:
         with pytest.raises(ValueError, match="different URI"):
             await skill.get_content()
 
-        client.read_resource.return_value = _make_text_result(SAMPLE_SKILL_MD)
+        client.read_resource.return_value = _make_text_result(LISTED_SKILL_MD)
         _echo_requested_uri(client)
-        assert await skill.get_content() == SAMPLE_SKILL_MD
+        assert await skill.get_content() == LISTED_SKILL_MD
         assert client.read_resource.await_count == 2
 
     @pytest.mark.parametrize(
@@ -1031,7 +1050,7 @@ class TestListedMCPSkill:
         descriptor.resources = "dynamic"
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
         client.read_resource.side_effect = None
-        client.read_resource.return_value = _make_text_result(SAMPLE_SKILL_MD, uri="skill://other/SKILL.md")
+        client.read_resource.return_value = _make_text_result(LISTED_SKILL_MD, uri="skill://other/SKILL.md")
 
         with pytest.raises(ValueError, match="different URI"):
             if read == "content":
@@ -1041,7 +1060,7 @@ class TestListedMCPSkill:
 
         if read == "content":
             _echo_requested_uri(client)
-            assert await skill.get_content() == SAMPLE_SKILL_MD
+            assert await skill.get_content() == LISTED_SKILL_MD
 
     @pytest.mark.parametrize(
         ("name", "escaped_path"),
