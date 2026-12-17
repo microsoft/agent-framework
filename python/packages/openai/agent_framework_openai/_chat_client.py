@@ -229,6 +229,25 @@ _AZURE_AI_SEARCH_OUTPUT_EVENT_TYPES = {"response.output_item.added", "response.o
 _AZURE_AI_SEARCH_OUTPUT_EVENT_PREFIX = "response.azure_ai_search_call_output."
 
 
+def _set_responses_stream_part_ids(contents: Sequence[Content]) -> None:
+    """Translate Responses wire coordinates into opaque core merge keys."""
+    for content in contents:
+        if content.type not in ("text", "text_reasoning"):
+            continue
+        properties = content.additional_properties
+        item_id = get_namespaced_value(properties, "openai", _OPENAI_ITEM_ID_KEY)
+        if not isinstance(item_id, str) or not item_id:
+            continue
+        for index_key in ("summary_index", "content_index"):
+            part_index = get_namespaced_value(properties, "openai", index_key)
+            if type(part_index) is int:
+                properties["core"] = {
+                    **properties.get("core", {}),
+                    "stream_part_id": json.dumps(("openai", item_id, index_key, part_index), separators=(",", ":")),
+                }
+                break
+
+
 def _provider_status(value: Any) -> str | None:
     """Return a provider status only when the SDK supplied a concrete string."""
     return value if isinstance(value, str) else None
@@ -4109,6 +4128,8 @@ class RawOpenAIChatClient(
         if response.status and response.status in ("in_progress", "queued"):
             args["continuation_token"] = OpenAIContinuationToken(response_id=response.id)
         chat_response = ChatResponse(**args)
+        for message in chat_response.messages:
+            _set_responses_stream_part_ids(message.contents)
         self._enrich_mcp_search_citations(all_contents)
         return chat_response
 
@@ -4937,6 +4958,7 @@ class RawOpenAIChatClient(
                     logger.debug("Unparsed event of type: %s: %s", event.type, event)
 
         message_id: str | None = None
+        _set_responses_stream_part_ids(contents)
         if any(content.type == "text" for content in contents):
             item_id = getattr(event, "item_id", None)
             if event.type == "response.output_item.done":

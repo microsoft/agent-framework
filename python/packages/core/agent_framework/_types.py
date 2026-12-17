@@ -2898,7 +2898,7 @@ def _coalesce_text_content(contents: list[Content], type_str: Literal["text", "t
     if not contents:
         return
     coalesced_contents: list[Content | list[Content]] = []
-    indexed_runs: dict[tuple[str, str, int], list[Content]] = {}
+    part_runs: dict[str, list[Content]] = {}
     last_reasoning_part: dict[str, list[Content]] = {}
     run: list[Content] = []
     run_id: str | None = None
@@ -2916,27 +2916,26 @@ def _coalesce_text_content(contents: list[Content], type_str: Literal["text", "t
     for content in contents:
         if content.type != type_str:
             flush()
-            indexed_runs.clear()
+            part_runs.clear()
             last_reasoning_part.clear()
             coalesced_contents.append(content)
             continue
         props = content.additional_properties
-        item_id = get_namespaced_value(props, "openai", "item_id")
-        for index_key in ("summary_index", "content_index") if type_str == "text_reasoning" else ("content_index",):
-            part_index = get_namespaced_value(props, "openai", index_key)
-            if isinstance(item_id, str) and item_id and type(part_index) is int:
-                key = (item_id, index_key, part_index)
-                marker_updates: list[Content] = []
-                if type_str == "text_reasoning" and run_id == item_id and not run_has_text:
-                    marker_updates, run = run, []
-                flush()
-                if key not in indexed_runs:
-                    indexed_runs[key] = marker_updates
-                    coalesced_contents.append(indexed_runs[key])
-                indexed_runs[key].append(content)
-                if type_str == "text_reasoning":
-                    last_reasoning_part[item_id] = indexed_runs[key]
-                break
+        part_id = get_namespaced_value(props, "core", "stream_part_id")
+        if isinstance(part_id, str) and part_id:
+            reasoning_id = content.id if type_str == "text_reasoning" else None
+            marker_updates: list[Content] = []
+            if reasoning_id and run_id == reasoning_id and not run_has_text:
+                marker_updates, run = run, []
+            flush()
+            if part_id not in part_runs:
+                part_runs[part_id] = marker_updates
+                coalesced_contents.append(part_runs[part_id])
+            else:
+                part_runs[part_id].extend(marker_updates)
+            part_runs[part_id].append(content)
+            if reasoning_id:
+                last_reasoning_part[reasoning_id] = part_runs[part_id]
         else:
             if (
                 type_str == "text_reasoning"

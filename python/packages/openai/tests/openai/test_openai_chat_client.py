@@ -1484,7 +1484,7 @@ async def test_streamed_reasoning_text_is_stored_once_and_replayed(event_kind: s
 
         reasoning = response.messages[0].contents[0]
         assert reasoning.text == text
-        assert reasoning.additional_properties == {
+        assert {k: v for k, v in reasoning.additional_properties.items() if k != "core"} == {
             "openai": {"reasoning_text": True, "item_id": item_id, "content_index": 0},
             "reasoning_text": True,
         }
@@ -1566,7 +1566,10 @@ def test_streamed_summary_and_reasoning_text_replay_as_one_provider_item() -> No
         for event in (summary_delta, reasoning_delta, reasoning_done)
     ])
     reasoning_contents = response.messages[0].contents
-    assert [(content.text, content.additional_properties) for content in reasoning_contents] == [
+    assert [
+        (content.text, {k: v for k, v in content.additional_properties.items() if k != "core"})
+        for content in reasoning_contents
+    ] == [
         ("Visible summary", {"openai": {"item_id": "rs_mixed", "summary_index": 0}}),
         (
             "Private reasoning",
@@ -1838,7 +1841,13 @@ def test_streaming_text_done_events_replace_deltas(
 
     assert updates[0].contents[0].merge_mode == "append"
     assert updates[1].contents[0].merge_mode == "replace"
-    assert updates[1].contents[0].additional_properties == expected_properties
+    properties = updates[1].contents[0].additional_properties
+    part_id = properties["core"]["stream_part_id"]
+    assert part_id and updates[0].contents[0].additional_properties["core"]["stream_part_id"] == part_id
+    other_properties = {k: v for k, v in properties.items() if k != "core"}
+    if "model_output_kind" in properties["core"]:
+        other_properties["core"] = {"model_output_kind": properties["core"]["model_output_kind"]}
+    assert other_properties == expected_properties
     response = ChatResponse.from_updates(updates)
     expected_text = done_event.text if hasattr(done_event, "text") else done_event.refusal
     assert response.messages[0].contents[0].text == expected_text
@@ -2194,7 +2203,7 @@ async def test_non_streaming_reasoning_text_is_stored_once_and_replayed() -> Non
 
         reasoning = response.messages[0].contents[0]
         assert reasoning.text == "Private reasoning text"
-        assert reasoning.additional_properties == {
+        assert {k: v for k, v in reasoning.additional_properties.items() if k != "core"} == {
             "openai": {"reasoning_text": True, "item_id": "rs_reasoning", "content_index": 0},
             "reasoning_text": True,
         }

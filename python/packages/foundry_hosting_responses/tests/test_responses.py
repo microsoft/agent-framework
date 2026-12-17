@@ -7290,7 +7290,7 @@ class TestStreaming:
             if e["event"] == "response.output_text.annotation.added"
         ] == [(0, citation)]
 
-        aggregated = ChatResponse.from_updates(updates)
+        aggregated = ChatResponse.from_updates([ChatResponseUpdate.from_json(update.to_json()) for update in updates])
         parts = [part for message in aggregated.messages for part in message.contents]
         assert [p.text for p in parts if p.type == "text_reasoning" and p.text] == ["First.", "Second."]
         texts = [p for p in parts if p.type == "text"]
