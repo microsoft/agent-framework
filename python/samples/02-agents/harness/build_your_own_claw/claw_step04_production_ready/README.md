@@ -49,7 +49,7 @@ export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4317"
 
 > **The hosted agent's managed identity needs the `Foundry User` role.** This is the single most
 > likely reason a Toolbox skill fails to load, and the failure actively misleads you: connecting to
-> the toolbox and **discovering** skills both succeed (`skill://index.json` is toolbox metadata, which
+> the toolbox and **discovering** skills both succeed (discovery returns toolbox metadata, which
 > needs no role), so the skill is advertised to the model exactly as expected. Only the first
 > `load_skill` fails — with `MCPError('Failed to read resource.')` — because reading a skill's *body*
 > dereferences the project-level skill resource, which does require the role. The toolbox answers

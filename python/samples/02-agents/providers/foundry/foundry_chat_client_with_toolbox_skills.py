@@ -20,8 +20,7 @@ connection and authentication, while its skills provider resolves
 identity-scoped resources through the current connection.
 
 Prerequisites:
-- A Microsoft Foundry project with a toolbox exposing MCP Skills or a legacy
-  ``skill://index.json``
+- A Microsoft Foundry project with a toolbox that advertises the MCP Skills extension
 - An MCP SDK build containing the Skills extension (the workspace uses a development pin)
 - FOUNDRY_PROJECT_ENDPOINT and FOUNDRY_MODEL environment variables set
 - FOUNDRY_TOOLBOX_MCP_SERVER_URL: the toolbox's MCP endpoint URL, e.g.

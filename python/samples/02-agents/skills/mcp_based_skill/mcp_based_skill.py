@@ -12,6 +12,7 @@ from agent_framework.foundry import FoundryChatClient
 from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
 from mcp import Client
+from mcp.client.extensions.skills import Skills
 
 """
 MCP-Based Agent Skills
@@ -19,14 +20,15 @@ MCP-Based Agent Skills
 This sample demonstrates how to discover Agent Skills served over the
 Model Context Protocol (MCP) using :class:`MCPSkillsSource`.
 
-The sample connects to a remote MCP server that exposes skill resources
-under the ``skill://`` URI scheme:
+The sample connects to a remote MCP server that supports the MCP Skills
+extension (SEP-2640):
 
-* ``skill://index.json`` — discovery document listing all skills
-* ``skill://<skill-name>/SKILL.md`` — the skill instructions
+* ``skills/list`` — lists the skills the server publishes
+* ``skill://<skill-name>/SKILL.md`` — the skill instructions, read on demand
 
 To run, set ``MCP_SKILLS_SERVER_URL`` to the streamable HTTP endpoint of an
-MCP server that hosts the skill resources.
+MCP server that advertises the Skills extension. The installed MCP SDK must
+include ``mcp.client.extensions.skills``.
 """
 
 
@@ -41,12 +43,13 @@ async def main() -> None:
     print("Discovering MCP-based skills")
     print("-" * 60)
 
-    # 1. Connect to the MCP server with the high-level MCP Client.
-    async with Client(mcp_url) as mcp_client:
+    # 1. Connect to the MCP server with the high-level MCP Client and
+    #    register the Skills extension, which skill discovery requires.
+    async with Client(mcp_url, extensions=[Skills()]) as mcp_client:
         # 2. Build a SkillsProvider that discovers skills over MCP.
-        #    MCPSkillsSource reads skill://index.json and creates one
-        #    MCPSkill per skill-md entry; SKILL.md bodies are fetched
-        #    on demand via resources/read.
+        #    MCPSkillsSource calls skills/list and creates one skill per
+        #    listed entry; SKILL.md bodies are fetched on demand via
+        #    resources/read.
         skills_provider = SkillsProvider(MCPSkillsSource(client=mcp_client))
 
         # 3. Run the agent.

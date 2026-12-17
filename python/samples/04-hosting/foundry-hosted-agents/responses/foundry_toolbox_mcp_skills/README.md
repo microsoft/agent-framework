@@ -23,8 +23,8 @@ The `FoundryToolbox` is attached to the agent and its skills are exposed through
 
 [`main.py`](main.py) uses `FoundryChatClient` from the Agent Framework to create an OpenAI-compatible Responses client. It then:
 
-1. Constructs a `FoundryToolbox(credential, load_tools=False, extensions=...)`, registering `"skills"` only when the installed MCP SDK includes Skills. The toolbox resolves its MCP endpoint from `TOOLBOX_ENDPOINT`, authenticates every request with the credential, and forwards the platform per-request call-id. `load_tools=False` keeps the toolbox's tools hidden so only its Agent Skills are surfaced.
-2. Calls `toolbox.as_skills_provider()`, which uses the Skills extension when it is registered and advertised by the server, otherwise reading the legacy `skill://index.json` resource.
+1. Constructs a `FoundryToolbox(credential, load_tools=False, extensions=["skills"])`, registering the MCP Skills extension that skill discovery requires. The toolbox resolves its MCP endpoint from `TOOLBOX_ENDPOINT`, authenticates every request with the credential, and forwards the platform per-request call-id. `load_tools=False` keeps the toolbox's tools hidden so only its Agent Skills are surfaced.
+2. Calls `toolbox.as_skills_provider()`, which discovers skills through the Skills extension's `skills/list`. If the server does not advertise the extension, it logs a warning and no skills are discovered.
 3. Passes the toolbox via `tools=` **and** the provider via `context_providers=`. The `tools=` wiring connects the MCP session (the connection the provider reads from); the `context_providers=` wiring runs the advertise/load logic over that session. Both are required — see [main.py](main.py) for the full implementation.
 
 ### Agent hosting
@@ -67,7 +67,7 @@ Each file includes a unique `*-CANARY-*` token that the model is asked to echo, 
 ## Prerequisites
 
 - Python 3.12+
-- Optional: an MCP SDK build containing the Skills extension. Published MCP releases don't include it yet (the repository uses a development SDK pin); without it, the sample reads the legacy `skill://index.json`.
+- An MCP SDK build containing the Skills extension (`mcp.client.extensions.skills`). Published MCP releases don't include it yet; the repository uses a development SDK pin.
 - A Microsoft Foundry project with a deployed model (e.g., `gpt-5`)
 - **Azure Developer CLI (`azd`)** 1.36.0+ with the unified Foundry extension bundle:
   ```bash
@@ -111,7 +111,7 @@ azd ai skill create support-style     --file ./skills/support-style/SKILL.md    
 azd ai skill create escalation-policy --file ./skills/escalation-policy/SKILL.md --no-prompt
 ```
 
-> **Why single files (not ZIPs)?** This sample keeps each skill as a single `SKILL.md` to focus on advertise + load. For legacy index entries served as archives, the toolbox source's `archive_*` options configure archive limits.
+> **Why single files (not ZIPs)?** This sample keeps each skill as a single `SKILL.md` to focus on advertise + load.
 
 > The `name:` in each `SKILL.md` front matter must equal the positional skill name you pass to `azd ai skill create`. To replace a skill after editing it, re-run with `--force` (this deletes the existing skill and all its versions, then uploads a fresh v1).
 

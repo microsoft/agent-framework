@@ -28,7 +28,7 @@ This folder contains Microsoft Foundry and Foundry Local samples for Agent Frame
 | [`foundry_chat_client_with_local_mcp.py`](foundry_chat_client_with_local_mcp.py) | Foundry Chat Client with local MCP |
 | [`foundry_chat_client_with_session.py`](foundry_chat_client_with_session.py) | Foundry Chat Client with session management |
 | [`foundry_chat_client_with_toolbox.py`](foundry_chat_client_with_toolbox.py) | Discover and invoke Foundry toolbox tools on demand with `tool_search` and `call_tool` over MCP |
-| [`foundry_chat_client_with_toolbox_skills.py`](foundry_chat_client_with_toolbox_skills.py) | Discover MCP Skills through a Foundry Toolbox, with legacy index fallback |
+| [`foundry_chat_client_with_toolbox_skills.py`](foundry_chat_client_with_toolbox_skills.py) | Discover MCP Skills through a Foundry Toolbox using the MCP Skills extension |
 
 ## FoundryLocalClient Samples
 

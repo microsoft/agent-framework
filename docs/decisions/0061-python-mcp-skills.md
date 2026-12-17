@@ -32,15 +32,17 @@ This ADR records the Python behaviour and where it differs from .NET.
 
 ## Decision Outcome
 
-Use `skills/list`, with the `skill://index.json` fallback.
+Use `skills/list` only, like .NET. Python does not read `skill://index.json` and does not support `archive` skills.
+We first planned to keep the index as a deprecated fallback and remove it in
+[#9452](https://github.com/microsoft/agent-framework/issues/9452). We removed it now instead, because the Foundry
+Toolbox, the last user of the index, now discovers skills through the Skills extension.
 
 ### How it works
 
 - **Discovery.** `MCPSkillsSource` calls `skills/list` only when both are true: the client registered the SDK
   `Skills()` extension, and the server advertises the Skills extension. The server advertising it is not enough,
   because the Python SDK can send `skills/list` only through a registered extension. Errors from that call are
-  raised; they don't trigger the fallback. Otherwise it reads `skill://index.json`.
-  The fallback is deprecated and will be removed in a future release.
+  raised. If either condition is missing, the source logs a warning that names the cause and returns no skills.
 - **Reading files.** Skills load their files only when needed. A skill with a file list (manifest) can read only
   those files, and each file's size and hash are checked. A `dynamic` skill can read any safe path inside its
   folder. Directory listing works only when the server sets `directoryRead: true`. The front matter in `SKILL.md`
@@ -53,8 +55,7 @@ Use `skills/list`, with the `skill://index.json` fallback.
   the MCP SDK's `list_skills()` and `read_directory()` fetch every page before returning. During paging, only time
   limits apply: `mcp_skill_discovery_timeout` for the whole call, and the client's request timeout for each page.
   Memory use and download size while paging are not bounded. We will apply page and item limits during
-  paging once the SDK supports them. Archive skills from the fallback are unpacked in memory, and their scripts
-  are never run. A server's `allowed-tools` value never grants permissions.
+  paging once the SDK supports them. A server's `allowed-tools` value never grants permissions.
 - **Caching.** Reads use the SDK response cache, which follows the server's `ttlMs` and `cacheScope`. Each client
   has its own cache, and a reconnect starts a new one. If cached content fails a check, the file is read again once,
   bypassing the cache. If it still fails, the read fails. The skill list itself is not cached: `SkillsProvider` never
@@ -63,9 +64,9 @@ Use `skills/list`, with the `skill://index.json` fallback.
   skills can be shown to other users and stay tied to a closed client after a reconnect.
 - **Connections.** Each listed skill stays tied to the client that listed it. The Skills extension is opt-in.
   Framework-created clients register it only when the tool is created with `extensions=["skills"]`.
-  Without it, `skills_source()` uses the older `skill://index.json` method, even if the server supports
-  `skills/list`. Clients created by the caller must register the SDK `Skills()` extension themselves. A caller-supplied
-  `ClientSession` supports only the fallback (see [ADR 0050](0050-python-mcp-v2-client-lifecycle.md)).
+  Without it, `skills_source()` raises an error right away, so the mistake shows up early. Clients created by the
+  caller must register the SDK `Skills()` extension themselves. A caller-supplied `ClientSession` is rejected with a
+  `TypeError`, because it can't use extensions (see [ADR 0050](0050-python-mcp-v2-client-lifecycle.md)).
 - **From an MCP tool.** `MCPTool.skills_source()` and `SecureMCPToolProxy.skills_source()` create a source that
   uses the tool's connection. On HTTP tools, each skill request uses the same request headers and connection
   checks as other tool calls. The security proxy adds its labels to skill content.
@@ -74,14 +75,14 @@ Use `skills/list`, with the `skill://index.json` fallback.
 
 | Python | .NET | Why |
 |---|---|---|
-| Falls back to `skill://index.json` | `skills/list` only | Servers built on an earlier draft of SEP-2640 publish only the index. The fallback is deprecated. |
 | Uses the SDK response cache, plus one fresh re-read on a failed check. The skill list is not cached. | Own TTL cache, with optional per-user partitions | The Python SDK already caches by `ttlMs` and `cacheScope`, so a second cache would duplicate it. |
 | The client must register the Skills extension | Checks only the server's capabilities | The Python SDK sends `skills/*` requests only through a registered extension. |
 | `skills_source()` on MCP tools | Source built from an `McpClient` | Python agents usually hold an MCP tool, not a client, so the tool shares its connection, headers, and security labels. |
 
 ### Consequences
 
-- Good: Python agents can load MCP skills from both new and older servers.
+- Good: Python matches .NET, and there is only one way to discover skills.
 - Good: Skill requests follow the same connection, header, and security rules as other MCP calls.
-- Bad: The fallback adds code that will need to be removed later.
+- Bad: Servers that publish only `skill://index.json`, or serve `archive` skills, no longer work. Callers that pass a
+  `ClientSession` must switch to `mcp.Client`.
 - Bad: Without a skill-list cache, each run lists skills again, which costs one extra request.

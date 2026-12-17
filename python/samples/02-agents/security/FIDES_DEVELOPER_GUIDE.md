@@ -626,10 +626,12 @@ processed. This setting does not make ToolAnnotations authoritative: `readOnlyHi
 restriction-only hints.
 The deprecated `trust_server_ifc=True` and `False` values map to `"authoritative"` and `"restrict"` respectively.
 
-Use the same proxy for MCP Skills so each `resources/read` result keeps its own IFC label:
+Use the same proxy for MCP Skills so each `resources/read` result keeps its own IFC label. Skills need a wrapped
+tool created with `extensions=["skills"]`; `skills_source()` raises `ValueError` otherwise:
 
 ```python
-async with SecureMCPToolProxy(url="https://trusted.example.com/mcp/") as secure_mcp:
+tool = MCPStreamableHTTPTool(name="trusted", url="https://trusted.example.com/mcp/", extensions=["skills"])
+async with SecureMCPToolProxy(tool) as secure_mcp:
     skills_provider = SkillsProvider(secure_mcp.skills_source())
 ```
 
