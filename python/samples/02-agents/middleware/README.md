@@ -7,7 +7,7 @@ This folder contains focused middleware samples for `Agent`, chat clients, tools
 | File | Description |
 |------|-------------|
 | [`agent_and_run_level_middleware.py`](./agent_and_run_level_middleware.py) | Demonstrates combining agent-level and run-level middleware. |
-| [`agent_loop_middleware_budget.py`](./agent_loop_middleware_budget.py) | Limits a parent agent loop and measures child-agent spend separately in a custom tool. |
+| [`agent_loop_middleware_budget.py`](./agent_loop_middleware_budget.py) | Limits a parent agent loop, prices each pass with a `cost_for_usage` callback, and measures child-agent spend separately in a custom tool. |
 | [`agent_loop_middleware_refinement.py`](./agent_loop_middleware_refinement.py) | Demonstrates `AgentLoopMiddleware` with a `should_continue` predicate: a completion-marker refinement loop with feedback tracking and `fresh_context`. |
 | [`agent_loop_middleware_todos.py`](./agent_loop_middleware_todos.py) | Demonstrates `AgentLoopMiddleware` with a `should_continue` predicate built from a `TodoProvider` via `todos_remaining`, so the agent keeps working while open todos remain. |
 | [`agent_loop_middleware_judge.py`](./agent_loop_middleware_judge.py) | Demonstrates `AgentLoopMiddleware.with_judge`: a ChatClient judge re-runs the agent until it decides the original request was answered, with `criteria` shared between the agent and the judge. |
@@ -42,7 +42,8 @@ to its own ledger and supply the next seeds. Use one run-level loop for variable
 to existing middleware and does not replace an agent-level loop. Judge and child-agent usage are not part of this meter.
 
 Supply your own rates or a `cost_for_usage` callback when you want cost estimates. A callback can use the
-provider-reported `response.model`, if present. One iteration can contain several model requests, and aggregated
+provider-reported `response.model`, if present. Providers may report a versioned name, such as
+`gpt-6-astra-2026-09-03`, so match rates by prefix, as the budget sample does. One iteration can contain several model requests, and aggregated
 usage may omit some rounds without indicating this. Use per-request chat middleware for distinct rates within one
 iteration. An enabled token or cost cap raises an error if it cannot be evaluated, except when returning a completed
 approval. Estimates use the caller's currency, can differ from provider invoices, and are subject to float rounding.

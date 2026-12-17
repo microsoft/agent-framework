@@ -6,6 +6,9 @@
 
 """Bound a parent agent loop, show its usage to the model, and meter child work separately.
 
+The parent budget uses ``cost_for_usage`` to price each completed pass by the model that served it.
+Use ``costs_per_million`` instead when one flat rate map is enough.
+
 Set FOUNDRY_PROJECT_ENDPOINT and FOUNDRY_MODEL, then run ``az login``.
 All prices are illustrative USD estimates. Replace them with your deployment's rates.
 """
@@ -19,6 +22,23 @@ from agent_framework import Agent, AgentBudget, AgentLoopMiddleware, AgentRespon
 from agent_framework.foundry import FoundryChatClient
 from azure.identity.aio import AzureCliCredential
 
+# Illustrative USD rates per million (input, output) tokens, keyed by model name prefix.
+# Providers may report a versioned name, such as "gpt-6-astra-2026-09-03".
+MODEL_RATES = {"gpt-6-astra": (10.0, 50.0), "gpt-5.4-nano": (0.2, 1.25)}
+FALLBACK_RATES = (1.0, 4.0)
+
+
+def price_response(response: AgentResponse) -> float:
+    """Price one completed pass from its model and usage. Must return a finite, non-negative amount."""
+    model = response.model or ""
+    input_rate, output_rate = next(
+        (rates for prefix, rates in MODEL_RATES.items() if model.startswith(prefix)), FALLBACK_RATES
+    )
+    usage = response.usage_details or {}
+    inputs = usage.get("input_token_count") or 0
+    outputs = usage.get("output_token_count") or 0
+    return (inputs * input_rate + outputs * output_rate) / 1_000_000
+
 
 async def main() -> None:
     async with AzureCliCredential() as credential, FoundryChatClient(credential=credential) as client:
@@ -29,7 +49,7 @@ async def main() -> None:
             max_duration=30,
             current_tokens=200,
             current_cost=0.001,
-            costs_per_million={"default": 1.0, "output_token_count": 4.0},
+            cost_for_usage=price_response,
             inject_status_message=True,
         )
 
@@ -80,5 +100,5 @@ if __name__ == "__main__":
 
 
 # Example (values vary by model):
-# Parent run: 518 tokens, estimated USD 0.000674
-# Child estimates in USD (None means unknown): [0.000166]
+# Parent run: 727 tokens, estimated USD 0.02059
+# Child estimates in USD (None means unknown): [0.000582]
