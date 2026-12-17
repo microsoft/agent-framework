@@ -488,6 +488,10 @@ class ShellSession:
         # Native zsh needs POSIX_BUILTINS for ``command eval`` to reach the
         # builtin instead of searching PATH. Restore the option before the
         # payload executes (it has already been parsed), or after a parse error.
+        # Escape ``command`` so an alias with that name cannot intercept either
+        # dispatch. Bash may run ERR traps more than once for a failing command
+        # inside eval; conditional dispatch would also suppress the command's
+        # own trap, so preserve eval's native behavior.
         # Detect a shell function named ``command`` that skipped the payload.
         # The payload prefix sets ``__af_xr``, so a zero status without it means
         # the builtin did not run the command. Report that as a failure and
@@ -500,11 +504,11 @@ class ShellSession:
             dispatch = (
                 " __af_restore_pb=;"
                 " if ! [[ -o POSIX_BUILTINS ]]; then set -o POSIX_BUILTINS; __af_restore_pb=1; fi;"
-                f" command eval {quoted}; __af_rc=$?;"
+                f" \\command eval {quoted}; __af_rc=$?;"
                 ' case "${__af_xr:-n}$__af_restore_pb" in n1) set +o POSIX_BUILTINS;; esac;'
             )
         else:
-            dispatch = f" command eval {shlex.quote(payload)}; __af_rc=$?;"
+            dispatch = f" \\command eval {shlex.quote(payload)}; __af_rc=$?;"
         return (
             "__af_e=$-; set +ex; __af_xr=;"
             f"{dispatch}"

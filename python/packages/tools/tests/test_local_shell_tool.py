@@ -1351,6 +1351,49 @@ async def test_posix_user_defined_command_function_is_reported_and_removed(shell
         assert session._proc is original_process
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_command_alias_does_not_intercept_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        setup = "alias command=':'"
+        if shell == "/bin/bash":
+            setup = f"shopt -s expand_aliases; {setup}"
+        define = await session.run(setup, timeout=5)
+        assert define.exit_code == 0
+
+        result = await session.run("printf reached", timeout=5)
+        assert result.stdout == "reached"
+        assert result.exit_code == 0
+
+        alias = await session.run("alias command", timeout=5)
+        assert ":" in alias.stdout
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+async def test_posix_bash_err_trap_remains_active_for_eval_command() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    async with ShellSession(["/bin/bash"]) as session:
+        setup = await session.run("trap 'printf ERR_MARKER >&2' ERR", timeout=5)
+        assert setup.exit_code == 0
+
+        failed = await session.run("false", timeout=5)
+        assert failed.exit_code == 1
+        assert "ERR_MARKER" in failed.stderr
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
 @pytest.mark.skipif(
     not sys.platform.startswith("linux") or os.geteuid() == 0,
     reason="RLIMIT_NPROC is set with prlimit on Linux and does not apply to root",
