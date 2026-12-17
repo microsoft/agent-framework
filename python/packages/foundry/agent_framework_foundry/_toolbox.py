@@ -871,9 +871,9 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 return self._effective_headers(_mcp_skills_runtime_kwargs.get() or {})
             except KeyError as ex:
                 raise ToolExecutionException(
-                    "FoundryToolbox header_provider requires runtime kwargs unavailable for this skill or "
-                    "resource operation. Supply them through function_invocation_kwargs on the agent run, "
-                    "or read required values from a closure or ContextVar."
+                    "FoundryToolbox cannot use a header_provider whose required runtime kwargs are unavailable "
+                    "for this skill or resource operation. Supply them through function_invocation_kwargs "
+                    "on the agent run, or read required values from a closure or ContextVar."
                 ) from ex
         finally:
             _strict_toolbox_header_provider.reset(token)
