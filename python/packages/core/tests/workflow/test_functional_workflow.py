@@ -2173,7 +2173,7 @@ class TestStepReplayIdentity:
 
         checkpoint = WorkflowCheckpoint(
             workflow_name="legacy_wf",
-            graph_signature_hash=wf._legacy_graph_signature_hash,  # pyright: ignore[reportPrivateUsage]
+            graph_signature_hash=wf.graph_signature_hash,
             state={
                 "_step_cache": {"compute::0": 6},
                 "_step_cache_auto_request_info_counts": {"compute::0": 0},
@@ -2202,7 +2202,7 @@ class TestStepReplayIdentity:
 
         checkpoint = WorkflowCheckpoint(
             workflow_name="legacy_parallel",
-            graph_signature_hash=wf._legacy_graph_signature_hash,  # pyright: ignore[reportPrivateUsage]
+            graph_signature_hash=wf.graph_signature_hash,
             state={
                 "_step_cache": {"shared_step::0": "result:B"},
                 "_step_cache_auto_request_info_counts": {"shared_step::0": 0},
@@ -2241,7 +2241,7 @@ class TestStepReplayIdentity:
 
         checkpoint = WorkflowCheckpoint(
             workflow_name="legacy_root_parallel",
-            graph_signature_hash=wf._legacy_graph_signature_hash,  # pyright: ignore[reportPrivateUsage]
+            graph_signature_hash=wf.graph_signature_hash,
             state={
                 "_step_cache": {"shared_step::0": "result:branch"},
                 "_step_cache_auto_request_info_counts": {"shared_step::0": 0},
@@ -2273,7 +2273,7 @@ class TestStepReplayIdentity:
 
         checkpoint = WorkflowCheckpoint(
             workflow_name="legacy_sequential",
-            graph_signature_hash=wf._legacy_graph_signature_hash,  # pyright: ignore[reportPrivateUsage]
+            graph_signature_hash=wf.graph_signature_hash,
             state={
                 "_step_cache": {"compute::0": 6},
                 "_step_cache_auto_request_info_counts": {"compute::0": 0},
@@ -2427,7 +2427,7 @@ class TestStepReplayIdentity:
         )
         checkpoint = WorkflowCheckpoint(
             workflow_name="mixed_wf",
-            graph_signature_hash=wf._legacy_graph_signature_hash,  # pyright: ignore[reportPrivateUsage]
+            graph_signature_hash=wf.graph_signature_hash,
             state={
                 "_step_cache": {
                     "mixed::0": "legacy:other-call",
@@ -5140,7 +5140,7 @@ class TestDeterministicAutoRequestId:
         # A checkpoint written by a release that predates scoped request IDs, paused at auto::0.
         checkpoint = WorkflowCheckpoint(
             workflow_name=wf.name,
-            graph_signature_hash=wf._legacy_graph_signature_hash,  # pyright: ignore[reportPrivateUsage]
+            graph_signature_hash=wf.graph_signature_hash,
             state={"_step_cache": {}, "_step_cache_auto_request_info_counts": {}, "_original_message": 1},
             pending_request_info_events={
                 "auto::0": WorkflowEvent.request_info(
@@ -5427,8 +5427,7 @@ class TestDeterministicAutoRequestId:
         checkpoint = (await storage.list_checkpoints(workflow_name=initial_workflow.name))[-1]
         checkpoint.state.pop("_auto_request_info_ids_by_scope")
         checkpoint.state.pop("_auto_request_info_index")
-        legacy_hash = initial_workflow._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
-        checkpoint.graph_signature_hash = legacy_hash
+        checkpoint.graph_signature_hash = initial_workflow.graph_signature_hash
         first_step_cache_key = next(iter(checkpoint.state["_step_cache"]))
         checkpoint.state["_step_cache_auto_request_info_counts"] = {first_step_cache_key: 1}
         legacy_checkpoint_id = await storage.save(checkpoint)
@@ -5459,7 +5458,7 @@ class TestDeterministicAutoRequestId:
         compute_signature_hashes = workflow_type._compute_signature_hashes  # pyright: ignore[reportPrivateUsage]
 
         def legacy_reader_signature_hashes(self: Any, *args: Any, **kwargs: Any) -> tuple[str, str]:
-            _, legacy_hash = compute_signature_hashes(self, *args, **kwargs)
+            legacy_hash, _ = compute_signature_hashes(self, *args, **kwargs)
             return legacy_hash, legacy_hash
 
         monkeypatch.setattr(workflow_type, "_compute_signature_hashes", legacy_reader_signature_hashes)
@@ -5508,7 +5507,7 @@ class TestDeterministicAutoRequestId:
         checkpoint = (await storage.list_checkpoints(workflow_name=initial_workflow.name))[-1]
         checkpoint.state.pop("_auto_request_info_ids_by_scope")
         checkpoint.state.pop("_auto_request_info_index")
-        legacy_hash = initial_workflow._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
+        legacy_hash = initial_workflow.graph_signature_hash
         checkpoint.graph_signature_hash = legacy_hash
         legacy_checkpoint_id = await storage.save(checkpoint)
 
@@ -5540,8 +5539,7 @@ class TestDeterministicAutoRequestId:
         assert result.get_outputs() == [2]
         checkpoints = await storage.list_checkpoints(workflow_name=wf.name)
         assert checkpoints
-        legacy_hash = wf._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
-        assert all(checkpoint.graph_signature_hash == legacy_hash for checkpoint in checkpoints)
+        assert all(checkpoint.graph_signature_hash == wf.graph_signature_hash for checkpoint in checkpoints)
 
     async def test_explicit_id_checkpoint_keeps_legacy_signature_until_scoped_id_is_allocated(self):
         storage = InMemoryCheckpointStorage()
@@ -5550,19 +5548,17 @@ class TestDeterministicAutoRequestId:
         async def explicit_question(ctx: RunContext) -> str:
             return await ctx.request_info("explicit question", response_type=str, request_id="explicit")
 
-        @step(replay_key=lambda: "automatic")
-        async def automatic_question(ctx: RunContext) -> str:
-            return await ctx.request_info("automatic question", response_type=str)
-
-        async def run_workflow(_: int) -> str:
-            return f"{await explicit_question()}/{await automatic_question()}"
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            explicit = await explicit_question()
+            automatic = await ctx.request_info("automatic question", response_type=str)
+            return f"{explicit}/{automatic}"
 
         initial_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
         first_pause = await initial_workflow.run(1)
         assert [event.request_id for event in first_pause.get_request_info_events()] == ["explicit"]
         explicit_checkpoint = (await storage.list_checkpoints(workflow_name=initial_workflow.name))[-1]
-        legacy_hash = initial_workflow._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
-        assert explicit_checkpoint.graph_signature_hash == legacy_hash
+        topology_hash = initial_workflow.graph_signature_hash
+        assert explicit_checkpoint.graph_signature_hash == topology_hash
 
         # A new worker restoring that legacy-signed checkpoint stays in scoped mode.
         restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
@@ -5572,7 +5568,8 @@ class TestDeterministicAutoRequestId:
         )
         automatic_request_id = second_pause.get_request_info_events()[0].request_id
         scoped_checkpoint = (await storage.list_checkpoints(workflow_name=restored_workflow.name))[-1]
-        assert scoped_checkpoint.graph_signature_hash == restored_workflow.graph_signature_hash
+        assert restored_workflow.graph_signature_hash == topology_hash
+        assert scoped_checkpoint.graph_signature_hash != topology_hash
         assert any(scoped_checkpoint.state["_auto_request_info_ids_by_scope"].values())
 
         resumed_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
@@ -5592,7 +5589,7 @@ class TestDeterministicAutoRequestId:
         paused = await wf.run(1)
         request_id = paused.get_request_info_events()[0].request_id
         checkpoint = (await storage.list_checkpoints(workflow_name=wf.name))[-1]
-        checkpoint.graph_signature_hash = wf._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
+        checkpoint.graph_signature_hash = wf.graph_signature_hash
         checkpoint_id = await storage.save(checkpoint)
 
         restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)

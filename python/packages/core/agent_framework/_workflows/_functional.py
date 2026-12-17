@@ -2007,6 +2007,11 @@ class FunctionalWorkflow:
     state across calls to :meth:`run`. Scope an instance to one logical
     caller or session; build separate instances for independent callers.
 
+    ``graph_signature_hash`` identifies the workflow definition. Checkpoints
+    with scoped automatic request IDs use a separate compatibility signature.
+    To discover both formats, list checkpoints by workflow name rather than
+    filtering by the public hash alone.
+
     Args:
         func: The async function that implements the workflow logic.
         name: Display name for the workflow.  Defaults to ``func.__name__``.
@@ -2059,7 +2064,7 @@ class FunctionalWorkflow:
         self._non_ctx_param_names = self._classify_signature(func)
 
         # Compute a stable signature hash
-        self.graph_signature_hash, self._legacy_graph_signature_hash = self._compute_signature_hashes()
+        self.graph_signature_hash, self._scoped_checkpoint_signature_hash = self._compute_signature_hashes()
 
         functools.update_wrapper(self, func)  # type: ignore[arg-type]
 
@@ -2340,7 +2345,7 @@ class FunctionalWorkflow:
         storage = checkpoint_storage or self._checkpoint_storage
         dependencies = self._discover_workflow_dependencies(self._func)
         step_wrappers, _ = dependencies
-        self.graph_signature_hash, self._legacy_graph_signature_hash = self._compute_signature_hashes(dependencies)
+        self.graph_signature_hash, self._scoped_checkpoint_signature_hash = self._compute_signature_hashes(dependencies)
 
         # Build context
         ctx = RunContext(self.name, streaming=streaming, run_kwargs=kwargs if kwargs else None)
@@ -2360,7 +2365,10 @@ class FunctionalWorkflow:
                     "Provide checkpoint_storage to build() or to this run."
                 )
             checkpoint = await storage.load(checkpoint_id)
-            if checkpoint.graph_signature_hash not in (self.graph_signature_hash, self._legacy_graph_signature_hash):
+            if checkpoint.graph_signature_hash not in (
+                self.graph_signature_hash,
+                self._scoped_checkpoint_signature_hash,
+            ):
                 raise ValueError(
                     f"Checkpoint '{checkpoint_id}' was created by a different version of workflow "
                     f"'{checkpoint.workflow_name}' and is not compatible with the current version. "
@@ -2372,7 +2380,7 @@ class FunctionalWorkflow:
             ctx._import_step_cache(step_cache_data)
             step_cache_auto_request_info_counts = checkpoint.state.get("_step_cache_auto_request_info_counts", {})
             ctx._import_step_cache_auto_request_info_counts(step_cache_auto_request_info_counts)
-            has_scoped_signature = checkpoint.graph_signature_hash == self.graph_signature_hash
+            has_scoped_signature = checkpoint.graph_signature_hash == self._scoped_checkpoint_signature_hash
             # Legacy-signed checkpoints may still carry scoped metadata when no scoped ID was allocated.
             if has_scoped_signature or "_auto_request_info_ids_by_scope" in checkpoint.state:
                 if "_auto_request_info_ids_by_scope" not in checkpoint.state:
@@ -2582,7 +2590,9 @@ class FunctionalWorkflow:
         token = _active_run_ctx.set(ctx)
         root_scope = _RequestInfoScope(
             ctx,
-            _encode_step_cache_key("explicit", f"workflow:{self.name}", self.graph_signature_hash, "request_info"),
+            _encode_step_cache_key(
+                "explicit", f"workflow:{self.name}", self._scoped_checkpoint_signature_hash, "request_info"
+            ),
         )
         root_scope_token = _active_request_info_scope.set(root_scope)
         release_task_tracking = _track_workflow_tasks()
@@ -2709,9 +2719,9 @@ class FunctionalWorkflow:
             # Require the scoped signature only once the checkpoint depends on scoped automatic IDs, so older
             # readers can still restore checkpoints that use only explicit IDs or no requests.
             graph_signature_hash=(
-                self.graph_signature_hash
+                self._scoped_checkpoint_signature_hash
                 if ctx._uses_scoped_request_info_ids and any(ctx._auto_request_info_ids_by_scope.values())
-                else self._legacy_graph_signature_hash
+                else self.graph_signature_hash
             ),
             previous_checkpoint_id=previous_checkpoint_id,
             state=state,
@@ -2731,10 +2741,10 @@ class FunctionalWorkflow:
         self,
         dependencies: tuple[set[StepWrapper[Any]], set[tuple[str, str, str]]] | None = None,
     ) -> tuple[str, str]:
-        """Build current and legacy signatures from the workflow code and reachable step definitions.
+        """Build the public topology hash and scoped checkpoint signature.
 
-        The current signature includes the request ID format. The legacy signature matches checkpoints
-        written before scoped request IDs.
+        The topology hash matches checkpoints written before scoped request IDs.
+        The scoped signature includes the request ID format.
         """
         discovered, function_signatures = (
             dependencies if dependencies is not None else self._discover_workflow_dependencies(self._func)
@@ -2754,12 +2764,12 @@ class FunctionalWorkflow:
             "steps": sorted(step_signatures),
             "functions": sorted(function_signatures),
         }
-        legacy_canonical = json.dumps(sig_data, sort_keys=True, separators=(",", ":"))
+        topology_canonical = json.dumps(sig_data, sort_keys=True, separators=(",", ":"))
         sig_data["request_info_ids"] = _SCOPED_REQUEST_INFO_ID_FORMAT
         canonical = json.dumps(sig_data, sort_keys=True, separators=(",", ":"))
         return (
+            hashlib.sha256(topology_canonical.encode("utf-8")).hexdigest(),
             hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
-            hashlib.sha256(legacy_canonical.encode("utf-8")).hexdigest(),
         )
 
     @classmethod
