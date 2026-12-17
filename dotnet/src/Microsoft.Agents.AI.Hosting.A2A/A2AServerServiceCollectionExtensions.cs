@@ -42,7 +42,7 @@ public static class A2AServerServiceCollectionExtensions
     /// Multi-user hosts must derive isolation keys from a trusted caller identity, for example by
     /// registering <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c>
     /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> with a claim that uniquely identifies the caller.
-    /// The server uses the <see cref="AgentIsolationKeyProvider"/> to scope the session store for
+    /// The server uses the <see cref="IsolationKeyProvider"/> to scope the session store for
     /// the default handler or the task store for a custom handler. Custom handlers must isolate
     /// any state they manage themselves.
     /// </para>
@@ -52,11 +52,12 @@ public static class A2AServerServiceCollectionExtensions
     /// with <c>RequireAuthorization()</c>.
     /// </para>
     /// </remarks>
-    public static IHostedAgentBuilder AddA2AServer(this IHostedAgentBuilder agentBuilder, Action<A2AServerRegistrationOptions>? configureOptions = null)
+    [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
+    public static IAgentHostBuilder AddA2AServer(this IAgentHostBuilder agentBuilder, Action<A2AServerRegistrationOptions>? configureOptions = null)
     {
         ArgumentNullException.ThrowIfNull(agentBuilder);
 
-        agentBuilder.ServiceCollection.AddA2AServer(agentBuilder.Name, configureOptions);
+        agentBuilder.Services.AddA2AServer(agentBuilder.Name, configureOptions);
 
         return agentBuilder;
     }
@@ -71,7 +72,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="builder"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IHostApplicationBuilder AddA2AServer(this IHostApplicationBuilder builder, string agentName, Action<A2AServerRegistrationOptions>? configureOptions = null)
@@ -94,7 +95,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="builder"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IHostApplicationBuilder AddA2AServer(this IHostApplicationBuilder builder, AIAgent agent, Action<A2AServerRegistrationOptions>? configureOptions = null)
@@ -116,7 +117,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="services"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IServiceCollection AddA2AServer(this IServiceCollection services, string agentName, Action<A2AServerRegistrationOptions>? configureOptions = null)
@@ -151,7 +152,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="services"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IServiceCollection AddA2AServer(this IServiceCollection services, AIAgent agent, Action<A2AServerRegistrationOptions>? configureOptions = null)
@@ -174,26 +175,20 @@ public static class A2AServerServiceCollectionExtensions
 
     private static A2AServer CreateA2AServer(IServiceProvider serviceProvider, AIAgent agent, A2AServerRegistrationOptions? options)
     {
-        var isolationKeyProvider = serviceProvider.GetService<AgentIsolationKeyProvider>();
+        var isolationKeyProvider = serviceProvider.GetService<IsolationKeyProvider>();
         var logger = (serviceProvider.GetService<ILoggerFactory>() ?? NullLoggerFactory.Instance).CreateLogger<A2AServer>();
 
         var agentHandler = serviceProvider.GetKeyedService<IAgentHandler>(agent.Name);
         if (agentHandler is null)
         {
-            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name);
+            // Without a registered store, sessions are ephemeral, but isolation rules still apply.
+            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name) ?? new NoopAgentSessionStore();
+            var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(serviceProvider, agent.Name);
 
-            // Ensure that we have an IsolationKeyScopedAgentSessionStore registered.
-            if (agentSessionStore?.GetService<IsolationKeyScopedAgentSessionStore>() is null)
-            {
-                agentSessionStore ??= new NoopAgentSessionStore();
-                agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
-            }
-
-            var hostAgent = new AIHostAgent(
-                innerAgent: agent,
-                sessionStore: agentSessionStore);
-
-            return new MessageOnlyA2AServer(new A2AAgentHandler(hostAgent, AgentRunMode.ReturnMessage), logger, options?.ServerOptions);
+            return new MessageOnlyA2AServer(
+                new A2AAgentHandler(agent, agentSessionStore, isolationFactory, AgentRunMode.ReturnMessage),
+                logger,
+                options?.ServerOptions);
         }
 
         ITaskStore taskStore = serviceProvider.GetKeyedService<ITaskStore>(agent.Name) ?? new InMemoryTaskStore();

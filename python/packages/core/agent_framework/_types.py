@@ -21,6 +21,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
+from copy import copy as shallow_copy
 from copy import deepcopy
 from datetime import datetime
 from inspect import isawaitable, ismethod
@@ -2465,6 +2466,16 @@ class Message(SerializationMixin):
         )
         self.raw_representation = raw_representation
 
+    def __copy__(self) -> Message:
+        """Shallow-copy all runtime fields without scanning for slots on plain messages."""
+        # Message stores all fields in __dict__, but subclasses can add slots that the mixin must copy.
+        # Keep provider objects by reference; callers detach the mutable containers they modify.
+        if type(self) is not Message:
+            return cast(Message, super().__copy__())
+        result = Message.__new__(Message)
+        result.__dict__ = self.__dict__.copy()
+        return result
+
     @property
     def text(self) -> str:
         """Returns the text content of the message.
@@ -2886,49 +2897,80 @@ def _coalesce_text_content(contents: list[Content], type_str: Literal["text", "t
     """
     if not contents:
         return
-    coalesced_contents: list[Content] = []
+    coalesced_contents: list[Content | list[Content]] = []
+    part_runs: dict[str, list[Content]] = {}
+    last_reasoning_part: dict[str, list[Content]] = {}
     run: list[Content] = []
     run_id: str | None = None
     run_has_text = False
     run_has_reasoning_text = False
 
     def flush() -> None:
-        nonlocal run_id, run_has_text, run_has_reasoning_text
+        nonlocal run, run_id, run_has_text, run_has_reasoning_text
         if run:
-            coalesced_contents.append(deepcopy(run[0]) if len(run) == 1 else _merge_content_run(run, type_str))
-            run.clear()
+            coalesced_contents.append(run)
+            run = []
         run_id = None
         run_has_text = run_has_reasoning_text = False
 
     for content in contents:
         if content.type != type_str:
             flush()
+            part_runs.clear()
+            last_reasoning_part.clear()
             coalesced_contents.append(content)
             continue
-        if run:
-            if type_str == "text":
-                # A folded run keeps the first chunk's value for this key, so the
-                # run head alone decides whether the next chunk joins or splits.
-                if _model_output_kind(run[0].additional_properties) != _model_output_kind(
-                    content.additional_properties
-                ):
-                    flush()
+        props = content.additional_properties
+        part_id = get_namespaced_value(props, "core", "stream_part_id")
+        if isinstance(part_id, str) and part_id:
+            reasoning_id = content.id if type_str == "text_reasoning" else None
+            marker_updates: list[Content] = []
+            if reasoning_id and run_id == reasoning_id and not run_has_text:
+                marker_updates, run = run, []
+            flush()
+            if part_id not in part_runs:
+                part_runs[part_id] = marker_updates
+                coalesced_contents.append(part_runs[part_id])
             else:
-                other_id: str | None = getattr(content, "id", None)
-                if (run_id and other_id and run_id != other_id) or (
-                    run_has_text
-                    and getattr(content, "text", None)
-                    and (run_has_reasoning_text != _has_reasoning_text_marker(content.additional_properties))
-                ):
-                    flush()
-        run.append(content)
-        if type_str == "text_reasoning":
-            run_id = run_id or getattr(content, "id", None)
-            run_has_text = run_has_text or bool(getattr(content, "text", None))
-            run_has_reasoning_text = run_has_reasoning_text or _has_reasoning_text_marker(content.additional_properties)
+                part_runs[part_id].extend(marker_updates)
+            part_runs[part_id].append(content)
+            if reasoning_id:
+                last_reasoning_part[reasoning_id] = part_runs[part_id]
+        else:
+            if (
+                type_str == "text_reasoning"
+                and content.id
+                and not content.text
+                and content.merge_mode != "replace"
+                and (reasoning_part := last_reasoning_part.get(content.id)) is not None
+            ):
+                # Preserve the item-level marker on existing reasoning content, not as a blank part.
+                reasoning_part.append(content)
+                continue
+            if run:
+                if type_str == "text":
+                    if _model_output_kind(run[0].additional_properties) != _model_output_kind(props):
+                        flush()
+                else:
+                    other_id: str | None = getattr(content, "id", None)
+                    if (run_id and other_id and run_id != other_id) or (
+                        run_has_text
+                        and getattr(content, "text", None)
+                        and (run_has_reasoning_text != _has_reasoning_text_marker(props))
+                    ):
+                        flush()
+            run.append(content)
+            if type_str == "text_reasoning":
+                run_id = run_id or getattr(content, "id", None)
+                run_has_text = run_has_text or bool(getattr(content, "text", None))
+                run_has_reasoning_text = run_has_reasoning_text or _has_reasoning_text_marker(props)
     flush()
     contents.clear()
-    contents.extend(coalesced_contents)
+    for entry in coalesced_contents:
+        if isinstance(entry, Content):
+            contents.append(entry)
+        else:
+            contents.append(deepcopy(entry[0]) if len(entry) == 1 else _merge_content_run(entry, type_str))
 
 
 def _content_items_text(items: Any) -> str | None:
@@ -3798,8 +3840,8 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
 
     @property
     def text(self) -> str:
-        """Get the concatenated text of all messages."""
-        return "".join(msg.text for msg in self.messages) if self.messages else ""
+        """Get the concatenated text of all messages, with a newline between non-empty message texts."""
+        return "\n".join(text for msg in self.messages if (text := msg.text))
 
     @property
     def value(self) -> ResponseModelT | None:
@@ -4191,6 +4233,54 @@ def map_chat_to_agent_update(update: ChatResponseUpdate, agent_name: str | None)
     )
     _copy_operation_state(update, agent_update)
     return agent_update
+
+
+_UsageUpdateT = TypeVar("_UsageUpdateT", AgentResponseUpdate, ChatResponseUpdate)
+
+
+class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
+    """Project usage of consecutive inner streams as cumulative usage of one outer stream.
+
+    Each inner stream (for example one agent run) restarts its cumulative ``replace`` usage snapshots. Once an
+    inner stream completes, later ``replace`` snapshots are rebased onto the usage of the completed inner streams,
+    so a consumer that honors ``replace`` keeps that earlier usage. ``append`` usage passes through unchanged, and
+    the first inner stream is never changed.
+
+    Call ``project`` for every update the outer stream yields and ``complete_inner_stream`` after each inner stream.
+    """
+
+    def __init__(self) -> None:
+        self._completed_usage: UsageDetails | None = None
+        self._inner_usage: UsageDetails | None = None
+
+    def project(self, update: _UsageUpdateT) -> _UsageUpdateT:
+        """Return ``update`` with its ``replace`` usage rebased onto completed inner streams, without mutating it."""
+        projected_contents: list[Content] | None = None
+        for index, content in enumerate(update.contents):
+            if content.type != "usage":
+                continue
+            if content.merge_mode == "replace":
+                self._inner_usage = deepcopy(content.usage_details)
+            else:
+                self._inner_usage = add_usage_details(self._inner_usage, content.usage_details)
+            if self._completed_usage is None or content.merge_mode != "replace":
+                continue
+            if projected_contents is None:
+                projected_contents = list(update.contents)
+            projected_content = shallow_copy(content)
+            projected_content.usage_details = add_usage_details(self._completed_usage, content.usage_details)
+            projected_contents[index] = projected_content
+        if projected_contents is None:
+            return update
+        projected_update = shallow_copy(update)
+        projected_update.contents = projected_contents
+        return projected_update
+
+    def complete_inner_stream(self) -> None:
+        """Fold the usage of the current inner stream into the completed usage."""
+        if self._inner_usage is not None:
+            self._completed_usage = add_usage_details(self._completed_usage, self._inner_usage)
+        self._inner_usage = None
 
 
 # Type variables for ResponseStream

@@ -177,6 +177,152 @@ public class OpenAIResponsesTests
     }
 
     [Fact]
+    public void WriteResponse_WithMcpContent_RendersMcpApprovalAndCallItems()
+    {
+        // Arrange
+        McpServerToolCallContent approvalCall = new("mcpr_1", "docs_search", "microsoft_learn")
+        {
+            Arguments = new Dictionary<string, object?> { ["query"] = "Stream" }
+        };
+        AgentResponse response = new(
+        [
+            new ChatMessage(ChatRole.Assistant,
+            [
+                new ToolApprovalRequestContent("mcpr_1", approvalCall),
+                new ToolApprovalResponseContent("mcpr_1", approved: true, approvalCall) { Reason = "Allowed" },
+                new McpServerToolCallContent("mcp_same_msg", "docs_search", "microsoft_learn")
+                {
+                    Arguments = new Dictionary<string, object?> { ["query"] = "Stream" }
+                },
+                new McpServerToolResultContent("mcp_same_msg") { Outputs = [new TextContent("Same msg result")] },
+                new McpServerToolCallContent("mcp_cross_msg", "lookup", "microsoft_learn"),
+                new McpServerToolCallContent("mcp_uncompleted", "pending", "microsoft_learn")
+            ]),
+            new ChatMessage(ChatRole.Assistant,
+            [
+                new McpServerToolResultContent("mcp_cross_msg") { Outputs = [new TextContent("Cross msg result")] }
+            ])
+        ]);
+
+        // Act
+        JsonElement payload = OpenAIResponses.WriteResponse(response, "resp_mcp_1");
+        List<JsonElement> outputItems = payload.GetProperty("output").EnumerateArray().ToList();
+
+        // Assert
+        Assert.Equal(5, outputItems.Count);
+        Assert.Equal("mcp_approval_request", outputItems[0].GetProperty("type").GetString());
+        Assert.Equal("mcpr_1", outputItems[0].GetProperty("id").GetString());
+        Assert.Equal("microsoft_learn", outputItems[0].GetProperty("server_label").GetString());
+
+        Assert.Equal("mcp_approval_response", outputItems[1].GetProperty("type").GetString());
+        Assert.Equal("mcpr_1", outputItems[1].GetProperty("approval_request_id").GetString());
+        Assert.True(outputItems[1].GetProperty("approve").GetBoolean());
+        Assert.Equal("Allowed", outputItems[1].GetProperty("reason").GetString());
+
+        Assert.Equal("mcp_call", outputItems[2].GetProperty("type").GetString());
+        Assert.Equal("mcp_same_msg", outputItems[2].GetProperty("id").GetString());
+        Assert.Equal("Same msg result", outputItems[2].GetProperty("output").GetString());
+
+        Assert.Equal("mcp_call", outputItems[3].GetProperty("type").GetString());
+        Assert.Equal("mcp_cross_msg", outputItems[3].GetProperty("id").GetString());
+        Assert.Equal("Cross msg result", outputItems[3].GetProperty("output").GetString());
+
+        Assert.Equal("mcp_call", outputItems[4].GetProperty("type").GetString());
+        Assert.Equal("mcp_uncompleted", outputItems[4].GetProperty("id").GetString());
+        Assert.False(outputItems[4].TryGetProperty("output", out _));
+    }
+
+    [Fact]
+    public void ToAgentRunRequest_WithMcpAndLocalApprovalResponses_ReconstructsMatchingToolCalls()
+    {
+        // Arrange
+        using var doc = JsonDocument.Parse(
+            """
+            {
+              "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                  {
+                    "type": "function_approval_response",
+                    "request_id": "mcpr_1",
+                    "approved": true,
+                    "function_call": {
+                      "id": "mcpr_1",
+                      "name": "docs_search",
+                      "server_label": "microsoft_learn",
+                      "arguments": { "query": "Stream" }
+                    }
+                  },
+                  {
+                    "type": "function_approval_response",
+                    "request_id": "req_local_1",
+                    "approved": false,
+                    "function_call": {
+                      "id": "call_local_1",
+                      "name": "get_weather",
+                      "arguments": { "city": "Seattle" }
+                    }
+                  }
+                ]
+              }]
+            }
+            """);
+
+        // Act
+        OpenAIResponsesRunRequest request = OpenAIResponses.ToAgentRunRequest(doc.RootElement);
+
+        // Assert
+        ChatMessage message = Assert.Single(request.Messages);
+        List<ToolApprovalResponseContent> responses = message.Contents.OfType<ToolApprovalResponseContent>().ToList();
+        Assert.Equal(2, responses.Count);
+
+        McpServerToolCallContent mcpCall = Assert.IsType<McpServerToolCallContent>(responses[0].ToolCall);
+        Assert.Equal("mcpr_1", responses[0].RequestId);
+        Assert.True(responses[0].Approved);
+        Assert.Equal("docs_search", mcpCall.Name);
+        Assert.Equal("microsoft_learn", mcpCall.ServerName);
+        Assert.Equal("Stream", mcpCall.Arguments?["query"]?.ToString());
+
+        FunctionCallContent localCall = Assert.IsType<FunctionCallContent>(responses[1].ToolCall);
+        Assert.Equal("req_local_1", responses[1].RequestId);
+        Assert.False(responses[1].Approved);
+        Assert.Equal("get_weather", localCall.Name);
+        Assert.Equal("Seattle", localCall.Arguments?["city"]?.ToString());
+    }
+
+    [Theory]
+    [InlineData("", "docs_search")]
+    [InlineData("mcpr_1", "")]
+    public void ToAgentRunRequest_WithEmptyMcpApprovalCallIdentity_ThrowsArgumentException(string callId, string toolName)
+    {
+        // Arrange
+        using var doc = JsonDocument.Parse(
+            $$"""
+            {
+              "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                  "type": "function_approval_response",
+                  "request_id": "mcpr_1",
+                  "approved": true,
+                  "function_call": {
+                    "id": "{{callId}}",
+                    "name": "{{toolName}}",
+                    "server_label": "microsoft_learn",
+                    "arguments": {}
+                  }
+                }]
+              }]
+            }
+            """);
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>("body", () => OpenAIResponses.ToAgentRunRequest(doc.RootElement));
+    }
+
+    [Fact]
     public void WriteResponse_InformationalOnlyFunctionCallAndPairedResult_AreOmitted()
     {
         // Arrange
@@ -892,6 +1038,88 @@ public class OpenAIResponsesTests
         Assert.Equal(2, finalOutput.Count);
         Assert.Equal("call_client", finalOutput[0].GetProperty("call_id").GetString());
         Assert.Equal("call_orphan", finalOutput[1].GetProperty("call_id").GetString());
+    }
+
+    [Fact]
+    public async Task WriteResponseStreamAsync_InterleavedMcpApprovalAndInformationalFunctionCalls_PreservesMcpAndContiguousOutputIndexAsync()
+    {
+        // Arrange
+        static async IAsyncEnumerable<AgentResponseUpdate> GetUpdatesAsync()
+        {
+#pragma warning disable MEAI001
+            yield return new AgentResponseUpdate(
+                ChatRole.Assistant,
+                [
+                    new ToolApprovalRequestContent(
+                        "req_local",
+                        new FunctionCallContent("call_local_approve", "approve_me")),
+                    new McpServerToolCallContent("mcp_done", "docs_search", "microsoft_learn")
+                    {
+                        Arguments = new Dictionary<string, object?> { ["query"] = "Responses" }
+                    },
+                    new McpServerToolCallContent("mcp_pending", "lookup", "microsoft_learn")
+                ])
+            {
+                MessageId = "msg_1"
+            };
+#pragma warning restore MEAI001
+            yield return new AgentResponseUpdate(
+                ChatRole.Assistant,
+                [new FunctionCallContent("call_server", "server_tool") { InformationalOnly = true }])
+            {
+                MessageId = "msg_2"
+            };
+            yield return new AgentResponseUpdate(
+                ChatRole.Tool,
+                [new FunctionResultContent("call_server", "server_result")])
+            {
+                MessageId = "msg_3"
+            };
+            yield return new AgentResponseUpdate(
+                ChatRole.Assistant,
+                [new McpServerToolResultContent("mcp_done") { Outputs = [new TextContent("MCP docs result")] }])
+            {
+                MessageId = "msg_4"
+            };
+            yield return new AgentResponseUpdate(
+                ChatRole.Assistant,
+                [new FunctionCallContent("call_client", "client_tool")])
+            {
+                MessageId = "msg_5"
+            };
+            await Task.CompletedTask;
+        }
+
+        // Act
+        List<JsonElement> events = await CollectStreamEventsAsync(GetUpdatesAsync(), "resp_stream_mcp_interleaved");
+
+        // Assert
+        Assert.Contains(events, e =>
+            string.Equals(e.GetProperty("type").GetString(), "response.function_approval.requested", StringComparison.Ordinal) &&
+            string.Equals(e.GetProperty("request_id").GetString(), "req_local", StringComparison.Ordinal));
+
+        List<JsonElement> addedItems = events
+            .Where(e => string.Equals(e.GetProperty("type").GetString(), "response.output_item.added", StringComparison.Ordinal))
+            .ToList();
+        Assert.Equal(3, addedItems.Count);
+        Assert.Equal(0, addedItems[0].GetProperty("output_index").GetInt32());
+        Assert.Equal("mcp_call", addedItems[0].GetProperty("item").GetProperty("type").GetString());
+        Assert.Equal("mcp_done", addedItems[0].GetProperty("item").GetProperty("id").GetString());
+
+        Assert.Equal(1, addedItems[1].GetProperty("output_index").GetInt32());
+        Assert.Equal("function_call", addedItems[1].GetProperty("item").GetProperty("type").GetString());
+        Assert.Equal("call_client", addedItems[1].GetProperty("item").GetProperty("call_id").GetString());
+
+        Assert.Equal(2, addedItems[2].GetProperty("output_index").GetInt32());
+        Assert.Equal("mcp_call", addedItems[2].GetProperty("item").GetProperty("type").GetString());
+        Assert.Equal("mcp_pending", addedItems[2].GetProperty("item").GetProperty("id").GetString());
+
+        JsonElement completed = events.Last(e => string.Equals(e.GetProperty("type").GetString(), "response.completed", StringComparison.Ordinal));
+        List<JsonElement> finalOutput = completed.GetProperty("response").GetProperty("output").EnumerateArray().ToList();
+        Assert.Equal(3, finalOutput.Count);
+        Assert.Equal("mcp_done", finalOutput[0].GetProperty("id").GetString());
+        Assert.Equal("call_client", finalOutput[1].GetProperty("call_id").GetString());
+        Assert.Equal("mcp_pending", finalOutput[2].GetProperty("id").GetString());
     }
 
     private static async Task<List<JsonElement>> CollectStreamEventsAsync(

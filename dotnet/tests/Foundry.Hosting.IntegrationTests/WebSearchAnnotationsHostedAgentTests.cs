@@ -31,6 +31,7 @@ public sealed class WebSearchAnnotationsHostedAgentTests(
         // Arrange
         ResponsesClient responses = this._fixture.AgentResponsesClient;
         CreateResponseOptions options = CreateRequest();
+        options.StreamingEnabled = true;
         using CancellationTokenSource timeout = new(s_timeout);
         List<UriCitationMessageAnnotation> annotations = [];
         StreamingResponseCompletedUpdate? completed = null;

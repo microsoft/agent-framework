@@ -68,7 +68,7 @@ public sealed class DefaultMcpToolHandler : IMcpToolHandler
     {
         get;
         init => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
-    } = 4 * 1024 * 1024;
+    } = McpResponseLimitHandler.DefaultMaxResponseBodyBytes;
 
     /// <summary>
     /// Gets or initializes the maximum decoded size of an individual SSE event, including its framing, in bytes.
@@ -81,7 +81,7 @@ public sealed class DefaultMcpToolHandler : IMcpToolHandler
     {
         get;
         init => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
-    } = 4 * 1024 * 1024;
+    } = McpResponseLimitHandler.DefaultMaxSseEventBytes;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DefaultMcpToolHandler"/> class with allowed hosts

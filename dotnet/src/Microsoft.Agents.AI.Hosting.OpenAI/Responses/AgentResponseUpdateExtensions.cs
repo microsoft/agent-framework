@@ -62,6 +62,10 @@ internal static class AgentResponseUpdateExtensions
         // streaming) or when the stream ends (confirming client-executable calls / orphan results).
         List<AgentResponseUpdate>? bufferedUpdates = null;
 
+        // Stash MCP tool calls by CallId so the result can emit a combined mcp_call item,
+        // matching the OpenAI Responses wire format where call and result share one item.
+        Dictionary<string, McpServerToolCallContent>? pendingMcpCalls = null;
+
         AgentResponseUpdate? previousUpdate = null;
         StreamingEventGenerator? generator = null;
         while (await updateEnumerator.MoveNextAsync().ConfigureAwait(false))
@@ -120,6 +124,39 @@ internal static class AgentResponseUpdateExtensions
             cancellationToken.ThrowIfCancellationRequested();
             OnEvent(evt);
             yield return evt;
+        }
+
+        // Flush any MCP tool calls that reached stream completion without a matching result.
+        if (pendingMcpCalls is { Count: > 0 })
+        {
+            foreach (McpServerToolCallContent pendingCall in pendingMcpCalls.Values)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                outputIndex = items.Count;
+                MCPCallItemResource mcpItem = McpCallEventGenerator.CreateItemResource(
+                    pendingCall,
+                    result: null,
+                    context.JsonSerializerOptions);
+
+                StreamingOutputItemAdded added = new()
+                {
+                    SequenceNumber = seq.Increment(),
+                    OutputIndex = outputIndex,
+                    Item = mcpItem
+                };
+                OnEvent(added);
+                yield return added;
+
+                cancellationToken.ThrowIfCancellationRequested();
+                StreamingOutputItemDone done = new()
+                {
+                    SequenceNumber = seq.Increment(),
+                    OutputIndex = outputIndex,
+                    Item = mcpItem
+                };
+                OnEvent(done);
+                yield return done;
+            }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -260,7 +297,8 @@ internal static class AgentResponseUpdateExtensions
             {
                 // Finalize the current generator and derive outputIndex from completed output items
                 // so updates that emit no output item (omitted informational-only tool messages,
-                // local DevUI approval events, or usage-only updates) do not leave gaps in output_index.
+                // buffered MCP calls, local DevUI approval events, or usage-only updates)
+                // do not create gaps against response.output.
                 if (generator is not null)
                 {
                     foreach (var evt in generator.Complete())
@@ -314,6 +352,21 @@ internal static class AgentResponseUpdateExtensions
                     continue;
                 }
 
+                // Stash MCP tool calls for later correlation with their results.
+                // The OpenAI mcp_call item combines call and result into a single output item.
+                if (content is McpServerToolCallContent mcpCall)
+                {
+                    (pendingMcpCalls ??= new(StringComparer.Ordinal))[mcpCall.CallId] = mcpCall;
+                    continue;
+                }
+
+                // Skip orphaned MCP results before closing any active generator or advancing outputIndex.
+                if (content is McpServerToolResultContent orphanMcpResult &&
+                    pendingMcpCalls?.ContainsKey(orphanMcpResult.CallId) != true)
+                {
+                    continue;
+                }
+
                 // Create a new generator if there is no existing one or the existing one does not support the content.
                 if (generator?.IsSupported(content) != true)
                 {
@@ -338,7 +391,8 @@ internal static class AgentResponseUpdateExtensions
                         TextReasoningContent => new TextReasoningContentEventGenerator(context.IdGenerator, seq, outputIndex),
                         FunctionCallContent => new FunctionCallEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
                         FunctionResultContent => new FunctionResultEventGenerator(context.IdGenerator, seq, outputIndex),
-                        ToolApprovalRequestContent => new ToolApprovalRequestEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
+                        McpServerToolResultContent when pendingMcpCalls is not null => new McpCallEventGenerator(seq, outputIndex, context.JsonSerializerOptions, pendingMcpCalls),
+                        ToolApprovalRequestContent { ToolCall: FunctionCallContent or McpServerToolCallContent } => new ToolApprovalRequestEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
                         ToolApprovalResponseContent => new ToolApprovalResponseEventGenerator(context.IdGenerator, seq, outputIndex),
                         ErrorContent => new ErrorContentEventGenerator(context.IdGenerator, seq, outputIndex),
                         UriContent uriContent when uriContent.HasTopLevelMediaType("image") => new ImageContentEventGenerator(context.IdGenerator, seq, outputIndex),

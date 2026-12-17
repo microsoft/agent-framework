@@ -92,6 +92,7 @@ public sealed class SteerableLongRunningHostedAgentTests(
         using CancellationTokenSource timeoutSource = new(timeout);
         string? responseId = null;
         StringBuilder text = new();
+        options.StreamingEnabled = true;
 
         await using AsyncStreamingResult<StreamingResponseUpdate> stream =
             await responses.CreateResponseStreamingAsync(options, timeoutSource.Token);

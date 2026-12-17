@@ -43,7 +43,10 @@ jobs:
           while IFS= read -r skill_file; do
             [[ -z "$skill_file" ]] && continue
             found_skill=1
-            uvx --from "skills-ref==0.1.1" agentskills validate "$(dirname "$skill_file")"
+            env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_FIND_LINKS \
+              uvx --no-config --default-index https://pypi.org/simple \
+              --exclude-newer "7 days" --from "skills-ref==0.1.1" \
+              agentskills validate "$(dirname "$skill_file")"
           done < <(find skills -mindepth 2 -maxdepth 2 -name SKILL.md -print | sort)
 
           if (( found_skill == 0 )); then

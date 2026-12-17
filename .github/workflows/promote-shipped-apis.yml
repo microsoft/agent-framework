@@ -114,7 +114,7 @@ jobs:
 
           git checkout -B $prBranch
           git add dotnet/src/**/PublicAPI.*.txt
-          git commit -m "chore: promote shipped .NET APIs"
+          git commit -m "chore(dotnet:tooling): promote shipped APIs"
           git push --force-with-lease --set-upstream origin $prBranch
 
       - name: Create new PR
@@ -125,7 +125,7 @@ jobs:
         run: |
           $branch = $env:BRANCH
           $prBranch = "promote-shipped-apis-$branch"
-          $title = "chore: promote shipped .NET APIs for $branch"
+          $title = "chore(dotnet:tooling): promote shipped APIs for $branch"
           $body = "Automatically promotes entries from PublicAPI.Unshipped.txt to PublicAPI.Shipped.txt for released .NET packages."
 
           gh pr create --title $title --base $branch --head $prBranch --body $body

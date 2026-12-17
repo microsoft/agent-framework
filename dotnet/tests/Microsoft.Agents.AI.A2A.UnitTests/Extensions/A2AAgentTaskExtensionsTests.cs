@@ -132,6 +132,32 @@ public sealed class A2AAgentTaskExtensionsTests
         Assert.Equal("response", result[0].Contents[0].ToString());
     }
 
+    /// <summary>Each artifact is kept as a separate message without changing task output order.</summary>
+    [Fact]
+    public void ToChatMessages_WithMultipleArtifacts_PreservesMessageBoundaries()
+    {
+        // Arrange
+        var task = new AgentTask
+        {
+            Id = "inventory",
+            Artifacts =
+            [
+                new Artifact { Parts = [Part.FromText("Notebooks: 3")] },
+                new Artifact { Parts = [Part.FromText("Pencils: 8")] },
+            ],
+            Status = new TaskStatus { State = TaskState.Completed },
+        };
+
+        // Act
+        IList<ChatMessage>? messages = task.ToChatMessages();
+
+        // Assert
+        Assert.NotNull(messages);
+        Assert.Collection(messages,
+            message => Assert.Equal("Notebooks: 3", message.Text),
+            message => Assert.Equal("Pencils: 8", message.Text));
+    }
+
     [Fact]
     public void ToAIContents_WithMultipleArtifacts_FlattenAllContents()
     {

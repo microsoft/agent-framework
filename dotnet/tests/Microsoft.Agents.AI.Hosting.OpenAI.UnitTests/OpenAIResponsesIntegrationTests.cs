@@ -1137,9 +1137,8 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
-        IHostedAgentBuilder agentBuilder = builder
-            .AddAIAgent(AgentName, "You are a helpful assistant.", chatClient)
-            .WithAITool(function);
+        IAgentHostBuilder agentBuilder = builder
+            .AddAIAgent(AgentName, (_, name) => new ChatClientAgent(chatClient, "You are a helpful assistant.", name, tools: [function]));
         builder.AddOpenAIResponses();
         builder.AddOpenAIConversations();
 
@@ -1895,7 +1894,7 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient(responseText);
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         builder.AddOpenAIResponses();
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: "chat-client");
 
         this._app = builder.Build();
         AIAgent agent = this._app.Services.GetRequiredKeyedService<AIAgent>(agentName);
@@ -1918,7 +1917,7 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         builder.AddOpenAIResponses();
         builder.AddOpenAIConversations();
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: "chat-client");
 
         this._app = builder.Build();
         AIAgent agent = this._app.Services.GetRequiredKeyedService<AIAgent>(agentName);
@@ -1939,7 +1938,7 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
         builder.WebHost.UseTestServer();
 
         builder.Services.AddKeyedSingleton($"chat-client-{agentName}", chatClient);
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: $"chat-client-{agentName}");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: $"chat-client-{agentName}");
         builder.AddOpenAIResponses();
         builder.AddOpenAIConversations();
 
@@ -1966,7 +1965,7 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
         builder.WebHost.UseTestServer();
 
         builder.Services.AddKeyedSingleton($"chat-client-{agentName}", chatClient);
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: $"chat-client-{agentName}");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: $"chat-client-{agentName}");
         builder.AddOpenAIResponses();
 
         this._app = builder.Build();
@@ -1990,9 +1989,8 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
 
-        IHostedAgentBuilder agentBuilder = builder
-            .AddAIAgent(agentName, "You are a helpful assistant.", chatClient)
-            .WithAITool(tool);
+        IAgentHostBuilder agentBuilder = builder
+            .AddAIAgent(agentName, (_, name) => new ChatClientAgent(chatClient, "You are a helpful assistant.", name, tools: [tool]));
         builder.AddOpenAIResponses();
 
         this._app = builder.Build();
@@ -2041,7 +2039,7 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
         {
             IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient(responseText);
             builder.Services.AddKeyedSingleton($"chat-client-{name}", mockChatClient);
-            builder.AddAIAgent(name, instructions, chatClientServiceKey: $"chat-client-{name}");
+            builder.AddChatClientAgent(name, instructions, chatClientServiceKey: $"chat-client-{name}");
         }
 
         builder.AddOpenAIResponses();

@@ -52,7 +52,7 @@ Each agent service only needs to map the standard OpenAI API endpoints — no cu
 
 ```csharp
 // In the agent service's Program.cs
-builder.AddAIAgent("writer", "You write short stories.");
+builder.AddChatClientAgent("writer", "You write short stories.");
 builder.Services.AddOpenAIResponses();
 builder.Services.AddOpenAIConversations();
 
@@ -115,6 +115,17 @@ You can specify a fixed host port for the DevUI web interface:
 
 ```csharp
 builder.AddDevUI("devui", port: 8090);
+```
+
+## Polyglot AppHost support
+
+`AddDevUI`, `WithAgentService`, `DevUIResource`, and `AgentEntityInfo` are exported through the Aspire Type System (ATS), so polyglot Aspire AppHosts (such as TypeScript AppHosts) can register DevUI and wire up agent backends:
+
+```ts
+const devui = await builder.addDevUI("devui");
+await devui.withAgentService(writerAgent, {
+  agents: [{ id: "writer", description: "Writes short stories" }],
+});
 ```
 
 ## Additional documentation

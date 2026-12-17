@@ -81,9 +81,11 @@ Teaches the assistant to work with *your* data safely.
   > `file_access_read_lines`, `file_access_ls`, `file_access_grep`). Auto-approval
   > rules may match by name,
   > so any other local tool registered under one of these names — for example a
-  > tool with a caller-configurable name such as the shell tool — may also be
-  > auto-approved, bypassing the human approval boundary. Ensure no other tool
-  > collides with these reserved names.
+  > tool with a caller-configurable name such as the shell tool, or a tool loaded
+  > from a directly connected MCP server, which chooses its own tool names — may
+  > also be auto-approved, bypassing the human approval boundary. Ensure no other
+  > tool collides with these reserved names: set `tool_name_prefix` or
+  > `allowed_tools` on MCP tools.
 - **Durable memory, two ways:**
   - **File memory** (coarse-grained, explicit) — the agent reads/writes files such as
     `watchlist.md`. File memory is on by default; its files live on disk under

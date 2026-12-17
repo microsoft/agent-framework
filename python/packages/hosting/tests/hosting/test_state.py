@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Mapping
 from typing import Any, Literal, overload
 
@@ -277,6 +278,22 @@ class TestAgentState:
         assert session.session_id == pre_existing.session_id
         assert len(agent.created_sessions) == 0
 
+    @pytest.mark.parametrize("fixture_name", ["build_workflow_agent", "build_functional_workflow_agent"])
+    def test_rejects_workflow_agent_instance(self, fixture_name: str) -> None:
+        target = _workflow_fixture(fixture_name)()
+
+        with pytest.raises(TypeError, match=type(target).__name__):
+            AgentState(target)
+
+    @pytest.mark.parametrize("cache_target", [True, False])
+    @pytest.mark.parametrize("fixture_name", ["build_workflow_agent", "build_functional_workflow_agent"])
+    async def test_rejects_workflow_agent_from_factory(self, fixture_name: str, cache_target: bool) -> None:
+        target = _workflow_fixture(fixture_name)()
+        state = AgentState(lambda: target, cache_target=cache_target)
+
+        with pytest.raises(TypeError, match=type(target).__name__):
+            await state.get_target()
+
 
 class TestWorkflowState:
     def test_accepts_workflow_target_instance(self) -> None:
@@ -381,10 +398,84 @@ class TestWorkflowState:
         state: WorkflowState[Workflow] = WorkflowState(builder, cache_target=False)
 
         first = await state.get_target()
-        second = await state.get_target()
+        with pytest.warns(UserWarning, match="from an earlier call"):
+            second = await state.get_target()
         await run_workflow(first, "FIRST_CALLER", stream=stream)
         await run_workflow(second, "SECOND_CALLER", stream=stream)
 
         assert first is not second
         assert first.get_start_executor() is second.get_start_executor()
         assert client.calls[-1] == ["FIRST_CALLER", "response", "SECOND_CALLER"]
+
+    def test_warns_once_when_cached_instance_has_agent_executors(self) -> None:
+        workflow = _workflow_fixture("build_agent_executor_workflow")(_workflow_fixture("RecordingClient")())
+
+        with pytest.warns(UserWarning, match=r"reuses one workflow.*AgentExecutor\(s\) worker"):
+            WorkflowState(workflow)
+
+    def test_warns_when_cached_instance_has_agent_executors_in_a_sub_workflow(self) -> None:
+        workflow = _workflow_fixture("build_nested_agent_executor_workflow")(_workflow_fixture("RecordingClient")())
+
+        with pytest.warns(UserWarning, match=r"reuses one workflow.*AgentExecutor\(s\) worker"):
+            WorkflowState(workflow)
+
+    async def test_warns_once_when_cached_factory_result_has_agent_executors(self) -> None:
+        build_workflow = _workflow_fixture("build_agent_executor_workflow")
+        client = _workflow_fixture("RecordingClient")()
+        state: WorkflowState[Workflow] = WorkflowState(lambda: build_workflow(client))
+
+        with pytest.warns(UserWarning, match="reuses one workflow") as record:
+            await state.get_target()
+            await state.get_target()
+
+        assert len(record) == 1
+
+    async def test_warns_when_uncached_builder_reuses_agent_executors(self) -> None:
+        builder = _workflow_fixture("agent_executor_workflow_builder")(_workflow_fixture("RecordingClient")())
+        state: WorkflowState[Workflow] = WorkflowState(builder, cache_target=False)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            await state.get_target()
+        with pytest.warns(UserWarning, match=r"cache_target=False.*worker from an earlier call") as record:
+            await state.get_target()
+            await state.get_target()
+
+        assert len(record) == 1
+
+    @pytest.mark.parametrize(
+        ("fixture_name", "cache_target"),
+        [("build_echo_workflow", True), ("build_echo_workflow", False), ("build_agent_executor_workflow", False)],
+    )
+    async def test_does_not_warn_without_shared_agent_executors(self, fixture_name: str, cache_target: bool) -> None:
+        fixture = _workflow_fixture(fixture_name)
+        client = _workflow_fixture("RecordingClient")()
+
+        def create_workflow() -> Workflow:
+            return fixture(client) if fixture_name == "build_agent_executor_workflow" else fixture()
+
+        state: WorkflowState[Workflow] = WorkflowState(create_workflow, cache_target=cache_target)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            await state.get_target()
+            await state.get_target()
+
+
+class TestScopedSessionKey:
+    def test_binds_session_id_to_owner(self) -> None:
+        key = agent_framework_hosting.scoped_session_key("user-a", "session-1")
+
+        assert key == agent_framework_hosting.scoped_session_key("user-a", "session-1")
+        assert len(key) == 64
+        assert "user-a" not in key and "session-1" not in key
+        assert key != agent_framework_hosting.scoped_session_key("user-b", "session-1")
+        # Framing prevents two different (owner, session_id) pairs from joining into one key.
+        assert agent_framework_hosting.scoped_session_key("a:b", "c") != agent_framework_hosting.scoped_session_key(
+            "a", "b:c"
+        )
+
+    @pytest.mark.parametrize(("owner", "session_id"), [("", "session-1"), ("user-a", "")])
+    def test_rejects_empty_values(self, owner: str, session_id: str) -> None:
+        with pytest.raises(ValueError, match="non-empty"):
+            agent_framework_hosting.scoped_session_key(owner, session_id)
