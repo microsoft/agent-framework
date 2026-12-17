@@ -1587,6 +1587,23 @@ class FunctionTool(SerializationMixin):
         if _argument_authority_token(dict(approval_visible_arguments), boundary="approval") != approved_token:
             raise _FunctionArgumentsChangedAfterApproval(approval_visible_arguments)
 
+    def _active_security_materialization(
+        self,
+        context: FunctionInvocationContext | None,
+    ) -> tuple[FunctionInvocationContext, Callable[[Any], None]] | None:
+        """Return the active security context and its materializer when this call runs on that context."""
+        security_materialization = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.get()
+        if security_materialization is None:
+            return None
+        active_context, materialize, origin_task = security_materialization
+        if (
+            asyncio.current_task() is origin_task
+            and active_context.function is self
+            and (context is None or context is active_context)
+        ):
+            return active_context, materialize
+        return None
+
     @overload
     async def invoke(
         self,
@@ -1647,7 +1664,9 @@ class FunctionTool(SerializationMixin):
                 ``context.metadata["call_id"]``. Omitting it clears the context's call identity.
                 Occurrence metadata supplied with a matching context call ID is preserved;
                 changing or omitting the call ID clears it. Identity metadata is updated before
-                argument and security validation, including when invocation fails.
+                argument and security validation, including when invocation fails. When
+                ``context`` is omitted and the call adopts the active label-tracking context,
+                that context is updated in the same way.
             skip_parsing: When ``True``, bypass parsing and return the wrapped function's
                 raw value instead of a ``list[Content]``. This also bypasses
                 operation-scoped adapters that require normalized content. Defaults
@@ -1664,13 +1683,17 @@ class FunctionTool(SerializationMixin):
         Raises:
             TypeError: If arguments is not mapping-like or fails schema checks.
         """
-        if context is not None:
+        security_materialization = self._active_security_materialization(context)
+        identity_context = context
+        if identity_context is None and security_materialization is not None:
+            identity_context = security_materialization[0]
+        if identity_context is not None:
             occurrence_id = (
-                context.metadata.get("function_call_occurrence_id")
-                if tool_call_id is not None and context.metadata.get("call_id") == tool_call_id
+                identity_context.metadata.get("function_call_occurrence_id")
+                if tool_call_id is not None and identity_context.metadata.get("call_id") == tool_call_id
                 else None
             )
-            _update_function_invocation_metadata(context, call_id=tool_call_id, occurrence_id=occurrence_id)
+            _update_function_invocation_metadata(identity_context, call_id=tool_call_id, occurrence_id=occurrence_id)
         if self.declaration_only:
             raise ToolException(f"Function '{self.name}' is declaration only and cannot be invoked.")
         global OBSERVABILITY_SETTINGS
@@ -1697,21 +1720,15 @@ class FunctionTool(SerializationMixin):
         if arguments is None and context is not None:
             arguments = context.arguments
 
-        security_materialization = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.get()
         if security_materialization is not None:
-            active_context, materialize, origin_task = security_materialization
-            if (
-                asyncio.current_task() is origin_task
-                and active_context.function is self
-                and (context is None or context is active_context)
-            ):
-                direct_arguments = self._arguments_as_mapping(arguments)
-                if direct_arguments is not None:
-                    active_context.arguments = direct_arguments
-                active_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
-                materialize(active_context)
-                arguments = active_context.arguments
-                context = active_context
+            active_context, materialize = security_materialization
+            direct_arguments = self._arguments_as_mapping(arguments)
+            if direct_arguments is not None:
+                active_context.arguments = direct_arguments
+            active_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
+            materialize(active_context)
+            arguments = active_context.arguments
+            context = active_context
 
         runtime_kwargs = dict(context.kwargs) if context is not None else {}
         current_arguments = self._arguments_as_mapping(arguments)
