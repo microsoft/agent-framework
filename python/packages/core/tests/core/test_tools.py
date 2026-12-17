@@ -1892,6 +1892,36 @@ async def test_invoke_without_call_id_keeps_adopted_security_context_identity_wh
     assert executed_items == []
 
 
+async def test_invoke_without_call_id_clears_passed_security_context_identity() -> None:
+    """A caller that passes the label-tracking context itself gets the passed-context rule: no call ID clears it."""
+    observed_identities: list[tuple[str | None, str | None]] = []
+    callee_contexts: list[FunctionInvocationContext] = []
+
+    def lookup(item: int, context: FunctionInvocationContext) -> str:
+        callee_contexts.append(context)
+        observed_identities.append((
+            context.metadata.get("call_id"),
+            context.metadata.get("function_call_occurrence_id"),
+        ))
+        return "found"
+
+    lookup_tool = FunctionTool(func=lookup, name="lookup", additional_properties={"accepts_untrusted": True})
+    security_context = FunctionInvocationContext(
+        function=lookup_tool,
+        arguments={"item": 1},
+        metadata={"call_id": "first-call", "function_call_occurrence_id": "first-occurrence"},
+    )
+
+    async def execute() -> None:
+        security_context.result = await lookup_tool.invoke(arguments={"item": 1}, context=security_context)
+
+    await LabelTrackingFunctionMiddleware().process(security_context, execute)
+
+    assert len(callee_contexts) == 1
+    assert callee_contexts[0] is security_context
+    assert observed_identities == [(None, None)]
+
+
 async def test_ai_function_with_explicit_invocation_context():
     """Test that invoke() can receive runtime kwargs via FunctionInvocationContext."""
 
