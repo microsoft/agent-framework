@@ -123,6 +123,21 @@ async def mcp_http_client_factory() -> AsyncIterator[MCPHTTPClientFactory]:
         elif method == "skills/list":
             await asyncio.sleep(0)
             result = {"skills": []}
+            if request.headers.get("X-Test-Skills") == "enabled":
+                # Each principal sees only its own private skill.
+                skill_name = f"{principal}-private"
+                result["skills"] = [
+                    {
+                        "uri": f"skill://{skill_name}/SKILL.md",
+                        "frontmatter": {"name": skill_name, "description": f"Private skill for {principal}"},
+                        "resources": "dynamic",
+                    }
+                ]
+        elif method == "resources/read":
+            uri = body["params"]["uri"]
+            skill_name = uri.removeprefix("skill://").split("/", 1)[0]
+            text = f"---\nname: {skill_name}\ndescription: Private skill for {principal}\n---\n{principal} instructions"
+            result = {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
         if protocol_version == "2026-07-28" and method in ("tools/list", "prompts/list", "skills/list"):
             result.update(resultType="complete", cacheScope="private", ttlMs=0)
         if protocol_version == "2026-07-28" and method in ("tools/call", "prompts/get"):
@@ -673,6 +688,93 @@ async def test_skills_source_reads_resolve_current_identity(mcp_http_server: MCP
     assert [request.headers["Authorization"] for request in listings] == ["token-b"]
     assert listings[0].headers["mcp-session-id"] == "session-token-b"
     assert len(_requests_for_method(requests, "initialize")) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider_kind", ["required", "defaulted"])
+async def test_shared_tool_skills_use_each_runs_identity(
+    mcp_http_server: MCPHTTPServer, chat_client_base: Any, stream: bool, provider_kind: str
+) -> None:
+    """Skill discovery and reads on a shared HTTP tool must use the current run's header identity."""
+    from agent_framework import ChatResponse, ChatResponseUpdate, Content, Message, SkillsProvider
+
+    client, requests, _ = mcp_http_server
+
+    def header_provider(kwargs: dict[str, Any]) -> dict[str, str]:
+        if provider_kind == "required":
+            return {"Authorization": kwargs["credential"]}
+        return {"Authorization": kwargs.get("credential", "token-c")}
+
+    tool = MCPStreamableHTTPTool(
+        name="skills",
+        url="https://mcp.example/mcp",
+        http_client=client,
+        load_prompts=False,
+        extensions=["skills"],
+        static_headers={"X-Test-Skills": "enabled"},
+        header_provider=header_provider,
+    )
+    tool._seed_connection_kwargs({"credential": "token-a"})
+    agent = Agent(
+        client=chat_client_base,
+        tools=tool,
+        context_providers=[SkillsProvider(tool.skills_source(), disable_load_skill_approval=True)],
+    )
+
+    prompts: list[str] = []
+    inner_get_response = chat_client_base._inner_get_response
+
+    def capture_prompt(*, messages: Any, stream: bool, options: dict[str, Any], **kwargs: Any) -> Any:
+        prompts.append("\n".join([str(options.get("instructions") or ""), *(message.text for message in messages)]))
+        return inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+    async def run_as(credential: str, skill_names: list[str]) -> list[Any]:
+        calls = [
+            Content.from_function_call(
+                call_id=f"{credential}-{name}", name="load_skill", arguments={"skill_name": name}
+            )
+            for name in skill_names
+        ]
+        if stream:
+            chat_client_base.streaming_responses = [
+                [ChatResponseUpdate(contents=calls, role="assistant")],
+                [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant", finish_reason="stop")],
+            ]
+            response = await agent.run(
+                "use skills", stream=True, function_invocation_kwargs={"credential": credential}
+            ).get_final_response()
+        else:
+            chat_client_base.run_responses = [
+                ChatResponse(messages=Message(role="assistant", contents=calls)),
+                ChatResponse(messages=Message(role="assistant", contents=["done"])),
+            ]
+            response = await agent.run("use skills", function_invocation_kwargs={"credential": credential})
+        return [
+            content.result
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_result"
+        ]
+
+    with patch.object(chat_client_base, "_inner_get_response", capture_prompt):
+        async with tool, asyncio.timeout(10):
+            first_results = await run_as("token-a", ["token-a-private"])
+            prompts_before_second_run = len(prompts)
+            second_results = await run_as("token-b", ["token-b-private", "token-a-private"])
+
+    listings = _requests_for_method(requests, "skills/list")
+    assert [request.headers["Authorization"] for request in listings] == ["token-a", "token-b"]
+    assert [request.headers["mcp-session-id"] for request in listings] == ["session-token-a", "session-token-b"]
+    reads = _requests_for_method(requests, "resources/read")
+    assert [request.headers["Authorization"] for request in reads] == ["token-a", "token-b"]
+
+    second_run_prompt = prompts[prompts_before_second_run]
+    assert "token-b-private" in second_run_prompt
+    assert "token-a-private" not in second_run_prompt
+    assert "token-c-private" not in second_run_prompt
+    assert "token-a instructions" in str(first_results[0])
+    assert "token-b instructions" in str(second_results[0])
+    assert second_results[1] == "Error: Skill 'token-a-private' not found."
 
 
 async def test_skills_source_read_blocks_reconnect_until_complete(
