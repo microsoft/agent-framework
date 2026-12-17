@@ -5841,6 +5841,7 @@ class MCPSkillsSource(SkillsSource):
         server_info = client.server_info
         server_name = server_info.name if server_info is not None else None
         skills: list[Skill] = []
+        listed_names: set[str] = set()
         for advertised_skill in advertised_skills:
             if advertised_skill.resources == "dynamic":
                 from .observability import OBSERVABILITY_SETTINGS
@@ -5870,6 +5871,21 @@ class MCPSkillsSource(SkillsSource):
                     sensitive_exc_info=True,
                 )
                 raise
+            name_key = skill.frontmatter.name.lower()
+            if name_key in listed_names:
+                # Skill tools select by name, so a later same-name skill could never be selected.
+                from .observability import OBSERVABILITY_SETTINGS
+
+                if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
+                    logger.warning(
+                        "Duplicate MCP skill name '%s': skipping '%s' in favor of the first listed skill.",
+                        skill.frontmatter.name,
+                        advertised_skill.uri,
+                    )
+                else:
+                    logger.warning("Duplicate MCP skill name: skipping a later listed skill with the same name.")
+                continue
+            listed_names.add(name_key)
             skills.append(skill)
             logger.info("Loaded MCP skill: %s", skill.frontmatter.name)
 
