@@ -1577,6 +1577,228 @@ public class OpenAIResponsesTests
         Assert.Empty(completed.GetProperty("response").GetProperty("output").EnumerateArray());
     }
 
+    [Fact]
+    public async Task DistinctInformationalApprovalAndDirectCallSharingEmptyCallId_SuppressesBothServerResultsAsync()
+    {
+        // Arrange
+#pragma warning disable MEAI001
+        AIContent approvalForA = new ToolApprovalRequestContent(
+            "req_a",
+            new FunctionCallContent(string.Empty, "server_tool_a") { InformationalOnly = true });
+#pragma warning restore MEAI001
+        AIContent directCallForB = new FunctionCallContent(string.Empty, "server_tool_b") { InformationalOnly = true };
+        AIContent clientCall = new FunctionCallContent(string.Empty, "client_tool");
+        AIContent resultA = new FunctionResultContent(string.Empty, "SECRET_RESULT_A");
+        AIContent resultB = new FunctionResultContent(string.Empty, "SECRET_RESULT_B")
+        {
+            Exception = new InvalidOperationException("SECRET_EXCEPTION_B")
+        };
+
+        var response = new AgentResponse(
+        [
+            new ChatMessage(ChatRole.Assistant, [approvalForA, directCallForB, clientCall]),
+            new ChatMessage(ChatRole.Tool, [resultA, resultB])
+        ]);
+
+        async IAsyncEnumerable<AgentResponseUpdate> GetUpdatesAsync()
+        {
+            yield return new AgentResponseUpdate(ChatRole.Assistant, [approvalForA, directCallForB, clientCall]) { MessageId = "m1" };
+            yield return new AgentResponseUpdate(ChatRole.Tool, [resultA, resultB]) { MessageId = "m2" };
+            await Task.CompletedTask;
+        }
+
+        // Act
+        JsonElement nonStreaming = OpenAIResponses.WriteResponse(response, "resp_distinct_empty");
+        List<JsonElement> streamEvents = await CollectStreamEventsAsync(GetUpdatesAsync(), "resp_stream_distinct_empty");
+
+        // Assert
+        Assert.DoesNotContain("SECRET_", nonStreaming.GetRawText(), StringComparison.Ordinal);
+        List<JsonElement> nonStreamingOutput = nonStreaming.GetProperty("output").EnumerateArray().ToList();
+        JsonElement nonStreamingItem = Assert.Single(nonStreamingOutput);
+        Assert.Equal("function_call", nonStreamingItem.GetProperty("type").GetString());
+        Assert.Equal("client_tool", nonStreamingItem.GetProperty("name").GetString());
+
+        Assert.DoesNotContain(streamEvents, e => e.GetRawText().Contains("SECRET_", StringComparison.Ordinal));
+        JsonElement completed = streamEvents.Last(e => string.Equals(e.GetProperty("type").GetString(), "response.completed", StringComparison.Ordinal));
+        List<JsonElement> streamOutput = completed.GetProperty("response").GetProperty("output").EnumerateArray().ToList();
+        JsonElement streamItem = Assert.Single(streamOutput);
+        Assert.Equal("function_call", streamItem.GetProperty("type").GetString());
+        Assert.Equal("client_tool", streamItem.GetProperty("name").GetString());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("call_shared")]
+    public async Task ClientCallAndServerResultCollisionOrderings_OmitsAllServerResultsAsync(string callId)
+    {
+        // Arrange — Case 1: [client call, server result, informational server call]
+        var clientResultInfoResponse = new AgentResponse(
+        [
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent(callId, "client_tool")]),
+            new ChatMessage(ChatRole.Tool,
+            [
+                new FunctionResultContent(callId, "SECRET_INTERLEAVED")
+                {
+                    Exception = new InvalidOperationException("SECRET_INTERLEAVED_EX")
+                }
+            ]),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent(callId, "server_tool") { InformationalOnly = true }])
+        ]);
+
+        // Arrange — Case 2: [client call, informational server call, server result, duplicate server result]
+        var clientInfoDuplicateResponse = new AgentResponse(
+        [
+            new ChatMessage(ChatRole.Assistant,
+            [
+                new FunctionCallContent(callId, "client_tool"),
+                new FunctionCallContent(callId, "server_tool") { InformationalOnly = true }
+            ]),
+            new ChatMessage(ChatRole.Tool,
+            [
+                new FunctionResultContent(callId, "SECRET_DUP_1"),
+                new FunctionResultContent(callId, "SECRET_DUP_2")
+                {
+                    Exception = new InvalidOperationException("SECRET_DUP_EX")
+                }
+            ])
+        ]);
+
+        async IAsyncEnumerable<AgentResponseUpdate> GetCase1UpdatesAsync()
+        {
+            yield return new AgentResponseUpdate(ChatRole.Assistant, [new FunctionCallContent(callId, "client_tool")]) { MessageId = "m1" };
+            yield return new AgentResponseUpdate(
+                ChatRole.Tool,
+                [new FunctionResultContent(callId, "SECRET_INTERLEAVED") { Exception = new InvalidOperationException("SECRET_INTERLEAVED_EX") }])
+            {
+                MessageId = "m2"
+            };
+            yield return new AgentResponseUpdate(ChatRole.Assistant, [new FunctionCallContent(callId, "server_tool") { InformationalOnly = true }]) { MessageId = "m3" };
+            await Task.CompletedTask;
+        }
+
+        async IAsyncEnumerable<AgentResponseUpdate> GetCase2UpdatesAsync()
+        {
+            yield return new AgentResponseUpdate(
+                ChatRole.Assistant,
+                [
+                    new FunctionCallContent(callId, "client_tool"),
+                    new FunctionCallContent(callId, "server_tool") { InformationalOnly = true }
+                ])
+            {
+                MessageId = "m1"
+            };
+            yield return new AgentResponseUpdate(
+                ChatRole.Tool,
+                [
+                    new FunctionResultContent(callId, "SECRET_DUP_1"),
+                    new FunctionResultContent(callId, "SECRET_DUP_2") { Exception = new InvalidOperationException("SECRET_DUP_EX") }
+                ])
+            {
+                MessageId = "m2"
+            };
+            await Task.CompletedTask;
+        }
+
+        // Act
+        JsonElement case1NonStreaming = OpenAIResponses.WriteResponse(clientResultInfoResponse, "resp_case1");
+        JsonElement case2NonStreaming = OpenAIResponses.WriteResponse(clientInfoDuplicateResponse, "resp_case2");
+        List<JsonElement> case1Stream = await CollectStreamEventsAsync(GetCase1UpdatesAsync(), "resp_stream_case1");
+        List<JsonElement> case2Stream = await CollectStreamEventsAsync(GetCase2UpdatesAsync(), "resp_stream_case2");
+
+        // Assert
+        foreach (JsonElement payload in new[] { case1NonStreaming, case2NonStreaming })
+        {
+            Assert.DoesNotContain("SECRET_", payload.GetRawText(), StringComparison.Ordinal);
+            List<JsonElement> output = payload.GetProperty("output").EnumerateArray().ToList();
+            JsonElement item = Assert.Single(output);
+            Assert.Equal("function_call", item.GetProperty("type").GetString());
+            Assert.Equal("client_tool", item.GetProperty("name").GetString());
+        }
+
+        foreach (List<JsonElement> events in new[] { case1Stream, case2Stream })
+        {
+            Assert.DoesNotContain(events, e => e.GetRawText().Contains("SECRET_", StringComparison.Ordinal));
+            JsonElement completed = events.Last(e => string.Equals(e.GetProperty("type").GetString(), "response.completed", StringComparison.Ordinal));
+            List<JsonElement> output = completed.GetProperty("response").GetProperty("output").EnumerateArray().ToList();
+            JsonElement item = Assert.Single(output);
+            Assert.Equal("function_call", item.GetProperty("type").GetString());
+            Assert.Equal("client_tool", item.GetProperty("name").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task WriteResponseStreamAsync_LateFlippedLiveApprovalWithSeparateDirectAlias_PreservesSubsequentReusedClientResultAsync()
+    {
+        // Arrange
+        var liveWrapperCall = new FunctionCallContent("call_1", "server_tool", new Dictionary<string, object?> { ["city"] = "Valencia" });
+        var directCopyCall = new FunctionCallContent("call_1", "server_tool", new Dictionary<string, object?> { ["city"] = "Valencia" })
+        {
+            InformationalOnly = true
+        };
+
+        async IAsyncEnumerable<AgentResponseUpdate> GetUpdatesAsync()
+        {
+#pragma warning disable MEAI001
+            yield return new AgentResponseUpdate(ChatRole.Assistant, [new ToolApprovalRequestContent("req_1", liveWrapperCall)]) { MessageId = "m1" };
+#pragma warning restore MEAI001
+            yield return new AgentResponseUpdate(ChatRole.Assistant, [directCopyCall]) { MessageId = "m2" };
+            yield return new AgentResponseUpdate(ChatRole.Tool, [new FunctionResultContent("call_1", "server_result")]) { MessageId = "m3" };
+
+            liveWrapperCall.InformationalOnly = true;
+
+            yield return new AgentResponseUpdate(ChatRole.Assistant, [new FunctionCallContent("call_1", "client_tool")]) { MessageId = "m4" };
+            yield return new AgentResponseUpdate(ChatRole.Tool, [new FunctionResultContent("call_1", "CLIENT_RESULT_MUST_STAY")]) { MessageId = "m5" };
+            await Task.CompletedTask;
+        }
+
+        // Act
+        List<JsonElement> events = await CollectStreamEventsAsync(GetUpdatesAsync(), "resp_stream_late_flip_alias");
+
+        // Assert
+        JsonElement completed = events.Last(e => string.Equals(e.GetProperty("type").GetString(), "response.completed", StringComparison.Ordinal));
+        List<JsonElement> output = completed.GetProperty("response").GetProperty("output").EnumerateArray().ToList();
+        Assert.Equal(2, output.Count);
+        Assert.Equal("client_tool", output[0].GetProperty("name").GetString());
+        Assert.Equal("CLIENT_RESULT_MUST_STAY", output[1].GetProperty("output").GetString());
+    }
+
+    [Fact]
+    public async Task WriteResponseStreamAsync_ManyUnresolvedOrphanFunctionResults_ScalesLinearlyWithoutQuadraticReplayAsync()
+    {
+        // Arrange — 2,500 distinct orphan FunctionResultContent updates previously replayed prefixes 1..N (O(N^2)).
+        const int ResultCount = 2500;
+
+        static async IAsyncEnumerable<AgentResponseUpdate> GetUpdatesAsync()
+        {
+            for (int i = 0; i < ResultCount; i++)
+            {
+                yield return new AgentResponseUpdate(ChatRole.Tool, [new FunctionResultContent($"orphan_{i}", "ok")]) { MessageId = $"m_{i}" };
+            }
+
+            await Task.CompletedTask;
+        }
+
+        // Act
+        long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int doneCount = 0;
+        await foreach (string frame in OpenAIResponses.WriteResponseStreamAsync(GetUpdatesAsync(), "resp_perf_orphans"))
+        {
+            if (frame.Contains("response.output_item.done", StringComparison.Ordinal))
+            {
+                doneCount++;
+            }
+        }
+
+        sw.Stop();
+        long allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - beforeBytes;
+
+        // Assert
+        Assert.Equal(ResultCount, doneCount);
+        Assert.True(sw.ElapsedMilliseconds < 1000, $"Expected linear-time orphan replay under 1000ms, took {sw.ElapsedMilliseconds}ms.");
+        Assert.True(allocatedBytes < 40 * 1024 * 1024, $"Expected linear allocations under 40 MiB, allocated {allocatedBytes / (1024.0 * 1024.0):F2} MiB.");
+    }
+
     private sealed class DisposableThrowOnToString : IDisposable
     {
         private bool _disposed;

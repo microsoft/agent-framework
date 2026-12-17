@@ -2,6 +2,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
 using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.AI;
 
@@ -27,8 +29,12 @@ internal sealed class InformationalFunctionCallTracker
     // Pure text/reasoning/usage/workflow updates are excluded so CanFlush stays O(1) per non-tracked chunk.
     private List<IList<AIContent>>? _bufferedTrackedLists;
 
-    private bool _hasUnresolvedBufferedResults;
-    private bool _bufferDirty;
+    // Incremental tentative simulation state for CanFlush() so N unmatched FunctionResultContent
+    // updates execute in O(N) total time instead of replaying prefixes 1..N.
+    private Dictionary<string, CallIdState>? _simStates;
+    private Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? _simWaitingResults;
+    private int _simWaitingCount;
+    private bool _simNeedsRebuild;
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="content"/> represents an already-executed
@@ -65,7 +71,8 @@ internal sealed class InformationalFunctionCallTracker
     }
 
     /// <summary>
-    /// Records an update appended to the streaming buffer without scanning pure text or workflow updates.
+    /// Records an update appended to the streaming buffer and incrementally advances tentative
+    /// simulation state in O(1) for non-tracked updates and unmatched results.
     /// </summary>
     public void OnUpdateBuffered(AgentResponseUpdate update)
     {
@@ -80,7 +87,9 @@ internal sealed class InformationalFunctionCallTracker
             return;
         }
 
+        int trackedIndex = this._bufferedTrackedLists?.Count ?? 0;
         (this._bufferedTrackedLists ??= []).Add(contents);
+
         for (int i = 0; i < contents.Count; i++)
         {
             if (contents[i] is FunctionCallContent { InformationalOnly: false } mutableCall)
@@ -89,7 +98,29 @@ internal sealed class InformationalFunctionCallTracker
             }
         }
 
-        this._bufferDirty = true;
+        if (this._pendingMutableCalls is { Count: > 0 })
+        {
+            // CanFlush returns false immediately while mutable calls remain pending, and will rebuild
+            // once if those calls flip InformationalOnly to true in place.
+            this._simNeedsRebuild = true;
+            return;
+        }
+
+        if (!this._simNeedsRebuild)
+        {
+            HashSet<(int ListIndex, int ContentIndex)>? unusedSuppressed = null;
+            Dictionary<string, List<(int ListIndex, int ContentIndex)>>? unusedTentative = null;
+            EvaluateContentList(
+                contents,
+                trackedIndex,
+                committedStates: this._states,
+                ref this._simStates,
+                ref this._simWaitingResults,
+                ref this._simWaitingCount,
+                ref unusedTentative,
+                ref unusedSuppressed,
+                recordSuppressed: false);
+        }
     }
 
     /// <summary>
@@ -123,42 +154,43 @@ internal sealed class InformationalFunctionCallTracker
 
             if (anyFlipped)
             {
-                this._bufferDirty = true;
+                this._simNeedsRebuild = true;
             }
         }
 
-        if (!this._bufferDirty && !promotedLiveApproval)
+        if (promotedLiveApproval)
         {
-            return !this._hasUnresolvedBufferedResults;
+            this._simNeedsRebuild = true;
         }
 
-        this._bufferDirty = false;
-
-        if (this._bufferedTrackedLists is not { Count: > 0 })
+        if (this._simNeedsRebuild)
         {
-            this._hasUnresolvedBufferedResults = false;
-            return true;
+            this._simNeedsRebuild = false;
+            this._simStates = null;
+            this._simWaitingResults = null;
+            this._simWaitingCount = 0;
+
+            if (this._bufferedTrackedLists is { Count: > 0 })
+            {
+                HashSet<(int ListIndex, int ContentIndex)>? unusedSuppressed = null;
+                Dictionary<string, List<(int ListIndex, int ContentIndex)>>? unusedTentative = null;
+                for (int i = 0; i < this._bufferedTrackedLists.Count; i++)
+                {
+                    EvaluateContentList(
+                        this._bufferedTrackedLists[i],
+                        i,
+                        committedStates: this._states,
+                        ref this._simStates,
+                        ref this._simWaitingResults,
+                        ref this._simWaitingCount,
+                        ref unusedTentative,
+                        ref unusedSuppressed,
+                        recordSuppressed: false);
+                }
+            }
         }
 
-        // Clone only the CallId states referenced by the current tracked buffer rather than all
-        // historical CallIds across the stream so multi-turn streaming scales linearly.
-        Dictionary<string, CallIdState>? simulatedStates = this.CloneRelevantStates(this._bufferedTrackedLists);
-        Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? waitingResults = null;
-        HashSet<(int ListIndex, int ContentIndex)>? unusedSuppressed = null;
-
-        for (int listIndex = 0; listIndex < this._bufferedTrackedLists.Count; listIndex++)
-        {
-            EvaluateContentList(
-                this._bufferedTrackedLists[listIndex],
-                listIndex,
-                ref simulatedStates,
-                ref waitingResults,
-                ref unusedSuppressed,
-                recordSuppressed: false);
-        }
-
-        this._hasUnresolvedBufferedResults = HasAnyWaitingResults(waitingResults);
-        return !this._hasUnresolvedBufferedResults;
+        return this._simWaitingCount == 0;
     }
 
     /// <summary>
@@ -173,11 +205,15 @@ internal sealed class InformationalFunctionCallTracker
         this.PromoteFlippedLiveApprovalCalls();
         this._pendingMutableCalls?.Clear();
         this._bufferedTrackedLists?.Clear();
-        this._hasUnresolvedBufferedResults = false;
-        this._bufferDirty = false;
+        this._simStates = null;
+        this._simWaitingResults = null;
+        this._simWaitingCount = 0;
+        this._simNeedsRebuild = false;
 
         Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? waitingResults = null;
+        Dictionary<string, List<(int ListIndex, int ContentIndex)>>? tentativeClientResults = null;
         HashSet<(int ListIndex, int ContentIndex)>? suppressedResults = null;
+        int waitingCount = 0;
 
         for (int listIndex = 0; listIndex < contentLists.Count; listIndex++)
         {
@@ -186,10 +222,39 @@ internal sealed class InformationalFunctionCallTracker
                 EvaluateContentList(
                     contents,
                     listIndex,
+                    committedStates: null,
                     ref this._states,
                     ref waitingResults,
+                    ref waitingCount,
+                    ref tentativeClientResults,
                     ref suppressedResults,
                     recordSuppressed: true);
+            }
+        }
+
+        // Reclaim tentative client matches when a later informational call sharing the same CallId
+        // in this batch remained unmatched (for example: [client call, server result, informational call]).
+        if (tentativeClientResults is not null && this._states is not null)
+        {
+            foreach (KeyValuePair<string, List<(int ListIndex, int ContentIndex)>> entry in tentativeClientResults)
+            {
+                List<(int ListIndex, int ContentIndex)> matches = entry.Value;
+                if (matches.Count > 0 &&
+                    this._states.TryGetValue(entry.Key, out CallIdState? state) &&
+                    state.UnmatchedInformationalCalls > 0)
+                {
+                    while (state.UnmatchedInformationalCalls > 0 && matches.Count > 0)
+                    {
+                        int lastIndex = matches.Count - 1;
+                        (int ListIndex, int ContentIndex) reclaimed = matches[lastIndex];
+                        matches.RemoveAt(lastIndex);
+                        state.UnmatchedInformationalCalls--;
+                        state.UnmatchedClientCalls++;
+                        state.LastMatchedWasInformational = true;
+                        MoveEarliestUnmatchedToPendingAlias(state);
+                        (suppressedResults ??= []).Add(reclaimed);
+                    }
+                }
             }
         }
 
@@ -198,17 +263,17 @@ internal sealed class InformationalFunctionCallTracker
             // At response/stream completion, any remaining FunctionResultContent for a CallId whose
             // most recent matched call was informational (or that only ever had informational calls)
             // is a duplicate server result rather than a client output, so omit it.
-            foreach (KeyValuePair<string, Queue<(int ListIndex, int ContentIndex)>> entry in waitingResults)
-            {
-                if (entry.Value.Count > 0 &&
+            foreach (Queue<(int ListIndex, int ContentIndex)> queue in waitingResults
+                .Where(entry =>
+                    entry.Value.Count > 0 &&
                     this._states.TryGetValue(entry.Key, out CallIdState? state) &&
                     (state.LastMatchedWasInformational || (state.HasInformationalCall && !state.HasClientCall)))
+                .Select(static entry => entry.Value))
+            {
+                suppressedResults ??= [];
+                while (queue.Count > 0)
                 {
-                    suppressedResults ??= [];
-                    while (entry.Value.Count > 0)
-                    {
-                        suppressedResults.Add(entry.Value.Dequeue());
-                    }
+                    suppressedResults.Add(queue.Dequeue());
                 }
             }
         }
@@ -241,8 +306,11 @@ internal sealed class InformationalFunctionCallTracker
     private static void EvaluateContentList(
         IList<AIContent> contents,
         int listIndex,
+        Dictionary<string, CallIdState>? committedStates,
         ref Dictionary<string, CallIdState>? states,
         ref Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? waitingResults,
+        ref int waitingCount,
+        ref Dictionary<string, List<(int ListIndex, int ContentIndex)>>? tentativeClientResults,
         ref HashSet<(int ListIndex, int ContentIndex)>? suppressedResults,
         bool recordSuppressed)
     {
@@ -255,130 +323,144 @@ internal sealed class InformationalFunctionCallTracker
                 // so providers that omit call IDs do not leak server-executed results or exceptions.
                 if (informationalCall.CallId is { } callId)
                 {
-                    CallIdState state = GetOrCreateState(ref states, callId);
-                    state.HasInformationalCall = true;
-
-                    // Deduplicate an approval wrapper + direct call alias for the same server execution
-                    // (in either order, whether the same object instance or deserialized copies) so one
-                    // server execution never occupies two slots and swallows a later reused client result.
-                    if (!isApprovalWrapper && state.UnmatchedApprovalOnlyInformationalCalls > 0)
-                    {
-                        state.UnmatchedApprovalOnlyInformationalCalls--;
-                        continue;
-                    }
-
-                    if (isApprovalWrapper && state.UnmatchedDirectOnlyInformationalCalls > 0)
-                    {
-                        state.UnmatchedDirectOnlyInformationalCalls--;
-                        continue;
-                    }
-
-                    if (!isApprovalWrapper && state.LastMatchedApprovalPendingDirectAlias)
-                    {
-                        state.LastMatchedApprovalPendingDirectAlias = false;
-                        continue;
-                    }
-
-                    if (isApprovalWrapper && state.LastMatchedDirectPendingApprovalAlias)
-                    {
-                        state.LastMatchedDirectPendingApprovalAlias = false;
-                        continue;
-                    }
-
-                    if (TryDequeueWaitingResult(waitingResults, callId, out (int ListIndex, int ContentIndex) waitingResult))
-                    {
-                        state.LastMatchedWasInformational = true;
-                        state.LastMatchedApprovalPendingDirectAlias = isApprovalWrapper;
-                        state.LastMatchedDirectPendingApprovalAlias = !isApprovalWrapper;
-                        if (recordSuppressed)
-                        {
-                            (suppressedResults ??= []).Add(waitingResult);
-                        }
-                    }
-                    else
-                    {
-                        state.UnmatchedInformationalCalls++;
-                        state.LastMatchedWasInformational = false;
-                        state.LastMatchedApprovalPendingDirectAlias = false;
-                        state.LastMatchedDirectPendingApprovalAlias = false;
-                        if (isApprovalWrapper)
-                        {
-                            state.UnmatchedApprovalOnlyInformationalCalls++;
-                        }
-                        else
-                        {
-                            state.UnmatchedDirectOnlyInformationalCalls++;
-                        }
-                    }
+                    RecordInformationalCall(
+                        informationalCall,
+                        callId,
+                        isApprovalWrapper,
+                        committedStates,
+                        ref states,
+                        waitingResults,
+                        ref waitingCount,
+                        ref suppressedResults,
+                        recordSuppressed);
                 }
             }
-            else if (content is FunctionCallContent clientCall)
+            else if (content is FunctionCallContent { CallId: { } callId })
             {
                 // Do not let an unexecuted client call steal waiting results; a later informational
                 // call sharing the CallId (for example "") must still be able to claim and suppress them.
-                if (clientCall.CallId is { } callId)
-                {
-                    CallIdState state = GetOrCreateState(ref states, callId);
-                    state.HasClientCall = true;
-                    state.UnmatchedClientCalls++;
-                    state.LastMatchedWasInformational = false;
-                    state.LastMatchedApprovalPendingDirectAlias = false;
-                    state.LastMatchedDirectPendingApprovalAlias = false;
-                }
+                CallIdState state = GetOrCreateState(committedStates, ref states, callId);
+                state.HasClientCall = true;
+                state.UnmatchedClientCalls++;
+                state.LastMatchedWasInformational = false;
+                state.LastMatchedApprovalPendingDirectAliases?.Clear();
+                state.LastMatchedDirectPendingApprovalAliases?.Clear();
             }
-            else if (content is FunctionResultContent functionResult)
+            else if (content is FunctionResultContent { CallId: { } resultCallId })
             {
-                if (functionResult.CallId is { } callId)
+                if (TryGetState(committedStates, ref states, resultCallId, out CallIdState? state))
                 {
-                    if (states is not null && states.TryGetValue(callId, out CallIdState? state))
+                    if (state.UnmatchedInformationalCalls > 0)
                     {
-                        if (state.UnmatchedInformationalCalls > 0)
+                        state.UnmatchedInformationalCalls--;
+                        state.LastMatchedWasInformational = true;
+                        MoveEarliestUnmatchedToPendingAlias(state);
+
+                        if (recordSuppressed)
                         {
-                            state.UnmatchedInformationalCalls--;
-                            state.LastMatchedWasInformational = true;
-                            if (state.UnmatchedApprovalOnlyInformationalCalls > 0)
+                            (suppressedResults ??= []).Add((listIndex, contentIndex));
+                        }
+                    }
+                    else if (state.LastMatchedWasInformational)
+                    {
+                        // Check consecutive duplicate server results before falling back to an
+                        // unanswered client call sharing the same CallId.
+                        if (recordSuppressed)
+                        {
+                            (suppressedResults ??= []).Add((listIndex, contentIndex));
+                        }
+                    }
+                    else if (state.UnmatchedClientCalls > 0)
+                    {
+                        state.UnmatchedClientCalls--;
+                        state.LastMatchedWasInformational = false;
+                        state.LastMatchedApprovalPendingDirectAliases?.Clear();
+                        state.LastMatchedDirectPendingApprovalAliases?.Clear();
+
+                        if (recordSuppressed)
+                        {
+                            tentativeClientResults ??= new Dictionary<string, List<(int ListIndex, int ContentIndex)>>(StringComparer.Ordinal);
+                            if (!tentativeClientResults.TryGetValue(resultCallId, out List<(int ListIndex, int ContentIndex)>? matches))
                             {
-                                state.UnmatchedApprovalOnlyInformationalCalls--;
-                                state.LastMatchedApprovalPendingDirectAlias = true;
-                                state.LastMatchedDirectPendingApprovalAlias = false;
-                            }
-                            else if (state.UnmatchedDirectOnlyInformationalCalls > 0)
-                            {
-                                state.UnmatchedDirectOnlyInformationalCalls--;
-                                state.LastMatchedDirectPendingApprovalAlias = true;
-                                state.LastMatchedApprovalPendingDirectAlias = false;
+                                matches = [];
+                                tentativeClientResults[resultCallId] = matches;
                             }
 
-                            if (recordSuppressed)
-                            {
-                                (suppressedResults ??= []).Add((listIndex, contentIndex));
-                            }
-                        }
-                        else if (state.UnmatchedClientCalls > 0)
-                        {
-                            state.UnmatchedClientCalls--;
-                            state.LastMatchedWasInformational = false;
-                            state.LastMatchedApprovalPendingDirectAlias = false;
-                            state.LastMatchedDirectPendingApprovalAlias = false;
-                        }
-                        else if (state.LastMatchedWasInformational)
-                        {
-                            // Consecutive duplicate result for the immediately preceding server-executed call.
-                            if (recordSuppressed)
-                            {
-                                (suppressedResults ??= []).Add((listIndex, contentIndex));
-                            }
-                        }
-                        else
-                        {
-                            EnqueueWaitingResult(ref waitingResults, callId, (listIndex, contentIndex));
+                            matches.Add((listIndex, contentIndex));
                         }
                     }
                     else
                     {
-                        EnqueueWaitingResult(ref waitingResults, callId, (listIndex, contentIndex));
+                        EnqueueWaitingResult(ref waitingResults, ref waitingCount, resultCallId, (listIndex, contentIndex));
                     }
                 }
+                else
+                {
+                    EnqueueWaitingResult(ref waitingResults, ref waitingCount, resultCallId, (listIndex, contentIndex));
+                }
+            }
+        }
+    }
+
+    private static void RecordInformationalCall(
+        FunctionCallContent informationalCall,
+        string callId,
+        bool isApprovalWrapper,
+        Dictionary<string, CallIdState>? committedStates,
+        ref Dictionary<string, CallIdState>? states,
+        Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? waitingResults,
+        ref int waitingCount,
+        ref HashSet<(int ListIndex, int ContentIndex)>? suppressedResults,
+        bool recordSuppressed)
+    {
+        CallIdState state = GetOrCreateState(committedStates, ref states, callId);
+        state.HasInformationalCall = true;
+
+        // Deduplicate only when the approval wrapper and direct call represent the same execution
+        // (same instance, or matching Name and equivalent Arguments across serialization boundaries)
+        // so distinct functions sharing CallId == "" still count as separate executions.
+        if (!isApprovalWrapper &&
+            (TryRemoveMatchingCall(state.UnmatchedApprovalOnlyCalls, informationalCall) ||
+             TryRemoveMatchingCall(state.LastMatchedApprovalPendingDirectAliases, informationalCall)))
+        {
+            return;
+        }
+
+        if (isApprovalWrapper &&
+            (TryRemoveMatchingCall(state.UnmatchedDirectOnlyCalls, informationalCall) ||
+             TryRemoveMatchingCall(state.LastMatchedDirectPendingApprovalAliases, informationalCall)))
+        {
+            return;
+        }
+
+        if (TryDequeueWaitingResult(waitingResults, ref waitingCount, callId, out (int ListIndex, int ContentIndex) waitingResult))
+        {
+            state.LastMatchedWasInformational = true;
+            if (isApprovalWrapper)
+            {
+                (state.LastMatchedApprovalPendingDirectAliases ??= []).Add(informationalCall);
+            }
+            else
+            {
+                (state.LastMatchedDirectPendingApprovalAliases ??= []).Add(informationalCall);
+            }
+
+            if (recordSuppressed)
+            {
+                (suppressedResults ??= []).Add(waitingResult);
+            }
+        }
+        else
+        {
+            state.UnmatchedInformationalCalls++;
+            state.LastMatchedWasInformational = false;
+            if (isApprovalWrapper)
+            {
+                (state.UnmatchedApprovalOnlyCalls ??= []).Add(informationalCall);
+            }
+            else
+            {
+                (state.UnmatchedDirectOnlyCalls ??= []).Add(informationalCall);
             }
         }
     }
@@ -391,6 +473,8 @@ internal sealed class InformationalFunctionCallTracker
         }
 
         bool anyPromoted = false;
+        int unusedWaitingCount = 0;
+        HashSet<(int ListIndex, int ContentIndex)>? unusedSuppressed = null;
         for (int i = this._trackedLiveApprovalCalls.Count - 1; i >= 0; i--)
         {
             FunctionCallContent call = this._trackedLiveApprovalCalls[i];
@@ -399,11 +483,16 @@ internal sealed class InformationalFunctionCallTracker
                 this._trackedLiveApprovalCalls.RemoveAt(i);
                 if (call.CallId is { } callId)
                 {
-                    CallIdState state = GetOrCreateState(ref this._states, callId);
-                    state.HasInformationalCall = true;
-                    state.UnmatchedInformationalCalls++;
-                    state.UnmatchedApprovalOnlyInformationalCalls++;
-                    state.LastMatchedWasInformational = false;
+                    RecordInformationalCall(
+                        call,
+                        callId,
+                        isApprovalWrapper: true,
+                        committedStates: null,
+                        ref this._states,
+                        waitingResults: null,
+                        ref unusedWaitingCount,
+                        ref unusedSuppressed,
+                        recordSuppressed: false);
                 }
 
                 anyPromoted = true;
@@ -413,17 +502,34 @@ internal sealed class InformationalFunctionCallTracker
         return anyPromoted;
     }
 
-    private static bool HasAnyWaitingResults(Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? waitingResults)
+    private static void MoveEarliestUnmatchedToPendingAlias(CallIdState state)
     {
-        if (waitingResults is null)
+        if (state.UnmatchedApprovalOnlyCalls is { Count: > 0 })
+        {
+            FunctionCallContent matched = state.UnmatchedApprovalOnlyCalls[0];
+            state.UnmatchedApprovalOnlyCalls.RemoveAt(0);
+            (state.LastMatchedApprovalPendingDirectAliases ??= []).Add(matched);
+        }
+        else if (state.UnmatchedDirectOnlyCalls is { Count: > 0 })
+        {
+            FunctionCallContent matched = state.UnmatchedDirectOnlyCalls[0];
+            state.UnmatchedDirectOnlyCalls.RemoveAt(0);
+            (state.LastMatchedDirectPendingApprovalAliases ??= []).Add(matched);
+        }
+    }
+
+    private static bool TryRemoveMatchingCall(List<FunctionCallContent>? candidates, FunctionCallContent call)
+    {
+        if (candidates is not { Count: > 0 })
         {
             return false;
         }
 
-        foreach (Queue<(int ListIndex, int ContentIndex)> queue in waitingResults.Values)
+        for (int i = 0; i < candidates.Count; i++)
         {
-            if (queue.Count > 0)
+            if (IsSameCallExecution(candidates[i], call))
             {
+                candidates.RemoveAt(i);
                 return true;
             }
         }
@@ -431,8 +537,72 @@ internal sealed class InformationalFunctionCallTracker
         return false;
     }
 
+    private static bool IsSameCallExecution(FunctionCallContent first, FunctionCallContent second) =>
+        ReferenceEquals(first, second) ||
+        (string.Equals(first.Name, second.Name, StringComparison.Ordinal) &&
+         AreArgumentsEquivalent(first.Arguments, second.Arguments));
+
+    private static bool AreArgumentsEquivalent(
+        IDictionary<string, object?>? first,
+        IDictionary<string, object?>? second)
+    {
+        int firstCount = first?.Count ?? 0;
+        int secondCount = second?.Count ?? 0;
+        if (firstCount != secondCount)
+        {
+            return false;
+        }
+
+        if (firstCount == 0)
+        {
+            return true;
+        }
+
+        foreach (KeyValuePair<string, object?> entry in first!)
+        {
+            if (!second!.TryGetValue(entry.Key, out object? otherValue) ||
+                !AreArgumentValuesEquivalent(entry.Value, otherValue))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreArgumentValuesEquivalent(object? first, object? second)
+    {
+        if (Equals(first, second))
+        {
+            return true;
+        }
+
+        if (first is JsonElement firstElement && second is JsonElement secondElement)
+        {
+            return JsonElement.DeepEquals(firstElement, secondElement);
+        }
+
+        return string.Equals(
+            FormatArgumentValue(first),
+            FormatArgumentValue(second),
+            StringComparison.Ordinal);
+    }
+
+    private static string? FormatArgumentValue(object? value) =>
+        value switch
+        {
+            null => null,
+            JsonElement { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined } => null,
+            JsonElement { ValueKind: JsonValueKind.String } textElement => textElement.GetString(),
+            JsonElement element => element.GetRawText(),
+            bool flag => flag ? "true" : "false",
+            IFormattable formattable => formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+            _ => value.ToString()
+        };
+
     private static void EnqueueWaitingResult(
         ref Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? waitingResults,
+        ref int waitingCount,
         string callId,
         (int ListIndex, int ContentIndex) position)
     {
@@ -444,22 +614,50 @@ internal sealed class InformationalFunctionCallTracker
         }
 
         queue.Enqueue(position);
+        waitingCount++;
     }
 
-    private static CallIdState GetOrCreateState(ref Dictionary<string, CallIdState>? states, string callId)
+    private static bool TryGetState(
+        Dictionary<string, CallIdState>? committedStates,
+        ref Dictionary<string, CallIdState>? states,
+        string callId,
+        out CallIdState state)
     {
-        states ??= new Dictionary<string, CallIdState>(StringComparer.Ordinal);
-        if (!states.TryGetValue(callId, out CallIdState? state))
+        if (states is not null && states.TryGetValue(callId, out CallIdState? existing))
         {
-            state = new CallIdState();
-            states[callId] = state;
+            state = existing;
+            return true;
         }
 
+        if (committedStates is not null && committedStates.TryGetValue(callId, out CallIdState? committed))
+        {
+            state = committed.Clone();
+            (states ??= new Dictionary<string, CallIdState>(StringComparer.Ordinal))[callId] = state;
+            return true;
+        }
+
+        state = null!;
+        return false;
+    }
+
+    private static CallIdState GetOrCreateState(
+        Dictionary<string, CallIdState>? committedStates,
+        ref Dictionary<string, CallIdState>? states,
+        string callId)
+    {
+        if (TryGetState(committedStates, ref states, callId, out CallIdState existing))
+        {
+            return existing;
+        }
+
+        CallIdState state = new();
+        (states ??= new Dictionary<string, CallIdState>(StringComparer.Ordinal))[callId] = state;
         return state;
     }
 
     private static bool TryDequeueWaitingResult(
         Dictionary<string, Queue<(int ListIndex, int ContentIndex)>>? waitingResults,
+        ref int waitingCount,
         string callId,
         out (int ListIndex, int ContentIndex) resultPosition)
     {
@@ -468,44 +666,12 @@ internal sealed class InformationalFunctionCallTracker
             queue.Count > 0)
         {
             resultPosition = queue.Dequeue();
+            waitingCount--;
             return true;
         }
 
         resultPosition = default;
         return false;
-    }
-
-    private Dictionary<string, CallIdState>? CloneRelevantStates(List<IList<AIContent>> trackedLists)
-    {
-        if (this._states is null)
-        {
-            return null;
-        }
-
-        Dictionary<string, CallIdState>? clone = null;
-        for (int i = 0; i < trackedLists.Count; i++)
-        {
-            IList<AIContent> contents = trackedLists[i];
-            for (int j = 0; j < contents.Count; j++)
-            {
-                string? callId = contents[j] switch
-                {
-                    FunctionCallContent fcc => fcc.CallId,
-                    FunctionResultContent frc => frc.CallId,
-                    ToolApprovalRequestContent { ToolCall: FunctionCallContent { InformationalOnly: true } approvalCall } => approvalCall.CallId,
-                    _ => null
-                };
-
-                if (callId is not null &&
-                    clone?.ContainsKey(callId) != true &&
-                    this._states.TryGetValue(callId, out CallIdState? existing))
-                {
-                    (clone ??= new Dictionary<string, CallIdState>(StringComparer.Ordinal))[callId] = existing.Clone();
-                }
-            }
-        }
-
-        return clone;
     }
 
     private sealed class CallIdState
@@ -514,15 +680,15 @@ internal sealed class InformationalFunctionCallTracker
 
         public int UnmatchedClientCalls { get; set; }
 
-        public int UnmatchedApprovalOnlyInformationalCalls { get; set; }
+        public List<FunctionCallContent>? UnmatchedApprovalOnlyCalls { get; set; }
 
-        public int UnmatchedDirectOnlyInformationalCalls { get; set; }
+        public List<FunctionCallContent>? UnmatchedDirectOnlyCalls { get; set; }
+
+        public List<FunctionCallContent>? LastMatchedApprovalPendingDirectAliases { get; set; }
+
+        public List<FunctionCallContent>? LastMatchedDirectPendingApprovalAliases { get; set; }
 
         public bool LastMatchedWasInformational { get; set; }
-
-        public bool LastMatchedApprovalPendingDirectAlias { get; set; }
-
-        public bool LastMatchedDirectPendingApprovalAlias { get; set; }
 
         public bool HasInformationalCall { get; set; }
 
@@ -532,11 +698,11 @@ internal sealed class InformationalFunctionCallTracker
         {
             UnmatchedInformationalCalls = this.UnmatchedInformationalCalls,
             UnmatchedClientCalls = this.UnmatchedClientCalls,
-            UnmatchedApprovalOnlyInformationalCalls = this.UnmatchedApprovalOnlyInformationalCalls,
-            UnmatchedDirectOnlyInformationalCalls = this.UnmatchedDirectOnlyInformationalCalls,
+            UnmatchedApprovalOnlyCalls = this.UnmatchedApprovalOnlyCalls is null ? null : [.. this.UnmatchedApprovalOnlyCalls],
+            UnmatchedDirectOnlyCalls = this.UnmatchedDirectOnlyCalls is null ? null : [.. this.UnmatchedDirectOnlyCalls],
+            LastMatchedApprovalPendingDirectAliases = this.LastMatchedApprovalPendingDirectAliases is null ? null : [.. this.LastMatchedApprovalPendingDirectAliases],
+            LastMatchedDirectPendingApprovalAliases = this.LastMatchedDirectPendingApprovalAliases is null ? null : [.. this.LastMatchedDirectPendingApprovalAliases],
             LastMatchedWasInformational = this.LastMatchedWasInformational,
-            LastMatchedApprovalPendingDirectAlias = this.LastMatchedApprovalPendingDirectAlias,
-            LastMatchedDirectPendingApprovalAlias = this.LastMatchedDirectPendingApprovalAlias,
             HasInformationalCall = this.HasInformationalCall,
             HasClientCall = this.HasClientCall
         };
