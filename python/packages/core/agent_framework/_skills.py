@@ -56,12 +56,14 @@ import re
 import time
 import zipfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from functools import lru_cache, partial
 from html import escape as xml_escape
+from itertools import takewhile
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import (
@@ -80,7 +82,7 @@ from typing import (
     get_type_hints,
     runtime_checkable,
 )
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
 from typing_extensions import Sentinel
@@ -88,7 +90,7 @@ from yaml.nodes import MappingNode, Node, ScalarNode
 
 from ._feature_stage import ExperimentalFeature, experimental
 from ._filesystem import _is_link_or_reparse_point  # pyright: ignore[reportPrivateUsage]
-from ._mcp import _as_mcp_connection, _MCPConnection  # pyright: ignore[reportPrivateUsage]
+from ._mcp import _as_mcp_connection, _log_mcp_exception, _MCPConnection  # pyright: ignore[reportPrivateUsage]
 from ._middleware import FunctionInvocationContext
 from ._sessions import ContextProvider
 from ._telemetry import FeatureIndex, mark_feature_used
@@ -103,6 +105,8 @@ from ._types import SKILL_CONTEXT_NAME_KEY
 
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
+    from mcp.client.extensions.skills import SkillsClient
+    from mcp.shared.skills import Skill as MCPListedSkill
     from mcp.types import ReadResourceResult
 
     from ._agents import SupportsAgentRun
@@ -2637,9 +2641,9 @@ class SkillsProvider(ContextProvider):
 
         lines: list[str] = []
         # Sort by name for deterministic output
-        for skill in sorted(skills, key=lambda s: s.frontmatter.name):
+        for skill in sorted(skills, key=_skill_selection_name):
             lines.append("  <skill>")
-            lines.append(f"    <name>{xml_escape(skill.frontmatter.name)}</name>")
+            lines.append(f"    <name>{xml_escape(_skill_selection_name(skill))}</name>")
             lines.append(f"    <description>{xml_escape(skill.frontmatter.description)}</description>")
             lines.append("  </skill>")
 
@@ -2902,9 +2906,13 @@ class SkillsProvider(ContextProvider):
 
     @staticmethod
     def _find_skill(skills: Sequence[Skill], name: str) -> Skill | None:
-        """Find a skill by name (case-insensitive linear scan)."""
+        """Find a skill by selection name; URI labels require an exact match."""
         name_lower = name.lower()
-        return next((s for s in skills if s.frontmatter.name.lower() == name_lower), None)
+        for skill in skills:
+            label = _skill_selection_name(skill)
+            if label == name or (":" not in label and label.lower() == name_lower):
+                return skill
+        return None
 
     @staticmethod
     def _record_skill_context(
@@ -2924,7 +2932,7 @@ class SkillsProvider(ContextProvider):
             )
             context.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = carrier
 
-        carrier.additional_properties[SKILL_CONTEXT_NAME_KEY] = skill.frontmatter.name
+        carrier.additional_properties[SKILL_CONTEXT_NAME_KEY] = _skill_selection_name(skill)
         if result_adapter is not None:
             carrier.result_adapter = result_adapter
 
@@ -4278,7 +4286,8 @@ class DeduplicatingSkillsSource(DelegatingSkillsSource):
         result: list[Skill] = []
 
         for skill in skills:
-            key = skill.frontmatter.name.lower()
+            label = _skill_selection_name(skill)
+            key = label if ":" in label else label.lower()
             if key in seen:
                 logger.warning(
                     "Duplicate skill name '%s': skill skipped in favor of existing skill '%s'",
@@ -4802,11 +4811,12 @@ def _fully_unquote(value: str, *, remaining_depth: int = _MAX_RESOURCE_NAME_DECO
 
 @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
 class MCPSkill(Skill):
-    """A :class:`Skill` discovered from an MCP server exposing the Agent Skills convention.
+    """A :class:`Skill` whose ``SKILL.md`` and supporting files are MCP resources.
 
-    The skill is constructed from ``skill://index.json`` discovery metadata;
-    :meth:`get_content` fetches the full ``SKILL.md`` content from the MCP
-    server on demand via ``resources/read``.
+    :class:`MCPSkillsSource` creates these from Skills-extension ``skills/list``
+    results or, for servers without the extension, from ``skill://index.json``
+    discovery metadata. :meth:`get_content` fetches the full ``SKILL.md`` content
+    from the MCP server on demand via ``resources/read``.
 
     Per SEP-2640, resources referenced inside SKILL.md are fetched on demand
      via the originating MCP server: :meth:`get_resource` resolves a relative
@@ -4880,6 +4890,7 @@ class MCPSkill(Skill):
             return self._content
 
         result = await self._connection_provider().read_resource(self._skill_md_uri)
+        self._check_read_result(self._skill_md_uri, result)
         text = _mcp_join_text(result)
         if not text:
             raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{self._skill_md_uri}'.")
@@ -4910,19 +4921,34 @@ class MCPSkill(Skill):
             return None
 
         uri = self._skill_root_uri + normalized
+        return await self._read_resource(uri, name)
+
+    async def _read_resource(self, uri: str, name: str) -> SkillResource | None:
+        """Read a resource URI and wrap its result."""
         try:
             result = await self._connection_provider().read_resource(uri)
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
-                logger.debug("MCP resource '%s' not available: %s", uri, ex)
+                _log_mcp_exception(
+                    logging.DEBUG,
+                    ex,
+                    "MCP resource '%s' not available: %s",
+                    uri,
+                    ex,
+                    redacted_message="MCP skill resource not available",
+                )
                 return None
             raise
 
+        self._check_read_result(uri, result)
         return MCPSkillResource(
             name=name,
             result=result,
             _result_adapter_factory=self._result_adapter_factory,
         )
+
+    def _check_read_result(self, uri: str, result: ReadResourceResult) -> None:
+        """Validate a ``resources/read`` result before it is used; legacy skills accept any blocks."""
 
     @staticmethod
     def _validate_resource_name(name: str) -> str | None:
@@ -4979,6 +5005,120 @@ class MCPSkill(Skill):
         if skill_md_uri.endswith("/"):
             return skill_md_uri
         return skill_md_uri + "/"
+
+
+def _skill_selection_name(skill: Skill) -> str:
+    if isinstance(skill, _ListedMCPSkill) and skill.selection_alias is not None:
+        return skill.selection_alias
+    return skill.frontmatter.name
+
+
+def _drop_current_directory_segments(normalized: str) -> str:
+    """Remove literal ``.`` path segments from a validated relative name, leaving any query or fragment unchanged."""
+    match = re.search(r"[?#]", normalized)
+    split_at = match.start() if match is not None else len(normalized)
+    path, suffix = normalized[:split_at], normalized[split_at:]
+    return "/".join(segment for segment in path.split("/") if segment != ".") + suffix
+
+
+class _ListedMCPSkill(MCPSkill):
+    """Retain a static Skills-extension descriptor and borrow its originating Client.
+
+    Construction performs no I/O and does not discover or enable extensions.
+    :class:`MCPSkillsSource` supplies a descriptor returned by ``skills/list`` and
+    the already-entered high-level Client it was listed on. Unlike legacy MCPSkill instances, this object never follows
+    a connection provider to a replacement connection. Its content cache and
+    manifest belong only to this descriptor on this connection.
+
+    Advertised fields other than name and description remain opaque, including
+    allowed-tools: server metadata never grants tool permissions.
+    """
+
+    selection_alias: str | None = None
+
+    def __init__(
+        self,
+        advertised_skill: MCPListedSkill,
+        *,
+        server_name: str | None,
+        client: Client,
+        _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+    ) -> None:
+        self._advertised_skill = advertised_skill.model_copy(deep=True)
+        resources = self._advertised_skill.resources
+        if resources == "dynamic":
+            raise ValueError("Listed MCP skills require a static resource manifest.")
+
+        self._server_name = server_name
+        self._resource_uris = frozenset(resource.uri for resource in resources)
+        super().__init__(
+            frontmatter=SkillFrontmatter(
+                name=self._advertised_skill.frontmatter["name"],
+                description=self._advertised_skill.frontmatter["description"],
+            ),
+            skill_md_uri=self._advertised_skill.uri,
+            client=client,
+            _result_adapter_factory=_result_adapter_factory,
+        )
+
+    @property
+    def advertised_skill(self) -> MCPListedSkill:
+        """Return a detached copy of the raw frontmatter, metadata, URI, and manifest."""
+        return self._advertised_skill.model_copy(deep=True)
+
+    @property
+    def server_name(self) -> str | None:
+        """Return the originating server's advertised name, or ``None`` for an anonymous server."""
+        return self._server_name
+
+    @property
+    def skill_uri(self) -> str:
+        """Return the advertised SKILL.md URI on the originating connection."""
+        return self._skill_md_uri
+
+    async def get_content(self) -> str:
+        """Fetch SKILL.md only when its exact URI is in the static manifest.
+
+        Raises:
+            ValueError: If the advertised SKILL.md URI is absent from the static manifest.
+        """
+        if self._skill_md_uri not in self._resource_uris:
+            raise ValueError(f"MCP skill URI '{self._skill_md_uri}' is not present in its static resource manifest.")
+        return await super().get_content()
+
+    async def get_resource(self, name: str) -> SkillResource | None:
+        """Fetch a relative resource only when its exact URI is in the static manifest."""
+        if not name or not name.strip():
+            return None
+
+        normalized = self._validate_resource_name(name)
+        if normalized is None:
+            return None
+        normalized = _drop_current_directory_segments(normalized)
+
+        escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
+        raw = self._skill_root_uri + normalized
+        if escaped in self._resource_uris:
+            uri = escaped
+        elif raw in self._resource_uris:
+            uri = raw
+        else:
+            uri = None
+        if uri is None:
+            from .observability import OBSERVABILITY_SETTINGS
+
+            if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
+                logger.debug("Rejecting MCP skill resource absent from its static manifest: %r", name)
+            else:
+                logger.debug("Rejecting an MCP skill resource absent from its static manifest.")
+            return None
+        return await self._read_resource(uri, name)
+
+    def _check_read_result(self, uri: str, result: ReadResourceResult) -> None:
+        """Reject response blocks that belong to a URI other than the requested manifest entry."""
+        for content in result.contents:
+            if content.uri != uri:
+                raise ValueError(f"MCP server returned content for a different URI than requested '{uri}'.")
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
@@ -5187,7 +5327,6 @@ class _ArchiveEntryLoader:
 
     def __init__(
         self,
-        connection_provider: Callable[[], _MCPConnection],
         *,
         resource_extensions: tuple[str, ...] | None,
         resource_search_depth: int,
@@ -5196,7 +5335,6 @@ class _ArchiveEntryLoader:
         max_uncompressed_size_bytes: int,
         result_adapter_factory: _SkillResultAdapterFactory | None,
     ) -> None:
-        self._connection_provider = connection_provider
         self._result_adapter_factory = result_adapter_factory
         self._resource_extensions: tuple[str, ...] = (
             resource_extensions if resource_extensions is not None else DEFAULT_RESOURCE_EXTENSIONS
@@ -5206,13 +5344,22 @@ class _ArchiveEntryLoader:
         self._max_size_bytes = max_size_bytes
         self._max_uncompressed_size_bytes = max_uncompressed_size_bytes
 
-    async def load(self, entries: list[_McpSkillIndexEntry], context: SkillsSourceContext) -> list[Skill]:
+    async def load(
+        self,
+        entries: list[_McpSkillIndexEntry],
+        context: SkillsSourceContext,
+        *,
+        connection: _MCPConnection,
+    ) -> list[Skill]:
         """Download and unpack every valid archive entry into an in-memory skill.
 
         Args:
             entries: The ``archive`` index entries. May be empty.
             context: Accepted for symmetry with the skill-md path; unused, since archive
                 discovery does not depend on the invoking agent or session.
+
+        Keyword Args:
+            connection: The connection selected for this discovery pass.
 
         Returns:
             A list of discovered :class:`FileSkill` instances (in-memory backed).
@@ -5228,7 +5375,7 @@ class _ArchiveEntryLoader:
                 logger.debug("Skipping entry '%s': missing required 'url' field", entry.name)
                 continue
 
-            downloaded = await self._download(entry)
+            downloaded = await self._download(entry, connection)
             if downloaded is None:
                 continue
 
@@ -5250,7 +5397,9 @@ class _ArchiveEntryLoader:
 
         return skills
 
-    async def _download(self, entry: _McpSkillIndexEntry) -> tuple[bytes, str | None, ReadResourceResult] | None:
+    async def _download(
+        self, entry: _McpSkillIndexEntry, connection: _MCPConnection
+    ) -> tuple[bytes, str | None, ReadResourceResult] | None:
         """Download and decode the binary content of a skill's archive resource.
 
         Only "resource not found" MCP errors are swallowed (the skill is skipped);
@@ -5269,7 +5418,7 @@ class _ArchiveEntryLoader:
                 while reading the archive resource is re-raised.
         """
         try:
-            result = await self._connection_provider().read_resource(cast(str, entry.url))
+            result = await connection.read_resource(cast(str, entry.url))
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
                 logger.debug("Archive resource '%s' for skill '%s' not available: %s", entry.url, entry.name, ex)
@@ -5463,9 +5612,15 @@ class _ArchiveEntryLoader:
 class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
-    Discovery follows the SEP-2640 recommended approach: the source reads
-    the well-known ``skill://index.json`` resource and constructs one
-    :class:`Skill` per index entry.
+    When the Client registered the SDK ``Skills()`` extension and the server
+    advertises it, discovery uses ``skills/list``. Listed skills read only the
+    URIs in their static manifest; skills with a ``dynamic`` manifest are skipped.
+    Extension errors propagate without falling back to the legacy index.
+
+    Otherwise, the source falls back to the deprecated SEP-2640 ``skill://index.json``
+    resource and constructs one :class:`Skill` per index entry. This fallback is a
+    compatibility path for servers and SDKs without the Skills extension and will
+    be removed in a future release.
 
     Index entries are dispatched by their ``type`` (matched case-insensitively):
 
@@ -5506,8 +5661,8 @@ class MCPSkillsSource(SkillsSource):
         their extension registration. MCP tools register it when created with
         ``extensions=["skills"]``.
         Caller-owned ``ClientSession`` connections remain legacy-only
-        (``skill://index.json``). Discovery in this source currently uses that legacy
-        resource for all connections; extension-based discovery is not yet implemented.
+        (``skill://index.json``). Listed skills stay bound to the Client they
+        were listed on.
 
     Archive digests:
         An archive entry's non-null ``digest`` must be ``sha256:`` followed by
@@ -5613,7 +5768,6 @@ class MCPSkillsSource(SkillsSource):
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
         self._result_adapter_factory = _result_adapter_factory
         self._archive_loader = _ArchiveEntryLoader(
-            self._connection_provider,
             resource_extensions=archive_resource_extensions,
             resource_search_depth=archive_resource_search_depth,
             max_file_count=archive_max_file_count,
@@ -5625,9 +5779,10 @@ class MCPSkillsSource(SkillsSource):
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
         """Discover and return skills from the MCP server.
 
-        Reads ``skill://index.json``, parses it, dispatches each entry to the
-        handler for its ``type`` (``skill-md`` or ``archive``), and returns the
-        aggregated skill list.
+        Uses ``skills/list`` when the Skills extension is both registered on the
+        Client and advertised by the server. Otherwise reads ``skill://index.json``,
+        parses it, dispatches each entry to the handler for its ``type``
+        (``skill-md`` or ``archive``), and returns the aggregated skill list.
 
         Args:
             context: Contextual information about the agent and session
@@ -5639,7 +5794,14 @@ class MCPSkillsSource(SkillsSource):
             A list of discovered :class:`Skill` instances.
         """
         mark_feature_used(FeatureIndex.CORE_MCP_SKILLS_SOURCE)
-        index = await self._try_read_index()
+        connection = self._connection_provider()
+        skills_client = connection.skills_extension()
+        if skills_client is not None and connection.client is not None:
+            return await self._get_listed_skills(skills_client, connection.client)
+
+        # Deprecated compatibility fallback; remove with ClientSession support in vNext.
+        # Reuse the connection that was checked for Skills so discovery stays on one server.
+        index = await self._try_read_index(connection)
 
         skill_md_entries: list[_McpSkillIndexEntry] = []
         archive_entries: list[_McpSkillIndexEntry] = []
@@ -5671,20 +5833,105 @@ class MCPSkillsSource(SkillsSource):
 
         # Always invoke the archive loader (even with no archive entries) so the
         # dispatch mirrors the skill-md path; it simply returns an empty list.
-        skills.extend(await self._archive_loader.load(archive_entries, context))
+        skills.extend(await self._archive_loader.load(archive_entries, context, connection=connection))
 
         logger.info("Successfully loaded %d skills from MCP server", len(skills))
         return skills
 
-    async def _try_read_index(self) -> _McpSkillIndex | None:
-        """Attempt to read and parse ``skill://index.json`` from the MCP server.
+    async def _get_listed_skills(self, skills_client: SkillsClient, client: Client) -> list[Skill]:
+        """List skills through the negotiated extension without falling back to the legacy index."""
+        try:
+            advertised_skills = await skills_client.list_skills()
+        except Exception as ex:
+            _log_mcp_exception(
+                logging.WARNING,
+                ex,
+                "skills/list failed on an MCP server that advertises the Skills extension: %s",
+                ex,
+                redacted_message="skills/list failed on an MCP server that advertises the Skills extension",
+                sensitive_exc_info=True,
+            )
+            raise
+
+        server_info = client.server_info
+        server_name = server_info.name if server_info is not None else None
+        skills: dict[tuple[str, str], _ListedMCPSkill] = {}
+        for advertised_skill in advertised_skills:
+            if advertised_skill.resources == "dynamic":
+                from .observability import OBSERVABILITY_SETTINGS
+
+                if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
+                    logger.warning(
+                        "Skipping MCP skill '%s': dynamic resource manifests are not supported.", advertised_skill.uri
+                    )
+                else:
+                    logger.warning("Skipping an MCP skill: dynamic resource manifests are not supported.")
+                continue
+            try:
+                skill = _ListedMCPSkill(
+                    advertised_skill,
+                    server_name=server_name,
+                    client=client,
+                    _result_adapter_factory=self._result_adapter_factory,
+                )
+            except Exception as ex:
+                _log_mcp_exception(
+                    logging.WARNING,
+                    ex,
+                    "skills/list returned a non-conformant skill '%s': %s",
+                    advertised_skill.uri,
+                    ex,
+                    redacted_message="skills/list returned a non-conformant skill",
+                    sensitive_exc_info=True,
+                )
+                raise
+            identity = (skill.frontmatter.name.lower(), skill.skill_uri)
+            if identity in skills:
+                continue
+            skills[identity] = skill
+            logger.info("Loaded MCP skill: %s", skill.frontmatter.name)
+
+        self._assign_selection_aliases(skills.values())
+        logger.info("Successfully listed %d skills from MCP server", len(skills))
+        return list(skills.values())
+
+    @staticmethod
+    def _assign_selection_aliases(skills: Collection[_ListedMCPSkill]) -> None:
+        name_counts = Counter(skill.frontmatter.name.lower() for skill in skills)
+        candidates: list[tuple[_ListedMCPSkill, list[str], list[str]]] = []
+        for skill in skills:
+            if name_counts[skill.frontmatter.name.lower()] == 1:
+                continue
+            uri = urlsplit(skill.skill_uri)
+            path = uri.path
+            if uri.scheme == "skill":
+                path = f"{uri.netloc}{path}"
+            parts = path.removesuffix("/SKILL.md").strip("/").split("/")[::-1]
+            candidates.append((skill, parts, [part.lower() for part in parts]))
+
+        # With path segments ordered from right to left, the longest shared suffix is with a neighbor.
+        candidates.sort(key=lambda candidate: candidate[2])
+        for index, (skill, parts, keys) in enumerate(candidates):
+            width = 2
+            for neighbor in (index - 1, index + 1):
+                if 0 <= neighbor < len(candidates):
+                    pairs = zip(keys, candidates[neighbor][2], strict=False)
+                    shared = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], pairs))
+                    width = max(width, shared + 1)
+            skill.selection_alias = "/".join(reversed(parts[:width])) if width <= len(parts) else skill.skill_uri
+
+    async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
+        """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
+
+        Args:
+            connection: The connection selected for this discovery pass.
 
         Returns:
             A parsed :class:`_McpSkillIndex`, or ``None`` if the index is
             absent, empty, or malformed.
         """
         try:
-            result = await self._connection_provider().read_resource(self._INDEX_URI)
+            result = await connection.read_resource(self._INDEX_URI)
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
                 logger.debug("No skill://index.json resource available on MCP server: %s", ex)
