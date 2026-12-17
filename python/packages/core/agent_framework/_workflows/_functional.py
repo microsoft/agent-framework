@@ -96,6 +96,7 @@ class _RequestInfoScope:
         self.owner_task = asyncio.current_task()
         self.next_index = 0
         self.active = True
+        self.step_cached = False
         self._step_occurrences: dict[tuple[str, str, str], int] = {}
 
     def next_step_key(self, step_name: str, wrapper_identity: str, identity: str) -> str:
@@ -136,9 +137,19 @@ class _WorkflowTaskFactoryState:
                 return asyncio.Task(coro, loop=loop, **kwargs)
             return self.original_factory(loop, coro, **kwargs)
 
+        callback_scope = None
+        if parent_task is None:
+            callback_scope = (
+                task_context.get(_active_request_info_scope)
+                if isinstance(task_context, Context)
+                else _active_request_info_scope.get()
+            )
+
         def _register(task: asyncio.Future[Any]) -> None:
             ctx._workflow_tasks.add(task)
             ctx._workflow_task_parents[task] = parent_task
+            if callback_scope is not None and callback_scope.context is ctx:
+                ctx._callback_task_request_scopes[task] = callback_scope
             if parent_task in ctx._pause_owned_tasks:
                 ctx._pause_owned_tasks.add(task)
             if ctx._workflow_interruption is not None and parent_task in ctx._active_step_tasks:
@@ -733,6 +744,8 @@ class RunContext:
         self._caller_cancelled = False
         # Parent task for each tracked workflow task.
         self._workflow_task_parents: dict[asyncio.Future[Any], asyncio.Task[Any] | None] = {}
+        # Callbacks inherit request scopes but run outside a task, so their children have no task parent.
+        self._callback_task_request_scopes: dict[asyncio.Future[Any], _RequestInfoScope] = {}
         # Tasks that have entered at least one @step wrapper.
         self._step_tasks: set[asyncio.Task[Any]] = set()
         # Newly spawned pause-owned tasks allowed to enter their first @step.
@@ -803,10 +816,14 @@ class RunContext:
             request_id: Stable identifier for this request. When omitted, a
                 deterministic ``auto::<index>`` identifier is reused for the
                 same execution scope and request position during replay. A
-                workflow-owned child task can keep using its inherited step
-                scope after the step returns, while the workflow body is
-                still running. Automatic IDs are not shared across scopes. To
-                reuse an answer when replay may ask from a different scope,
+                workflow-owned child task, including one created by a
+                callback scheduled with ``loop.call_soon()``, can keep using
+                its inherited step scope after the step returns, while the
+                workflow body is still running. Once the step is cached, a
+                callback-created child can consume an existing answer but cannot
+                emit a new automatic request: replay would skip the step that
+                created the child. Automatic IDs are not shared
+                across scopes. To reuse an answer when replay may ask from a different scope,
                 pass the same stable ``request_id`` explicitly. If concurrent
                 questions in the same scope may arrive in a different order
                 on replay, use distinct, stable IDs or ask in separate steps
@@ -823,7 +840,9 @@ class RunContext:
                 (not visible to workflow authors).
             ValueError: If ``request_id`` is omitted and there is no usable
                 workflow or step scope, unless the run was restored from a
-                checkpoint created before scoped request IDs.
+                checkpoint created before scoped request IDs. Also raised if
+                a callback-created child tries to emit a new automatic request
+                after its step has been cached.
         """
         self._raise_if_current_task_interrupted()
         if request_id is None:
@@ -835,25 +854,25 @@ class RunContext:
             else:
                 scope = _active_request_info_scope.get()
                 current_task = asyncio.current_task()
+                scope_origin = (
+                    self._get_request_scope_origin(current_task, scope)
+                    if scope is not None and scope.context is self and not scope.active and current_task is not None
+                    else None
+                )
                 if (
                     scope is None
                     or scope.context is not self
                     or (
-                        not scope.active
-                        and (
-                            self._root_task is None
-                            or self._root_task.done()
-                            or current_task is None
-                            or scope.owner_task is None
-                            or not self._is_workflow_task_descendant(current_task, scope.owner_task)
-                        )
+                        not scope.active and (self._root_task is None or self._root_task.done() or scope_origin is None)
                     )
                 ):
                     raise ValueError(
                         "request_info() was called without an active workflow or step scope. "
                         "Pass an explicit, stable request_id for calls without an active scope."
                     )
-                rid = self._get_scoped_auto_request_info_id(scope)
+                rid = self._get_scoped_auto_request_info_id(
+                    scope, require_response=scope.step_cached and scope_origin == "callback"
+                )
         else:
             rid = request_id
 
@@ -1330,16 +1349,23 @@ class RunContext:
             return True
         return any(task is not current_task and not task.done() for task in self._workflow_tasks)
 
-    def _is_workflow_task_descendant(
+    def _get_request_scope_origin(
         self,
         task: asyncio.Task[Any],
-        ancestor: asyncio.Task[Any],
-    ) -> bool:
-        """Return whether a tracked workflow task descends from the task owning a scope."""
+        scope: _RequestInfoScope,
+    ) -> Literal["task", "callback"] | None:
+        """Identify how a child task inherited the scope."""
+        owner = scope.owner_task
+        if owner is None or task is owner:
+            return None
         current: asyncio.Future[Any] | None = task
-        while current is not None and current is not ancestor:
+        while current is not None:
+            if current is owner:
+                return "task"
+            if self._callback_task_request_scopes.get(current) is scope:
+                return "callback"
             current = self._workflow_task_parents.get(current)
-        return current is ancestor and task is not ancestor
+        return None
 
     def _get_cached_result(self, key: str) -> tuple[bool, Any]:
         if key in self._step_cache:
@@ -1384,16 +1410,22 @@ class RunContext:
         if not self._uses_scoped_request_info_ids:
             self._auto_request_info_index += self._step_cache_auto_request_info_counts.get(key, 0)
 
-    def _get_scoped_auto_request_info_id(self, scope: _RequestInfoScope) -> str:
+    def _get_scoped_auto_request_info_id(self, scope: _RequestInfoScope, *, require_response: bool = False) -> str:
         request_index = scope.next_index
+        request_ids = self._auto_request_info_ids_by_scope.get(scope.key)
+        existing_id = request_ids[request_index] if request_ids and request_index < len(request_ids) else None
+        if require_response and (existing_id is None or existing_id not in self._responses):
+            raise ValueError(
+                "A callback-created child cannot emit a new automatic request after its step was cached. "
+                "Await the request before the step returns, or make the request from the workflow body."
+            )
         scope.next_index += 1
-        request_ids = self._auto_request_info_ids_by_scope.setdefault(scope.key, [])
-        if request_index < len(request_ids):
-            return request_ids[request_index]
+        if existing_id is not None:
+            return existing_id
 
         request_id = f"auto::{self._auto_request_info_index}"
         self._auto_request_info_index += 1
-        request_ids.append(request_id)
+        self._auto_request_info_ids_by_scope.setdefault(scope.key, []).append(request_id)
         return request_id
 
     def _set_responses(self, responses: dict[str, Any]) -> None:
@@ -1796,6 +1828,7 @@ class StepWrapper(Generic[R]):
             copied, cached_result = _try_snapshot_step_cache_value(result)
             identity_is_replayable = self._replay_key is not None or self._wrapper_identity_is_durable
             ctx._set_cached_result(cache_key, cached_result, replayable=copied and identity_is_replayable)
+            request_info_scope.step_cached = True
             _, event_data = _try_snapshot_step_cache_value(result)
             await ctx.add_event(WorkflowEvent.executor_completed(self.name, event_data))
             if ctx._on_step_completed is not None:

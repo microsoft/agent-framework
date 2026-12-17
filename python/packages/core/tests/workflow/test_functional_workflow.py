@@ -5239,38 +5239,48 @@ class TestDeterministicAutoRequestId:
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
-    async def test_child_task_consumes_answer_after_step_scope_exits(self, stream: bool, resume_from_checkpoint: bool):
+    @pytest.mark.parametrize("via_callback", [False, True], ids=["direct", "call_soon"])
+    async def test_child_task_consumes_answer_after_step_scope_exits(
+        self, stream: bool, resume_from_checkpoint: bool, via_callback: bool
+    ):
         storage = InMemoryCheckpointStorage() if resume_from_checkpoint else None
 
-        def replay_key(_spawn: Callable[[bool], asyncio.Task[str]]) -> str:
+        def replay_key(_spawn: Callable[[bool], asyncio.Future[asyncio.Task[str]]]) -> str:
             return "start-child"
 
         @step(replay_key=replay_key)
-        async def start_child(spawn: Callable[[bool], asyncio.Task[str]], ctx: RunContext) -> None:
+        async def start_child(spawn: Callable[[bool], asyncio.Future[asyncio.Task[str]]], ctx: RunContext) -> None:
             first_run = not ctx.get_state("started")
             ctx.set_state("started", True)
-            child = spawn(first_run)
+            child_ready = spawn(first_run)
             if first_run:
                 # Pause before the step completes so replay executes the same step again.
+                child = await child_ready
                 await child
 
         async def run_workflow(_: int, ctx: RunContext) -> str:
             release_child = asyncio.Event()
-            child_tasks: list[asyncio.Task[str]] = []
+            loop = asyncio.get_running_loop()
+            child_ready: asyncio.Future[asyncio.Task[str]] = loop.create_future()
 
             async def ask() -> str:
                 await release_child.wait()
                 return await ctx.request_info("question", response_type=str)
 
-            def spawn(ask_before_return: bool) -> asyncio.Task[str]:
-                child = asyncio.create_task(ask())
-                child_tasks.append(child)
-                if ask_before_return:
-                    release_child.set()
-                return child
+            def spawn(ask_before_return: bool) -> asyncio.Future[asyncio.Task[str]]:
+                def create_child() -> None:
+                    child_ready.set_result(asyncio.create_task(ask()))
+                    if ask_before_return:
+                        release_child.set()
+
+                if via_callback:
+                    loop.call_soon(create_child)
+                else:
+                    create_child()
+                return child_ready
 
             await start_child(spawn)
-            (child,) = child_tasks
+            child = await child_ready
             release_child.set()
             return await child
 
@@ -5300,9 +5310,36 @@ class TestDeterministicAutoRequestId:
             assert resumed.get_final_state() == WorkflowRunState.IDLE
             assert resumed.get_outputs() == ["answer"]
 
-    async def test_child_task_cannot_request_with_inherited_scope_after_workflow_returns(self):
+    async def test_callback_child_cannot_emit_new_request_after_step_is_cached(self):
+        @step(replay_key=lambda _spawn: "schedule-child")
+        async def schedule_child(spawn: Callable[[], None]) -> None:
+            asyncio.get_running_loop().call_soon(spawn)
+
+        @built_workflow
+        async def wf(_: int, ctx: RunContext) -> str:
+            child_ready: asyncio.Future[asyncio.Task[str]] = asyncio.get_running_loop().create_future()
+
+            async def ask() -> str:
+                return await ctx.request_info("question", response_type=str)
+
+            def spawn() -> None:
+                child_ready.set_result(asyncio.create_task(ask()))
+
+            await schedule_child(spawn)
+            child = await child_ready
+            return await child
+
+        events: list[WorkflowEvent[Any]] = []
+        with pytest.raises(ValueError, match="cannot emit a new automatic request"):
+            async for event in wf.run(1, stream=True):
+                events.append(event)
+        assert not any(event.type == "request_info" for event in events)
+
+    @pytest.mark.parametrize("via_callback", [False, True], ids=["direct", "call_soon"])
+    async def test_child_task_cannot_request_with_inherited_scope_after_workflow_returns(self, via_callback: bool):
         release_child = asyncio.Event()
-        child_tasks: list[asyncio.Task[str]] = []
+        loop = asyncio.get_running_loop()
+        child_ready: asyncio.Future[asyncio.Task[str]] = loop.create_future()
 
         @step(replay_key=lambda: "start-child")
         async def start_child(ctx: RunContext) -> None:
@@ -5310,10 +5347,17 @@ class TestDeterministicAutoRequestId:
                 await release_child.wait()
                 return await ctx.request_info("too late", response_type=str)
 
-            child_tasks.append(asyncio.create_task(ask()))
+            def create_child() -> None:
+                child_ready.set_result(asyncio.create_task(ask()))
+
+            if via_callback:
+                loop.call_soon(create_child)
+            else:
+                create_child()
 
         async def run_workflow(_: int) -> str:
             await start_child()
+            await child_ready
             return "finished"
 
         result = await workflow()(run_workflow).build().run(1)
@@ -5321,7 +5365,8 @@ class TestDeterministicAutoRequestId:
 
         release_child.set()
         with pytest.raises(ValueError, match="without an active workflow or step scope"):
-            await child_tasks[0]
+            child = await child_ready
+            await child
 
     @pytest.mark.parametrize("isolated", [False, True])
     async def test_parallel_requests_with_explicit_ids_survive_reordering(self, isolated: bool) -> None:
