@@ -14,7 +14,7 @@ import warnings
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import timedelta
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, call, patch
 from urllib.parse import unquote
 
@@ -122,6 +122,19 @@ def _make_blob_result(
 def _make_empty_result() -> ReadResourceResult:
     """Create a ReadResourceResult with no contents."""
     return ReadResourceResult(contents=[])
+
+
+def _echo_requested_uri(client: AsyncMock) -> None:
+    """Make *client* return its configured ``read_resource`` result tagged with the requested URI."""
+    read_resource = client.read_resource
+
+    async def _read(uri: str, *args: Any, **kwargs: Any) -> ReadResourceResult:
+        result = cast(ReadResourceResult, read_resource.return_value)
+        return result.model_copy(
+            update={"contents": [content.model_copy(update={"uri": uri}) for content in result.contents]}
+        )
+
+    read_resource.side_effect = _read
 
 
 def _legacy_resource_not_found(uri: str) -> MCPError:
@@ -686,7 +699,9 @@ class TestListedMCPSkill:
 
     @pytest.fixture
     def client(self) -> AsyncMock:
-        return AsyncMock(spec=Client, read_resource=AsyncMock(return_value=_make_text_result(SAMPLE_SKILL_MD)))
+        client = AsyncMock(spec=Client, read_resource=AsyncMock(return_value=_make_text_result(SAMPLE_SKILL_MD)))
+        _echo_requested_uri(client)
+        return client
 
     async def test_creation_retains_detached_advertisement_without_fetching(
         self, descriptor: MCPListedSkill, client: AsyncMock
@@ -837,6 +852,7 @@ class TestListedMCPSkill:
     ) -> None:
         other_client = AsyncMock(spec=Client)
         other_client.read_resource.return_value = _make_text_result("Other server")
+        _echo_requested_uri(other_client)
         first = _ListedMCPSkill(descriptor, server_name="first", client=client)
         second = _ListedMCPSkill(descriptor, server_name="second", client=other_client)
         assert await first.get_content() == SAMPLE_SKILL_MD
@@ -866,7 +882,7 @@ class TestListedMCPSkill:
         client.read_resource.side_effect = RuntimeError("Connection closed")
         with pytest.raises(RuntimeError, match="Connection closed"):
             await skill.get_content()
-        client.read_resource.side_effect = None
+        _echo_requested_uri(client)
         assert await skill.get_content() == SAMPLE_SKILL_MD
 
     async def test_skill_uri_absent_from_manifest_is_never_read(
@@ -892,6 +908,57 @@ class TestListedMCPSkill:
         with pytest.raises(ValueError, match="static resource manifest"):
             _ListedMCPSkill(descriptor, server_name="origin", client=client)
         client.read_resource.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "block_uris",
+        [
+            pytest.param(["skill://other/SKILL.md"], id="mismatched"),
+            pytest.param(["{uri}", "skill://other/SKILL.md"], id="extra"),
+            pytest.param(["{uri}/"], id="not-exact"),
+        ],
+    )
+    async def test_content_blocks_for_another_uri_are_rejected_and_not_cached(
+        self, descriptor: MCPListedSkill, client: AsyncMock, block_uris: list[str]
+    ) -> None:
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.side_effect = None
+        client.read_resource.return_value = ReadResourceResult(
+            contents=[
+                TextResourceContents(uri=block_uri.format(uri=descriptor.uri), text=SAMPLE_SKILL_MD)
+                for block_uri in block_uris
+            ]
+        )
+
+        with pytest.raises(ValueError, match="different URI"):
+            await skill.get_content()
+
+        client.read_resource.return_value = _make_text_result(SAMPLE_SKILL_MD)
+        _echo_requested_uri(client)
+        assert await skill.get_content() == SAMPLE_SKILL_MD
+        assert client.read_resource.await_count == 2
+
+    @pytest.mark.parametrize(
+        "block_uris",
+        [
+            pytest.param(["skill://unit-converter/SKILL.md"], id="mismatched"),
+            pytest.param(["{uri}", "skill://unit-converter/SKILL.md"], id="extra"),
+        ],
+    )
+    async def test_resource_blocks_for_another_uri_are_rejected(
+        self, descriptor: MCPListedSkill, client: AsyncMock, block_uris: list[str]
+    ) -> None:
+        resource_uri = "skill://unit-converter/references/checklist.md"
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.side_effect = None
+        client.read_resource.return_value = ReadResourceResult(
+            contents=[
+                TextResourceContents(uri=block_uri.format(uri=resource_uri), text="Checklist")
+                for block_uri in block_uris
+            ]
+        )
+
+        with pytest.raises(ValueError, match="different URI"):
+            await skill.get_resource("references/checklist.md")
 
 
 class TestMCPSkillsSource:
