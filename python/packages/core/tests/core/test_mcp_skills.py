@@ -2339,6 +2339,41 @@ class TestMCPSkillsSourceExtensionDiscovery:
             tools = await _create_skill_tools(make_secure_skills_source(client))
         assert SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME not in tools
 
+    async def test_closed_cached_client_does_not_abort_directory_tool_registration(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult, ReadDirectoryResult
+
+        from agent_framework import InMemorySkillsSource
+
+        async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
+            return ReadDirectoryResult(
+                resources=[Resource(uri=f"{params.uri}/README.md", name="README.md", mime_type="text/markdown", size=4)]
+            )
+
+        server, _ = make_skills_server(self._RESOURCES, dynamic_skills=True, read_directory=read_directory)
+        async with Client(server, extensions=[Skills()]) as client:
+            [closed_skill] = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+        assert isinstance(closed_skill, _ListedMCPSkill)
+
+        tools = await _create_skill_tools(InMemorySkillsSource([closed_skill]))
+        assert SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME not in tools
+
+        async def list_live_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill("live-skill", dynamic=True)])
+
+        live_server, _ = make_skills_server(
+            {}, dynamic_skills=True, list_skills=list_live_skills, read_directory=read_directory
+        )
+        async with Client(live_server, extensions=[Skills()]) as live_client:
+            [live_skill] = await MCPSkillsSource(client=live_client).get_skills(_SOURCE_CTX)
+            tools = await _create_skill_tools(InMemorySkillsSource([closed_skill, live_skill]))
+            tool = tools[SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME]
+
+            listing = await _invoke_skill_tool(tool, skill_name="live-skill")
+            assert json.loads(listing[0].text)["entries"] == [{"path": "README.md", "type": "file", "size": 4}]
+            with pytest.raises(RuntimeError, match="async context manager"):
+                await closed_skill.list_directory()
+
     async def test_negotiated_extension_lists_skills(self) -> None:
         from mcp.client.extensions.skills import Skills
 
