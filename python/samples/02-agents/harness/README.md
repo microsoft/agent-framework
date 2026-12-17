@@ -42,8 +42,8 @@ These are results from the paper's benchmarks, not a direct comparison of Agent 
 `create_harness_agent` with this sample. Treat model tier as a starting hypothesis, not a rule;
 evaluate accuracy, cost, and latency on your own tasks.
 
-The Freehand sample requires Docker and a POSIX environment with UID/GID support. On Windows,
-run it in WSL with Docker.
+Both Freehand samples require Docker and a POSIX environment with UID/GID support. On Windows,
+run them in WSL with Docker.
 
 ## Samples
 
@@ -53,6 +53,7 @@ run it in WSL with Docker.
 | `harness_data_processing.py` | Data-processing assistant over a folder of CSV files, demonstrating file-access tools and tool approval |
 | `signal_protocol.py` | Uses `FoundryChatClient` with `AgentLoopMiddleware` to stop on `TASK_COMPLETE:` or `NEED_INPUT:` signals and classify a final response when the iteration cap takes precedence |
 | `freehand_harness.py` | Minimal *Freehand* harness ([FreeHand project](https://microsoft.github.io/FreeHand/); arXiv:2612.02442): one `bash` tool in a Docker sandbox, a model-editable `transcript.jsonl` managed by `FileHistoryProvider`, and a per-turn meter with a $1 budget and a 32K-token context limit. The demo project comes from `freehand_scenario/create_scenario.py`. It does not use `create_harness_agent` |
+| [`loop_budget_harness.py`](./loop_budget_harness.py) | The same Freehand scenario, Docker `bash` tool, and editable transcript, with one `AgentBudget` in place of the custom per-call meter |
 | [`build_your_own_claw/`](./build_your_own_claw/README.md) | *Build your own claw* blog series — a personal finance assistant built step by step |
 
 ## Running
@@ -93,6 +94,23 @@ packages plus the samples' other dependencies (`rich`, `python-dotenv`).
 > Note: invoking `uv run python <script>` (with `python`) bypasses the PEP 723
 > metadata and uses the workspace env; `uv run <script>` (without `python`)
 > uses the isolated env with the released package.
+
+### Loop budget or Freehand meter
+
+Both samples give the agent one Docker-backed `bash` tool and use `FileHistoryProvider` to reload a model-editable
+transcript between model calls. Freehand meters individual model calls and appends its status to each shell result.
+The loop budget sample uses `AgentBudget` instead. It checks token, estimated cost, and duration limits between
+outer passes. One pass can run several commands and exceed a limit. If the loop continues, `AgentLoopMiddleware`
+appends a user message with the meter's current status. The sample enables this with `inject_status_message=True` on
+`AgentBudget`. Set it to `False` to enforce the same limits and report final usage without adding the message.
+The meter does not add status to tool results or enforce a context-window limit. Both samples keep the workspace
+for inspection; run model-written files only in the sandbox.
+
+Run from `python/` in the workspace environment:
+
+```bash
+uv run python samples/02-agents/harness/loop_budget_harness.py
+```
 
 ## Key Concepts
 

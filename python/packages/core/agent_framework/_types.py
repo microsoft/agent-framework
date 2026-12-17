@@ -2655,12 +2655,22 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
                 case "usage":
                     if content.merge_mode == "replace":
                         response.usage_details = deepcopy(content.usage_details)
-                    elif response.usage_details is None:
-                        response.usage_details = UsageDetails()
-                        response.usage_details = add_usage_details(response.usage_details, content.usage_details)
+                        if isinstance(response, AgentResponse):
+                            response._unmeasured_usage_counts.clear()  # pyright: ignore[reportPrivateUsage]
                     else:
-                        # mypy doesn't narrow type based on match/case, but we know this is UsageContent
-                        response.usage_details = add_usage_details(response.usage_details, content.usage_details)
+                        previous = response.usage_details or UsageDetails()
+                        incoming = content.usage_details or UsageDetails()
+                        combined = add_usage_details(previous, incoming)
+                        if isinstance(response, AgentResponse):
+                            # Keep metering provenance without changing the public usage totals.
+                            unmeasured = response._unmeasured_usage_counts  # pyright: ignore[reportPrivateUsage]
+                            unmeasured.intersection_update(combined)
+                            for key in combined:
+                                if incoming.get(key) is not None:
+                                    unmeasured.discard(key)
+                                elif previous.get(key) is None:
+                                    unmeasured.add(key)
+                        response.usage_details = combined
                 case _:
                     message.contents.append(content)
     # Incorporate the update's properties into the response.
@@ -2668,6 +2678,8 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
         response.response_id = update.response_id
     if update.created_at is not None:
         response.created_at = update.created_at
+    if update.model is not None:
+        response.model = update.model
     if update.additional_properties is not None:
         response.additional_properties = merge_additional_properties(
             response.additional_properties,
@@ -2686,8 +2698,6 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
             response.conversation_id = update.conversation_id
         if update.finish_reason is not None:
             response.finish_reason = update.finish_reason
-        if update.model is not None:
-            response.model = update.model
     if isinstance(response, AgentResponse) and isinstance(update, AgentResponseUpdate) and update.agent_id is not None:
         response.agent_id = update.agent_id
     if (
@@ -3780,6 +3790,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
         messages: Message | Sequence[Message] | None = None,
         response_id: str | None = None,
         agent_id: str | None = None,
+        model: str | None = None,
         created_at: CreatedAtT | None = None,
         finish_reason: FinishReasonLiteral | FinishReason | None = None,
         usage_details: UsageDetails | None = None,
@@ -3796,6 +3807,8 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             response_id: The ID of the chat response.
             agent_id: The identifier of the agent that produced this response. Useful in multi-agent
                 scenarios to track which agent generated the response.
+            model: The provider-reported model, if available. It does not attribute usage
+                to individual models when the response aggregates several model requests.
             created_at: A timestamp for the chat response.
             finish_reason: The reason the model stopped generating. Common values include
                 ``"stop"`` (natural completion), ``"length"`` (token limit), and
@@ -3825,10 +3838,12 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             self.messages = processed_messages
         self.response_id = response_id
         self.agent_id = agent_id
+        self.model = model
         self.created_at = created_at
         self.finish_reason = finish_reason
         self.usage_details = usage_details
         self._value: ResponseModelT | None = value
+        self._unmeasured_usage_counts: set[str] = set()
         self._response_format: type[BaseModel] | Mapping[str, Any] | None = response_format
         self._value_parsed: bool = value is not None
         self.additional_properties = (
@@ -4010,6 +4025,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
                 message_id=message.message_id,
                 response_id=self.response_id,
                 agent_id=self.agent_id,
+                model=self.model,
                 created_at=self.created_at,
             )
             for message in self.messages
@@ -4020,6 +4036,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
                     role="assistant",
                     response_id=self.response_id,
                     agent_id=self.agent_id,
+                    model=self.model,
                     created_at=self.created_at,
                 )
             ]
@@ -4040,6 +4057,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
     agent_response = AgentResponse(
         messages=response.messages,
         response_id=None if suppress_response_id else response.response_id,
+        model=response.model,
         created_at=response.created_at,
         finish_reason=cast(FinishReasonLiteral | FinishReason | None, response.finish_reason),
         usage_details=response.usage_details,
@@ -4070,6 +4088,7 @@ class AgentResponseUpdate(SerializationMixin):
         agent_id: The identifier of the agent that produced this update. Useful in multi-agent
             scenarios to track which agent generated specific parts of the response.
         response_id: The ID of the response of which this update is a part.
+        model: The provider-reported model, if available.
         message_id: The ID of the message of which this update is a part.
         merge_mode: Whether this update appends to or replaces the current logical message contents.
         created_at: A timestamp for the response update.
@@ -4116,6 +4135,7 @@ class AgentResponseUpdate(SerializationMixin):
         author_name: str | None = None,
         agent_id: str | None = None,
         response_id: str | None = None,
+        model: str | None = None,
         message_id: str | None = None,
         merge_mode: Literal["append", "replace"] | None = None,
         created_at: CreatedAtT | None = None,
@@ -4133,6 +4153,7 @@ class AgentResponseUpdate(SerializationMixin):
                 scenarios to identify which agent generated this update.
             agent_id: Optional identifier of the agent that produced this update.
             response_id: Optional ID of the response of which this update is a part.
+            model: The provider-reported model, if available.
             message_id: Optional ID of the message of which this update is a part.
             merge_mode: Whether this update appends to or replaces the current logical message contents.
             created_at: Optional timestamp for the chat response update.
@@ -4166,6 +4187,7 @@ class AgentResponseUpdate(SerializationMixin):
         self.author_name = author_name
         self.agent_id = agent_id
         self.response_id = response_id
+        self.model = model
         self.message_id = message_id
         self.merge_mode: Literal["append", "replace"] | None = merge_mode
         self.created_at = created_at
@@ -4223,6 +4245,7 @@ def map_chat_to_agent_update(update: ChatResponseUpdate, agent_name: str | None)
         role=update.role,
         author_name=update.author_name or agent_name,
         response_id=update.response_id,
+        model=update.model,
         message_id=update.message_id,
         merge_mode=getattr(update, "merge_mode", None),
         created_at=update.created_at,
@@ -5014,12 +5037,12 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
         """
         iterator_failed = False
         try:
-            iterator: AsyncIterator[UpdateT] | None = self._iterator
-            if iterator is not None:
-                if isinstance(iterator, ResponseStream):
-                    await cast(ResponseStream[UpdateT, Any], iterator).close(exc)
+            source = self._iterator if self._iterator is not None else self._stream
+            if source is not None:
+                if isinstance(source, ResponseStream):
+                    await cast(ResponseStream[UpdateT, Any], source).close(exc)
                 else:
-                    close = getattr(iterator, "aclose", None)
+                    close = getattr(source, "aclose", None)
                     if close is not None:
                         await close()
         except BaseException:

@@ -7822,6 +7822,20 @@ def test_agent_response_update_serialization_includes_finish_reason() -> None:
     assert data["finish_reason"] == "tool_calls"
 
 
+def test_agent_response_model_survives_updates_and_serialization() -> None:
+    updates = [
+        AgentResponseUpdate(model="first-model", contents=[Content.from_text("first")]),
+        AgentResponseUpdate(model="final-model", contents=[Content.from_text("final")]),
+        AgentResponseUpdate(),
+    ]
+    response = AgentResponse.from_updates([AgentResponseUpdate.from_json(update.to_json()) for update in updates])
+    restored = AgentResponse.from_json(response.to_json())
+
+    assert restored.model == "final-model"
+    assert AgentResponse.from_updates(restored.to_updates()).model == "final-model"
+    assert "model" not in AgentResponse().to_dict()
+
+
 def test_chat_response_preserves_continuation_token_for_explicitly_in_progress_updates() -> None:
     """Chat response aggregation should preserve an in-progress continuation token."""
     token_update = ChatResponseUpdate(
