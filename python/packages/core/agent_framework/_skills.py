@@ -5316,7 +5316,7 @@ def _decode_listed_mcp_resource(result: ReadResourceResult, uri: str, max_bytes:
     from mcp.types import BlobResourceContents, TextResourceContents
 
     if len(result.contents) != 1:
-        raise ValueError(f"MCP resource '{uri}' must contain exactly one text or binary content block.")
+        raise _MCPResourceContentError(f"MCP resource '{uri}' must contain exactly one text or binary content block.")
 
     content = result.contents[0]
     if isinstance(content, TextResourceContents):
@@ -5327,7 +5327,7 @@ def _decode_listed_mcp_resource(result: ReadResourceResult, uri: str, max_bytes:
         try:
             data = content.text.encode("utf-8")
         except UnicodeEncodeError as exc:
-            raise ValueError(f"MCP resource '{uri}' contains invalid Unicode text.") from exc
+            raise _MCPResourceContentError(f"MCP resource '{uri}' contains invalid Unicode text.") from exc
         value: str | bytes = content.text
     elif isinstance(content, BlobResourceContents):
         blob = _normalize_mcp_base64(content.blob, 4 * ((max_bytes + 2) // 3))
@@ -5338,14 +5338,18 @@ def _decode_listed_mcp_resource(result: ReadResourceResult, uri: str, max_bytes:
         try:
             data = base64.b64decode(blob, validate=True)
         except ValueError as exc:
-            raise ValueError(f"MCP resource '{uri}' contains invalid Base64 content.") from exc
+            raise _MCPResourceContentError(f"MCP resource '{uri}' contains invalid Base64 content.") from exc
         value = data
     else:
-        raise ValueError(f"MCP resource '{uri}' contains an unsupported content block.")
+        raise _MCPResourceContentError(f"MCP resource '{uri}' contains an unsupported content block.")
 
     if len(data) > max_bytes:
         raise _MCPResourceTooLargeError(f"MCP resource '{uri}' exceeds the maximum resource size of {max_bytes} bytes.")
     return value, data
+
+
+class _MCPResourceContentError(ValueError):
+    """A fetched resource has missing, extra, or undecodable content blocks."""
 
 
 class _MCPResourceTooLargeError(ValueError):
@@ -5600,16 +5604,18 @@ class _ListedMCPSkill(MCPSkill):
         """Read and verify a resource against this skill's listed descriptor.
 
         A size, digest, or frontmatter mismatch never changes this skill object. The first
-        mismatch or oversized response may come from a stale MCP SDK response cache entry, so
-        the resource is read once more with ``cache_mode="refresh"`` and checked again. If that
-        content still differs, the listing itself is out of date and the read fails; the next
+        mismatch, oversized response, or response with invalid content blocks may come from a
+        stale MCP SDK response cache entry, so the resource is read once more with
+        ``cache_mode="refresh"`` and checked again. Transport and result-adapter errors are not
+        retried. If the refreshed content is still invalid or differs, the read fails; a
+        persistent mismatch means the listing itself is out of date, and the next
         ``skills/list`` call (on the next :meth:`MCPSkillsSource.get_skills`, or when a wrapping
         :class:`CachingSkillsSource` refresh interval elapses) returns a new skill object with the
         current descriptor.
         """
         try:
             return await self._read_and_verify(uri, refresh=False)
-        except (_MCPSkillVerificationError, _MCPResourceTooLargeError):
+        except (_MCPSkillVerificationError, _MCPResourceTooLargeError, _MCPResourceContentError):
             logger.debug("MCP skill resource failed verification; re-reading it without the SDK cache.")
         try:
             return await self._read_and_verify(uri, refresh=True)
@@ -5636,7 +5642,9 @@ class _ListedMCPSkill(MCPSkill):
         _verify_listed_mcp_resource(self._resource_metadata.get(uri), data)
         if self._is_instructions_resource(uri):
             if not isinstance(content, str):
-                raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{uri}'.")
+                raise _MCPResourceContentError(
+                    f"The MCP server returned no text content for SKILL.md resource '{uri}'."
+                )
             frontmatter = _parse_mcp_skill_frontmatter(content, uri)
             if not _mcp_frontmatter_equal(self._advertised_skill.frontmatter, frontmatter):
                 raise _MCPSkillVerificationError(
