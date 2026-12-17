@@ -854,6 +854,56 @@ public sealed class AgentSessionStateBagTests
         Assert.Contains(typeof(Animal).FullName!, exception.Message);
     }
 
+    [Fact]
+    public void GetValue_AsObjectOnRestoredJson_DoesNotBreakSubsequentTypedReads()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"identity":"alice","animal":{"id":4,"fullName":"Polly","species":"Bear"}}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+        var options = TestJsonSerializerContext.Default.Options;
+
+        // Act
+        object? rawIdentity = stateBag.GetValue<object>("identity");
+        object? rawAnimal = stateBag.GetValue<object>("animal");
+        bool foundIdentity = stateBag.TryGetValue("identity", out string? identity);
+        bool foundAnimal = stateBag.TryGetValue("animal", out Animal? animal, options);
+
+        // Assert
+        Assert.NotNull(rawIdentity);
+        Assert.NotNull(rawAnimal);
+        Assert.True(foundIdentity);
+        Assert.Equal("alice", identity);
+        Assert.Equal("alice", stateBag.GetValue<string>("identity"));
+        Assert.True(foundAnimal);
+        Assert.NotNull(animal);
+        Assert.Equal(4, animal.Id);
+        Assert.Equal("Polly", animal.FullName);
+        Assert.Equal(Species.Bear, animal.Species);
+        Assert.Same(animal, stateBag.GetValue<Animal>("animal", options));
+    }
+
+    [Fact]
+    public void TryGetValue_AsObjectOnRestoredJson_DoesNotBreakSubsequentTypedReads()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"sessionId":"sess-1"}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+
+        // Act
+        bool foundRaw = stateBag.TryGetValue("sessionId", out object? rawValue);
+        bool foundTyped = stateBag.TryGetValue("sessionId", out string? sessionId);
+        bool foundMismatched = stateBag.TryGetValue("sessionId", out Animal? mismatched, TestJsonSerializerContext.Default.Options);
+
+        // Assert
+        Assert.True(foundRaw);
+        Assert.NotNull(rawValue);
+        Assert.True(foundTyped);
+        Assert.Equal("sess-1", sessionId);
+        Assert.Equal("sess-1", stateBag.GetValue<string>("sessionId"));
+        Assert.False(foundMismatched);
+        Assert.Null(mismatched);
+    }
+
     #endregion
 
     #region JsonSerializer Integration Tests

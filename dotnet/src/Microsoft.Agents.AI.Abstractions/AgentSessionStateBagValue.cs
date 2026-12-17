@@ -107,7 +107,13 @@ internal class AgentSessionStateBagValue
                         return false;
                     }
 
-                    this._cache = new DeserializedCache(result, typeof(T), jso);
+                    // Do not cache untyped object reads of restored JSON (System.Text.Json returns a boxed JsonElement),
+                    // because caching ValueType = typeof(object) would cause subsequent typed reads such as TryGetValue<string>
+                    // to fail the exact-type cache check and return false.
+                    if (typeof(T) != typeof(object))
+                    {
+                        this._cache = new DeserializedCache(result, typeof(T), jso);
+                    }
 
                     value = result;
                     return true;
@@ -146,7 +152,14 @@ internal class AgentSessionStateBagValue
                         throw new InvalidOperationException($"Failed to deserialize session state value to type {typeof(T).FullName}.");
                     }
 
-                    this._cache = new DeserializedCache(result, typeof(T), jso);
+                    // Do not cache untyped object reads of restored JSON (System.Text.Json returns a boxed JsonElement),
+                    // because caching ValueType = typeof(object) would cause subsequent typed reads such as TryGetValue<string>
+                    // to fail the exact-type cache check.
+                    if (typeof(T) != typeof(object))
+                    {
+                        this._cache = new DeserializedCache(result, typeof(T), jso);
+                    }
+
                     return result;
             }
         }
