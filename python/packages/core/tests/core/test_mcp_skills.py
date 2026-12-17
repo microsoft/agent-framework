@@ -981,6 +981,25 @@ class TestListedMCPSkill:
         with pytest.raises(ValueError, match="different URI"):
             await skill.get_resource("references/checklist.md")
 
+    @pytest.mark.parametrize("read", ["content", "resource"])
+    async def test_dynamic_manifest_rejects_blocks_for_another_uri(
+        self, descriptor: MCPListedSkill, client: AsyncMock, read: str
+    ) -> None:
+        descriptor.resources = "dynamic"
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.side_effect = None
+        client.read_resource.return_value = _make_text_result(SAMPLE_SKILL_MD, uri="skill://other/SKILL.md")
+
+        with pytest.raises(ValueError, match="different URI"):
+            if read == "content":
+                await skill.get_content()
+            else:
+                await skill.get_resource("references/checklist.md")
+
+        if read == "content":
+            _echo_requested_uri(client)
+            assert await skill.get_content() == SAMPLE_SKILL_MD
+
     async def test_dynamic_manifest_escapes_resource_path_segments(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:
