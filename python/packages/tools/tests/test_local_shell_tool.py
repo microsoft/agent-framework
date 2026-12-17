@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -1341,3 +1342,168 @@ async def test_stateless_does_not_inherit_host_stdin() -> None:
         os.close(original_stdin)
         os.close(r)
         os.close(w)
+
+
+_SHELL_LOGGER = "agent_framework.tools.shell"
+_ECHO = "Write-Output hi" if sys.platform == "win32" else "echo hi"
+
+
+def _shell_records(caplog: pytest.LogCaptureFixture, message: str) -> list[Any]:
+    return [r for r in caplog.records if r.name == _SHELL_LOGGER and r.getMessage() == message]
+
+
+def _stateless_tool(**kwargs: Any) -> LocalShellTool:
+    return LocalShellTool(mode="stateless", approval_mode="never_require", acknowledge_unsafe=True, **kwargs)
+
+
+async def test_shell_logging_records_policy_and_success_without_command(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER):
+        await _stateless_tool().run(_ECHO)
+
+    (policy,) = _shell_records(caplog, "shell.policy")
+    assert policy.policy_decision == "allow"
+    assert policy.denial_reason is None
+    (execution,) = _shell_records(caplog, "shell.execution")
+    assert execution.outcome == "success"
+    assert execution.exit_code == 0
+    assert execution.timed_out is False
+    assert execution.error_type is None
+    assert execution.workdir == os.getcwd()
+    for record in (policy, execution):
+        assert "hi" not in record.getMessage()
+        assert not hasattr(record, "command")
+
+
+async def test_shell_logging_records_denial_without_execution(caplog: pytest.LogCaptureFixture) -> None:
+    tool = _stateless_tool(policy=ShellPolicy(denylist=[r".*"]))
+    with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER), pytest.raises(ShellCommandError):
+        await tool.run(_ECHO)
+
+    (policy,) = _shell_records(caplog, "shell.policy")
+    assert policy.policy_decision == "deny"
+    assert policy.denial_reason
+    assert _shell_records(caplog, "shell.execution") == []
+
+
+async def test_shell_logging_records_non_zero_exit_and_stateless_workdir(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER):
+        result = await _stateless_tool(workdir=tmp_path).run("exit 3")
+
+    assert result.exit_code == 3
+    (execution,) = _shell_records(caplog, "shell.execution")
+    assert execution.outcome == "failure"
+    assert execution.exit_code == 3
+    assert execution.workdir == str(tmp_path)
+
+
+async def test_shell_logging_records_timeout(caplog: pytest.LogCaptureFixture) -> None:
+    cmd = "Start-Sleep -Seconds 5" if sys.platform == "win32" else "sleep 5"
+    with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER):
+        result = await _stateless_tool(timeout=0.2).run(cmd)
+
+    assert result.timed_out
+    (execution,) = _shell_records(caplog, "shell.execution")
+    assert execution.outcome == "timeout"
+    assert execution.timed_out is True
+
+
+async def test_shell_logging_records_exception_and_reraises_it(caplog: pytest.LogCaptureFixture) -> None:
+    error = OSError("spawn failed")
+    with (
+        patch("agent_framework_tools.shell._tool.run_stateless", AsyncMock(side_effect=error)),
+        caplog.at_level(logging.INFO, logger=_SHELL_LOGGER),
+        pytest.raises(OSError) as exc_info,
+    ):
+        await _stateless_tool().run(_ECHO)
+
+    assert exc_info.value is error
+    (execution,) = _shell_records(caplog, "shell.execution")
+    assert execution.outcome == "exception"
+    assert execution.error_type == "OSError"
+    assert execution.exit_code is None
+    assert "spawn failed" not in execution.getMessage()
+
+
+async def test_shell_logging_records_cancellation_and_propagates_it(caplog: pytest.LogCaptureFixture) -> None:
+    started = asyncio.Event()
+
+    async def block(*_args: Any, **_kwargs: Any) -> ShellResult:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    with (
+        patch("agent_framework_tools.shell._tool.run_stateless", block),
+        caplog.at_level(logging.INFO, logger=_SHELL_LOGGER),
+    ):
+        task = asyncio.create_task(_stateless_tool().run(_ECHO))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    (execution,) = _shell_records(caplog, "shell.execution")
+    assert execution.outcome == "cancelled"
+    assert execution.error_type is None
+
+
+@pytest.mark.parametrize("disable_reset", [True, False])
+async def test_shell_logging_reports_persistent_workdir_after_cd(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path, disable_reset: bool
+) -> None:
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    async with LocalShellTool(workdir=tmp_path, disable_workdir_reset_on_each_call=disable_reset) as tool:
+        with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER):
+            await tool.run("cd sub")
+            result = await tool.run(_ECHO)
+
+    assert result.stdout.strip() == "hi"
+    first, second = _shell_records(caplog, "shell.execution")
+    assert os.path.realpath(first.workdir) == os.path.realpath(tmp_path)
+    expected = subdir if disable_reset else tmp_path
+    assert os.path.realpath(second.workdir) == os.path.realpath(expected)
+
+
+async def test_shell_logging_reports_persistent_workdir_without_configured_workdir(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    async with LocalShellTool() as tool:
+        with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER):
+            await tool.run(f"cd {shlex.quote(str(tmp_path))}" if sys.platform != "win32" else f"cd '{tmp_path}'")
+            await tool.run(_ECHO)
+
+    second = _shell_records(caplog, "shell.execution")[1]
+    assert os.path.realpath(second.workdir) == os.path.realpath(tmp_path)
+
+
+async def test_shell_logging_workdir_probe_timeout_returns_timed_out_result(caplog: pytest.LogCaptureFixture) -> None:
+    async with LocalShellTool() as tool:
+        with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER):
+            result = await tool.run(_ECHO, timeout=1e-6)
+        follow_up = await tool.run(_ECHO)
+
+    assert result.timed_out
+    assert result.exit_code == 124
+    (execution,) = _shell_records(caplog, "shell.execution")
+    assert execution.outcome == "timeout"
+    assert follow_up.stdout.strip() == "hi"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX-mode bash")
+async def test_shell_logging_workdir_probe_preserves_pwd(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    bash = shutil.which("bash")
+    assert bash is not None
+    async with LocalShellTool(shell=[bash, "--noprofile", "--norc"]) as tool:
+        with caplog.at_level(logging.INFO, logger=_SHELL_LOGGER):
+            await tool.run(f"set -o posix; cd {shlex.quote(str(link))}")
+            result = await tool.run('printf %s "$PWD"')
+
+    assert result.stdout == str(link)
+    assert _shell_records(caplog, "shell.execution")[1].workdir == os.path.realpath(real)
