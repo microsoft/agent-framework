@@ -11,6 +11,8 @@ This module is designed for extensibility:
 - New tool types can be added by subclassing BaseToolExecutor
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import uuid
@@ -22,6 +24,7 @@ from typing import Any, cast
 
 from agent_framework import (
     Content,
+    FunctionTool,
     Message,
     WorkflowContext,
     handler,
@@ -610,6 +613,9 @@ class InvokeFunctionToolExecutor(BaseToolExecutor):
     - Async function support
     - Message list output for conversation history
 
+    Registered ``FunctionTool`` instances validate arguments through ``invoke``
+    and return their raw results. Plain Python callables are invoked directly.
+
     YAML Schema:
         kind: InvokeFunctionTool
         id: invoke_function_example
@@ -660,6 +666,7 @@ class InvokeFunctionToolExecutor(BaseToolExecutor):
         """Invoke the function tool.
 
         Supports:
+        - Registered FunctionTool argument validation with raw results
         - Direct callable functions
         - Async functions (via inspect.isawaitable)
 
@@ -677,6 +684,9 @@ class InvokeFunctionToolExecutor(BaseToolExecutor):
         """
         if not callable(tool):
             raise ValueError(f"Function '{function_name}' is not callable")
+
+        if isinstance(tool, FunctionTool):
+            return await tool.invoke(arguments=arguments, skip_parsing=True)
 
         # Invoke the function
         result = tool(**arguments)

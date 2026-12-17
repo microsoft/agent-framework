@@ -341,7 +341,7 @@ async def test_capture_closes_real_inherited_pipes_repeatedly(monkeypatch: pytes
 
             await asyncio.wait_for(wait_for_parent(), timeout=5)
             child = psutil.Process(int(output.stdout.format()[0]))
-            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # pyright: ignore[reportAttributeAccessIssue]
+            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # pyright: ignore[reportAttributeAccessIssue]
             pipes = [transport.get_pipe_transport(fd) for fd in (1, 2)]
             assert all(pipe is not None for pipe in pipes)
             handles = [pipe.get_extra_info("pipe") for pipe in pipes if pipe is not None]
@@ -638,7 +638,7 @@ async def test_local_shell_tool_as_function_returns_policy_errors() -> None:
     assert function.description == "custom shell"
 
 
-def test_local_shell_tool_reanchors_powershell_paths() -> None:
+def test_local_shell_tool_resets_workdir_with_powershell_paths() -> None:
     tool = LocalShellTool(
         mode="persistent",
         shell=[r"C:\Program Files\PowerShell\7\pwsh.exe"] if sys.platform == "win32" else ["/usr/bin/pwsh"],
@@ -647,7 +647,7 @@ def test_local_shell_tool_reanchors_powershell_paths() -> None:
         acknowledge_unsafe=True,
     )
 
-    assert tool._maybe_reanchor("Get-ChildItem").startswith("Set-Location -LiteralPath 'C:\\repo'")
+    assert tool._maybe_reset_workdir("Get-ChildItem").startswith("Set-Location -LiteralPath 'C:\\repo'")
 
 
 def test_popen_kwargs_for_group_covers_windows_branch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -715,7 +715,7 @@ async def test_persistent_preserves_cwd_and_exports_across_calls(tmp_path: os.Pa
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        confine_workdir=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("export AGENT_FRAMEWORK_TEST_MARKER=xyz")
         result = await tool.run("echo $AGENT_FRAMEWORK_TEST_MARKER")
@@ -824,7 +824,7 @@ async def test_persistent_preserves_state_powershell(tmp_path: os.PathLike[str])
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        confine_workdir=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("$env:AGENT_FRAMEWORK_TEST_MARKER = 'xyz'")
         result = await tool.run("Write-Output $env:AGENT_FRAMEWORK_TEST_MARKER")
@@ -962,10 +962,10 @@ async def test_variable_shell_approval_cannot_be_replayed_on_later_turn_or_sessi
     assert create_process.await_args.args == (_TEST_SHELL, "-c", _APPROVED_COMMAND)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent reanchor test")
-async def test_persistent_confines_workdir_by_default(tmp_path: os.PathLike[str]) -> None:
-    """With the default ``confine_workdir=True``, a ``cd`` in one call
-    must not leak into the next: each command is reanchored to ``workdir``."""
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
+async def test_persistent_resets_workdir_each_call_by_default(tmp_path: os.PathLike[str]) -> None:
+    """By default (``disable_workdir_reset_on_each_call=False``), a ``cd`` in one call
+    must not leak into the next: each command starts in ``workdir`` again."""
     subdir = os.path.join(str(tmp_path), "sub")
     os.mkdir(subdir)
     async with LocalShellTool(
@@ -977,6 +977,32 @@ async def test_persistent_confines_workdir_by_default(tmp_path: os.PathLike[str]
         await tool.run(f"cd {subdir}")
         pwd = await tool.run("pwd")
         assert os.path.realpath(pwd.stdout.strip()) == os.path.realpath(str(tmp_path))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
+async def test_persistent_workdir_reset_does_not_restrict_file_access(tmp_path: Path) -> None:
+    """The per-call workdir reset only sets where a command starts. A single
+    command can still leave ``workdir`` and read files outside it; only the
+    next call starts back in ``workdir``."""
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-content", encoding="utf-8")
+    async with LocalShellTool(
+        mode="persistent",
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+        workdir=workdir,
+    ) as tool:
+        moved = await tool.run("cd .. && pwd && cat outside.txt")
+        by_path = await tool.run(f"cat '{outside}'")
+        pwd = await tool.run("pwd")
+
+    moved_lines = moved.stdout.splitlines()
+    assert os.path.realpath(moved_lines[0]) == os.path.realpath(str(tmp_path))
+    assert moved_lines[1] == "outside-content"
+    assert by_path.stdout.strip() == "outside-content"
+    assert os.path.realpath(pwd.stdout.strip()) == os.path.realpath(workdir)
 
 
 @pytest.mark.parametrize(
@@ -1249,9 +1275,9 @@ async def test_persistent_close_during_start_does_not_dispatch_command() -> None
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell persistent reanchor test")
-async def test_persistent_confines_workdir_by_default_powershell(tmp_path: os.PathLike[str]) -> None:
-    """PowerShell counterpart of the POSIX confinement check."""
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell persistent workdir reset test")
+async def test_persistent_resets_workdir_each_call_by_default_powershell(tmp_path: os.PathLike[str]) -> None:
+    """PowerShell counterpart of the POSIX workdir reset check."""
     subdir = os.path.join(str(tmp_path), "sub")
     os.mkdir(subdir)
     async with LocalShellTool(

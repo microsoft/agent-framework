@@ -2,6 +2,6 @@
 
 """Weather agent sample for DevUI testing."""
 
-from .agent import agent  # ty: ignore[unresolved-import]  # pyrefly: ignore
+from .agent import agent  # ty: ignore[import-not-found]  # pyrefly: ignore
 
 __all__ = ["agent"]

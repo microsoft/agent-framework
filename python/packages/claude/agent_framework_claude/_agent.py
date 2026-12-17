@@ -75,7 +75,7 @@ _MCP_TOOL_MESSAGE = (
     "connects to MCP servers itself, so a framework-managed MCPTool would keep none of its "
     "framework behavior. Configure the server natively instead, for example "
     "default_options={{'mcp_servers': {{'{name}': "
-    "{{'type': 'stdio', 'command': 'python', 'args': ['server.py']}}}}}}, or use a ChatAgent, "
+    "{{'type': 'stdio', 'command': 'python', 'args': ['server.py']}}}}}}, or use an Agent with a chat client, "
     "where the framework owns the connection."
 )
 
@@ -266,6 +266,14 @@ class ClaudeAgentOptions(TypedDict, total=False):
     fork_session: bool
     """When True, resumed sessions fork to a new session ID."""
 
+    verbatim_prompts: bool
+    """Deliver prompt text to Claude Code exactly as given. Default: True.
+
+    When True, Claude Code does not expand ``@path`` file mentions or dispatch slash commands
+    found in prompt text. Set to False only when every prompt comes from a trusted source,
+    because prompt text can then read local files or change Claude Code settings
+    without going through tool permissions."""
+
     on_function_approval: FunctionApprovalCallback
     """Approval callback for ``FunctionTool`` instances declared with
     ``approval_mode="always_require"``. The callback is awaited (sync or async)
@@ -337,6 +345,8 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
             client: Optional pre-configured ClaudeSDKClient instance. If not provided,
                 a new client will be created using the other parameters. An injected
                 client remains caller-owned and bypasses client settings and .env loading.
+                Configure it with ``verbatim_prompts=True`` unless every prompt comes from
+                a trusted source; a warning is logged otherwise.
             id: Unique identifier for the agent.
             name: Name of the agent.
             description: Description of the agent.
@@ -398,12 +408,27 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
         self._normalize_tools(tools)
 
         self._default_options = opts
+        self._warn_if_not_verbatim()
         self._started = False
         # An injected client is a single Claude conversation; bind it to the first
         # session that uses it and serialize access so distinct sessions cannot
         # share it and concurrent runs cannot race its connection or interleave.
         self._injected_session: AgentSession | None = None
         self._client_lock = asyncio.Lock()
+
+    def _warn_if_not_verbatim(self) -> None:
+        if self._client is not None and not self._owns_client:
+            enabled = getattr(getattr(self._client, "options", None), "verbatim_prompts", False) is True
+            source = "The injected ClaudeSDKClient does not set verbatim_prompts=True"
+        else:
+            enabled = self._default_options.get("verbatim_prompts", True) is not False
+            source = "verbatim_prompts is disabled"
+        if not enabled:
+            logger.warning(
+                "%s. Claude Code will expand @path file mentions and run slash commands found in prompt text, "
+                "bypassing tool permissions. Only use this when every prompt comes from a trusted source.",
+                source,
+            )
 
     def _normalize_tools(
         self,
@@ -623,6 +648,10 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
 
         # Always enable partial messages for streaming support
         opts["include_partial_messages"] = True
+
+        # Treat prompt text as data unless the caller explicitly opted out.
+        if opts.get("verbatim_prompts") is not False:
+            opts["verbatim_prompts"] = True
 
         return SDKOptions(**opts)
 

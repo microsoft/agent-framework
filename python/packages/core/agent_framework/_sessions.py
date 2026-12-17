@@ -28,7 +28,7 @@ import uuid
 import warnings
 import weakref
 from abc import abstractmethod
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -76,6 +76,7 @@ _INITIAL_SERVICE_CONTINUATION_CONTEXT_KEY = "_agent_framework_initial_service_co
 _LOADED_HISTORY_MESSAGES_CONTEXT_KEY = "_agent_framework_loaded_history_messages"
 _SERVICE_HISTORY_VERIFIED_SOURCES_CONTEXT_KEY = "_agent_framework_service_history_verified_sources"
 _SERVICE_HISTORY_COVERAGE_STATE_KEY = "_agent_framework_service_history_coverage"
+_APPROVAL_CONTROL_TYPES = frozenset({"function_approval_request", "function_approval_response"})
 
 JsonDumps: TypeAlias = Callable[[Any], str | bytes]
 JsonLoads: TypeAlias = Callable[[str | bytes], Any]
@@ -189,19 +190,24 @@ def filter_new_messages(existing: Sequence[Message], incoming: Sequence[Message]
     Handles both 'append-only' and 'full transcript replay' scenarios.
     Prevents superlinear growth and preserves legitimate duplicate turns.
     """
-    if not existing:
+    existing_count = len(existing)
+    max_overlap = min(existing_count, len(incoming))
+    if not max_overlap:
         return list(incoming)
 
-    existing_hashes = [_get_message_hash(m) for m in existing]
+    # An incoming batch of m messages can overlap at most the last m stored messages.
+    # Bound the scan before computing identities: each message without an ID requires serialization.
+    existing_hashes = [_get_message_hash(existing[i]) for i in range(existing_count - max_overlap, existing_count)]
     incoming_hashes = [_get_message_hash(m) for m in incoming]
 
-    for i in range(len(incoming_hashes) - len(existing_hashes) + 1):
-        if incoming_hashes[i : i + len(existing_hashes)] == existing_hashes:
-            if i == 0 and len(existing) == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
+    # Use the original history length here. A full replay must fit, but it can follow a prefix of new context.
+    for i in range(len(incoming_hashes) - existing_count + 1):
+        if incoming_hashes[i : i + existing_count] == existing_hashes:
+            if i == 0 and existing_count == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
                 break  # A repeated input without an ID is more important to retain than a possible replay.
-            return list(incoming[i + len(existing_hashes) :])
+            return list(incoming[i + existing_count :])
 
-    for overlap in range(min(len(existing_hashes), len(incoming_hashes)), 0, -1):
+    for overlap in range(max_overlap, 0, -1):
         if existing_hashes[-overlap:] != incoming_hashes[:overlap]:
             continue
         if overlap == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
@@ -582,6 +588,8 @@ class SessionContext:
         self._response: AgentResponse | None = None
         self.options: dict[str, Any] = options or {}
         self.metadata: dict[str, Any] = metadata or {}
+        self._compaction_inputs: dict[int, tuple[Message, tuple[tuple[str, Message], ...] | None]] = {}
+        self._compacted_message_order: tuple[tuple[str, Message], ...] = ()
 
     @property
     def response(self) -> AgentResponse | None:
@@ -638,11 +646,14 @@ class SessionContext:
         for message in messages:
             msg_copy = copy.copy(message)
             msg_copy.additional_properties = dict(message.additional_properties)
-            message_attribution = dict(attribution)
+            # Give each copy its own marker and list of supplied origins so edits cannot affect sibling messages.
+            # Only messages with prior attribution need a merge to preserve the original source.
+            message_attribution = attribution.copy()
             if "origin_session_ids" in message_attribution:
                 message_attribution["origin_session_ids"] = list(message_attribution["origin_session_ids"])
-            existing_attribution = msg_copy.additional_properties.get("_attribution")
-            if isinstance(existing_attribution, Mapping):
+            if "_attribution" not in msg_copy.additional_properties:
+                msg_copy.additional_properties["_attribution"] = message_attribution
+            elif isinstance(existing_attribution := msg_copy.additional_properties["_attribution"], Mapping):
                 merged_attribution = dict(cast(Mapping[str, Any], existing_attribution))
                 for key, value in message_attribution.items():
                     if key == "origin_session_ids":
@@ -657,8 +668,6 @@ class SessionContext:
                     else:
                         merged_attribution.setdefault(key, value)
                 msg_copy.additional_properties["_attribution"] = merged_attribution
-            else:
-                msg_copy.additional_properties.setdefault("_attribution", message_attribution)
             copied.append(msg_copy)
         if source_id not in self.context_messages:
             self.context_messages[source_id] = []
@@ -731,8 +740,9 @@ class SessionContext:
     ) -> list[Message]:
         """Get context messages, optionally filtered and including input/response.
 
-        Returns messages in provider execution order (dict insertion order),
-        with input and response appended if requested.
+        Returns messages in provider execution order unless compaction defines
+        an interleaved order. Later additions follow the compacted messages.
+        Input and response are appended if requested.
 
         Args:
             sources: If provided, only include context messages from these sources.
@@ -743,13 +753,26 @@ class SessionContext:
         Returns:
             Flattened list of messages in conversation order.
         """
-        result: list[Message] = []
-        for source_id, messages in self.context_messages.items():
-            if sources is not None and source_id not in sources:
-                continue
-            if exclude_sources is not None and source_id in exclude_sources:
-                continue
-            result.extend(messages)
+        selected = {
+            source_id: messages
+            for source_id, messages in self.context_messages.items()
+            if (sources is None or source_id in sources)
+            and (exclude_sources is None or source_id not in exclude_sources)
+        }
+        if self._compacted_message_order:
+            positions: dict[tuple[str, int], deque[int]] = defaultdict(deque)
+            for index, (source_id, message) in enumerate(self._compacted_message_order):
+                positions[source_id, id(message)].append(index)
+            tail = len(self._compacted_message_order)
+            ranked: list[tuple[int, Message]] = []
+            for source_id, messages in selected.items():
+                for message in messages:
+                    ranks = positions.get((source_id, id(message)))
+                    ranked.append((ranks.popleft() if ranks else tail, message))
+            ranked.sort(key=lambda entry: entry[0])
+            result = [message for _, message in ranked]
+        else:
+            result = [message for messages in selected.values() for message in messages]
         if include_input and self.input_messages:
             result.extend(self.input_messages)
         if include_response and self.response and self.response.messages:
@@ -893,10 +916,7 @@ def _approval_controls_to_keep(messages: Sequence[Message]) -> set[int]:
             if content.call_id is None:
                 continue
             is_terminal_result = content.type == "function_result"
-            is_follow_up_request = content.user_input_request and content.type not in {
-                "function_approval_request",
-                "function_approval_response",
-            }
+            is_follow_up_request = content.user_input_request and content.type not in _APPROVAL_CONTROL_TYPES
             if not (is_terminal_result or is_follow_up_request):
                 continue
             resolved_response = False
@@ -926,14 +946,28 @@ def _approval_controls_to_keep(messages: Sequence[Message]) -> set[int]:
 
 def _filter_approval_control_messages(messages: Sequence[Message]) -> list[Message]:
     """Remove resolved approval controls while preserving pending occurrences."""
-    controls_to_keep = _approval_controls_to_keep(messages)
+    controls_to_keep: set[int] | None = None
     filtered_messages: list[Message] = []
     for message in messages:
+        if not message.contents:
+            continue
+        # Look for controls while building the output. Ordinary messages need neither
+        # a separate detection pass over the history nor a new contents list.
+        for content in message.contents:
+            if content.type in _APPROVAL_CONTROL_TYPES:
+                break
+        else:
+            filtered_messages.append(message)
+            continue
+
+        # A later result can settle an earlier request, so resolve the full history on the first control.
+        # An empty set means no controls survive; only None means we have not scanned yet.
+        if controls_to_keep is None:
+            controls_to_keep = _approval_controls_to_keep(messages)
         filtered_contents = [
             content
             for content in message.contents
-            if content.type not in {"function_approval_request", "function_approval_response"}
-            or id(content) in controls_to_keep
+            if content.type not in _APPROVAL_CONTROL_TYPES or id(content) in controls_to_keep
         ]
         if not filtered_contents:
             continue
@@ -1867,6 +1901,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         input_messages, context_messages = _split_service_call_messages(messages)
         service_call_context.input_messages = input_messages
         service_call_context.context_messages = context_messages
+        service_call_context._compacted_message_order = ()  # pyright: ignore[reportPrivateUsage]
 
     async def _persist_service_call_response(
         self,
@@ -1875,6 +1910,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         response: ChatResponse,
     ) -> None:
         """Persist a single model-call response through the configured history providers."""
+        if not self._service_stores_history:
+            from ._tools import (
+                _ensure_function_call_identity,  # pyright: ignore[reportPrivateUsage]
+                _is_actionable_function_call,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            # A serializing provider cannot see IDs assigned later by the function loop.
+            for message in response.messages:
+                for content in message.contents:
+                    if _is_actionable_function_call(content):
+                        _ensure_function_call_identity(content)
         service_call_context._response = _build_agent_response_from_chat_response(  # type: ignore[assignment]
             response,
             suppress_response_id=True,
@@ -1886,6 +1932,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 context=service_call_context,
                 state=self._session.state.setdefault(provider.source_id, {}),
             )
+            if provider.store_inputs:
+                from ._tools import (
+                    _commit_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    self._session,
+                    service_call_context.get_messages(include_input=True, include_response=True),
+                ):
+                    _commit_pending_function_settlement(self._session)
 
     def _strip_local_conversation_id(self, context: ChatContext) -> None:
         """Remove the local sentinel before the leaf chat client is invoked."""
@@ -2465,8 +2522,15 @@ class FileSessionStore(SessionStore):
             return None
         if current_serialized != serialized:
             return None
-        quarantine_path = file_path.with_name(f".{file_path.name}.{uuid.uuid4().hex}.corrupt")
+        quarantine_path = file_path.with_name(f".{uuid.uuid4().hex}.corrupt")
         os.replace(file_path, quarantine_path)
+        # The bounded name no longer carries the session id, so log the snapshot path here: the
+        # quarantine file is otherwise unattributable to the session it came from.
+        logger.warning(
+            "Session snapshot %s was corrupt; moved it aside to %s so the session can be created again.",
+            file_path,
+            quarantine_path,
+        )
         return quarantine_path
 
     @classmethod

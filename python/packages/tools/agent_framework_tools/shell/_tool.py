@@ -111,17 +111,26 @@ class LocalShellTool:
             current directory is never searched. Pass an absolute path to
             select a specific executable.
         workdir: Working directory for commands. Defaults to the current
-            working directory. In persistent mode, each command is
-            re-anchored to this directory when ``confine_workdir=True`` —
-            see that argument for the exact semantics and caveats.
-        confine_workdir: When ``True`` (default), each command in persistent
-            mode is prefixed with a ``cd`` back into ``workdir`` so
-            ``cd``-wandering in one call does not leak to the next. This is
-            a **re-anchor**, not a hard confinement — a command that does
-            ``cd /tmp && rm -rf .`` in one call can still touch ``/tmp``.
-            :class:`ShellPolicy` only filters command text; it does not
-            restrict file access. Use an executor with separately enforced
-            isolation and restricted permissions to limit access.
+            working directory. This is only where commands start; it does
+            not limit which files a command can reach. In persistent mode,
+            each command starts here again unless
+            ``disable_workdir_reset_on_each_call=True`` — see that argument.
+        disable_workdir_reset_on_each_call: When ``False`` (default), each
+            command in persistent mode is prefixed with a ``cd`` back into
+            ``workdir``, so a ``cd`` in one call does not carry over to the
+            next. Set to ``True`` to let a ``cd`` carry over to later calls.
+            The reset only happens when ``workdir`` is set explicitly. This
+            argument has no effect in stateless mode, where every command
+            already starts in ``workdir``.
+
+            **The reset does not restrict file access.** It only sets where a
+            command starts. A command can still change directory or use
+            absolute paths within the same call: ``cd /tmp && rm -rf .``
+            touches ``/tmp``, and ``cat /etc/passwd`` reads a file outside
+            ``workdir``. :class:`ShellPolicy` only filters command text; it
+            does not restrict file access either. To limit what commands can
+            reach, use an executor with separately enforced isolation and
+            restricted permissions, such as :class:`DockerShellTool`.
         env: Seed environment. In stateless mode this replaces the child's
             environment unless ``clean_env=False``. In persistent mode the
             variables are exported before the session is used.
@@ -171,7 +180,7 @@ class LocalShellTool:
         mode: ShellMode = "persistent",
         shell: str | Sequence[str] | None = None,
         workdir: str | os.PathLike[str] | None = None,
-        confine_workdir: bool = True,
+        disable_workdir_reset_on_each_call: bool = False,
         env: Mapping[str, str] | None = None,
         clean_env: bool = False,
         policy: ShellPolicy | None = None,
@@ -198,7 +207,7 @@ class LocalShellTool:
         self._mode: ShellMode = mode
         self._shell_override = shell
         self._workdir: str | None = os.fspath(workdir) if workdir is not None else None
-        self._confine_workdir = confine_workdir
+        self._reset_workdir_each_call = not disable_workdir_reset_on_each_call
         self._policy = policy or ShellPolicy()
         self._timeout = timeout
         self._max_stdout_bytes = max_stdout_bytes
@@ -298,7 +307,7 @@ class LocalShellTool:
                 await self.start()
             if self._session is None:
                 raise RuntimeError("LocalShellTool session failed to start")
-            effective = self._maybe_reanchor(command)
+            effective = self._maybe_reset_workdir(command)
             return await self._session.run(effective, timeout=effective_timeout)
 
         return await run_stateless(
@@ -360,12 +369,13 @@ class LocalShellTool:
 
     # ------------------------------------------------------------------ helpers
 
-    def _maybe_reanchor(self, command: str) -> str:
-        """Prefix ``cd`` when confinement is enabled and workdir is set."""
-        if not self._confine_workdir or self._workdir is None:
+    def _maybe_reset_workdir(self, command: str) -> str:
+        """Prefix ``cd`` unless the reset is disabled or workdir is not set."""
+        if not self._reset_workdir_each_call or self._workdir is None:
             return command
         # Idempotent prefix: cd back before each command so a `cd` in one
-        # call does not leak workdir state to the next.
+        # call does not leak workdir state to the next. This only sets the
+        # starting directory; it does not restrict what the command can reach.
         if self._interactive_argv and is_powershell(self._interactive_argv):
             return f"Set-Location -LiteralPath {_quote_powershell(self._workdir)}\n{command}"
         return f"cd -- {_quote_posix(self._workdir)}\n{command}"

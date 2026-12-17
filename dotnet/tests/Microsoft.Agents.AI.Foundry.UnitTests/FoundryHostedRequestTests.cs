@@ -437,9 +437,9 @@ public sealed class FoundryHostedRequestTests
 #pragma warning disable MEAI001
         var policies = chatClient.GetService<OpenAIRequestPolicies>();
         Assert.NotNull(policies);
-        OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies!, ClientHeadersPolicy.Instance);
-        OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies!, UserIdentityPolicy.Instance);
-        OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies!, HostedSessionIdCapturePolicy.Instance);
+        OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies!, ClientHeadersPolicy.Instance);
+        OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies!, UserIdentityPolicy.Instance);
+        OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies!, HostedSessionIdCapturePolicy.Instance);
 #pragma warning restore MEAI001
 
         var chatAgent = new ChatClientAgent(chatClient);
@@ -484,7 +484,7 @@ public sealed class FoundryHostedRequestTests
 
 #pragma warning disable MEAI001
         var policies = chatClient.GetService<OpenAIRequestPolicies>()!;
-        OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies, HostedSessionIdCapturePolicy.Instance);
+        OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies, HostedSessionIdCapturePolicy.Instance);
 #pragma warning restore MEAI001
 
         var chatAgent = new ChatClientAgent(chatClient);
@@ -517,7 +517,7 @@ public sealed class FoundryHostedRequestTests
 
 #pragma warning disable MEAI001
         var policies = chatClient.GetService<OpenAIRequestPolicies>()!;
-        OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies, HostedSessionIdCapturePolicy.Instance);
+        OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies, HostedSessionIdCapturePolicy.Instance);
 #pragma warning restore MEAI001
 
         var chatAgent = new ChatClientAgent(chatClient);
@@ -566,7 +566,7 @@ public sealed class FoundryHostedRequestTests
 
 #pragma warning disable MEAI001
         OpenAIRequestPolicies policies = chatClient.GetService<OpenAIRequestPolicies>()!;
-        OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies, UserIdentityPolicy.Instance);
+        OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies, UserIdentityPolicy.Instance);
 #pragma warning restore MEAI001
 
         var chatAgent = new ChatClientAgent(chatClient);
