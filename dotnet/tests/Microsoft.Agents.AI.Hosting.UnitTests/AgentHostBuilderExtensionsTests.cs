@@ -578,35 +578,59 @@ public sealed class AgentHostBuilderExtensionsTests
         Assert.Equal(0, syncDisposedDual.DisposeAsyncCount);
     }
 
-    [Fact]
-    public async Task WithInMemorySessionStore_SingletonStoreWithTransientProvider_IsolatesEachCallWithoutCachingAsync()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WithInMemorySessionStore_TransientProviderWithScopedDependency_FailsClosedOnSingletonAndIsolatesInRequestScopeAsync(bool validateScopes)
     {
-        // Arrange
-        const string AgentName = "test-agent";
-        string? currentCaller = "alice";
+        // Arrange - a transient provider depending on a scoped snapshot must not reuse a root-captured
+        // scoped dependency on a singleton store, even when ValidateScopes is false.
+        const string AgentName = "singleton-agent";
+        const string ScopedAgentName = "scoped-agent";
+        var sharedInnerStore = new InMemoryAgentSessionStore();
+        string? ambientCaller = "alice";
         var services = new ServiceCollection();
-        services.AddTransient<IsolationKeyProvider>(_ => new SnapshotIsolationKeyProvider(currentCaller));
+        services.AddScoped(_ => new ScopedCallerContext { UserId = ambientCaller });
+        services.AddTransient<IsolationKeyProvider>(sp => new ScopedContextIsolationKeyProvider(sp.GetRequiredService<ScopedCallerContext>()));
         services.AddAIAgent(AgentName, (_, name) => new TestEchoAgent(name: name))
             .WithInMemorySessionStore();
-        using var provider = services.BuildServiceProvider(validateScopes: true);
+        services.AddAIAgent(ScopedAgentName, (_, name) => new TestEchoAgent(name: name))
+            .WithSessionStore((_, _) => sharedInnerStore, lifetime: ServiceLifetime.Scoped);
+        await using var provider = services.BuildServiceProvider(validateScopes: validateScopes);
 
-        var agent = provider.GetRequiredKeyedService<AIAgent>(AgentName);
-        var store = provider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
-        var key = new AgentSessionStoreKey("conversation-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, AgentName);
+        var singletonAgent = provider.GetRequiredKeyedService<AIAgent>(AgentName);
+        var singletonStore = provider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+        var key = new AgentSessionStoreKey("conversation-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, ScopedAgentName);
 
-        // Act
-        AgentSession aliceSession = await agent.CreateSessionAsync();
-        aliceSession.StateBag.SetValue("secret", "ZEBRA-17");
-        await store.SaveSessionAsync(agent, key, aliceSession);
+        // Act & Assert - singleton store rejects non-singleton provider unconditionally.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => singletonStore.GetSessionAsync(singletonAgent, key).AsTask());
 
-        currentCaller = "bob";
-        AgentSession? bobSession = await store.GetSessionAsync(agent, key);
+        // Act & Assert - scoped store resolved from a request scope isolates each caller via that scope.
+        await using (AsyncServiceScope aliceScope = provider.CreateAsyncScope())
+        {
+            var agent = aliceScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+            var store = aliceScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(ScopedAgentName);
+            AgentSession aliceSession = await agent.CreateSessionAsync();
+            aliceSession.StateBag.SetValue("secret", "ZEBRA-17");
+            await store.SaveSessionAsync(agent, key, aliceSession);
+        }
 
-        currentCaller = null;
+        ambientCaller = "bob";
+        await using (AsyncServiceScope bobScope = provider.CreateAsyncScope())
+        {
+            var agent = bobScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+            var store = bobScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(ScopedAgentName);
+            AgentSession? bobSession = await store.GetSessionAsync(agent, key);
+            Assert.Null(bobSession);
+        }
 
-        // Assert
-        Assert.Null(bobSession);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetSessionAsync(agent, key).AsTask());
+        ambientCaller = null;
+        await using (AsyncServiceScope anonScope = provider.CreateAsyncScope())
+        {
+            var agent = anonScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+            var store = anonScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(ScopedAgentName);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetSessionAsync(agent, key).AsTask());
+        }
     }
 
     [Theory]
@@ -614,7 +638,8 @@ public sealed class AgentHostBuilderExtensionsTests
     [InlineData(true)]
     public async Task WithInMemorySessionStore_SingletonStoreWithScopedProvider_FailsClosedWithoutScopeValidationAsync(bool allowMissingIsolationKey)
     {
-        // Arrange - simulates ASP.NET Core Production where ValidateScopes is false.
+        // Arrange - simulates ASP.NET Core Production where ValidateScopes is false, including mutating
+        // IServiceCollection with a singleton provider after BuildServiceProvider has already captured the snapshot.
         const string AgentName = "test-agent";
         const string AmbientCaller = "alice";
         var services = new ServiceCollection();
@@ -625,7 +650,10 @@ public sealed class AgentHostBuilderExtensionsTests
                 : new SnapshotIsolationKeyProvider(AmbientCaller));
         services.AddAIAgent(AgentName, (_, name) => new TestEchoAgent(name: name))
             .WithInMemorySessionStore(o => o.AllowMissingIsolationKey = allowMissingIsolationKey);
-        using var provider = services.BuildServiceProvider(validateScopes: false);
+        await using var provider = services.BuildServiceProvider(validateScopes: false);
+
+        // Appending a singleton registration after building the container must not fool lifetime detection.
+        services.AddSingleton<IsolationKeyProvider>(new SnapshotIsolationKeyProvider("mutated-singleton"));
 
         var agent = provider.GetRequiredKeyedService<AIAgent>(AgentName);
         var store = provider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
@@ -635,12 +663,84 @@ public sealed class AgentHostBuilderExtensionsTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetSessionAsync(agent, key).AsTask());
 
         // Act & Assert - request-scoped hosting factory still unwraps the singleton store cleanly.
-        using IServiceScope scope = provider.CreateScope();
+        await using AsyncServiceScope scope = provider.CreateAsyncScope();
         scope.ServiceProvider.GetRequiredService<ScopedCallerContext>().UserId = "alice";
         var runStore = await IsolationKeyScopedAgentSessionStoreFactory.Create(scope.ServiceProvider, AgentName).CreateStoreAsync(store);
         AgentSession session = await agent.CreateSessionAsync();
         await runStore.SaveSessionAsync(agent, key, session);
         Assert.NotNull(await runStore.GetSessionAsync(agent, key));
+    }
+
+    [Fact]
+    public async Task WithSessionStore_DelayedChildTaskCapturedInCustomDecorator_CannotBypassIsolationAfterOuterCallCompletesAsync()
+    {
+        // Arrange
+        var keyProvider = new SwitchableIsolationKeyProvider(currentKey: null);
+        var services = new ServiceCollection();
+        services.AddSingleton<IsolationKeyProvider>(keyProvider);
+        services.AddAIAgent("strict-inner", (_, name) => new TestEchoAgent(name: name))
+            .WithInMemorySessionStore();
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        DelayedChildDelegatingStore? decorator = null;
+        services.AddAIAgent("outer-disabled", (_, name) => new TestEchoAgent(name: name))
+            .WithSessionStore(
+                (sp, _) => decorator = new DelayedChildDelegatingStore(sp.GetRequiredKeyedService<AgentSessionStore>("strict-inner"), gate.Task),
+                configureIsolation: o => o.DisableIsolationKeyProvider = true);
+
+        await using var provider = services.BuildServiceProvider(validateScopes: true);
+        var agent = provider.GetRequiredKeyedService<AIAgent>("outer-disabled");
+        var store = provider.GetRequiredKeyedService<AgentSessionStore>("outer-disabled");
+        var key = new AgentSessionStoreKey("conv-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "outer-disabled");
+
+        // Act - outer disabled call succeeds and spawns a delayed child task that captures ExecutionContext.
+        _ = await store.GetSessionAsync(agent, key);
+        gate.SetResult();
+
+        // Assert - once the outer operation has disposed its suppression frame, the child task cannot bypass isolation.
+        Assert.NotNull(decorator?.DelayedChildTask);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => decorator!.DelayedChildTask!);
+    }
+
+    [Fact]
+    public async Task WithSessionStore_DisabledAliasToDisposableStore_DoesNotDoubleOrPrematurelyDisposeAsync()
+    {
+        // Arrange
+        var syncStore = new DisposableSessionStore();
+        var asyncStore = new AsyncDisposableSessionStore();
+        var services = new ServiceCollection();
+        services.AddAIAgent("owner-sync", (_, name) => new TestEchoAgent(name: name))
+            .WithSessionStore((_, _) => syncStore, lifetime: ServiceLifetime.Singleton);
+        services.AddAIAgent("owner-async", (_, name) => new TestEchoAgent(name: name))
+            .WithSessionStore((_, _) => asyncStore, lifetime: ServiceLifetime.Singleton);
+        services.AddAIAgent("alias-sync", (_, name) => new TestEchoAgent(name: name))
+            .WithSessionStore(
+                (sp, _) => sp.GetRequiredKeyedService<AgentSessionStore>("owner-sync"),
+                configureIsolation: o => o.DisableIsolationKeyProvider = true,
+                lifetime: ServiceLifetime.Scoped);
+        services.AddAIAgent("alias-async", (_, name) => new TestEchoAgent(name: name))
+            .WithSessionStore(
+                (sp, _) => sp.GetRequiredKeyedService<AgentSessionStore>("owner-async"),
+                configureIsolation: o => o.DisableIsolationKeyProvider = true,
+                lifetime: ServiceLifetime.Scoped);
+
+        // Act & Assert
+        await using (ServiceProvider provider = services.BuildServiceProvider(validateScopes: true))
+        {
+            await using (AsyncServiceScope aliasScope = provider.CreateAsyncScope())
+            {
+                _ = aliasScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>("alias-sync");
+                _ = aliasScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>("alias-async");
+            }
+
+            // Disposing the shorter-lived alias scope must not dispose the singleton owners' inner stores.
+            Assert.Equal(0, syncStore.DisposeCount);
+            Assert.Equal(0, asyncStore.DisposeAsyncCount);
+        }
+
+        // Disposing the root provider disposes each owner's inner store exactly once.
+        Assert.Equal(1, syncStore.DisposeCount);
+        Assert.Equal(1, asyncStore.DisposeAsyncCount);
     }
 
     [Theory]
@@ -908,6 +1008,21 @@ public sealed class AgentHostBuilderExtensionsTests
         {
             _ = await unrelatedStore.GetSessionAsync(agent, key, cancellationToken).ConfigureAwait(false);
             return await base.GetSessionAsync(agent, key, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class DelayedChildDelegatingStore(AgentSessionStore innerStore, Task gate) : DelegatingAgentSessionStore(innerStore)
+    {
+        public Task? DelayedChildTask { get; private set; }
+
+        public override ValueTask<AgentSession?> GetSessionAsync(AIAgent agent, AgentSessionStoreKey key, CancellationToken cancellationToken = default)
+        {
+            this.DelayedChildTask = Task.Run(async () =>
+            {
+                await gate.ConfigureAwait(false);
+                _ = await this.InnerStore.GetSessionAsync(agent, key, CancellationToken.None).ConfigureAwait(false);
+            }, CancellationToken.None);
+            return base.GetSessionAsync(agent, key, cancellationToken);
         }
     }
 

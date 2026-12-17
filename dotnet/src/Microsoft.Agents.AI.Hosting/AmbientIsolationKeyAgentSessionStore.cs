@@ -34,7 +34,7 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
     private static readonly AsyncLocal<SuppressionFrame?> s_suppressedStores = new();
 
     private readonly IServiceProvider _serviceProvider;
-    private readonly AmbientIsolationServiceMetadata? _metadata;
+    private readonly RootServiceProviderMarker? _rootMarker;
     private readonly HashSet<AmbientIsolationKeyAgentSessionStore>? _nestedAmbientStores;
     private readonly object _providerLock = new();
     private IsolationKeyProvider? _keyProvider;
@@ -43,13 +43,13 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
     private protected AmbientIsolationKeyAgentSessionStore(
         AgentSessionStore innerStore,
         IServiceProvider serviceProvider,
-        AmbientIsolationServiceMetadata? metadata,
+        RootServiceProviderMarker? rootMarker,
         bool allowMissingIsolationKey,
         HashSet<AmbientIsolationKeyAgentSessionStore>? nestedAmbientStores)
         : base(innerStore)
     {
         this._serviceProvider = Throw.IfNull(serviceProvider);
-        this._metadata = metadata;
+        this._rootMarker = rootMarker;
         this.AllowMissingIsolationKey = allowMissingIsolationKey;
         this._nestedAmbientStores = nestedAmbientStores;
     }
@@ -61,7 +61,7 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
     internal static AmbientIsolationKeyAgentSessionStore Create(
         AgentSessionStore innerStore,
         IServiceProvider serviceProvider,
-        AmbientIsolationServiceMetadata? metadata,
+        RootServiceProviderMarker? rootMarker,
         bool allowMissingIsolationKey,
         bool ownsInnerStore)
     {
@@ -74,21 +74,21 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
 
             if (isDisposable && isAsyncDisposable)
             {
-                return new DualDisposableWrapper(innerStore, serviceProvider, metadata, allowMissingIsolationKey, nestedAmbientStores);
+                return new DualDisposableWrapper(innerStore, serviceProvider, rootMarker, allowMissingIsolationKey, nestedAmbientStores);
             }
 
             if (isAsyncDisposable)
             {
-                return new AsyncDisposableWrapper(innerStore, serviceProvider, metadata, allowMissingIsolationKey, nestedAmbientStores);
+                return new AsyncDisposableWrapper(innerStore, serviceProvider, rootMarker, allowMissingIsolationKey, nestedAmbientStores);
             }
 
             if (isDisposable)
             {
-                return new DisposableWrapper(innerStore, serviceProvider, metadata, allowMissingIsolationKey, nestedAmbientStores);
+                return new DisposableWrapper(innerStore, serviceProvider, rootMarker, allowMissingIsolationKey, nestedAmbientStores);
             }
         }
 
-        return new AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, metadata, allowMissingIsolationKey, nestedAmbientStores);
+        return new AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, rootMarker, allowMissingIsolationKey, nestedAmbientStores);
     }
 
     /// <summary>
@@ -142,8 +142,9 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
         }
 
         SuppressionFrame? previous = s_suppressedStores.Value;
-        s_suppressedStores.Value = new SuppressionFrame(stores, previous);
-        return new SuppressionScope(previous, active: true);
+        var frame = new SuppressionFrame(stores, previous);
+        s_suppressedStores.Value = frame;
+        return new SuppressionScope(frame, previous);
     }
 
     /// <inheritdoc />
@@ -238,7 +239,9 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
     {
         for (SuppressionFrame? frame = s_suppressedStores.Value; frame is not null; frame = frame.Previous)
         {
-            if (frame.Stores.Contains(store))
+            // Ignore invalidated frames so child tasks or captured ExecutionContexts cannot bypass isolation
+            // after the outer store operation completes.
+            if (frame.IsActive && frame.Stores.Contains(store))
             {
                 return true;
             }
@@ -247,23 +250,13 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
         return false;
     }
 
-    private IsolationKeyProvider? GetKeyProvider()
+    private async ValueTask<IsolationKeyProvider?> GetKeyProviderAsync()
     {
-        ServiceLifetime? providerLifetime = this._metadata?.GetIsolationKeyProviderLifetime();
-        bool isRootProvider = this._metadata is not null && ReferenceEquals(this._serviceProvider, this._metadata.RootProvider);
+        bool isRootProvider = this._rootMarker is not null && ReferenceEquals(this._serviceProvider, this._rootMarker.RootProvider);
 
-        // Fail closed in both Development (ValidateScopes = true) and Production (ValidateScopes = false)
-        // when a root-resolved store would otherwise capture a scoped IsolationKeyProvider across callers.
-        if (providerLifetime == ServiceLifetime.Scoped && isRootProvider)
-        {
-            throw new InvalidOperationException(
-                "A singleton or root-resolved AgentSessionStore cannot use a scoped IsolationKeyProvider directly. " +
-                "Register IsolationKeyProvider as a singleton (for example with UseClaimsBasedAgentIsolation), " +
-                "register the session store with ServiceLifetime.Scoped, or resolve the store through a hosting endpoint.");
-        }
-
-        // Never cache transient providers: a transient provider may snapshot caller identity at construction time.
-        if (providerLifetime == ServiceLifetime.Transient)
+        // When resolved from a non-root request scope, resolve directly from that scope so scoped and transient
+        // providers use the caller's scope without caching transient instances across calls.
+        if (!isRootProvider)
         {
             return this._serviceProvider.GetService<IsolationKeyProvider>();
         }
@@ -273,7 +266,68 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
             return this._keyProvider;
         }
 
-        // Safe to resolve once for singleton/unregistered providers or a scoped provider within its own scope.
+        // Probe the built container via two isolated scopes instead of scanning a mutable IServiceCollection.
+        // A singleton provider returns the same reference across scopes without being disposed when the scopes end.
+        // Non-singleton providers (scoped, or transient providers that could capture scoped dependencies at root
+        // when ValidateScopes = false) return distinct references and are rejected unconditionally.
+        IServiceScopeFactory? scopeFactory = this._serviceProvider.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return this.ResolveAndCacheDirectProvider();
+        }
+
+        IsolationKeyProvider? first;
+        AsyncServiceScope firstScope = scopeFactory.CreateAsyncScope();
+        await using (firstScope.ConfigureAwait(false))
+        {
+            first = firstScope.ServiceProvider.GetService<IsolationKeyProvider>();
+        }
+
+        if (first is null)
+        {
+            lock (this._providerLock)
+            {
+                if (!this._keyProviderResolved)
+                {
+                    this._keyProvider = null;
+                    Volatile.Write(ref this._keyProviderResolved, true);
+                }
+            }
+
+            return null;
+        }
+
+        IsolationKeyProvider? second;
+        AsyncServiceScope secondScope = scopeFactory.CreateAsyncScope();
+        await using (secondScope.ConfigureAwait(false))
+        {
+            second = secondScope.ServiceProvider.GetService<IsolationKeyProvider>();
+        }
+
+        if (!ReferenceEquals(first, second))
+        {
+            throw new InvalidOperationException(
+                "A singleton or root-resolved AgentSessionStore requires IsolationKeyProvider to be registered " +
+                "with ServiceLifetime.Singleton. Register IsolationKeyProvider as a singleton (for example with " +
+                "UseClaimsBasedAgentIsolation), register the session store with ServiceLifetime.Scoped or " +
+                "ServiceLifetime.Transient and resolve it from a request scope, or resolve the store through a " +
+                "hosting endpoint.");
+        }
+
+        lock (this._providerLock)
+        {
+            if (!this._keyProviderResolved)
+            {
+                this._keyProvider = first;
+                Volatile.Write(ref this._keyProviderResolved, true);
+            }
+
+            return this._keyProvider;
+        }
+    }
+
+    private IsolationKeyProvider? ResolveAndCacheDirectProvider()
+    {
         lock (this._providerLock)
         {
             if (!this._keyProviderResolved)
@@ -290,7 +344,7 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
         AgentSessionStoreKey key,
         CancellationToken cancellationToken)
     {
-        IsolationKeyProvider? keyProvider = this.GetKeyProvider();
+        IsolationKeyProvider? keyProvider = await this.GetKeyProviderAsync().ConfigureAwait(false);
         string? isolationKey = keyProvider is null
             ? null
             : await keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
@@ -319,19 +373,20 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
 
     internal readonly struct SuppressionScope : IDisposable
     {
+        private readonly SuppressionFrame? _frame;
         private readonly SuppressionFrame? _previous;
-        private readonly bool _active;
 
-        public SuppressionScope(SuppressionFrame? previous, bool active)
+        public SuppressionScope(SuppressionFrame frame, SuppressionFrame? previous)
         {
+            this._frame = frame;
             this._previous = previous;
-            this._active = active;
         }
 
         public void Dispose()
         {
-            if (this._active)
+            if (this._frame is not null)
             {
+                this._frame.Invalidate();
                 s_suppressedStores.Value = this._previous;
             }
         }
@@ -341,9 +396,15 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
         HashSet<AmbientIsolationKeyAgentSessionStore> stores,
         SuppressionFrame? previous)
     {
+        private volatile bool _isActive = true;
+
         public HashSet<AmbientIsolationKeyAgentSessionStore> Stores { get; } = stores;
 
         public SuppressionFrame? Previous { get; } = previous;
+
+        public bool IsActive => this._isActive;
+
+        public void Invalidate() => this._isActive = false;
     }
 
     private sealed class ReferenceComparer : IEqualityComparer<AmbientIsolationKeyAgentSessionStore>
@@ -360,10 +421,10 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
     private sealed class DisposableWrapper(
         AgentSessionStore innerStore,
         IServiceProvider serviceProvider,
-        AmbientIsolationServiceMetadata? metadata,
+        RootServiceProviderMarker? rootMarker,
         bool allowMissingIsolationKey,
         HashSet<AmbientIsolationKeyAgentSessionStore>? nestedAmbientStores)
-        : AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, metadata, allowMissingIsolationKey, nestedAmbientStores), IDisposable
+        : AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, rootMarker, allowMissingIsolationKey, nestedAmbientStores), IDisposable
     {
         private int _disposed;
 
@@ -379,10 +440,10 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
     private sealed class AsyncDisposableWrapper(
         AgentSessionStore innerStore,
         IServiceProvider serviceProvider,
-        AmbientIsolationServiceMetadata? metadata,
+        RootServiceProviderMarker? rootMarker,
         bool allowMissingIsolationKey,
         HashSet<AmbientIsolationKeyAgentSessionStore>? nestedAmbientStores)
-        : AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, metadata, allowMissingIsolationKey, nestedAmbientStores), IAsyncDisposable
+        : AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, rootMarker, allowMissingIsolationKey, nestedAmbientStores), IAsyncDisposable
     {
         private int _disposed;
 
@@ -395,10 +456,10 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
     private sealed class DualDisposableWrapper(
         AgentSessionStore innerStore,
         IServiceProvider serviceProvider,
-        AmbientIsolationServiceMetadata? metadata,
+        RootServiceProviderMarker? rootMarker,
         bool allowMissingIsolationKey,
         HashSet<AmbientIsolationKeyAgentSessionStore>? nestedAmbientStores)
-        : AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, metadata, allowMissingIsolationKey, nestedAmbientStores), IDisposable, IAsyncDisposable
+        : AmbientIsolationKeyAgentSessionStore(innerStore, serviceProvider, rootMarker, allowMissingIsolationKey, nestedAmbientStores), IDisposable, IAsyncDisposable
     {
         private int _disposed;
 
@@ -418,53 +479,19 @@ internal class AmbientIsolationKeyAgentSessionStore : DelegatingAgentSessionStor
 }
 
 /// <summary>
-/// Tracks the root <see cref="IServiceProvider"/> and lazily resolves the registered <see cref="ServiceLifetime"/> of
-/// <see cref="IsolationKeyProvider"/> so <see cref="AmbientIsolationKeyAgentSessionStore"/> can detect unsafe root
-/// resolution of scoped providers even when scope validation is disabled.
+/// Captures the root <see cref="IServiceProvider"/> so <see cref="AmbientIsolationKeyAgentSessionStore"/> can
+/// distinguish root-resolved stores from request-scoped stores without inspecting a mutable <see cref="IServiceCollection"/>.
 /// </summary>
-internal sealed class AmbientIsolationServiceMetadata(IServiceCollection services, IServiceProvider rootProvider)
+internal sealed class RootServiceProviderMarker(IServiceProvider rootProvider)
 {
-    private readonly object _lock = new();
-    private IServiceCollection? _services = services;
-    private ServiceLifetime? _providerLifetime;
-    private bool _providerLifetimeResolved;
-
     public IServiceProvider RootProvider { get; } = rootProvider;
-
-    public ServiceLifetime? GetIsolationKeyProviderLifetime()
-    {
-        if (Volatile.Read(ref this._providerLifetimeResolved))
-        {
-            return this._providerLifetime;
-        }
-
-        lock (this._lock)
-        {
-            if (!this._providerLifetimeResolved)
-            {
-                ServiceLifetime? lifetime = null;
-                if (this._services is not null)
-                {
-                    for (int i = this._services.Count - 1; i >= 0; i--)
-                    {
-                        ServiceDescriptor descriptor = this._services[i];
-                        if (!descriptor.IsKeyedService && descriptor.ServiceType == typeof(IsolationKeyProvider))
-                        {
-                            lifetime = descriptor.Lifetime;
-                            break;
-                        }
-                    }
-                }
-
-                this._providerLifetime = lifetime;
-                this._services = null;
-                Volatile.Write(ref this._providerLifetimeResolved, true);
-            }
-
-            return this._providerLifetime;
-        }
-    }
 }
+
+/// <summary>
+/// A non-disposable forwarding decorator used when a registration aliases another agent's disposable store so DI
+/// does not dispose the underlying store twice or prematurely when the alias has a shorter lifetime.
+/// </summary>
+internal sealed class NonOwningAgentSessionStore(AgentSessionStore innerStore) : DelegatingAgentSessionStore(innerStore);
 
 /// <summary>
 /// A delegating <see cref="AgentSessionStore"/> that suppresses nested <see cref="AmbientIsolationKeyAgentSessionStore"/>

@@ -93,7 +93,7 @@ public static class AgentHostBuilderExtensions
         var isolationOptions = new AgentSessionIsolationOptions();
         configureIsolation?.Invoke(isolationOptions);
         builder.Services.AddKeyedSingleton(builder.Name, isolationOptions);
-        builder.Services.TryAddSingleton(sp => new AmbientIsolationServiceMetadata(builder.Services, sp));
+        builder.Services.TryAddSingleton(sp => new RootServiceProviderMarker(sp));
 
         builder.Services.AddKeyedService(builder.Name, (sp, key) =>
         {
@@ -120,9 +120,16 @@ public static class AgentHostBuilderExtensions
             {
                 HashSet<AmbientIsolationKeyAgentSessionStore>? nestedAmbientStores =
                     AmbientIsolationKeyAgentSessionStore.CollectNestedAmbientStores(store);
-                return nestedAmbientStores is null
-                    ? store
-                    : IsolationSuppressionAgentSessionStore.Create(store, nestedAmbientStores, ownsInnerStore);
+                if (nestedAmbientStores is not null)
+                {
+                    return IsolationSuppressionAgentSessionStore.Create(store, nestedAmbientStores, ownsInnerStore);
+                }
+
+                // Prevent DI from tracking and double-disposing (or prematurely disposing on a shorter scope)
+                // a disposable store unwrapped from another agent's registration.
+                return !ownsInnerStore && (store is IDisposable || store is IAsyncDisposable)
+                    ? new NonOwningAgentSessionStore(store)
+                    : store;
             }
 
             // Wrap the registered store so direct DI consumers (such as application-owned endpoints) enforce
@@ -131,7 +138,7 @@ public static class AgentHostBuilderExtensions
             return AmbientIsolationKeyAgentSessionStore.Create(
                 store,
                 sp,
-                sp.GetService<AmbientIsolationServiceMetadata>(),
+                sp.GetService<RootServiceProviderMarker>(),
                 isolationOptions.AllowMissingIsolationKey,
                 ownsInnerStore);
         }, lifetime);
