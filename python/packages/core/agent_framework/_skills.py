@@ -5119,10 +5119,11 @@ class _ListedMCPSkill(MCPSkill):
                 logger.debug("Rejecting a supporting read of MCP skill instructions; use load_skill instead.")
                 return None
 
-        escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
         if self._resource_uris is None:
-            return await self._read_resource(escaped, name)
+            path = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", normalized)
+            return await self._read_resource(self._skill_root_uri + quote(path, safe="/%"), name)
 
+        escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
         raw = self._skill_root_uri + normalized
         if escaped in self._resource_uris:
             uri = escaped
