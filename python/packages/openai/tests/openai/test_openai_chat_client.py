@@ -1484,8 +1484,8 @@ async def test_streamed_reasoning_text_is_stored_once_and_replayed(event_kind: s
 
         reasoning = response.messages[0].contents[0]
         assert reasoning.text == text
-        assert reasoning.additional_properties == {
-            "openai": {"reasoning_text": True},
+        assert {k: v for k, v in reasoning.additional_properties.items() if k != "core"} == {
+            "openai": {"reasoning_text": True, "item_id": item_id, "content_index": 0},
             "reasoning_text": True,
         }
 
@@ -1566,9 +1566,18 @@ def test_streamed_summary_and_reasoning_text_replay_as_one_provider_item() -> No
         for event in (summary_delta, reasoning_delta, reasoning_done)
     ])
     reasoning_contents = response.messages[0].contents
-    assert [(content.text, content.additional_properties) for content in reasoning_contents] == [
-        ("Visible summary", {}),
-        ("Private reasoning", {"openai": {"reasoning_text": True}, "reasoning_text": True}),
+    assert [
+        (content.text, {k: v for k, v in content.additional_properties.items() if k != "core"})
+        for content in reasoning_contents
+    ] == [
+        ("Visible summary", {"openai": {"item_id": "rs_mixed", "summary_index": 0}}),
+        (
+            "Private reasoning",
+            {
+                "openai": {"reasoning_text": True, "item_id": "rs_mixed", "content_index": 0},
+                "reasoning_text": True,
+            },
+        ),
     ]
     assert reasoning_contents[1].protected_data == "encrypted-mixed"
 
@@ -1794,7 +1803,7 @@ def test_streaming_refusal_delta_creates_marked_text() -> None:
                 text="Hello world",
                 logprobs=[],
             ),
-            {"openai": {"logprobs": []}, "logprobs": []},
+            {"openai": {"item_id": "message_1", "content_index": 0, "logprobs": []}, "logprobs": []},
         ),
         (
             ResponseRefusalDeltaEvent(
@@ -1813,7 +1822,11 @@ def test_streaming_refusal_delta_creates_marked_text() -> None:
                 sequence_number=2,
                 refusal="I cannot help.",
             ),
-            {"core": {"model_output_kind": "refusal"}, "model_output_kind": "refusal"},
+            {
+                "core": {"model_output_kind": "refusal"},
+                "model_output_kind": "refusal",
+                "openai": {"item_id": "message_2", "content_index": 0},
+            },
         ),
     ],
 )
@@ -1828,7 +1841,13 @@ def test_streaming_text_done_events_replace_deltas(
 
     assert updates[0].contents[0].merge_mode == "append"
     assert updates[1].contents[0].merge_mode == "replace"
-    assert updates[1].contents[0].additional_properties == expected_properties
+    properties = updates[1].contents[0].additional_properties
+    part_id = properties["core"]["stream_part_id"]
+    assert part_id and updates[0].contents[0].additional_properties["core"]["stream_part_id"] == part_id
+    other_properties = {k: v for k, v in properties.items() if k != "core"}
+    if "model_output_kind" in properties["core"]:
+        other_properties["core"] = {"model_output_kind": properties["core"]["model_output_kind"]}
+    assert other_properties == expected_properties
     response = ChatResponse.from_updates(updates)
     expected_text = done_event.text if hasattr(done_event, "text") else done_event.refusal
     assert response.messages[0].contents[0].text == expected_text
@@ -2184,8 +2203,8 @@ async def test_non_streaming_reasoning_text_is_stored_once_and_replayed() -> Non
 
         reasoning = response.messages[0].contents[0]
         assert reasoning.text == "Private reasoning text"
-        assert reasoning.additional_properties == {
-            "openai": {"reasoning_text": True},
+        assert {k: v for k, v in reasoning.additional_properties.items() if k != "core"} == {
+            "openai": {"reasoning_text": True, "item_id": "rs_reasoning", "content_index": 0},
             "reasoning_text": True,
         }
 
@@ -7011,6 +7030,8 @@ def test_streamed_file_citation_coalesces_onto_surrounding_text() -> None:
 
     citation_event = MagicMock()
     citation_event.type = "response.output_text.annotation.added"
+    citation_event.item_id = text_event.item_id
+    citation_event.content_index = text_event.content_index
     citation_event.annotation_index = 0
     citation_event.annotation = {
         "type": "file_citation",
@@ -8330,8 +8351,10 @@ async def test_streaming_completed_annotations_do_not_share_state_between_reques
 
     for response in responses:
         assert len(response.messages) == 2
-        assert [len(message.contents) for message in response.messages] == [1, 1]
-        assert [len(message.contents[0].annotations or []) for message in response.messages] == [3, 1]
+        assert [[len(content.annotations or []) for content in message.contents] for message in response.messages] == [
+            [2, 1],
+            [1],
+        ]
 
 
 def test_streaming_completed_text_without_annotations_emits_no_content() -> None:
