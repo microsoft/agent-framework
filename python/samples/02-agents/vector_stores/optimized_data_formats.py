@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-core",
 #     "numpy>=2,<3",
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
 import numpy as np
-import pandas as pd  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[unresolved-import]
+import pandas as pd  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[import-not-found]
 from agent_framework import (
     VectorStoreCollectionDefinition,
     VectorStoreField,

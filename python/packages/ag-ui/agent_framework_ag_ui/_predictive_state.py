@@ -215,14 +215,16 @@ class PredictiveStateHandler:
         elif self.state_delta_count % 100 == 0:
             logger.info(f"StateDeltaEvent #{self.state_delta_count} emitted")
 
-        return StateDeltaEvent(
-            delta=[
-                {
-                    "op": "replace",
-                    "path": f"/{state_key}",
-                    "value": value,
-                }
-            ],
+        return StateDeltaEvent.model_validate(
+            {
+                "delta": [
+                    {
+                        "op": "replace",
+                        "path": f"/{state_key}",
+                        "value": value,
+                    }
+                ],
+            }
         )
 
     def apply_pending_updates(self) -> None:

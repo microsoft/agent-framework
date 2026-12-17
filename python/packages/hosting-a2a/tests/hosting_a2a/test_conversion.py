@@ -148,6 +148,30 @@ def test_a2a_to_run_validates_advertised_input_modes() -> None:
     assert a2a_to_run(message, input_modes=[" audio/* "])["messages"]
 
 
+def test_a2a_to_run_validates_url_part_input_modes() -> None:
+    def url_message(url: str, media_type: str = "") -> A2AMessage:
+        return A2AMessage(
+            message_id="message-1",
+            role=Role.ROLE_USER,
+            parts=[Part(url=url, media_type=media_type)],
+        )
+
+    untyped = url_message("https://example.com/file")
+    with raises(ValueError, match="application/octet-stream"):
+        a2a_to_run(untyped, input_modes=["text"])
+    assert a2a_to_run(untyped)["messages"]
+
+    assert a2a_to_run(url_message("https://example.com/a.png", "image/png"), input_modes=["image/*"])["messages"]
+
+    data_uri = url_message("data:image/png;base64,iVBORw0KGgo=")
+    assert a2a_to_run(data_uri, input_modes=["image/*"])["messages"]
+    with raises(ValueError, match="image/png"):
+        a2a_to_run(data_uri, input_modes=["text"])
+
+    with raises(ValueError, match="application/octet-stream"):
+        a2a_to_run(url_message("data:not-a-media-type"), input_modes=["image/*"])
+
+
 def test_a2a_from_run_converts_final_response() -> None:
     response = AgentResponse(
         messages=[

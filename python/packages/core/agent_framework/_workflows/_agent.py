@@ -111,7 +111,16 @@ class _StreamingRoleGate:
 
 
 class WorkflowAgent(BaseAgent):
-    """An `Agent` subclass that wraps a workflow and exposes it as an agent."""
+    """An `Agent` subclass that wraps a workflow and exposes it as an agent.
+
+    A ``WorkflowAgent`` wraps one stateful workflow. The ``session`` passed to :meth:`run` applies to the
+    wrapper only. It is not passed to the executors inside the workflow, and an ``AgentExecutor`` keeps its
+    own session between runs. One instance must therefore not serve callers that need independent
+    state, and while one caller's request is pending, other runs of the same instance fail until it is
+    resolved. Create a new workflow and ``WorkflowAgent`` for each caller or conversation. Exposing a
+    ``WorkflowAgent`` as a tool with ``as_tool()`` is not supported, because every caller of the tool would share
+    this workflow.
+    """
 
     # Class variable for the request info function name
     REQUEST_INFO_FUNCTION_NAME: ClassVar[str] = "request_info"
@@ -775,12 +784,28 @@ class WorkflowAgent(BaseAgent):
                             raw_representation=msg,
                         )
                     )
+                if not updates and data.usage_details is not None:
+                    # No message is shown to the caller, but the tokens were still spent. Without a
+                    # message_id or author_name this update joins the message in progress instead of
+                    # starting a new one.
+                    updates.append(
+                        AgentResponseUpdate(
+                            contents=[],
+                            role="assistant",
+                            response_id=data.response_id or response_id,
+                            created_at=data.created_at
+                            or datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                        )
+                    )
                 if updates:
                     updates[-1].agent_id = data.agent_id
                     updates[-1].finish_reason = data.finish_reason
                     updates[-1].continuation_token = data.continuation_token
                     _copy_operation_state(cast(AgentResponse[Any], data), updates[-1])
                     updates[-1].additional_properties = dict(data.additional_properties)
+                    # Updates carry usage as content; without it the streamed response loses the token counts.
+                    if data.usage_details is not None:
+                        updates[-1].contents.append(Content.from_usage(data.usage_details))
                 return updates
             if isinstance(data, Message):
                 if data.role != "assistant" or _contains_internal_call_content(data.contents):
