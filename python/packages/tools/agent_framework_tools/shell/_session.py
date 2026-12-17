@@ -46,7 +46,7 @@ import secrets
 import signal
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from ._capture import READ_CHUNK
 from ._killtree import kill_process_tree
@@ -60,6 +60,8 @@ from ._types import ShellResult
 _SHUTDOWN_GRACE = 2.0
 # Extra grace window after the sentinel arrives to let late stderr drain.
 _STDERR_QUIESCENCE = 0.05
+# Output cap for the working-directory probe; generous for any real path.
+_PROBE_MAX_BYTES = 64 * 1024
 
 
 class _CommandOutput:
@@ -264,6 +266,34 @@ class ShellSession:
         timeout: float | None,
     ) -> ShellResult:
         """Run ``command`` in the live session and return its result."""
+        return await self._run(command, timeout=timeout)
+
+    async def _run_with_workdir(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        on_workdir: Callable[[str], None],
+        workdir_probe: str | None = None,
+    ) -> ShellResult:
+        """Report a verified starting directory before running ``command`` under the same lock."""
+        if workdir_probe is None:
+            # The POSIX subshell keeps ``pwd -P`` from rewriting ``$PWD``.
+            workdir_probe = (
+                "$ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath"
+                if self._is_pwsh
+                else "(command pwd -P)"
+            )
+        return await self._run(command, timeout=timeout, on_workdir=on_workdir, workdir_probe=workdir_probe)
+
+    async def _run(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        on_workdir: Callable[[str], None] | None = None,
+        workdir_probe: str | None = None,
+    ) -> ShellResult:
         close_generation = self._close_generation
         async with self._run_lock:
             if close_generation != self._close_generation:
@@ -272,17 +302,58 @@ class ShellSession:
             if close_generation != self._close_generation:
                 await self._close_process()
                 raise RuntimeError("ShellSession is not running; call start() first")
-            return await self._run_locked(command, timeout=timeout)
+            if workdir_probe is None or on_workdir is None:
+                return await self._run_locked(command, timeout=timeout)
+            # The probe and the command share one timeout budget, as if the probe were part of the command.
+            started = time.monotonic()
+            probe = await self._run_locked(
+                workdir_probe, timeout=timeout, max_stdout_bytes=_PROBE_MAX_BYTES, drain_stderr=False
+            )
+            workdir = probe.stdout.strip("\r\n")
+            if (
+                probe.exit_code == 0
+                and not probe.timed_out
+                and not probe.truncated
+                and "\n" not in workdir
+                and os.path.isabs(workdir)
+            ):
+                on_workdir(workdir)
+            remaining = None if timeout is None else timeout - (time.monotonic() - started)
+            if not probe.timed_out and self._proc is None:
+                return ShellResult(
+                    stdout="",
+                    stderr="",
+                    exit_code=probe.exit_code,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    truncated=probe.truncated,
+                )
+            if probe.timed_out or (remaining is not None and remaining <= 0):
+                return ShellResult(
+                    stdout="",
+                    stderr="",
+                    exit_code=124,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    timed_out=True,
+                )
+            return await self._run_locked(command, timeout=remaining)
 
-    async def _run_locked(self, command: str, *, timeout: float | None) -> ShellResult:
+    async def _run_locked(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        max_stdout_bytes: int | None = None,
+        drain_stderr: bool = True,
+    ) -> ShellResult:
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("ShellSession is not running; call start() first")
 
         sentinel = f"__AF_END_{self._sentinel_tag}_{secrets.token_hex(4)}__"
         script = self._build_script(command, sentinel)
+        stdout_limit = self._max_stdout_bytes if max_stdout_bytes is None else max_stdout_bytes
         output = _CommandOutput(
             sentinel.encode("utf-8"),
-            max_stdout_bytes=self._max_stdout_bytes,
+            max_stdout_bytes=stdout_limit,
             max_stderr_bytes=self._max_stderr_bytes,
         )
         self._output = output
@@ -291,7 +362,7 @@ class ShellSession:
         started = time.monotonic()
         timed_out = False
         overflow = False
-        hard_cap = self._max_stdout_bytes * 4
+        hard_cap = stdout_limit * 4
 
         async def _wait_for_sentinel() -> int:
             while True:
@@ -339,7 +410,8 @@ class ShellSession:
                 await self._close_process()
                 exit_code = -1
 
-            await asyncio.sleep(_STDERR_QUIESCENCE)
+            if drain_stderr:
+                await asyncio.sleep(_STDERR_QUIESCENCE)
             if self._reader_error is not None:
                 raise RuntimeError("failed to read persistent shell output") from self._reader_error
             output.finish_stdout()

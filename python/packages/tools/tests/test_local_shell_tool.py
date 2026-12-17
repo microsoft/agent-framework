@@ -8,7 +8,7 @@ import shlex
 import shutil
 import signal
 import sys
-from collections.abc import Awaitable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +26,7 @@ from agent_framework.security import (
 )
 
 from agent_framework_tools._feature_usage import FeatureIndex
-from agent_framework_tools.shell import LocalShellTool, ShellCommandError, ShellPolicy, ShellResult
+from agent_framework_tools.shell import LocalShellTool, ShellCommandError, ShellDecision, ShellPolicy, ShellResult
 from agent_framework_tools.shell._executor import _popen_kwargs_for_group, run_stateless
 from agent_framework_tools.shell._truncate import _OutputBuffer
 from agent_framework_tools.shell._types import ShellMode
@@ -1143,13 +1143,20 @@ async def test_windows_timeout_sentinel_does_not_reuse_exiting_process() -> None
             assert self._proc is not None
             os.killpg(os.getpgid(self._proc.pid), signal.SIGINT)
 
-        async def _run_locked(self, command: str, *, timeout: float | None) -> ShellResult:
-            if command == "interrupt-me":
-                # Exercise only the Windows recovery decision on this POSIX
-                # runner; spawn, signal, pipes, readers and shutdown are real.
-                with patch.object(_session, "sys", SimpleNamespace(platform="win32")):
-                    return await super()._run_locked(command, timeout=timeout)
-            return await super()._run_locked(command, timeout=timeout)
+        async def _run_locked(
+            self,
+            command: str,
+            *,
+            timeout: float | None,
+            max_stdout_bytes: int | None = None,
+            drain_stderr: bool = True,
+        ) -> ShellResult:
+            # Exercise only the Windows recovery decision on this POSIX runner.
+            windows = patch.object(_session, "sys", SimpleNamespace(platform="win32"))
+            with windows if command == "interrupt-me" else nullcontext():
+                return await super()._run_locked(
+                    command, timeout=timeout, max_stdout_bytes=max_stdout_bytes, drain_stderr=drain_stderr
+                )
 
     async with SentinelThenExit(["/bin/sh"]) as session:
         original_process = session._proc
@@ -1341,3 +1348,271 @@ async def test_stateless_does_not_inherit_host_stdin() -> None:
         os.close(original_stdin)
         os.close(r)
         os.close(w)
+
+
+_ECHO = "Write-Output hi" if sys.platform == "win32" else "echo hi"
+
+
+async def test_shell_logging_records_policy_and_success_without_command(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    await stateless_tool().run(_ECHO)
+
+    (policy,) = shell_records("shell.policy")
+    assert policy.policy_decision == "allow"
+    assert policy.denial_reason is None
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "success"
+    assert execution.exit_code == 0
+    assert execution.timed_out is False
+    assert execution.error_type is None
+    assert execution.workdir == os.getcwd()
+    for record in (policy, execution):
+        assert "hi" not in record.getMessage()
+        assert not hasattr(record, "command")
+
+
+@pytest.mark.parametrize("custom", [False, True])
+async def test_shell_logging_records_denial_without_reason_text(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool], custom: bool
+) -> None:
+    command = "private-command-text"
+    policy = (
+        ShellPolicy(custom=lambda request: ShellDecision("deny", request.command))
+        if custom
+        else ShellPolicy(denylist=[command])
+    )
+    with pytest.raises(ShellCommandError, match=command):
+        await stateless_tool(policy=policy).run(command)
+
+    (record,) = shell_records("shell.policy")
+    assert record.policy_decision == "deny"
+    assert record.denial_reason == "policy_denied"
+    assert command not in repr(vars(record))
+    assert shell_records("shell.execution") == []
+
+
+async def test_shell_logging_records_non_zero_exit_and_stateless_workdir(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool], tmp_path: Path
+) -> None:
+    result = await stateless_tool(workdir=tmp_path).run("exit 3")
+
+    assert result.exit_code == 3
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "failure"
+    assert execution.exit_code == 3
+    assert execution.workdir == str(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX cwd resolution through a symlink")
+async def test_shell_logging_resolves_stateless_workdir_before_parent_segments(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool], tmp_path: Path
+) -> None:
+    actual = tmp_path / "actual"
+    child = actual / "child"
+    child.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(child, target_is_directory=True)
+
+    result = await stateless_tool(workdir=link / "..").run("pwd -P")
+
+    (execution,) = shell_records("shell.execution")
+    assert execution.workdir == result.stdout.strip() == str(actual.resolve())
+
+
+async def test_shell_logging_records_timeout(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    cmd = "Start-Sleep -Seconds 5" if sys.platform == "win32" else "sleep 5"
+    result = await stateless_tool(timeout=0.2).run(cmd)
+
+    assert result.timed_out
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "timeout"
+    assert execution.timed_out is True
+
+
+async def test_shell_logging_records_exception_and_reraises_it(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    error = OSError("spawn failed")
+    with (
+        patch("agent_framework_tools.shell._tool.run_stateless", AsyncMock(side_effect=error)),
+        pytest.raises(OSError) as exc_info,
+    ):
+        await stateless_tool().run(_ECHO)
+
+    assert exc_info.value is error
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "exception"
+    assert execution.error_type == "OSError"
+    assert execution.exit_code is None
+    assert "spawn failed" not in execution.getMessage()
+
+
+async def test_shell_logging_records_cancellation_and_propagates_it(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    started = asyncio.Event()
+
+    async def block(*_args: Any, **_kwargs: Any) -> ShellResult:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    with patch("agent_framework_tools.shell._tool.run_stateless", block):
+        task = asyncio.create_task(stateless_tool().run(_ECHO))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "cancelled"
+    assert execution.error_type is None
+
+
+@pytest.mark.parametrize("disable_reset", [True, False])
+async def test_shell_logging_reports_persistent_workdir_after_cd(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path, disable_reset: bool
+) -> None:
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    async with LocalShellTool(workdir=tmp_path, disable_workdir_reset_on_each_call=disable_reset) as tool:
+        await tool.run("cd sub")
+        result = await tool.run(_ECHO)
+
+    assert result.stdout.strip() == "hi"
+    first, second = shell_records("shell.execution")
+    assert os.path.realpath(first.workdir) == os.path.realpath(tmp_path)
+    expected = subdir if disable_reset else tmp_path
+    assert os.path.realpath(second.workdir) == os.path.realpath(expected)
+
+
+async def test_shell_logging_reports_persistent_workdir_without_configured_workdir(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path
+) -> None:
+    async with LocalShellTool() as tool:
+        await tool.run(f"cd {shlex.quote(str(tmp_path))}" if sys.platform != "win32" else f"cd '{tmp_path}'")
+        await tool.run(_ECHO)
+
+    second = shell_records("shell.execution")[1]
+    assert os.path.realpath(second.workdir) == os.path.realpath(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX continues after a failed reset")
+async def test_shell_logging_reports_unknown_workdir_when_reset_fails(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path
+) -> None:
+    workdir = tmp_path / "configured"
+    workdir.mkdir()
+    moved = tmp_path / "moved"
+    async with LocalShellTool(workdir=workdir) as tool:
+        workdir.rename(moved)
+        result = await tool.run("pwd -P")
+
+    (execution,) = shell_records("shell.execution")
+    assert result.exit_code == 0
+    assert result.stdout.strip() == str(moved.resolve())
+    assert result.stderr
+    assert execution.workdir is None
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_shell_logging_retains_persistent_workdir_on_interruption(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path, cancelled: bool
+) -> None:
+    async with LocalShellTool(workdir=tmp_path, disable_workdir_reset_on_each_call=True) as tool:
+        session = tool._session
+        assert session is not None
+        original_run = session._run_locked
+        started = asyncio.Event()
+        error = OSError("execution failed")
+
+        async def run_locked(
+            command: str, *, timeout: float | None, max_stdout_bytes: int | None = None, drain_stderr: bool = True
+        ) -> ShellResult:
+            if command != _ECHO:
+                return await original_run(
+                    command, timeout=timeout, max_stdout_bytes=max_stdout_bytes, drain_stderr=drain_stderr
+                )
+            if cancelled:
+                started.set()
+                await asyncio.Event().wait()
+            raise error
+
+        with patch.object(session, "_run_locked", run_locked):
+            if cancelled:
+                task = asyncio.create_task(tool.run(_ECHO))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(OSError) as exc_info:
+                    await tool.run(_ECHO)
+                assert exc_info.value is error
+
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == ("cancelled" if cancelled else "exception")
+    assert execution.workdir == str(tmp_path.resolve())
+
+
+async def test_shell_logging_workdir_probe_timeout_returns_timed_out_result(
+    shell_records: Callable[[str], list[Any]],
+) -> None:
+    async with LocalShellTool() as tool:
+        result = await tool.run(_ECHO, timeout=1e-6)
+        (execution,) = shell_records("shell.execution")
+        follow_up = await tool.run(_ECHO)
+
+    assert result.timed_out
+    assert result.exit_code == 124
+    assert execution.outcome == "timeout"
+    assert follow_up.stdout.strip() == "hi"
+
+
+async def test_shell_logging_workdir_probe_overflow_is_not_a_timeout(
+    shell_records: Callable[[str], list[Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_framework_tools.shell._session._PROBE_MAX_BYTES", 32)
+    overflow = (
+        "[Console]::Write('overflow' * 1024); [System.Threading.Thread]::Sleep(1000)"
+        if sys.platform == "win32"
+        else "printf '%8192s' overflow; sleep 1"
+    )
+    async with LocalShellTool(timeout=None) as tool:
+        session = tool._session
+        assert session is not None
+        build_script = session._build_script
+
+        def overflow_probe(command: str, sentinel: str) -> str:
+            return build_script(overflow if command != _ECHO else command, sentinel)
+
+        with patch.object(session, "_build_script", overflow_probe):
+            result = await tool.run(_ECHO)
+        (execution,) = shell_records("shell.execution")
+        follow_up = await tool.run(_ECHO)
+
+    assert (result.exit_code, result.timed_out, result.truncated) == (-1, False, True)
+    assert not result.stdout and not result.stderr
+    assert execution.outcome == "failure"
+    assert follow_up.stdout.strip() == "hi"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX-mode bash")
+async def test_shell_logging_workdir_probe_preserves_pwd(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path
+) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    bash = shutil.which("bash")
+    assert bash is not None
+    async with LocalShellTool(shell=[bash, "--noprofile", "--norc"]) as tool:
+        await tool.run(f"set -o posix; cd {shlex.quote(str(link))}")
+        result = await tool.run('printf %s "$PWD"')
+
+    assert result.stdout == str(link)
+    assert shell_records("shell.execution")[1].workdir == os.path.realpath(real)
