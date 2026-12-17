@@ -6221,10 +6221,8 @@ class MCPSkillsSourceOptions:
             guard). Defaults to 1 MiB. An archive that exceeds the limit is skipped.
 
     Raises:
-        ValueError: If *max_discovery_items* is non-positive and not ``None``, if
-            *mcp_skill_discovery_timeout* is not a positive integer or ``None``, if
-            *archive_resource_search_depth* is less than 1, or if any other limit is
-            non-positive.
+        ValueError: If a limit is not a positive integer, except that
+            *max_discovery_items* and *mcp_skill_discovery_timeout* also accept ``None``.
 
     Examples:
         .. code-block:: python
@@ -6246,26 +6244,22 @@ class MCPSkillsSourceOptions:
     archive_max_uncompressed_size_bytes: int = _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES
 
     def __post_init__(self) -> None:
-        if self.max_discovery_items is not None and self.max_discovery_items <= 0:
-            raise ValueError("max_discovery_items must be positive or None.")
-        if self.mcp_skill_discovery_timeout is not None and (
-            isinstance(self.mcp_skill_discovery_timeout, bool)
-            or not isinstance(self.mcp_skill_discovery_timeout, int)
-            or self.mcp_skill_discovery_timeout <= 0
+        for name, value in (
+            ("max_discovery_items", self.max_discovery_items),
+            ("mcp_skill_discovery_timeout", self.mcp_skill_discovery_timeout),
         ):
-            raise ValueError("mcp_skill_discovery_timeout must be a positive integer or None.")
-        if self.max_skill_resources <= 0:
-            raise ValueError("max_skill_resources must be positive.")
-        if self.max_skill_size_bytes <= 0:
-            raise ValueError("max_skill_size_bytes must be positive.")
-        if self.archive_resource_search_depth < 1:
-            raise ValueError(f"archive_resource_search_depth must be >= 1, got {self.archive_resource_search_depth}.")
-        if self.archive_max_file_count <= 0:
-            raise ValueError("archive_max_file_count must be positive.")
-        if self.archive_max_size_bytes <= 0:
-            raise ValueError("archive_max_size_bytes must be positive.")
-        if self.archive_max_uncompressed_size_bytes <= 0:
-            raise ValueError("archive_max_uncompressed_size_bytes must be positive.")
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+                raise ValueError(f"{name} must be a positive integer or None.")
+        for name, value in (
+            ("max_skill_resources", self.max_skill_resources),
+            ("max_skill_size_bytes", self.max_skill_size_bytes),
+            ("archive_resource_search_depth", self.archive_resource_search_depth),
+            ("archive_max_file_count", self.archive_max_file_count),
+            ("archive_max_size_bytes", self.archive_max_size_bytes),
+            ("archive_max_uncompressed_size_bytes", self.archive_max_uncompressed_size_bytes),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer.")
 
 
 @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)

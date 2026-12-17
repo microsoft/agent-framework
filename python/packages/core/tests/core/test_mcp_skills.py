@@ -2717,21 +2717,21 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert listed == [0, 1]
 
     @pytest.mark.parametrize(
-        ("option", "value", "message"),
+        ("option", "value"),
         [
-            ("max_discovery_items", 0, "max_discovery_items must be positive or None"),
-            ("max_discovery_items", -1, "max_discovery_items must be positive or None"),
-            ("max_skill_resources", 0, "max_skill_resources must be positive"),
-            ("max_skill_size_bytes", -1, "max_skill_size_bytes must be positive"),
-            ("archive_resource_search_depth", 0, "archive_resource_search_depth must be >= 1"),
-            ("archive_max_file_count", 0, "archive_max_file_count must be positive"),
-            ("archive_max_size_bytes", 0, "archive_max_size_bytes must be positive"),
-            ("archive_max_uncompressed_size_bytes", -1, "archive_max_uncompressed_size_bytes must be positive"),
+            ("max_discovery_items", 0),
+            ("max_discovery_items", -1),
+            ("max_skill_resources", 0),
+            ("max_skill_size_bytes", -1),
+            ("archive_resource_search_depth", 0),
+            ("archive_max_file_count", 0),
+            ("archive_max_size_bytes", 0),
+            ("archive_max_uncompressed_size_bytes", -1),
         ],
     )
-    def test_limits_must_be_positive(self, option: str, value: int, message: str) -> None:
+    def test_limits_must_be_positive(self, option: str, value: int) -> None:
         options: dict[str, Any] = {option: value}
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=rf"{option} must be a positive integer"):
             MCPSkillsSourceOptions(**options)
 
     @pytest.mark.parametrize(
