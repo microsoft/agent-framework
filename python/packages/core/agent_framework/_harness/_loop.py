@@ -23,11 +23,10 @@ going. It serves two common patterns through a single configurable class:
    response into ``JudgeVerdict``. The loop continues while the answer is "no". This is a convenience
    wrapper that builds an async ``should_continue`` predicate, so it is a special case of (1).
 
-When ``max_iterations`` fires the loop stamps ``additional_properties["loop_exit_reason"] =
-"iteration_cap_reached"`` on the response; the judge (via :meth:`AgentLoopMiddleware.with_judge`)
-stamps ``"completed"`` when it decides the request was answered. Callers read the exit reason
-directly from ``response.additional_properties["loop_exit_reason"]``. A custom ``should_continue``
-callback may also stamp that key itself before returning ``False``.
+The response's ``additional_properties["loop_exit_reason"]`` is ``"iteration_cap_reached"``
+when the cap stops the loop, or ``"completed"`` when the judge from
+:meth:`AgentLoopMiddleware.with_judge` decides the request was answered.
+A custom ``should_continue`` callback may set that key before returning ``False``.
 
 In every case, the input for the next iteration is controlled by the ``next_message`` callable.
 """
@@ -36,10 +35,9 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Self, TypeAlias
 
 from pydantic import BaseModel, Field
-from typing_extensions import Self
 
 from .._agents import (
     _LOOP_ITERATION_TOKEN_KEY,  # pyright: ignore[reportPrivateUsage] -- shared loop-turn marker, see _agents.py
@@ -55,7 +53,9 @@ from .._types import (
     Message,
     ResponseStream,
     UsageDetails,
+    _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
     add_usage_details,
+    merge_additional_properties,
     normalize_messages,
 )
 
@@ -137,8 +137,7 @@ DEFAULT_MAX_ITERATIONS = 10
 DEFAULT_JUDGE_MAX_ITERATIONS = 5
 
 
-# Key used in AgentResponse.additional_properties to surface the loop exit reason.
-LOOP_EXIT_REASON_KEY: str = "loop_exit_reason"
+_LOOP_EXIT_REASON_KEY = "loop_exit_reason"
 
 
 # A callable invoked between iterations. It always receives the loop keyword arguments
@@ -221,7 +220,7 @@ def _build_judge_condition(
                 reasoning = response.text.strip()
         # Continue looping while the request is not yet answered, surfacing the reasoning as feedback.
         if answered:
-            last_result.additional_properties[LOOP_EXIT_REASON_KEY] = "completed"
+            last_result.additional_properties[_LOOP_EXIT_REASON_KEY] = "completed"
         return (not answered), (reasoning or None)
 
     def _next_message(*, feedback: str | None = None, **kwargs: Any) -> AgentRunInputs:
@@ -512,7 +511,14 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         restored = AgentSession.from_dict(snapshot)
         session.service_session_id = restored.service_session_id
+        from .._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+
+        pending_settlement = session.state.get(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
         session.state = restored.state
+        if pending_settlement is None:
+            session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+        else:
+            session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_settlement
 
     async def _fire_turn_scoped_after_providers(
         self,
@@ -550,13 +556,13 @@ class AgentLoopMiddleware(AgentMiddleware):
         snapshot: dict[str, Any] | None,
     ) -> None:
         iteration = 0
-        cap_fired = False
         work_iterations = 0
         progress: list[str] = []
         # Aggregated transcript across iterations: each iteration's response messages plus the
         # injected "nudge" messages, used to build the combined response when return_final_only=False.
         aggregated: list[Message] = []
         aggregated_usage: UsageDetails | None = None
+        additional_properties: dict[str, Any] = {}
         final_result: AgentResponse | None = None
         stamped_options = dict(context.options) if context.options is not None else {}
         stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
@@ -573,9 +579,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                         f"got {type(result).__name__}."
                     )
 
-                # Clear any loop_exit_reason stamped by an inner agent or nested loop so the outer
-                # loop's own exit-reason decision is not masked by a stale inner value.
-                result.additional_properties.pop(LOOP_EXIT_REASON_KEY, None)
+                result.additional_properties.pop(_LOOP_EXIT_REASON_KEY, None)
                 final_result = result
                 aggregated.extend(result.messages)
                 if result.usage_details is not None:
@@ -584,6 +588,9 @@ class AgentLoopMiddleware(AgentMiddleware):
                 # Escape hatch: if this iteration is asking for tool approval, stop and return the
                 # response so the caller can approve, instead of continuing or injecting next_message.
                 if self._has_pending_approval_request(result):
+                    additional_properties = merge_additional_properties(
+                        additional_properties, result.additional_properties
+                    )
                     break
 
                 messages_used = context.messages
@@ -599,9 +606,9 @@ class AgentLoopMiddleware(AgentMiddleware):
                 work_iterations += 1
                 # Decide whether to stop and capture any feedback from should_continue first, so the
                 # feedback is available to both the progress and next-message callables this iteration.
-                stop, feedback = await self._evaluate_stop(loop_kwargs, work_iterations)
-                if stop and self.max_iterations is not None and work_iterations >= self.max_iterations:
-                    cap_fired = True
+                stop, feedback = await self._evaluate_stop(result, loop_kwargs, work_iterations)
+                # Include metadata written by should_continue, not just the provider's metadata.
+                additional_properties = merge_additional_properties(additional_properties, result.additional_properties)
                 loop_kwargs = self._build_loop_kwargs(
                     context=context,
                     iteration=iteration,
@@ -635,11 +642,9 @@ class AgentLoopMiddleware(AgentMiddleware):
         finally:
             context.options.pop(_LOOP_ITERATION_TOKEN_KEY, None)
 
-        if cap_fired:
-            final_result.additional_properties.setdefault(LOOP_EXIT_REASON_KEY, "iteration_cap_reached")
-
         if not self.return_final_only:
             context.result = self._aggregate_response(final_result, aggregated, aggregated_usage)
+            context.result.additional_properties = additional_properties
         await self._fire_turn_scoped_after_providers(
             context,
             context.result if isinstance(context.result, AgentResponse) else final_result,
@@ -659,12 +664,20 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         async def _generator() -> Any:
             iteration = 0
-            cap_fired = False
             work_iterations = 0
             progress: list[str] = []
+            # Only a clean loop exit (should_continue stop, max_iterations, approval escape
+            # hatch, or MiddlewareTermination) should fire the turn-scoped after-providers. An
+            # exception unwinding the generator, or an early ``aclose()``, must not - otherwise
+            # they run with a stale prior-iteration final, diverging from the non-streaming path
+            # and the normal (non-loop) run contract (both of which skip after_run on error).
+            completed_cleanly = False
             stamped_options = dict(context.options) if context.options is not None else {}
             stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
             context.options = stamped_options
+            # Each iteration restarts its replace usage snapshots; keep earlier iterations' usage, as non-streaming
+            # runs do.
+            usage_projector = _CumulativeUsageProjector()
             try:
                 while True:
                     try:
@@ -676,28 +689,28 @@ class AgentLoopMiddleware(AgentMiddleware):
                                 f"got {type(inner).__name__}."
                             )
 
-                        async for update in inner:
-                            yield update
+                        async with inner:
+                            async for update in inner:
+                                yield usage_projector.project(update)
 
-                        holder["final"] = await inner.get_final_response()
-                        # Clear any loop_exit_reason stamped by an inner agent or nested loop so the outer
-                        # loop's own exit-reason decision is not masked by a stale inner value.
-                        holder["final"].additional_properties.pop(LOOP_EXIT_REASON_KEY, None)
+                            final = await inner.get_final_response()
+                            final.additional_properties.pop(_LOOP_EXIT_REASON_KEY, None)
+                            holder["final"] = final
+                        usage_projector.complete_inner_stream()
                     except MiddlewareTermination:
                         # The pipeline's MiddlewareTermination suppression is no longer active once
                         # process() has returned (the stream is consumed lazily), so a termination
                         # raised by a downstream middleware or during stream consumption surfaces here.
                         # Stop cleanly and keep whatever final response we have from a prior iteration.
-                        return
+                        break
 
                     iteration += 1
 
                     messages_used = context.messages
-                    final = holder["final"]
                     # Escape hatch: if this iteration is asking for tool approval, stop the loop and
                     # let the caller approve, instead of continuing or injecting next_message.
                     if self._has_pending_approval_request(final):
-                        return
+                        break
                     loop_kwargs = self._build_loop_kwargs(
                         context=context,
                         iteration=iteration,
@@ -710,9 +723,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                     work_iterations += 1
                     # Decide whether to stop and capture any feedback from should_continue first, so the
                     # feedback is available to both the progress and next-message callables this iteration.
-                    stop, feedback = await self._evaluate_stop(loop_kwargs, work_iterations)
-                    if stop and self.max_iterations is not None and work_iterations >= self.max_iterations:
-                        cap_fired = True
+                    stop, feedback = await self._evaluate_stop(final, loop_kwargs, work_iterations)
                     loop_kwargs = self._build_loop_kwargs(
                         context=context,
                         iteration=iteration,
@@ -733,7 +744,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                             feedback=feedback,
                         )
                     if stop:
-                        return
+                        break
                     if snapshot is not None and context.session is not None:
                         # Reset the session to the pre-loop baseline before the next run. The final
                         # response was already awaited above, so the service-side conversation id has
@@ -746,16 +757,20 @@ class AgentLoopMiddleware(AgentMiddleware):
                     # transcript that non-streaming runs return).
                     for message in next_messages:
                         yield self._message_to_update(message)
+                # Reached only by breaking out of the loop on a clean stop; an exception
+                # propagates past this point straight to ``finally`` with the flag unset.
+                completed_cleanly = True
             finally:
                 context.options.pop(_LOOP_ITERATION_TOKEN_KEY, None)
-                if cap_fired and holder["final"] is not None:
-                    holder["final"].additional_properties.setdefault(LOOP_EXIT_REASON_KEY, "iteration_cap_reached")
-                await self._fire_turn_scoped_after_providers(context, holder["final"], original_messages)
+                if completed_cleanly:
+                    await self._fire_turn_scoped_after_providers(context, holder["final"], original_messages)
 
         def _finalize(updates: Sequence[AgentResponseUpdate]) -> AgentResponse:
             if holder["final"] is not None:
                 return holder["final"]
-            return AgentResponse.from_updates(updates)
+            final = AgentResponse.from_updates(updates)
+            final.additional_properties.pop(_LOOP_EXIT_REASON_KEY, None)
+            return final
 
         context.result = ResponseStream(_generator(), finalizer=_finalize)
 
@@ -800,7 +815,9 @@ class AgentLoopMiddleware(AgentMiddleware):
             return True
         return False
 
-    async def _evaluate_stop(self, loop_kwargs: dict[str, Any], work_iterations: int) -> tuple[bool, str | None]:
+    async def _evaluate_stop(
+        self, last_result: AgentResponse, loop_kwargs: dict[str, Any], work_iterations: int
+    ) -> tuple[bool, str | None]:
         """Decide whether the loop should stop, returning ``(stop, feedback)``.
 
         ``max_iterations`` is a safety cap that short-circuits before ``should_continue`` is
@@ -809,6 +826,7 @@ class AgentLoopMiddleware(AgentMiddleware):
         callables can reference it.
         """
         if self.max_iterations is not None and work_iterations >= self.max_iterations:
+            last_result.additional_properties[_LOOP_EXIT_REASON_KEY] = "iteration_cap_reached"
             return True, None
         keep_going, feedback = await self._should_continue(loop_kwargs)
         return (not keep_going), feedback

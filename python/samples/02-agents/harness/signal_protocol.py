@@ -16,10 +16,10 @@ How it works:
 
 Iteration-cap precedence:
    ``AgentLoopMiddleware`` checks ``max_iterations`` before calling ``should_continue``.
-   If the agent emits ``TASK_COMPLETE:`` on the very last allowed iteration, the signal is
-   NOT detected because the cap fires first and the middleware stamps
-   ``"iteration_cap_reached"``. Handle that value as a distinct outcome and inspect the
-   response text if needed.
+   The cap skips the callback and records ``"iteration_cap_reached"``. If the application
+   wants to recognize a signal on that iteration, it must classify the final response
+   explicitly. Use ``return_final_only=True`` to classify only the last iteration.
+   Keep the framework reason intact and treat the signal as a separate application outcome.
 
 The demo at the bottom uses a scripted in-memory chat client, so it runs without an LLM.
 """
@@ -45,14 +45,13 @@ from agent_framework import (  # noqa: E402
     Message,
 )
 
-TASK_COMPLETE_TOKEN = "TASK_COMPLETE:"  # noqa: S105
-NEED_INPUT_TOKEN = "NEED_INPUT:"  # noqa: S105
 LOOP_EXIT_REASON_KEY = "loop_exit_reason"
-
-# A token only counts at the start of a line (leading spaces/tabs allowed), so a
-# mid-sentence or backtick-quoted mention is not a signal.
-_TASK_COMPLETE_RE = re.compile(rf"^[ \t]*{re.escape(TASK_COMPLETE_TOKEN)}(?P<text>[^\n]*)", re.MULTILINE)
-_NEED_INPUT_RE = re.compile(rf"^[ \t]*{re.escape(NEED_INPUT_TOKEN)}(?P<text>[^\n]*)", re.MULTILINE)
+SIGNAL_INSTRUCTIONS = (
+    "When the task is done, start a line with TASK_COMPLETE: and add a summary. "
+    "If you need the user to answer a question, start a line with NEED_INPUT: and add the question. "
+    "Put the signal outside quotations and code blocks."
+)
+_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 
 
 def _find_signal(response: AgentResponse) -> tuple[str, str] | None:
@@ -64,12 +63,26 @@ def _find_signal(response: AgentResponse) -> tuple[str, str] | None:
     Returns:
         ``(exit_reason, text_after_token)`` or ``None`` when no signal is present.
     """
-    text = "\n".join(m.text or "" for m in response.messages if m.role == "assistant")
-    for pattern, reason in ((_TASK_COMPLETE_RE, "completed"), (_NEED_INPUT_RE, "need_input")):
-        match = pattern.search(text)
-        if match is not None:
-            return reason, match.group("text").strip()
-    return None
+    fence = ""
+    need_input = None
+    for message in response.messages:
+        if message.role != "assistant":
+            continue
+        for line in message.text.splitlines():
+            line = line.lstrip(" \t")
+            marker = _FENCE.fullmatch(line)
+            if fence:
+                if marker and marker[1].startswith(fence) and not marker[2].strip():
+                    fence = ""
+                continue
+            if marker:
+                fence = marker[1]
+                continue
+            if line.startswith("TASK_COMPLETE:"):
+                return "completed", line.removeprefix("TASK_COMPLETE:").strip()
+            if need_input is None and line.startswith("NEED_INPUT:"):
+                need_input = ("need_input", line.removeprefix("NEED_INPUT:").strip())
+    return need_input
 
 
 def signal_should_continue(*, last_result: AgentResponse, **kwargs: Any) -> tuple[bool, str | None]:
@@ -83,7 +96,7 @@ def signal_should_continue(*, last_result: AgentResponse, **kwargs: Any) -> tupl
     if signal is None:
         return True, None
     reason, text = signal
-    last_result.additional_properties.setdefault(LOOP_EXIT_REASON_KEY, reason)
+    last_result.additional_properties[LOOP_EXIT_REASON_KEY] = reason
     return False, text or None
 
 
@@ -94,9 +107,12 @@ class ScriptedChatClient(BaseChatClient[ChatOptions[None]]):
         super().__init__()
         self._texts = list(texts)
 
-    def _inner_get_response(  # type: ignore[override]
+    def _inner_get_response(
         self, *, messages: Sequence[Message], stream: bool = False, options: Mapping[str, Any], **kwargs: Any
     ) -> Awaitable[ChatResponse]:
+        if stream:
+            raise NotImplementedError("This scripted client supports non-streaming runs only.")
+
         async def _get() -> ChatResponse:
             text = self._texts.pop(0) if self._texts else "still working"
             return ChatResponse(messages=Message(role="assistant", contents=[text]))
@@ -108,6 +124,7 @@ async def main() -> None:
     # Scenario 1: the agent signals completion on the first pass.
     agent = Agent(
         client=ScriptedChatClient(["TASK_COMPLETE: all steps finished"]),
+        instructions=SIGNAL_INSTRUCTIONS,
         middleware=[AgentLoopMiddleware(signal_should_continue, max_iterations=10)],
     )
     response = await agent.run("complete the task")
@@ -118,6 +135,7 @@ async def main() -> None:
     # Scenario 2: the agent asks the user a question.
     agent = Agent(
         client=ScriptedChatClient(["NEED_INPUT: which file should I edit?"]),
+        instructions=SIGNAL_INSTRUCTIONS,
         middleware=[AgentLoopMiddleware(signal_should_continue, max_iterations=10)],
     )
     response = await agent.run("edit the file")
@@ -125,16 +143,30 @@ async def main() -> None:
     print(f"Exit reason: {reason}")
     assert reason == "need_input"
 
-    # Scenario 3: the iteration cap fires before the agent signals anything.
+    # Scenario 3: quoted and fenced examples do not stop the loop. A real signal on
+    # the last allowed pass needs explicit classification because the cap wins.
     agent = Agent(
-        client=ScriptedChatClient(["still working"] * 3),
-        middleware=[AgentLoopMiddleware(signal_should_continue, max_iterations=2)],
+        client=ScriptedChatClient([
+            "> TASK_COMPLETE: quoted\n`NEED_INPUT: quoted`\n```text\nTASK_COMPLETE: example\nNEED_INPUT: example\n```",
+            "TASK_COMPLETE: finished on the last pass",
+        ]),
+        instructions=SIGNAL_INSTRUCTIONS,
+        middleware=[AgentLoopMiddleware(signal_should_continue, max_iterations=2, return_final_only=True)],
     )
-    response = await agent.run("task that takes too long")
+    response = await agent.run("complete the task")
     reason = response.additional_properties.get(LOOP_EXIT_REASON_KEY)
     print(f"Exit reason: {reason}")
     assert reason == "iteration_cap_reached"
+    signal = _find_signal(response) if reason == "iteration_cap_reached" else None
+    assert signal == ("completed", "finished on the last pass")
+    print(f"Final signal: {signal}")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+# Expected output:
+# Exit reason: completed
+# Exit reason: need_input
+# Exit reason: iteration_cap_reached
+# Final signal: ('completed', 'finished on the last pass')

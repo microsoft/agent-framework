@@ -10,8 +10,9 @@ Status is grouped into these buckets:
 - `released` - stable packages without a prerelease suffix, these are stable packages that should not have breaking changes between versions
 - `deprecated` - removed or deprecated packages that should not be used for new work
 
-Lifecycle state and membership in the root `agent-framework` meta-package are independent. The `Meta package`
-column records whether `pip install agent-framework` installs the workspace package:
+Lifecycle state and membership in the root `agent-framework` meta-package are independent. The
+`Included by pip install agent-framework` column records whether that command installs the workspace package,
+not whether the package is itself a meta-package:
 
 - `yes` - included directly or through `agent-framework-core[all]`; environment markers may still limit supported
   Python versions or platforms
@@ -20,7 +21,7 @@ column records whether `pip install agent-framework` installs the workspace pack
 
 ## Current packages
 
-| Package | Path | State | Meta package |
+| Package | Path | State | Included by `pip install agent-framework` |
 | --- | --- | --- | --- |
 | `agent-framework` | `python/` | `released` | `n/a` |
 | `agent-framework-a2a` | `python/packages/a2a` | `beta` | `yes` |
@@ -34,13 +35,17 @@ column records whether `pip install agent-framework` installs the workspace pack
 | `agent-framework-bedrock` | `python/packages/bedrock` | `beta` | `yes` |
 | `agent-framework-chatkit` | `python/packages/chatkit` | `beta` | `yes` |
 | `agent-framework-claude` | `python/packages/claude` | `beta` | `yes` |
+| `agent-framework-cohere` | `python/packages/cohere` | `alpha` | `no` |
 | `agent-framework-copilotstudio` | `python/packages/copilotstudio` | `beta` | `yes` |
 | `agent-framework-core` | `python/packages/core` | `released` | `yes` |
 | `agent-framework-declarative` | `python/packages/declarative` | `released` | `yes` |
 | `agent-framework-devui` | `python/packages/devui` | `beta` | `yes` |
 | `agent-framework-duckdb` | `python/packages/duckdb` | `alpha` | `no` |
 | `agent-framework-foundry` | `python/packages/foundry` | `released` | `yes` |
-| `agent-framework-foundry-hosting` | `python/packages/foundry_hosting` | `beta` | `yes` |
+| `agent-framework-foundry-hosting` | `python/packages/foundry_hosting` | `rc` | `yes` |
+| `agent-framework-foundry-hosting-a2a` | `python/packages/foundry_hosting_a2a` | `alpha` | `no` |
+| `agent-framework-foundry-hosting-invocations` | `python/packages/foundry_hosting_invocations` | `rc` | `yes` |
+| `agent-framework-foundry-hosting-responses` | `python/packages/foundry_hosting_responses` | `rc` | `yes` |
 | `agent-framework-foundry-local` | `python/packages/foundry_local` | `beta` | `yes` |
 | `agent-framework-gemini` | `python/packages/gemini` | `beta` | `yes` |
 | `agent-framework-github-copilot` | `python/packages/github_copilot` | `released` | `yes` |
@@ -55,6 +60,7 @@ column records whether `pip install agent-framework` installs the workspace pack
 | `agent-framework-mistral` | `python/packages/mistral` | `beta` | `yes` |
 | `agent-framework-mongodb` | `python/packages/mongodb` | `alpha` | `no` |
 | `agent-framework-monty` | `python/packages/monty` | `beta` | `yes` |
+| `agent-framework-nvidia` | `python/packages/nvidia` | `alpha` | `no` |
 | `agent-framework-ollama` | `python/packages/ollama` | `beta` | `yes` |
 | `agent-framework-openai` | `python/packages/openai` | `released` | `yes` |
 | `agent-framework-oracle` | `python/packages/oracle` | `alpha` | `no` |
@@ -82,12 +88,14 @@ listed below.
 
 #### `AGENT_HOOKS`
 
-- `agent-framework-core`: `create_agent_hooks_middleware` and
-  `create_agent_hooks_middleware_from_emitter` from `agent_framework/_agent_hooks.py`,
+- `agent-framework-core`: `create_agent_hooks_middleware`,
+  `create_agent_hooks_middleware_from_emitter` and the host-declaration factory
+  `create_agent_hooks_middleware_from_declaration` from `agent_framework/_agent_hooks.py`,
   the AGENT-HOOKS-0.1 enforcement middleware bundle, and the `MiddlewareBundle`
-  container from `agent_framework/_middleware.py` that both factories produce
+  container from `agent_framework/_middleware.py` that the factories produce
   (`MiddlewareBundle` itself needs no optional dependency). Requires installing the
-  `agent-hooks-sdk` package separately. Known limitation: service-side (hosted) tool
+  `agent-hooks-sdk` package separately (0.1.0b2 or later for the host-declaration
+  factory). Known limitation: service-side (hosted) tool
   execution never passes through the framework's function-invocation seam, so the
   `pre_tool_call`/`post_tool_call` points cannot intercept it; hosted tool calls and
   outputs are surfaced in the `post_model_call` content projection instead.
@@ -138,10 +146,6 @@ listed below.
 - `agent-framework-core`: experimental harness APIs for background agents, file access, looping,
   memory, and file-backed todo storage under `agent_framework/_harness/`
 
-#### `MCP_LONG_RUNNING_TASKS`
-
-- `agent-framework-core`: `MCPTaskOptions` from `agent_framework/_mcp.py`
-
 #### `MCP_SKILLS`
 
 - `agent-framework-core`: `MCPSkillResource`, `MCPSkill`, and `MCPSkillsSource` from
@@ -157,7 +161,7 @@ listed below.
 - `agent-framework-core`: `SessionStore` and `FileSessionStore` from
   `agent_framework/_sessions.py`
 - `agent-framework-foundry-hosting`: `FoundryAgentSessionStore` from
-  `agent_framework_foundry_hosting/_state_store.py`
+  `agent_framework_foundry_hosting/_shared.py`
 
 #### `TO_PROMPT_AGENT`
 
@@ -166,4 +170,6 @@ listed below.
 
 ### Release-candidate features
 
-There are currently no feature-level `rc` APIs.
+#### `FOUNDRY_TOOLBOX`
+
+- `agent-framework-foundry`: `FoundryToolbox` from `agent_framework_foundry/_toolbox.py`

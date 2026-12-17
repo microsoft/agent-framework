@@ -53,7 +53,8 @@ class SetValueExecutor(DeclarativeActionExecutor):
         """Handle the SetValue action."""
         state = await self._ensure_state_initialized(ctx, trigger)
 
-        path = self._action_def.get("path")
+        # The builder accepts 'variable' in place of 'path' for SetValue
+        path = self._action_def.get("path") or _get_variable_path(self._action_def)
         value = self._action_def.get("value")
 
         if path:
@@ -325,14 +326,13 @@ class EditTableExecutor(DeclarativeActionExecutor):
             elif operation == "clear":
                 current_table = []
 
-            elif operation == "set" or operation == "update":
+            elif (operation == "set" or operation == "update") and index is not None:
                 # Update item at index
-                if index is not None:
-                    evaluated_value = state.eval_if_expression(value)
-                    evaluated_index = state.eval_if_expression(index)
-                    idx = int(evaluated_index) if evaluated_index is not None else 0
-                    if 0 <= idx < len(current_table):
-                        current_table[idx] = evaluated_value
+                evaluated_value = state.eval_if_expression(value)
+                evaluated_index = state.eval_if_expression(index)
+                idx = int(evaluated_index) if evaluated_index is not None else 0
+                if 0 <= idx < len(current_table):
+                    current_table[idx] = evaluated_value
 
             state.set(table_path, current_table)
 

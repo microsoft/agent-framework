@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Foundry.UnitTests;
@@ -126,6 +127,59 @@ public sealed class FoundryEvalConverterTests
         Assert.Equal(string.Empty, text.Text);
     }
 
+    /// <summary>Unsupported attachments are not emitted as images and supported text remains intact.</summary>
+    [Fact]
+    public void ConvertMessage_OmitsNonImageAttachmentsAndEmptyText()
+    {
+        // Arrange
+        byte[] bytes = [1, 2];
+        var message = new ChatMessage(ChatRole.User,
+        [
+            new TextContent(string.Empty),
+            new UriContent(new Uri("https://example.test/notes.txt"), "text/plain"),
+            new DataContent(bytes, "application/octet-stream"),
+            new TextContent("Summarize the note")
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+
+        // Assert
+        var projected = Assert.Single(output);
+        Assert.Equal("user", projected.Role);
+        Assert.Equal("Summarize the note", Assert.IsType<WireTextContent>(Assert.Single(projected.Content)).Text);
+    }
+
+    /// <summary>Tool results take precedence over message text and keep their correlation identifiers.</summary>
+    [Fact]
+    public void ConvertMessage_ToolResultsOverrideTextAndNormalizeEmptyResult()
+    {
+        // Arrange
+        var message = new ChatMessage(ChatRole.Assistant,
+        [
+            new TextContent("Looking up the title"),
+            new FunctionResultContent("call_title", null),
+            new FunctionResultContent("call_page", "Page 1")
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+
+        // Assert
+        Assert.Collection(output,
+            item => AssertResult(item, "call_title", string.Empty),
+            item => AssertResult(item, "call_page", "Page 1"));
+
+        static void AssertResult(WireMessage item, string id, string text)
+        {
+            Assert.Equal("tool", item.Role);
+            Assert.Equal(id, item.ToolCallId);
+            JsonElement toolResult = Assert.IsType<WireToolResultContent>(Assert.Single(item.Content)).ToolResult;
+            Assert.Equal(JsonValueKind.String, toolResult.ValueKind);
+            Assert.Equal(text, toolResult.GetString());
+        }
+    }
+
     [Fact]
     public void ConvertMessage_MixedContent_ProducesAllContentTypes()
     {
@@ -246,13 +300,33 @@ public sealed class FoundryEvalConverterTests
     public void BuildTestingCriteria_ToolEvaluator_IncludesToolDefinitions()
     {
         var criteria = FoundryEvalConverter.BuildTestingCriteria(
-            ["tool_call_accuracy"], "gpt-4o-mini", includeDataMapping: true);
+            ["tool_call_accuracy"], "gpt-4o-mini", includeDataMapping: true, includeToolDefinitions: true);
 
         Assert.Single(criteria);
         var mapping = criteria[0].DataMapping;
         Assert.NotNull(mapping);
         Assert.True(mapping.ContainsKey("tool_definitions"));
         Assert.Equal("{{item.tool_definitions}}", mapping["tool_definitions"]);
+    }
+
+    [Theory]
+    [InlineData("intent_resolution")]
+    [InlineData("task_adherence")]
+    [InlineData("task_completion")]
+    [InlineData("task_navigation_efficiency")]
+    public void BuildTestingCriteria_AgentToolEvaluator_IncludesToolDefinitions(string evaluator)
+    {
+        // Arrange
+        // Act
+        var criteria = FoundryEvalConverter.BuildTestingCriteria(
+            [evaluator], "gpt-4o-mini", includeDataMapping: true, includeToolDefinitions: true);
+
+        // Assert
+        Assert.Single(criteria);
+        var mapping = criteria[0].DataMapping;
+        Assert.NotNull(mapping);
+        Assert.True(mapping.TryGetValue("tool_definitions", out var toolDefinitions));
+        Assert.Equal("{{item.tool_definitions}}", toolDefinitions);
     }
 
     [Fact]
@@ -490,5 +564,134 @@ public sealed class FoundryEvalConverterTests
         Assert.Equal("Describe this image", text.Text);
         var image = Assert.IsType<WireImageContent>(output[0].Content[1]);
         Assert.Contains("data:image/png;base64,", image.ImageUrl);
+    }
+
+    [Fact]
+    public void ConvertMessage_ToolResultVariants_SerializeToJsonElements()
+    {
+        // Arrange
+        using var jsonDoc = JsonDocument.Parse("""{"status":"ok"}""");
+        var readOnlyResult = new ReadOnlyMap(new Dictionary<string, object?> { ["region"] = "westus" });
+        var message = new ChatMessage(ChatRole.Tool,
+        [
+            new FunctionResultContent("c_element", jsonDoc.RootElement.Clone()),
+            new FunctionResultContent("c_undefined", default(JsonElement)),
+            new FunctionResultContent("c_readonly", readOnlyResult),
+            new FunctionResultContent("c_number", 42),
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+        JsonElement nullElement = FoundryEvalJsonUtilities.SerializeToolResultToElement(null);
+
+        // Assert
+        Assert.Equal(4, output.Count);
+        Assert.Equal("ok", Assert.IsType<WireToolResultContent>(Assert.Single(output[0].Content)).ToolResult.GetProperty("status").GetString());
+        Assert.Equal(string.Empty, Assert.IsType<WireToolResultContent>(Assert.Single(output[1].Content)).ToolResult.GetString());
+        Assert.Equal("westus", Assert.IsType<WireToolResultContent>(Assert.Single(output[2].Content)).ToolResult.GetProperty("region").GetString());
+        Assert.Equal(42, Assert.IsType<WireToolResultContent>(Assert.Single(output[3].Content)).ToolResult.GetInt32());
+        Assert.Equal(JsonValueKind.String, nullElement.ValueKind);
+        Assert.Equal(string.Empty, nullElement.GetString());
+    }
+
+    [Fact]
+    public void ConvertMessage_PolymorphicAIContentAndJsonValueResults_PreserveDiscriminatorAndSerialize()
+    {
+        // Arrange
+        AIContent[] multiBlock = [new TextContent("first"), new TextContent("second")];
+        var contentList = new List<AIContent> { new TextContent("listed") };
+        TextContent[] textArray = [new TextContent("typed")];
+        var message = new ChatMessage(ChatRole.Tool,
+        [
+            new FunctionResultContent("c_single", new TextContent("solo")),
+            new FunctionResultContent("c_array", multiBlock),
+            new FunctionResultContent("c_list", contentList),
+            new FunctionResultContent("c_text_array", textArray),
+            new FunctionResultContent("c_jv_str", System.Text.Json.Nodes.JsonValue.Create("hello")),
+            new FunctionResultContent("c_jv_int", System.Text.Json.Nodes.JsonValue.Create(42)),
+            new FunctionResultContent("c_jv_parsed", System.Text.Json.Nodes.JsonNode.Parse("\"parsed\"")),
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+
+        // Assert
+        Assert.Equal(7, output.Count);
+        JsonElement single = Assert.IsType<WireToolResultContent>(Assert.Single(output[0].Content)).ToolResult;
+        Assert.Equal("text", single.GetProperty("$type").GetString());
+        Assert.Equal("solo", single.GetProperty("text").GetString());
+
+        JsonElement array = Assert.IsType<WireToolResultContent>(Assert.Single(output[1].Content)).ToolResult;
+        Assert.Equal(2, array.GetArrayLength());
+        Assert.Equal("text", array[0].GetProperty("$type").GetString());
+        Assert.Equal("first", array[0].GetProperty("text").GetString());
+
+        JsonElement list = Assert.IsType<WireToolResultContent>(Assert.Single(output[2].Content)).ToolResult;
+        Assert.Equal("listed", list[0].GetProperty("text").GetString());
+
+        JsonElement typed = Assert.IsType<WireToolResultContent>(Assert.Single(output[3].Content)).ToolResult;
+        Assert.Equal("typed", typed[0].GetProperty("text").GetString());
+
+        Assert.Equal("hello", Assert.IsType<WireToolResultContent>(Assert.Single(output[4].Content)).ToolResult.GetString());
+        Assert.Equal(42, Assert.IsType<WireToolResultContent>(Assert.Single(output[5].Content)).ToolResult.GetInt32());
+        Assert.Equal("parsed", Assert.IsType<WireToolResultContent>(Assert.Single(output[6].Content)).ToolResult.GetString());
+    }
+
+    [Fact]
+    public void ConvertMessage_NestedBclDictionariesAndCommonTypes_SerializeWithoutAmbiguity()
+    {
+        // Arrange
+        var timestamp = new DateTimeOffset(2026, 12, 14, 10, 30, 0, TimeSpan.Zero);
+        var args = new Dictionary<string, object?>
+        {
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
+            ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
+            ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2.5 },
+            ["str_map"] = new Dictionary<string, string> { ["k"] = "v" },
+            ["ro_list"] = new System.Collections.ObjectModel.ReadOnlyCollection<object?>(new List<object?> { "p", 5 }),
+            ["obj_array"] = new object?[] { "x", true },
+            ["str_set"] = new HashSet<string> { "tag" },
+            ["str_array"] = new[] { "a", "b" },
+            ["timestamp"] = timestamp,
+        };
+        var callMsg = new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "run", args)]);
+        var resultMsg = new ChatMessage(ChatRole.Tool,
+        [
+            new FunctionResultContent("c1", new HashSet<string> { "done" }),
+            new FunctionResultContent("c2", timestamp),
+        ]);
+
+        // Act
+        var callOutput = FoundryEvalConverter.ConvertMessage(callMsg);
+        var resultOutput = FoundryEvalConverter.ConvertMessage(resultMsg);
+
+        // Assert
+        JsonElement wireArgs = Assert.IsType<WireToolCallContent>(Assert.Single(Assert.Single(callOutput).Content)).Arguments!.Value;
+        Assert.Equal(1, wireArgs.GetProperty("ro").GetProperty("a").GetInt32());
+        Assert.True(wireArgs.GetProperty("concurrent").GetProperty("b").GetBoolean());
+        Assert.Equal("ok", wireArgs.GetProperty("immutable").GetProperty("c").GetString());
+        Assert.Equal(2.5, wireArgs.GetProperty("sorted").GetProperty("d").GetDouble());
+        Assert.Equal("v", wireArgs.GetProperty("str_map").GetProperty("k").GetString());
+        Assert.Equal(2, wireArgs.GetProperty("ro_list").GetArrayLength());
+        Assert.Equal("x", wireArgs.GetProperty("obj_array")[0].GetString());
+        Assert.Equal("tag", Assert.Single(wireArgs.GetProperty("str_set").EnumerateArray()).GetString());
+        Assert.Equal(2, wireArgs.GetProperty("str_array").GetArrayLength());
+        Assert.Equal(timestamp, wireArgs.GetProperty("timestamp").GetDateTimeOffset());
+
+        Assert.Equal("done", Assert.Single(Assert.IsType<WireToolResultContent>(Assert.Single(resultOutput[0].Content)).ToolResult.EnumerateArray()).GetString());
+        Assert.Equal(timestamp, Assert.IsType<WireToolResultContent>(Assert.Single(resultOutput[1].Content)).ToolResult.GetDateTimeOffset());
+    }
+
+    private sealed class ReadOnlyMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>
+    {
+        public object? this[string key] => inner[key];
+        public IEnumerable<string> Keys => inner.Keys;
+        public IEnumerable<object?> Values => inner.Values;
+        public int Count => inner.Count;
+        public bool ContainsKey(string key) => inner.ContainsKey(key);
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator() => inner.GetEnumerator();
+        public bool TryGetValue(string key, out object? value) => inner.TryGetValue(key, out value);
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => inner.GetEnumerator();
     }
 }
