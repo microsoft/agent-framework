@@ -73,7 +73,7 @@ internal static class AgentResponseUpdateExtensions
             cancellationToken.ThrowIfCancellationRequested();
             var update = updateEnumerator.Current;
 
-            if (bufferedUpdates is not null && suppressionTracker.CanFlush(bufferedUpdates))
+            if (bufferedUpdates is not null && suppressionTracker.CanFlush())
             {
                 foreach (var evt in FlushBufferedUpdates(isEndOfStream: false))
                 {
@@ -86,10 +86,11 @@ internal static class AgentResponseUpdateExtensions
                 (update.RawRepresentation is not WorkflowEvent && InformationalFunctionCallTracker.ContainsTrackedFunctionContent(update.Contents)))
             {
                 (bufferedUpdates ??= []).Add(update);
+                suppressionTracker.OnUpdateBuffered(update);
 
                 // Immediately flush when this update resolves all buffered function calls/results
                 // (e.g., an already-informational call, a matched result, or a reversed pair).
-                if (suppressionTracker.CanFlush(bufferedUpdates))
+                if (suppressionTracker.CanFlush())
                 {
                     foreach (var evt in FlushBufferedUpdates(isEndOfStream: false))
                     {
@@ -196,6 +197,8 @@ internal static class AgentResponseUpdateExtensions
             int listIndex,
             HashSet<(int ListIndex, int ContentIndex)>? suppressedResults)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             // Special-case for agent framework workflow events.
             if (update.RawRepresentation is WorkflowEvent workflowEvent)
             {
@@ -316,6 +319,7 @@ internal static class AgentResponseUpdateExtensions
 
             for (int contentIndex = 0; contentIndex < update.Contents.Count; contentIndex++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var content = update.Contents[contentIndex];
 
                 // Usage content is handled separately.
@@ -335,6 +339,13 @@ internal static class AgentResponseUpdateExtensions
                 if (content is FunctionResultContent && suppressedResults?.Contains((listIndex, contentIndex)) == true)
                 {
                     continue;
+                }
+
+                // Register live function approval calls so a deferred InformationalOnly flip later in the
+                // stream still suppresses their paired FunctionResultContent without blocking live delivery.
+                if (content is ToolApprovalRequestContent { ToolCall: FunctionCallContent { InformationalOnly: false } liveApprovalCall })
+                {
+                    suppressionTracker.TrackLiveApprovalCall(liveApprovalCall);
                 }
 
                 // Preserve annotation-only updates on the active assistant message without closing it.
@@ -412,8 +423,10 @@ internal static class AgentResponseUpdateExtensions
 
                 foreach (var evt in generator.ProcessContent(content))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     OnEvent(evt);
                     yield return evt;
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
             }
         }
