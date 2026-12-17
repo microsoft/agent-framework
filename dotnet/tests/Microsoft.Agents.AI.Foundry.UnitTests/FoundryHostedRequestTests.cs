@@ -1443,7 +1443,8 @@ public sealed class FoundryHostedRequestTests
 #pragma warning disable CA5399
         using var http = new HttpClient(handler);
 #pragma warning restore CA5399
-        var openAIOptions = new OpenAIClientOptions { Transport = new HttpClientPipelineTransport(http) };
+        using var transport = new HttpClientPipelineTransport(http);
+        var openAIOptions = new OpenAIClientOptions { Transport = transport };
         var openAIClient = new OpenAIClient(new ApiKeyCredential("fake"), openAIOptions);
         IChatClient chatClient = openAIClient.GetResponsesClient().AsIChatClient("gpt-4o-mini");
 
@@ -1508,9 +1509,10 @@ public sealed class FoundryHostedRequestTests
 #pragma warning disable CA5399
         using var http = new HttpClient(handler);
 #pragma warning restore CA5399
+        using var transport = new HttpClientPipelineTransport(http);
         var clientOptions = new Azure.AI.Extensions.OpenAI.ProjectOpenAIClientOptions
         {
-            Transport = new HttpClientPipelineTransport(http),
+            Transport = transport,
         };
         bool toolInvoked = false;
         AIFunction tool = AIFunctionFactory.Create(() =>
@@ -1940,19 +1942,15 @@ public sealed class FoundryHostedRequestTests
                 headers[h.Key] = string.Join(",", h.Value);
             }
 
-            string body;
-            if (request.Content is null)
-            {
-                body = string.Empty;
-            }
-            else
-            {
 #if NET
-                body = await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 #else
-                body = await request.Content.ReadAsStringAsync().ConfigureAwait(false);
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync().ConfigureAwait(false);
 #endif
-            }
 
             this.Requests.Add(new RecordedRequest(headers, body));
 
