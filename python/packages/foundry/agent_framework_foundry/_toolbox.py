@@ -900,19 +900,14 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         mcp_skill_discovery_timeout: int | None = 10,
         max_skill_resources: int | None = None,
         max_skill_size_bytes: int | None = None,
-        archive_resource_extensions: tuple[str, ...] | None = None,
-        archive_resource_search_depth: int | None = None,
-        archive_max_file_count: int | None = None,
-        archive_max_size_bytes: int | None = None,
-        archive_max_uncompressed_size_bytes: int | None = None,
     ) -> SkillsProvider:
         """Return a :class:`~agent_framework.SkillsProvider` backed by this toolbox.
 
-        A Foundry toolbox can serve Agent Skills (SEP-2640) over MCP. This discovers
-        them via the Skills extension when registered on the Client and advertised
-        by the server, or from the legacy ``skill://index.json`` otherwise. Enable
-        the extension on a framework-created Client with
-        ``extensions=["skills"]`` when constructing the Toolbox.
+        A Foundry toolbox can serve Agent Skills over MCP. They are discovered only
+        through the MCP Skills extension (``skills/list``): construct the Toolbox with
+        ``extensions=["skills"]``, and the Toolbox server must advertise the extension.
+        When the server does not advertise it, a warning is logged and no skills are
+        discovered.
 
         A custom Toolbox ``header_provider`` used with skills must resolve from
         ambient state such as a closure or :class:`~contextvars.ContextVar`.
@@ -924,12 +919,6 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         the agent via ``tools=`` -- set ``load_tools=False`` if you want skills only
         and no tools -- or by entering it as an ``async with`` context manager.
 
-        Skills served as ``archive`` entries (a packaged ZIP) are downloaded and
-        unpacked **in memory** and served like file-based skills; nothing is written to
-        disk. The ``archive_*`` keyword arguments configure that behavior; see
-        :class:`~agent_framework.MCPSkillsSourceOptions` for their full semantics. Any
-        left as ``None`` fall back to the ``MCPSkillsSourceOptions`` defaults.
-
         Keyword Args:
             source_id: Unique identifier for the provider instance.
             instruction_template: Custom system-prompt template for advertising
@@ -938,7 +927,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 re-querying the server each time. When ``False`` (the
                 default), the toolbox's skill discovery is cached while the effective
                 platform-header identity is unchanged. Changing the call ID discards
-                the previous cache before discovery so skill bodies and archive
+                the previous cache before discovery so skill bodies and
                 resources loaded for one caller are not reused by another, and so
                 extension-listed skills, which stay bound to the listing Client,
                 are re-listed for the new identity.
@@ -957,7 +946,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 provider's ``read_skill_resource`` tool with
                 ``approval_mode="never_require"``. Set this alongside
                 ``disable_load_skill_approval`` for an unattended agent that reads
-                archive-skill resources. Defaults to ``False``.
+                skill resources. Defaults to ``False``.
             disable_run_skill_script_approval: When ``True``, register the provider's
                 ``run_skill_script`` tool with ``approval_mode="never_require"``.
                 Defaults to ``False``.
@@ -971,24 +960,14 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 ``None`` uses the source default.
             max_skill_size_bytes: Maximum combined resource size per extension-listed
                 skill. ``None`` uses the source default.
-            archive_resource_extensions: Allowed file extensions for resources
-                discovered in archive skills. ``None`` uses the default set.
-            archive_resource_search_depth: Maximum depth to search for resource files
-                within each archive skill. ``None`` uses the default.
-            archive_max_file_count: Maximum number of files that may be extracted from
-                a single archive skill (DoS guard). ``None`` uses the default.
-            archive_max_size_bytes: Maximum size, in bytes, of a downloaded archive
-                skill resource. ``None`` uses the default.
-            archive_max_uncompressed_size_bytes: Maximum total uncompressed size, in
-                bytes, of all files extracted from a single archive skill
-                (decompression-bomb guard). ``None`` uses the default.
 
         Returns:
             A :class:`~agent_framework.SkillsProvider` that advertises and loads the
             toolbox's skills.
 
         Raises:
-            ValueError: If an ``archive_*`` limit is invalid; see
+            ValueError: If the Toolbox was not constructed with ``extensions=["skills"]``,
+                or if a discovery or resource limit is invalid; see
                 :class:`~agent_framework.MCPSkillsSourceOptions`.
 
         Examples:
@@ -1022,16 +1001,6 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             source_options["max_skill_resources"] = max_skill_resources
         if max_skill_size_bytes is not None:
             source_options["max_skill_size_bytes"] = max_skill_size_bytes
-        if archive_resource_extensions is not None:
-            source_options["archive_resource_extensions"] = archive_resource_extensions
-        if archive_resource_search_depth is not None:
-            source_options["archive_resource_search_depth"] = archive_resource_search_depth
-        if archive_max_file_count is not None:
-            source_options["archive_max_file_count"] = archive_max_file_count
-        if archive_max_size_bytes is not None:
-            source_options["archive_max_size_bytes"] = archive_max_size_bytes
-        if archive_max_uncompressed_size_bytes is not None:
-            source_options["archive_max_uncompressed_size_bytes"] = archive_max_uncompressed_size_bytes
 
         # SkillsProvider won't auto-cache a caller source, so compose a bounded
         # single-identity cache here. Replacing (rather than keying) the cache on
