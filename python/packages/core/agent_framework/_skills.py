@@ -4883,6 +4883,7 @@ class MCPSkill(Skill):
             return self._content
 
         result = await self._connection_provider().read_resource(self._skill_md_uri)
+        self._check_read_result(self._skill_md_uri, result)
         text = _mcp_join_text(result)
         if not text:
             raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{self._skill_md_uri}'.")
@@ -4932,11 +4933,15 @@ class MCPSkill(Skill):
                 return None
             raise
 
+        self._check_read_result(uri, result)
         return MCPSkillResource(
             name=name,
             result=result,
             _result_adapter_factory=self._result_adapter_factory,
         )
+
+    def _check_read_result(self, uri: str, result: ReadResourceResult) -> None:
+        """Validate a ``resources/read`` result before it is used; legacy skills accept any blocks."""
 
     @staticmethod
     def _validate_resource_name(name: str) -> str | None:
@@ -5084,6 +5089,12 @@ class _ListedMCPSkill(MCPSkill):
                 logger.debug("Rejecting an MCP skill resource absent from its static manifest.")
             return None
         return await self._read_resource(uri, name)
+
+    def _check_read_result(self, uri: str, result: ReadResourceResult) -> None:
+        """Reject response blocks that belong to a URI other than the requested manifest entry."""
+        for content in result.contents:
+            if content.uri != uri:
+                raise ValueError(f"MCP server returned content for a different URI than requested '{uri}'.")
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
