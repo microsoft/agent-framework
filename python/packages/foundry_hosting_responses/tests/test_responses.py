@@ -121,6 +121,9 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
     ResponseTextDoneEvent,
 )
+from openai.types.responses import (
+    ResponseStreamEvent as OpenAIResponseStreamEvent,
+)
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from openai.types.responses.response_usage import ResponseUsage as OpenAIResponseUsage
 from pydantic import TypeAdapter
@@ -7158,7 +7161,7 @@ class TestStreaming:
             "start_index": 0,
             "end_index": 5,
         }
-        upstream = [
+        upstream: list[OpenAIResponseStreamEvent] = [
             ResponseReasoningSummaryTextDeltaEvent(
                 type="response.reasoning_summary_text.delta",
                 item_id=reasoning_id,

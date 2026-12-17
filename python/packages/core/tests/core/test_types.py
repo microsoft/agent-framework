@@ -2813,15 +2813,16 @@ def test_response_update_propagates_fields_and_metadata():
 
 
 def test_text_coalescing_routes_late_updates_by_opaque_part_id() -> None:
+    parts: list[tuple[str, str, Literal["append", "replace"]]] = [
+        ("a", "Fir", "append"),
+        ("b", "Second", "append"),
+        ("a", "First", "replace"),
+    ]
     response = ChatResponse.from_updates([
         ChatResponseUpdate(
             contents=[Content.from_text(text, merge_mode=mode, additional_properties={"core": {"stream_part_id": key}})]
         )
-        for key, text, mode in [
-            ("a", "Fir", "append"),
-            ("b", "Second", "append"),
-            ("a", "First", "replace"),
-        ]
+        for key, text, mode in parts
     ])
 
     assert [content.text for content in response.messages[0].contents] == ["First", "Second"]
