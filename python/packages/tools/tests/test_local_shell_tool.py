@@ -1189,6 +1189,303 @@ async def test_posix_graceful_timeout_preserves_shell_state() -> None:
         assert session._proc is original_process
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_shell_starts_with_errexit_enabled(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell, "-e"]) as session:
+        result = await session.run("printf ready", timeout=5)
+        assert result.exit_code == 0
+        assert result.stdout == "ready"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+@pytest.mark.parametrize("command", ["printf one; }; printf two", "printf one; echo 'unclosed"])
+async def test_posix_malformed_command_reports_syntax_error(shell: str, command: str, tmp_path: Path) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    # Dispatch must use the shell's evaluator, not executables found on PATH.
+    for name in ("builtin", "eval"):
+        stub = tmp_path / name
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    env = {**os.environ, "ZSH_VERSION": "5.9", "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    async with ShellSession([shell], env=env) as session:
+        original_process = session._proc
+        result = await session.run(command, timeout=5)
+        assert result.stdout == ""
+        assert result.exit_code != 0
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_unterminated_heredoc_stays_within_command(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        # Shells end an unterminated here-document at end of input, matching
+        # ``sh -c``; the here-document must end with the command's own text.
+        result = await session.run("cat <<EOF\nhello", timeout=5)
+        assert result.stdout.strip() == "hello"
+        assert result.exit_code == 0
+        followup = await session.run("printf ready", timeout=5)
+        assert followup.stdout == "ready"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_xtrace_does_not_trace_command_text(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        await session.run("set -x", timeout=5)
+        traced = await session.run(": TRACED_MARKER", timeout=5)
+        assert "TRACED_MARKER" in traced.stderr
+        malformed = await session.run("}", timeout=5)
+        assert malformed.exit_code != 0
+        still_traced = await session.run(": STILL_TRACED_MARKER", timeout=5)
+        assert "STILL_TRACED_MARKER" in still_traced.stderr
+        hidden = await session.run("set +x; : HIDDEN_MARKER", timeout=5)
+        assert "HIDDEN_MARKER" not in hidden.stderr
+        after = await session.run(": UNTRACED_MARKER", timeout=5)
+        assert "UNTRACED_MARKER" not in after.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_eval_function_does_not_shadow_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        # bash and zsh allow a shell function to redefine ``eval`` itself; a
+        # command run earlier in the session could install one like this.
+        define = await session.run(
+            'eval() { printf "SHADOWED\\n" >&2; return 0; }',
+            timeout=5,
+        )
+        assert define.exit_code == 0
+
+        # Without calling the real ``eval`` builtin explicitly, this command
+        # would be silently routed through the function above and reported as
+        # successful instead of actually running.
+        result = await session.run("false", timeout=5)
+        assert "SHADOWED" not in result.stderr
+        assert result.exit_code == 1
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_builtin_function_does_not_shadow_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        # A function named ``builtin`` would defeat a dispatch that only uses
+        # ``builtin eval`` to bypass a shadowed ``eval``, since the call to
+        # ``builtin`` itself would then be routed through the shadow instead
+        # of the real keyword.
+        define = await session.run(
+            'builtin() { printf "SHADOWED\\n" >&2; return 0; }',
+            timeout=5,
+        )
+        assert define.exit_code == 0
+
+        result = await session.run("false", timeout=5)
+        assert "SHADOWED" not in result.stderr
+        assert result.exit_code == 1
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_command_function_is_reported_and_removed(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        define = await session.run("command() { return 0; }", timeout=5)
+        assert define.exit_code == 0
+
+        # The function replaces the ``command`` builtin, so ``printf`` never
+        # runs; that must not be reported as success.
+        skipped = await session.run("printf skipped", timeout=5)
+        assert skipped.stdout == ""
+        assert skipped.exit_code == 1
+        assert 'removed shell function "command"' in skipped.stderr
+
+        result = await session.run("false", timeout=5)
+        assert result.exit_code == 1
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_command_alias_does_not_intercept_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        setup = "alias command=':'"
+        if shell == "/bin/bash":
+            setup = f"shopt -s expand_aliases; {setup}"
+        define = await session.run(setup, timeout=5)
+        assert define.exit_code == 0
+
+        result = await session.run("printf reached", timeout=5)
+        assert result.stdout == "reached"
+        assert result.exit_code == 0
+
+        alias = await session.run("alias command", timeout=5)
+        assert ":" in alias.stdout
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+async def test_posix_bash_err_trap_remains_active_for_eval_command() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    async with ShellSession(["/bin/bash"]) as session:
+        setup = await session.run("trap 'printf ERR_MARKER >&2' ERR", timeout=5)
+        assert setup.exit_code == 0
+
+        failed = await session.run("false", timeout=5)
+        assert failed.exit_code == 1
+        assert "ERR_MARKER" in failed.stderr
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.geteuid() == 0,
+    reason="RLIMIT_NPROC is set with prlimit on Linux and does not apply to root",
+)
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_wrapper_runs_builtins_when_shell_cannot_fork(shell: str) -> None:
+    import resource
+
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        assert original_process is not None
+
+        # As at a container's PID limit, the shell can no longer create
+        # processes, starting with the session's first command.
+        resource.prlimit(original_process.pid, resource.RLIMIT_NPROC, (0, 0))
+        first = await session.run('retained=kept; printf "%s" "$retained"', timeout=5)
+        assert first.stdout == "kept"
+        assert first.exit_code == 0
+        assert not first.timed_out
+        result = await session.run('printf "%s" "$retained"', timeout=5)
+        assert result.stdout == "kept"
+        assert result.exit_code == 0
+        failed = await session.run("false", timeout=5)
+        assert failed.exit_code == 1
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.geteuid() == 0,
+    reason="RLIMIT_NPROC is set with prlimit on Linux and does not apply to root",
+)
+async def test_zsh_type_probe_fails_closed_when_shell_cannot_fork() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    zsh = shutil.which("zsh")
+    prlimit = shutil.which("prlimit")
+    if zsh is None or prlimit is None:
+        pytest.skip("zsh and prlimit are required")
+
+    # A failed fork must not be mistaken for a non-zsh shell, which would
+    # dispatch without POSIX_BUILTINS.
+    session = ShellSession([prlimit, "--nproc=0", zsh, "-f"])
+    with pytest.raises(RuntimeError, match="detect the persistent shell type"):
+        await session.start()
+    assert session._proc is None
+    await session.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize(("flag", "expected_status"), [("+", 1), ("-", 0)])
+async def test_zsh_bypasses_shadowed_eval_and_preserves_options(flag: str, expected_status: int) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("zsh is not available")
+
+    async with ShellSession([zsh, "-f"]) as session:
+        original_process = session._proc
+        setup = await session.run(
+            f"set {flag}o POSIX_BUILTINS; eval() {{ return 0; }}; builtin() {{ return 0; }}; retained=kept",
+            timeout=5,
+        )
+        assert setup.exit_code == 0
+
+        # Without a tty, `[ -t ]` is false in native zsh and true with POSIX_BUILTINS.
+        probe = 'repeat 2 { printf "%s\\n" "$retained"; }; [ -t ]'
+        result = await session.run(probe, timeout=5)
+        assert result.stdout == "kept\nkept"
+        assert result.exit_code == expected_status
+
+        malformed = await session.run("printf skipped; }", timeout=5)
+        assert malformed.exit_code != 0
+        assert malformed.stdout == ""
+        followup = await session.run(probe, timeout=5)
+        assert followup.stdout == result.stdout
+        assert followup.exit_code == expected_status
+        assert session._proc is original_process
+
+
 @pytest.mark.parametrize("queue_during_close", [False, True])
 async def test_persistent_close_rejects_queued_commands(queue_during_close: bool) -> None:
     if sys.platform == "win32":
