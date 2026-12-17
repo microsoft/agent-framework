@@ -487,6 +487,9 @@ class FunctionInvocationContext:
                 ``FunctionTool.invoke`` calls set or clear ``"call_id"`` from ``tool_call_id``
                 before validation. A supplied occurrence ID is retained only when the context's
                 provider call ID matches the supplied ``tool_call_id``; otherwise it is cleared.
+                A call that omits ``context`` and adopts the active label-tracking context applies
+                a supplied ``tool_call_id`` in the same way and leaves the identity unchanged
+                without one.
         result: Function execution result. This attribute carries no guaranteed type.
                 The pipeline assigns :meth:`FunctionTool.invoke`'s output — a
                 ``list[Content]``, or the wrapped function's raw return value when the
