@@ -2028,6 +2028,17 @@ async def test_tool_choice_allowed_tools(
         elif route == "azure_v1":
             assert request.url.path == "/openai/v1/chat/completions"
         requests.append(json.loads(request.content))
+        calls_tool = bool(allowed_tools) and len(requests) == 1
+        message: dict[str, Any] = {"role": "assistant", "content": None if calls_tool else "delivered"}
+        if calls_tool:
+            message["tool_calls"] = [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": '{"order_id": "ORD-123456"}'},
+                }
+            ]
         response = {
             "id": "chatcmpl-test",
             "created": 0,
@@ -2036,8 +2047,8 @@ async def test_tool_choice_allowed_tools(
             "choices": [
                 {
                     "index": 0,
-                    "delta" if streaming else "message": {"role": "assistant", "content": "delivered"},
-                    "finish_reason": "stop",
+                    "delta" if streaming else "message": message,
+                    "finish_reason": "tool_calls" if calls_tool else "stop",
                 }
             ],
         }
@@ -2074,22 +2085,23 @@ async def test_tool_choice_allowed_tools(
             response = await client.get_response(messages, options=options)
 
     assert response.text == "delivered"
-    assert len(requests) == 1
-    if route == "azure_deployment":
-        assert [declared_tool["function"]["name"] for declared_tool in requests[0]["tools"]] == allowed_tools
-        assert requests[0]["tool_choice"] == mode
-        return
-    assert [declared_tool["function"]["name"] for declared_tool in requests[0]["tools"]] == [
-        "lookup_order",
-        "issue_refund",
-    ]
-    assert requests[0]["tool_choice"] == {
-        "type": "allowed_tools",
-        "allowed_tools": {
-            "mode": mode,
-            "tools": [{"type": "function", "function": {"name": name}} for name in allowed_tools],
-        },
-    }
+    # The follow-up request after a tool call relaxes the mode to auto but keeps the restriction.
+    expected_modes = [mode, "auto"] if allowed_tools else [mode]
+    assert len(requests) == len(expected_modes)
+    for request, expected_mode in zip(requests, expected_modes, strict=True):
+        declared_tools = [declared_tool["function"]["name"] for declared_tool in request["tools"]]
+        if route == "azure_deployment":
+            assert declared_tools == allowed_tools
+            assert request["tool_choice"] == expected_mode
+            continue
+        assert declared_tools == ["lookup_order", "issue_refund"]
+        assert request["tool_choice"] == {
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": expected_mode,
+                "tools": [{"type": "function", "function": {"name": name}} for name in allowed_tools],
+            },
+        }
 
 
 @pytest.mark.parametrize("allowed_tools", [[], ["unknown"]])
