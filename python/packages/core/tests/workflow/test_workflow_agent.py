@@ -932,9 +932,10 @@ class TestWorkflowAgent:
         assert update.additional_properties == {"provider_marker": "preserve-me"}
 
     @pytest.mark.parametrize("with_uri", [False, True])
+    @pytest.mark.parametrize("author_name", [None, "writer"])
     @pytest.mark.parametrize("result_source", ["stream", "history"])
     async def test_workflow_as_agent_stream_replaces_logical_message_contents(
-        self, with_uri: bool, result_source: str
+        self, with_uri: bool, author_name: str | None, result_source: str
     ) -> None:
         """An authoritative update replaces old text and atomic content in output and history."""
 
@@ -945,7 +946,9 @@ class TestWorkflowAgent:
             if with_uri:
                 draft.append(Content.from_uri("https://example.com/draft.png", media_type="image/png"))
                 final.append(Content.from_uri("https://example.com/final.png", media_type="image/png"))
-            await ctx.yield_output(AgentResponseUpdate(contents=draft, role="assistant", message_id="message-1"))
+            await ctx.yield_output(
+                AgentResponseUpdate(contents=draft, role="assistant", message_id="message-1", author_name=author_name)
+            )
             await ctx.yield_output(
                 AgentResponseUpdate(contents=final, role="assistant", message_id="message-1", merge_mode="replace")
             )
@@ -966,11 +969,35 @@ class TestWorkflowAgent:
 
         assert len(messages) == 1
         assert messages[0].message_id == "message-1"
+        assert messages[0].author_name == (author_name or snapshot_executor.id)
+        assert updates[-1].author_name == messages[0].author_name
         assert messages[0].text == "final"
         assert [content.uri for content in messages[0].contents if content.type == "uri"] == (
             ["https://example.com/final.png"] if with_uri else []
         )
         assert updates[-1].merge_mode == "replace"
+
+    async def test_stream_replacement_does_not_overwrite_an_intervening_message(self) -> None:
+        """Returning to an old ID must not replace an intervening message by the same author."""
+
+        @executor
+        async def source(messages: list[Message], ctx: WorkflowContext[Never, AgentResponseUpdate]) -> None:
+            for message_id, author, text in [
+                ("m1", "writer", "draft"),
+                ("m2", "editor", "note"),
+                (None, "writer", "independent"),
+            ]:
+                await ctx.yield_output(
+                    AgentResponseUpdate(contents=[Content.from_text(text)], message_id=message_id, author_name=author)
+                )
+            await ctx.yield_output(
+                AgentResponseUpdate(contents=[Content.from_text("final")], message_id="m1", merge_mode="replace")
+            )
+
+        agent = WorkflowBuilder(start_executor=source).build().as_agent()
+        response = await agent.run("hello", stream=True).get_final_response()
+
+        assert [message.text for message in response.messages[-2:]] == ["independent", "final"]
 
     async def test_workflow_as_agent_stream_preserves_response_metadata(self) -> None:
         """Test that streaming preserves metadata from an AgentResponse output."""
