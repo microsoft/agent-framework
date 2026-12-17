@@ -56,11 +56,13 @@ import re
 import time
 import zipfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from functools import lru_cache, partial
+from itertools import takewhile
 from html import escape as xml_escape
 from pathlib import Path, PurePosixPath
 from types import UnionType
@@ -80,7 +82,7 @@ from typing import (
     get_type_hints,
     runtime_checkable,
 )
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
 from typing_extensions import Sentinel
@@ -890,6 +892,10 @@ class Skill(ABC):
     allowed_tools, metadata) is exposed via the :attr:`frontmatter`
     property, which returns a :class:`SkillFrontmatter` instance.
     """
+
+    @property
+    def _selection_name(self) -> str:
+        return self.frontmatter.name
 
     @property
     @abstractmethod
@@ -2639,9 +2645,9 @@ class SkillsProvider(ContextProvider):
 
         lines: list[str] = []
         # Sort by name for deterministic output
-        for skill in sorted(skills, key=lambda s: s.frontmatter.name):
+        for skill in sorted(skills, key=lambda s: s._selection_name):
             lines.append("  <skill>")
-            lines.append(f"    <name>{xml_escape(skill.frontmatter.name)}</name>")
+            lines.append(f"    <name>{xml_escape(skill._selection_name)}</name>")
             lines.append(f"    <description>{xml_escape(skill.frontmatter.description)}</description>")
             lines.append("  </skill>")
 
@@ -2904,9 +2910,13 @@ class SkillsProvider(ContextProvider):
 
     @staticmethod
     def _find_skill(skills: Sequence[Skill], name: str) -> Skill | None:
-        """Find a skill by name (case-insensitive linear scan)."""
+        """Find a skill by selection name; URI labels require an exact match."""
         name_lower = name.lower()
-        return next((s for s in skills if s.frontmatter.name.lower() == name_lower), None)
+        for skill in skills:
+            label = skill._selection_name
+            if label == name or (":" not in label and label.lower() == name_lower):
+                return skill
+        return None
 
     @staticmethod
     def _record_skill_context(
@@ -2926,7 +2936,7 @@ class SkillsProvider(ContextProvider):
             )
             context.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = carrier
 
-        carrier.additional_properties[SKILL_CONTEXT_NAME_KEY] = skill.frontmatter.name
+        carrier.additional_properties[SKILL_CONTEXT_NAME_KEY] = skill._selection_name
         if result_adapter is not None:
             carrier.result_adapter = result_adapter
 
@@ -4280,7 +4290,8 @@ class DeduplicatingSkillsSource(DelegatingSkillsSource):
         result: list[Skill] = []
 
         for skill in skills:
-            key = skill.frontmatter.name.lower()
+            label = skill._selection_name
+            key = label if ":" in label else label.lower()
             if key in seen:
                 logger.warning(
                     "Duplicate skill name '%s': skill skipped in favor of existing skill '%s'",
@@ -5020,6 +5031,12 @@ class _ListedMCPSkill(MCPSkill):
     Advertised fields other than name and description remain opaque, including
     allowed-tools: server metadata never grants tool permissions.
     """
+
+    _selection_alias: str | None = None
+
+    @property
+    def _selection_name(self) -> str:
+        return self._selection_alias if self._selection_alias is not None else self.frontmatter.name
 
     def __init__(
         self,
@@ -5840,8 +5857,7 @@ class MCPSkillsSource(SkillsSource):
 
         server_info = client.server_info
         server_name = server_info.name if server_info is not None else None
-        skills: list[Skill] = []
-        listed_names: set[str] = set()
+        skills: dict[tuple[str, str], _ListedMCPSkill] = {}
         for advertised_skill in advertised_skills:
             if advertised_skill.resources == "dynamic":
                 from .observability import OBSERVABILITY_SETTINGS
@@ -5871,26 +5887,40 @@ class MCPSkillsSource(SkillsSource):
                     sensitive_exc_info=True,
                 )
                 raise
-            name_key = skill.frontmatter.name.lower()
-            if name_key in listed_names:
-                # Skill tools select by name, so a later same-name skill could never be selected.
-                from .observability import OBSERVABILITY_SETTINGS
-
-                if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
-                    logger.warning(
-                        "Duplicate MCP skill name '%s': skipping '%s' in favor of the first listed skill.",
-                        skill.frontmatter.name,
-                        advertised_skill.uri,
-                    )
-                else:
-                    logger.warning("Duplicate MCP skill name: skipping a later listed skill with the same name.")
+            identity = (skill.frontmatter.name.lower(), skill.skill_uri)
+            if identity in skills:
                 continue
-            listed_names.add(name_key)
-            skills.append(skill)
+            skills[identity] = skill
             logger.info("Loaded MCP skill: %s", skill.frontmatter.name)
 
+        self._assign_selection_aliases(skills.values())
         logger.info("Successfully listed %d skills from MCP server", len(skills))
-        return skills
+        return list(skills.values())
+
+    @staticmethod
+    def _assign_selection_aliases(skills: Collection[_ListedMCPSkill]) -> None:
+        name_counts = Counter(skill.frontmatter.name.lower() for skill in skills)
+        candidates: list[tuple[_ListedMCPSkill, list[str], list[str]]] = []
+        for skill in skills:
+            if name_counts[skill.frontmatter.name.lower()] == 1:
+                continue
+            uri = urlsplit(skill.skill_uri)
+            path = uri.path
+            if uri.scheme == "skill":
+                path = f"{uri.netloc}{path}"
+            parts = path.removesuffix("/SKILL.md").strip("/").split("/")[::-1]
+            candidates.append((skill, parts, [part.lower() for part in parts]))
+
+        # With path segments ordered from right to left, the longest shared suffix is with a neighbor.
+        candidates.sort(key=lambda candidate: candidate[2])
+        for index, (skill, parts, keys) in enumerate(candidates):
+            width = 2
+            for neighbor in (index - 1, index + 1):
+                if 0 <= neighbor < len(candidates):
+                    pairs = zip(keys, candidates[neighbor][2], strict=False)
+                    shared = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], pairs))
+                    width = max(width, shared + 1)
+            skill._selection_alias = "/".join(reversed(parts[:width])) if width <= len(parts) else skill.skill_uri
 
     async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
         """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
