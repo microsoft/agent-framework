@@ -1000,16 +1000,22 @@ class TestListedMCPSkill:
             _echo_requested_uri(client)
             assert await skill.get_content() == SAMPLE_SKILL_MD
 
+    @pytest.mark.parametrize(
+        ("name", "escaped_path"),
+        [
+            ("references/my notes #1.md", "references/my%20notes%20%231.md"),
+            ("references/guide%20to AI.md", "references/guide%20to%20AI.md"),
+            ("references/100% ready%2G.md", "references/100%25%20ready%252G.md"),
+        ],
+    )
     async def test_dynamic_manifest_escapes_resource_path_segments(
-        self, descriptor: MCPListedSkill, client: AsyncMock
+        self, descriptor: MCPListedSkill, client: AsyncMock, name: str, escaped_path: str
     ) -> None:
         descriptor.resources = "dynamic"
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
 
-        assert await skill.get_resource("references/my notes #1.md") is not None
-        client.read_resource.assert_awaited_once_with(
-            "skill://unit-converter/references/my%20notes%20%231.md", cache_mode="use"
-        )
+        assert await skill.get_resource(name) is not None
+        client.read_resource.assert_awaited_once_with(f"skill://unit-converter/{escaped_path}", cache_mode="use")
 
     @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
     async def test_supporting_resource_tool_leaves_instructions_to_load_skill(
