@@ -337,27 +337,54 @@ public class LoopAgentTests
         Assert.Equal(3, capture.CallCount);
         Assert.Equal(["working", "working", "working"], response.Messages.Select(static m => m.Text));
         Assert.NotNull(response.AdditionalProperties);
-        Assert.Equal(LoopExitReason.IterationCapReached, response.AdditionalProperties[LoopExitReason.AdditionalPropertiesKey]);
+        Assert.Equal("iteration_cap_reached", response.AdditionalProperties["loop_exit_reason"]);
     }
 
     /// <summary>
-    /// Verify that an exit reason stamped during an earlier iteration is not copied onto the final response when a later
+    /// Verify that an exit reason an evaluator records on the context is copied to the response when the loop stops.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_EvaluatorRecordsExitReason_IsReturnedAsync()
+    {
+        // Arrange
+        var capture = new InnerAgentCapture(_ => new AgentResponse([new ChatMessage(ChatRole.Assistant, "NEED_INPUT: which date?")]));
+        var evaluator = new DelegateLoopEvaluator((context, _) =>
+        {
+            context.AdditionalProperties["loop_exit_reason"] = "need_input";
+            return new ValueTask<LoopEvaluation>(LoopEvaluation.Stop());
+        });
+        var agent = new LoopAgent(capture.Agent, evaluator);
+
+        // Act
+        var response = await agent.RunAsync([new ChatMessage(ChatRole.User, "go")], new ChatClientAgentSession());
+
+        // Assert
+        Assert.Equal(1, capture.CallCount);
+        Assert.NotNull(response.AdditionalProperties);
+        Assert.Equal("need_input", response.AdditionalProperties["loop_exit_reason"]);
+    }
+
+    /// <summary>
+    /// Verify that an exit reason recorded during an earlier iteration is not copied onto the final response when a later
     /// iteration stops without any evaluator supplying a reason.
     /// </summary>
     [Fact]
     public async Task RunAsync_StaleExitReasonFromEarlierIteration_IsNotReturnedAsync()
     {
         // Arrange
-        // Iteration 1 emits a signal (stamping "completed") but a second evaluator still requests another iteration.
-        // Iteration 2 is signal-free and every evaluator stops, so no exit reason should be reported.
-        var capture = new InnerAgentCapture(call => new AgentResponse([new ChatMessage(ChatRole.Assistant, call == 1 ? "TASK_COMPLETE: done" : "working")]));
-        var signal = new SignalProtocolLoopEvaluator();
-        var signalOrStop = new DelegateLoopEvaluator(async (context, ct) =>
+        // Iteration 1: the first evaluator records "completed" and stops, but the second still requests another
+        // iteration. Iteration 2: every evaluator stops without recording a reason, so none should be reported.
+        var capture = new InnerAgentCapture(_ => new AgentResponse([new ChatMessage(ChatRole.Assistant, "working")]));
+        var recordOnFirst = new DelegateLoopEvaluator((context, _) =>
         {
-            LoopEvaluation evaluation = await signal.EvaluateAsync(context, ct);
-            return evaluation.ShouldReinvoke ? LoopEvaluation.Stop() : evaluation;
+            if (context.Iteration == 1)
+            {
+                context.AdditionalProperties["loop_exit_reason"] = "completed";
+            }
+
+            return new ValueTask<LoopEvaluation>(LoopEvaluation.Stop());
         });
-        var evaluators = new LoopEvaluator[] { signalOrStop, While(static context => context.Iteration == 1) };
+        var evaluators = new LoopEvaluator[] { recordOnFirst, While(static context => context.Iteration == 1) };
         var agent = new LoopAgent(capture.Agent, evaluators);
 
         // Act
@@ -365,7 +392,73 @@ public class LoopAgentTests
 
         // Assert
         Assert.Equal(2, capture.CallCount);
-        Assert.False(response.AdditionalProperties?.ContainsKey(LoopExitReason.AdditionalPropertiesKey) ?? false);
+        Assert.False(response.AdditionalProperties?.ContainsKey("loop_exit_reason") ?? false);
+    }
+
+    /// <summary>
+    /// Verify that an exit reason already present on the inner agent's response (for example from a nested loop) is not
+    /// reported by the outer loop when its own evaluators stop without recording one.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_InnerResponseExitReason_IsClearedAsync()
+    {
+        // Arrange
+        var capture = new InnerAgentCapture(_ => new AgentResponse([new ChatMessage(ChatRole.Assistant, "done")])
+        {
+            AdditionalProperties = new() { ["loop_exit_reason"] = "iteration_cap_reached", ["other"] = "kept" },
+        });
+        var agent = new LoopAgent(capture.Agent, While(static _ => false));
+
+        // Act
+        var response = await agent.RunAsync([new ChatMessage(ChatRole.User, "go")], new ChatClientAgentSession());
+
+        // Assert
+        Assert.NotNull(response.AdditionalProperties);
+        Assert.False(response.AdditionalProperties.ContainsKey("loop_exit_reason"));
+        Assert.Equal("kept", response.AdditionalProperties["other"]);
+    }
+
+    /// <summary>
+    /// Verify that the outer loop's own cap reason replaces an exit reason carried on the inner agent's response.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_CapReason_ReplacesInnerResponseExitReasonAsync()
+    {
+        // Arrange
+        var capture = new InnerAgentCapture(_ => new AgentResponse([new ChatMessage(ChatRole.Assistant, "working")])
+        {
+            AdditionalProperties = new() { ["loop_exit_reason"] = "completed" },
+        });
+        var agent = new LoopAgent(capture.Agent, While(static _ => true), new LoopAgentOptions { MaxIterations = 2 });
+
+        // Act
+        var response = await agent.RunAsync([new ChatMessage(ChatRole.User, "go")], new ChatClientAgentSession());
+
+        // Assert
+        Assert.Equal(2, capture.CallCount);
+        Assert.Equal("iteration_cap_reached", response.AdditionalProperties?["loop_exit_reason"]);
+    }
+
+    /// <summary>
+    /// Verify that the loop reports "completed" when an <see cref="AIJudgeLoopEvaluator"/> decides the request was answered.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_JudgeAnswered_ReportsCompletedAsync()
+    {
+        // Arrange
+        var capture = new InnerAgentCapture(_ => new AgentResponse([new ChatMessage(ChatRole.Assistant, "the answer")]));
+        var judgeClient = new Mock<IChatClient>();
+        judgeClient
+            .Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, AIJudgeLoopEvaluator.DoneVerdictMarker)));
+        var agent = new LoopAgent(capture.Agent, new AIJudgeLoopEvaluator(judgeClient.Object));
+
+        // Act
+        var response = await agent.RunAsync([new ChatMessage(ChatRole.User, "question")], new ChatClientAgentSession());
+
+        // Assert
+        Assert.Equal(1, capture.CallCount);
+        Assert.Equal("completed", response.AdditionalProperties?["loop_exit_reason"]);
     }
 
     /// <summary>

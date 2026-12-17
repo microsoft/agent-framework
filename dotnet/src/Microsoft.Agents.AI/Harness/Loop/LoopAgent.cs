@@ -51,6 +51,15 @@ namespace Microsoft.Agents.AI;
 /// the caller rather than attempting to resolve the approval automatically.
 /// </para>
 /// <para>
+/// A non-streaming run records why the loop stopped in <c>AgentResponse.AdditionalProperties["loop_exit_reason"]</c>:
+/// <c>"iteration_cap_reached"</c> when the <see cref="LoopAgentOptions.MaxIterations"/> cap stops the loop, or
+/// <c>"completed"</c> when an <see cref="AIJudgeLoopEvaluator"/> decides the request was answered. A custom
+/// <see cref="LoopEvaluator"/> can record its own reason by writing it to <see cref="LoopContext.AdditionalProperties"/>
+/// under the <c>"loop_exit_reason"</c> key before returning <see cref="LoopEvaluation.Stop"/>; the value from the final
+/// iteration's evaluators is copied to the response. The key is absent when the loop stops for any other reason, such as
+/// a pending tool-approval request. Streaming runs do not record an exit reason.
+/// </para>
+/// <para>
 /// A non-streaming run returns, by default, a single <see cref="AgentResponse"/> that aggregates the full transcript
 /// in order: the on-behalf-of messages the loop injected for each re-invocation followed by that iteration's response
 /// messages. The caller's original input messages are not echoed. Set
@@ -202,26 +211,16 @@ public sealed class LoopAgent : DelegatingAIAgent
             if (iteration >= this._maxIterations)
             {
                 this.LogMaxIterationsReached(iteration);
-                AgentResponse capResult = this.BuildResult(response, transcript, aggregatedUsage);
-                (capResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.IterationCapReached;
-                return capResult;
+                return this.BuildResult(response, transcript, aggregatedUsage, LoopExitReason.IterationCapReached);
             }
-
-            // Clear any exit reason stamped in the previous evaluator pass so a signal from
-            // iteration N cannot leak into the result of a later iteration.
-            context.AdditionalProperties.Remove(LoopExitReason.AdditionalPropertiesKey);
 
             // Ask the evaluators whether to continue; stop when none of them request a re-invocation.
             LoopNextStep step = await this.EvaluateAndBuildNextAsync(context, feedbackLog, initialSessionSnapshot, cancellationToken).ConfigureAwait(false);
             if (!step.ShouldContinue)
             {
-                AgentResponse evalResult = this.BuildResult(response, transcript, aggregatedUsage);
-                if (context.AdditionalProperties.TryGetValue(LoopExitReason.AdditionalPropertiesKey, out object? exitReason))
-                {
-                    (evalResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = exitReason;
-                }
-
-                return evalResult;
+                // Carry over an exit reason recorded by the evaluators (for example AIJudgeLoopEvaluator's "completed").
+                context.AdditionalProperties.TryGetValue(LoopExitReason.AdditionalPropertiesKey, out object? exitReason);
+                return this.BuildResult(response, transcript, aggregatedUsage, exitReason);
             }
 
             currentMessages = step.Messages;
@@ -326,10 +325,6 @@ public sealed class LoopAgent : DelegatingAIAgent
                 yield break;
             }
 
-            // Clear any exit reason stamped in the previous evaluator pass so a signal from
-            // iteration N cannot leak into the result of a later iteration.
-            context.AdditionalProperties.Remove(LoopExitReason.AdditionalPropertiesKey);
-
             // Ask the evaluators whether to continue; stop when none of them request a re-invocation.
             LoopNextStep step = await this.EvaluateAndBuildNextAsync(context, feedbackLog, initialSessionSnapshot, cancellationToken).ConfigureAwait(false);
             if (!step.ShouldContinue)
@@ -348,7 +343,7 @@ public sealed class LoopAgent : DelegatingAIAgent
     /// </summary>
     private async ValueTask<LoopNextStep> EvaluateAndBuildNextAsync(LoopContext context, List<string?> feedbackLog, JsonElement? initialSessionSnapshot, CancellationToken cancellationToken)
     {
-        // Clear any exit reason stamped during an earlier pass so only the evaluators of the final iteration can supply it.
+        // Clear any exit reason recorded during an earlier pass so only the evaluators of the final iteration can supply it.
         context.AdditionalProperties.Remove(LoopExitReason.AdditionalPropertiesKey);
 
         // Evaluate in order; the first evaluator that requests a re-invocation wins.
@@ -473,12 +468,24 @@ public sealed class LoopAgent : DelegatingAIAgent
     /// <summary>
     /// Produces the non-streaming run result from the final iteration's response, which carries either its own
     /// messages (when configured) or the full transcript of the run. In both cases the usage reported is
-    /// <paramref name="aggregatedUsage"/>, covering every iteration of the run.
+    /// <paramref name="aggregatedUsage"/>, covering every iteration of the run. Any exit reason already present on the
+    /// response (for example one recorded by a nested <see cref="LoopAgent"/>) is replaced by <paramref name="exitReason"/>,
+    /// or removed when it is <see langword="null"/>, so the result reports only this loop's reason.
     /// </summary>
-    private AgentResponse BuildResult(AgentResponse lastResponse, List<ChatMessage> transcript, UsageDetails? aggregatedUsage)
-        => this._nonStreamingReturnsLastResponseOnly
+    private AgentResponse BuildResult(AgentResponse lastResponse, List<ChatMessage> transcript, UsageDetails? aggregatedUsage, object? exitReason = null)
+    {
+        AgentResponse result = this._nonStreamingReturnsLastResponseOnly
             ? lastResponse.ApplyAggregatedUsage(aggregatedUsage)
             : lastResponse.ApplyAggregatedUsage(aggregatedUsage, transcript);
+
+        result.AdditionalProperties?.Remove(LoopExitReason.AdditionalPropertiesKey);
+        if (exitReason is not null)
+        {
+            (result.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = exitReason;
+        }
+
+        return result;
+    }
 
     private static bool HasPendingApprovalRequests(AgentResponse response)
     {

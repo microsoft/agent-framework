@@ -131,6 +131,7 @@
     <Project Path="samples/02-agents/Harness/Harness_Step04_CodeExecution/Harness_Step04_CodeExecution.csproj" />
     <Project Path="samples/02-agents/Harness/Harness_Step05_Loop/Harness_Step05_Loop.csproj" />
     <Project Path="samples/02-agents/Harness/Harness_Step06_Freehand/Harness_Step06_Freehand.csproj" />
+    <Project Path="samples/02-agents/Harness/Harness_Step07_LoopSignalProtocol/Harness_Step07_LoopSignalProtocol.csproj" />
   </Folder>
   <Folder Name="/Samples/02-agents/AGUI/Step05_StateManagement/">
     <Project Path="samples/02-agents/AGUI/Step05_StateManagement/Client/Client.csproj" />
