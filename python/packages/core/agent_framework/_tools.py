@@ -1666,7 +1666,8 @@ class FunctionTool(SerializationMixin):
                 changing or omitting the call ID clears it. Identity metadata is updated before
                 argument and security validation, including when invocation fails. When
                 ``context`` is omitted and the call adopts the active label-tracking context,
-                that context is updated in the same way.
+                a supplied ``tool_call_id`` updates that context in the same way; without one,
+                that context keeps its identity.
             skip_parsing: When ``True``, bypass parsing and return the wrapped function's
                 raw value instead of a ``list[Content]``. This also bypasses
                 operation-scoped adapters that require normalized content. Defaults
@@ -1685,7 +1686,9 @@ class FunctionTool(SerializationMixin):
         """
         security_materialization = self._active_security_materialization(context)
         identity_context = context
-        if identity_context is None and security_materialization is not None:
+        # An adopted label-tracking context belongs to the middleware invocation in progress, so only a
+        # supplied call ID changes its identity.
+        if identity_context is None and security_materialization is not None and tool_call_id is not None:
             identity_context = security_materialization[0]
         if identity_context is not None:
             occurrence_id = (
