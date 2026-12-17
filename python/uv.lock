@@ -804,7 +804,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 test = [
-    { name = "agent-framework-foundry", specifier = ">=2.1.0,<3", editable = "packages/foundry" },
+    { name = "agent-framework-foundry", editable = "packages/foundry" },
     { name = "agent-framework-foundry-hosting-invocations", editable = "packages/foundry_hosting_invocations" },
     { name = "agent-framework-foundry-hosting-responses", editable = "packages/foundry_hosting_responses" },
     { name = "httpx", specifier = ">=0.28,<1" },
@@ -4184,7 +4184,7 @@ wheels = [
 
 [[package]]
 name = "openai-chatkit"
-version = "1.6.5"
+version = "1.6.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4193,9 +4193,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ef/07/c4b4ea034f34f25e73cf1a872deb349e3acab6c929a5531d547a9a994890/openai_chatkit-1.6.5.tar.gz", hash = "sha256:903e9702bf26cd8a2b23d4e7b199b657bee4379758e0ca11ebaee09362d2889e", size = 65057, upload-time = "2026-05-19T05:05:14.954Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/ba/0226fa42b9092f54f97c751acb31b68829bea17a8695333e3172ad35e735/openai_chatkit-1.6.6.tar.gz", hash = "sha256:26de9a75f1b41330c607163a58f1080e5e1b22fc42d3475dd5d043437e84d78d", size = 66026, upload-time = "2026-12-02T00:03:16.249Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/aa/00/64b0faae946885e9bf52a8ea77d8bd01c80f6d0be967a30c1d4e73fc2ce1/openai_chatkit-1.6.5-py3-none-any.whl", hash = "sha256:9e16d3bdc6c15fec900801591dc5bb8ba9446447d3db2247dc8120518f1ca3c0", size = 44094, upload-time = "2026-05-19T05:05:13.654Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/cb/58783feb0c8d974862c9e85018d21192efe0e999f897d2626d12a1a03981/openai_chatkit-1.6.6-py3-none-any.whl", hash = "sha256:fe05324e325e5252f9095481ff586ad2500e6201fc2fa33091d3683291e4422f", size = 44112, upload-time = "2026-12-02T00:03:15.179Z" },
 ]
 
 [[package]]
