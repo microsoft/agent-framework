@@ -5631,6 +5631,7 @@ class _ListedMCPSkill(MCPSkill):
             result = await self._listing_client.read_resource(uri, cache_mode="refresh")
         else:
             result = await self._connection_provider().read_resource(uri)
+        self._check_read_result(uri, result)
         content, data = _decode_listed_mcp_resource(result, uri, self._max_skill_size_bytes)
         _verify_listed_mcp_resource(self._resource_metadata.get(uri), data)
         if self._is_instructions_resource(uri):
