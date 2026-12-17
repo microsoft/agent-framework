@@ -5516,8 +5516,17 @@ class _ListedMCPSkill(MCPSkill):
 
     @property
     def supports_directory_listing(self) -> bool:
-        """Whether this dynamic skill's original Client advertises directory reads."""
+        """Whether this dynamic skill's original Client advertises directory reads.
+
+        A closed originating Client reports ``False`` so a cached skill does not abort tool
+        registration; :meth:`list_directory` still fails on a closed Client.
+        """
         if not self._dynamic_resources or self._result_adapter_factory is not None:
+            return False
+        try:
+            # The SDK has no public liveness check; ``Client.session`` raises RuntimeError once closed.
+            _ = self._listing_client.session
+        except RuntimeError:
             return False
 
         from mcp.shared.skills import EXTENSION_ID
@@ -5526,9 +5535,14 @@ class _ListedMCPSkill(MCPSkill):
         extension_settings = (extensions or {}).get(EXTENSION_ID)
         return isinstance(extension_settings, Mapping) and extension_settings.get("directoryRead") is True
 
+    def _supports_live_directory_listing(self) -> bool:
+        """Check the directory capability, raising instead of reporting ``False`` for a closed Client."""
+        _ = self._listing_client.session
+        return self.supports_directory_listing
+
     async def list_directory(self, directory_path: str | None = None) -> str:
         """List and validate direct child paths without changing file-read verification state."""
-        if not self.supports_directory_listing:
+        if not self._supports_live_directory_listing():
             raise ValueError("The originating MCP server does not support directory reads for this skill.")
 
         if directory_path is None or directory_path == "":
@@ -5577,7 +5591,7 @@ class _ListedMCPSkill(MCPSkill):
         timeout_scope = asyncio.timeout(self._directory_read_timeout)
         try:
             async with timeout_scope, self._operation_scope():
-                if not self.supports_directory_listing:
+                if not self._supports_live_directory_listing():
                     raise ValueError("The originating MCP server no longer supports directory reads for this skill.")
                 resources = await self._listing_client.extension(Skills).read_directory(uri)
         except TimeoutError as ex:
