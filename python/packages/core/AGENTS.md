@@ -199,9 +199,9 @@ The vector store API is experimental under the shared `VECTOR_STORES` feature ID
   correlation ID, and `metadata["function_call_occurrence_id"]` holds the canonical `Content.id` when present.
   The automatic loop supplies both before function middleware and tool execution, including approval resume.
   Standalone `FunctionTool.invoke` sets or clears the provider ID from `tool_call_id` before validation and
-  retains an occurrence ID only when it was supplied with a matching provider call ID. A call that omits
-  `context` and adopts the active label-tracking context updates that context in the same way when it
-  supplies `tool_call_id`, and leaves that context's identity unchanged when it does not.
+  retains an occurrence ID only when it was supplied with a matching provider call ID. The exception is a
+  call that omits `context` and adopts the active label-tracking context: it updates that context in the
+  same way when it supplies `tool_call_id`, and leaves that context's identity unchanged when it does not.
 - **`AgentContext`** / **`ChatContext`** / **`FunctionInvocationContext`** - Context objects passed through middleware. A tool can declare a `FunctionInvocationContext` parameter to receive it; `context.tools` is the live, mutable tools list for the run, and `context.add_tools(...)` / `context.remove_tools(...)` enable progressive tool exposure (changes apply on the next function-calling iteration). Chat middleware that constructs provider-local replacement messages must call `context.record_message_replacement(...)` for every replacement before downstream compaction so complete summaries can reconcile to caller-owned messages without persisting the replacements themselves.
 - **`MessageInjectionMiddleware`** - Session-scoped chat middleware that lets tools or other code enqueue messages for the next model call in the current `AgentSession`; it drains queued messages into the next call and loops only when no function calls need to be handled by the function invocation layer.
 
