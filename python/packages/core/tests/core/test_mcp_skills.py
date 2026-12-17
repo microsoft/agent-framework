@@ -1865,7 +1865,9 @@ class TestMCPSkillsSource:
 
     async def test_sibling_text_resource(self) -> None:
         client = make_listed_client({
-            "skill://unit-converter/references/checklist.md": _make_text_result("- check thing 1\n- check thing 2"),
+            "skill://unit-converter/references/checklist.md": _make_text_result(
+                "- check thing 1\n- check thing 2", uri="skill://unit-converter/references/checklist.md"
+            ),
         })
         skill = (await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX))[0]
         resource = await skill.get_resource("references/checklist.md")
@@ -1874,15 +1876,23 @@ class TestMCPSkillsSource:
 
     async def test_sibling_binary_resource(self) -> None:
         data = bytes([0x01, 0x02, 0x03, 0x04])
-        client = make_listed_client({"skill://unit-converter/assets/icon.bin": _make_blob_result(data)})
+        client = make_listed_client({
+            "skill://unit-converter/assets/icon.bin": _make_blob_result(
+                data, uri="skill://unit-converter/assets/icon.bin"
+            )
+        })
         skill = (await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX))[0]
         resource = await skill.get_resource("assets/icon.bin")
         assert resource is not None
         assert await resource.read() == data
 
     async def test_session_provider_is_resolved_on_every_discovery(self) -> None:
-        old_client = make_listed_client({self._SKILL_URI: _make_text_result(make_skill_md() + "old body\n")})
-        new_client = make_listed_client({self._SKILL_URI: _make_text_result(make_skill_md() + "new body\n")})
+        old_client = make_listed_client({
+            self._SKILL_URI: _make_text_result(make_skill_md() + "old body\n", uri=self._SKILL_URI)
+        })
+        new_client = make_listed_client({
+            self._SKILL_URI: _make_text_result(make_skill_md() + "new body\n", uri=self._SKILL_URI)
+        })
         current = {"client": old_client}
         source = MCPSkillsSource(session_provider=lambda: current["client"])
 
