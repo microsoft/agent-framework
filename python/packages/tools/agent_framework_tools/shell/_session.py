@@ -46,7 +46,7 @@ import secrets
 import signal
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from ._capture import READ_CHUNK
 from ._killtree import kill_process_tree
@@ -266,19 +266,34 @@ class ShellSession:
         timeout: float | None,
     ) -> ShellResult:
         """Run ``command`` in the live session and return its result."""
-        _, result = await self._run(command, timeout=timeout, probe_workdir=False)
-        return result
+        return await self._run(command, timeout=timeout)
 
-    async def _run_with_workdir(self, command: str, *, timeout: float | None) -> tuple[str | None, ShellResult]:
-        """Run ``command`` and return the shell's working directory just before it started.
+    async def _run_with_workdir(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        on_workdir: Callable[[str], None],
+        workdir_probe: str | None = None,
+    ) -> ShellResult:
+        """Report a verified starting directory before running ``command`` under the same lock."""
+        if workdir_probe is None:
+            # The POSIX subshell keeps ``pwd -P`` from rewriting ``$PWD``.
+            workdir_probe = (
+                "$ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath"
+                if self._is_pwsh
+                else "(command pwd -P)"
+            )
+        return await self._run(command, timeout=timeout, on_workdir=on_workdir, workdir_probe=workdir_probe)
 
-        The directory probe and the command hold the same lock, so no other
-        command can change directory between them. The directory is ``None``
-        when the probe does not return a usable absolute path.
-        """
-        return await self._run(command, timeout=timeout, probe_workdir=True)
-
-    async def _run(self, command: str, *, timeout: float | None, probe_workdir: bool) -> tuple[str | None, ShellResult]:
+    async def _run(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        on_workdir: Callable[[str], None] | None = None,
+        workdir_probe: str | None = None,
+    ) -> ShellResult:
         close_generation = self._close_generation
         async with self._run_lock:
             if close_generation != self._close_generation:
@@ -287,36 +302,40 @@ class ShellSession:
             if close_generation != self._close_generation:
                 await self._close_process()
                 raise RuntimeError("ShellSession is not running; call start() first")
-            if not probe_workdir:
-                return None, await self._run_locked(command, timeout=timeout)
+            if workdir_probe is None or on_workdir is None:
+                return await self._run_locked(command, timeout=timeout)
             # The probe and the command share one timeout budget, as if the probe were part of the command.
             started = time.monotonic()
-            workdir, probe_timed_out = await self._probe_workdir_locked(timeout=timeout)
+            probe = await self._run_locked(
+                workdir_probe, timeout=timeout, max_stdout_bytes=_PROBE_MAX_BYTES, drain_stderr=False
+            )
+            workdir = probe.stdout.strip("\r\n")
+            if (
+                probe.exit_code == 0
+                and not probe.timed_out
+                and not probe.truncated
+                and "\n" not in workdir
+                and os.path.isabs(workdir)
+            ):
+                on_workdir(workdir)
             remaining = None if timeout is None else timeout - (time.monotonic() - started)
-            if probe_timed_out or self._proc is None or (remaining is not None and remaining <= 0):
-                return workdir, ShellResult(
+            if not probe.timed_out and self._proc is None:
+                return ShellResult(
+                    stdout="",
+                    stderr="",
+                    exit_code=probe.exit_code,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    truncated=probe.truncated,
+                )
+            if probe.timed_out or (remaining is not None and remaining <= 0):
+                return ShellResult(
                     stdout="",
                     stderr="",
                     exit_code=124,
                     duration_ms=int((time.monotonic() - started) * 1000),
                     timed_out=True,
                 )
-            return workdir, await self._run_locked(command, timeout=remaining)
-
-    async def _probe_workdir_locked(self, *, timeout: float | None) -> tuple[str | None, bool]:
-        """Return the shell's working directory (or ``None``) and whether the probe timed out."""
-        # Builtins only, so user-defined aliases or functions cannot change the answer. The POSIX
-        # subshell keeps ``pwd -P`` from rewriting ``$PWD`` in shells that run in POSIX mode.
-        probe = (
-            "$ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath"
-            if self._is_pwsh
-            else "(command pwd -P)"
-        )
-        result = await self._run_locked(probe, timeout=timeout, max_stdout_bytes=_PROBE_MAX_BYTES, drain_stderr=False)
-        workdir = result.stdout.strip("\r\n")
-        if result.exit_code != 0 or result.timed_out or result.truncated or "\n" in workdir:
-            return None, result.timed_out
-        return (workdir if os.path.isabs(workdir) else None), False
+            return await self._run_locked(command, timeout=remaining)
 
     async def _run_locked(
         self,

@@ -183,7 +183,7 @@ class LocalShellTool:
 
         * ``shell.policy`` — for every command, before it runs:
           ``policy_decision`` (``"allow"`` or ``"deny"``) and
-          ``denial_reason`` (``None`` when allowed).
+          ``denial_reason`` (``"policy_denied"`` when denied, ``None`` when allowed).
         * ``shell.execution`` — for every allowed command, after it finishes:
           ``outcome`` (``"success"``, ``"failure"`` for a non-zero exit code,
           ``"timeout"``, ``"exception"``, or ``"cancelled"``), ``exit_code``,
@@ -191,17 +191,15 @@ class LocalShellTool:
           or ``None``), and ``workdir``.
 
         ``workdir`` is the directory where the command started. In stateless
-        mode it is the absolute ``workdir`` or the process working directory.
-        In persistent mode with the per-call reset active it is ``workdir``
-        (``None`` when ``workdir`` is a relative path).
-        Otherwise the persistent shell can be in any directory (for example
-        after a ``cd``), so the tool asks the shell for its current directory
-        just before the command runs. This adds one short probe command per
-        call and only happens when the logger is enabled for ``INFO``. If the
-        directory cannot be determined, ``workdir`` is ``None``.
+        mode it is the resolved ``workdir`` or the process working directory.
+        In persistent mode the tool checks the shell's current directory or
+        verifies the per-call reset target just before the command runs. This
+        adds one short probe per call and only happens when the logger is
+        enabled for ``INFO``. If the directory cannot be verified, ``workdir``
+        is ``None``.
 
-        The command text and its output are never logged, because they can
-        contain secrets. Use ``on_command`` if you need the command text.
+        The command text, output, and detailed policy reason are not included
+        in these records. Use ``on_command`` if you need the command text.
         Exceptions and cancellation are logged and then re-raised unchanged.
     """
 
@@ -323,12 +321,11 @@ class LocalShellTool:
         mark_feature_used(FeatureIndex.TOOLS_SHELL)
         request = ShellRequest(command=command, workdir=self._workdir)
         decision = self._policy.evaluate(request)
-        # The command text is never logged: it can contain secrets.
         _shell_logger.info(
             "shell.policy",
             extra={
                 "policy_decision": decision.decision,
-                "denial_reason": decision.reason if decision.decision == "deny" else None,
+                "denial_reason": "policy_denied" if decision.decision == "deny" else None,
             },
         )
         if decision.decision == "deny":
@@ -345,23 +342,27 @@ class LocalShellTool:
         result: ShellResult | None = None
         outcome = "exception"
         error_type: str | None = None
+
+        def record_workdir(path: str) -> None:
+            nonlocal workdir
+            workdir = path
+
         try:
             if self._mode == "persistent":
                 if self._session is None:
                     await self.start()
                 if self._session is None:
                     raise RuntimeError("LocalShellTool session failed to start")
-                if self._resets_workdir():
-                    # A relative path is resolved against the shell's current directory by the ``cd`` prefix.
-                    workdir = self._workdir if self._workdir and os.path.isabs(self._workdir) else None
-                    result = await self._session.run(self._maybe_reset_workdir(command), timeout=effective_timeout)
-                elif log_execution:
-                    # The shell keeps its directory between calls, so ask it where the command will start.
-                    workdir, result = await self._session._run_with_workdir(  # pyright: ignore[reportPrivateUsage]
-                        command, timeout=effective_timeout
+                effective = self._maybe_reset_workdir(command)
+                if log_execution:
+                    result = await self._session._run_with_workdir(  # pyright: ignore[reportPrivateUsage]
+                        effective,
+                        timeout=effective_timeout,
+                        on_workdir=record_workdir,
+                        workdir_probe=self._reset_workdir_probe(),
                     )
                 else:
-                    result = await self._session.run(command, timeout=effective_timeout)
+                    result = await self._session.run(effective, timeout=effective_timeout)
             else:
                 if log_execution:
                     workdir = self._stateless_workdir()
@@ -448,17 +449,32 @@ class LocalShellTool:
 
     def _stateless_workdir(self) -> str | None:
         try:
-            return os.path.abspath(self._workdir) if self._workdir is not None else os.getcwd()
-        except OSError:
-            # The process working directory no longer exists.
+            if self._workdir is None:
+                return os.getcwd()
+            if self._workdir:
+                workdir = os.path.realpath(self._workdir, strict=True)
+                return workdir if os.path.isdir(workdir) else None
+        except (OSError, ValueError):
+            # Let the executor report invalid or inaccessible working directories.
             return None
+        return None
 
-    def _resets_workdir(self) -> bool:
-        return self._reset_workdir_each_call and self._workdir is not None
+    def _reset_workdir_probe(self) -> str | None:
+        """Check the reset target without changing session state or consuming reset output."""
+        if not self._reset_workdir_each_call or self._workdir is None:
+            return None
+        if is_powershell(self._interactive_argv):
+            path = _quote_powershell(self._workdir)
+            return (
+                f"if (Microsoft.PowerShell.Management\\Test-Path -LiteralPath {path} -PathType Container) {{"
+                f" $__af_dir = Microsoft.PowerShell.Management\\Get-Item -LiteralPath {path} -Force;"
+                " if ($__af_dir -is [System.IO.DirectoryInfo]) { $__af_dir.FullName } }"
+            )
+        return f"(command cd -- {_quote_posix(self._workdir)} >/dev/null 2>&1 && command pwd -P)"
 
     def _maybe_reset_workdir(self, command: str) -> str:
         """Prefix ``cd`` unless the reset is disabled or workdir is not set."""
-        if not self._resets_workdir() or self._workdir is None:
+        if not self._reset_workdir_each_call or self._workdir is None:
             return command
         # Idempotent prefix: cd back before each command so a `cd` in one
         # call does not leak workdir state to the next. This only sets the

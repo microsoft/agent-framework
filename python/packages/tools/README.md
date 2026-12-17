@@ -140,18 +140,17 @@ are not stopped solely because either output allowance is exceeded.
 are attributes on each `logging.LogRecord`:
 
 - `shell.policy` — every command: `policy_decision` (`"allow"` or `"deny"`)
-  and `denial_reason`.
+  and `denial_reason` (`"policy_denied"` or `None`).
 - `shell.execution` — every allowed command: `outcome` (`"success"`,
   `"failure"`, `"timeout"`, `"exception"`, or `"cancelled"`), `exit_code`,
   `timed_out`, `duration_ms`, `error_type`, and `workdir`.
 
-`workdir` is the directory where the command started. A persistent shell keeps
-its directory between calls (for example after `cd` when the per-call reset is
-off or `workdir` is not set). In that case the tool asks the shell for its
-current directory before the command runs, and only when the logger is enabled.
-If the directory cannot be determined, `workdir` is `None`.
+`workdir` is the directory where the command started. For persistent shells,
+the tool checks the shell's current directory or verifies the per-call reset
+target before running the command, and only when the logger is enabled for
+`INFO`. If the directory cannot be verified, `workdir` is `None`.
 
-The command text and output are not logged, because they can contain secrets.
+These records do not include command text, output, or detailed policy reasons.
 Exceptions and cancellation are logged and then re-raised unchanged.
 
 ```python
