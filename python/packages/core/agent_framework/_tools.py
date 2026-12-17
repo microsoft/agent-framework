@@ -1663,11 +1663,11 @@ class FunctionTool(SerializationMixin):
             tool_call_id: Optional provider call identifier used for telemetry, tracing, and
                 ``context.metadata["call_id"]``. Omitting it clears the context's call identity.
                 Occurrence metadata supplied with a matching context call ID is preserved;
-                changing or omitting the call ID clears it. Identity metadata is updated before
-                argument and security validation, including when invocation fails. The
-                exception is a call that omits ``context`` and adopts the active label-tracking
-                context: a supplied ``tool_call_id`` updates that context in the same way, and
-                without one that context keeps its identity.
+                changing or omitting the call ID clears it. The exception is a call that omits
+                ``context`` and adopts the active label-tracking context: a supplied
+                ``tool_call_id`` updates that context in the same way, and without one that
+                context keeps its identity. Identity metadata is updated before argument and
+                security validation, including when invocation fails.
             skip_parsing: When ``True``, bypass parsing and return the wrapped function's
                 raw value instead of a ``list[Content]``. This also bypasses
                 operation-scoped adapters that require normalized content. Defaults
