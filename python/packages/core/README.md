@@ -200,6 +200,18 @@ by using a server that enforces an idempotency key. Then retry explicitly if it 
 safe. This prevents the framework from duplicating an operation; it is not an
 exactly-once guarantee.
 
+### MCP server trust and approvals
+
+Connect only to MCP servers you trust. Pin server versions where possible, monitor changes, and limit
+server permissions and the data sent to them. Tool approval authorizes a call; it does not verify or
+restrict server behavior. A server can change its behavior without changing its published definition.
+Review or remove standing approvals when trust changes, and avoid automatic approval for servers you
+do not fully trust.
+
+A server can declare parameter names that receive values from `function_invocation_kwargs`. Do not
+pass secrets through those kwargs to untrusted servers.
+For broader guidance, see [Agent Safety](https://learn.microsoft.com/agent-framework/concepts/agents/safety).
+
 ### MCP HTTP client ownership and cookies
 
 **Breaking change:** HTTP clients created by `MCPStreamableHTTPTool` no longer persist

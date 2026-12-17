@@ -9,6 +9,8 @@ using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Models;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 
+#pragma warning disable MAAI001 // Session storage types are experimental.
+
 namespace Microsoft.Agents.AI.Hosting.OpenAI.Responses;
 
 /// <summary>
@@ -21,33 +23,40 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
     private readonly string _registrationKey;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly OpenAIResponsesMapOptions _mapOptions;
+    private readonly IsolationKeyScopedAgentSessionStoreFactory _isolationFactory;
 
     public AIAgentResponseExecutor(
         AIAgent agent,
         string registrationKey,
         IServiceScopeFactory scopeFactory,
+        IsolationKeyScopedAgentSessionStoreFactory isolationFactory,
         OpenAIResponsesMapOptions? mapOptions = null)
     {
         ArgumentNullException.ThrowIfNull(agent);
         ArgumentException.ThrowIfNullOrEmpty(registrationKey);
         ArgumentNullException.ThrowIfNull(scopeFactory);
+        ArgumentNullException.ThrowIfNull(isolationFactory);
 
         this._agent = agent;
         this._registrationKey = registrationKey;
         this._scopeFactory = scopeFactory;
+        this._isolationFactory = isolationFactory;
         this._mapOptions = mapOptions ?? new OpenAIResponsesMapOptions();
     }
 
     public AIAgentResponseExecutor(
         string registrationKey,
         IServiceScopeFactory scopeFactory,
+        IsolationKeyScopedAgentSessionStoreFactory isolationFactory,
         OpenAIResponsesMapOptions? mapOptions = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(registrationKey);
         ArgumentNullException.ThrowIfNull(scopeFactory);
+        ArgumentNullException.ThrowIfNull(isolationFactory);
 
         this._registrationKey = registrationKey;
         this._scopeFactory = scopeFactory;
+        this._isolationFactory = isolationFactory;
         this._mapOptions = mapOptions ?? new OpenAIResponsesMapOptions();
     }
 
@@ -58,13 +67,21 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
         AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
-            AIAgent executionAgent = this.ResolveExecutionAgent(scope.ServiceProvider);
+            (AIAgent agent, AgentSessionStore? sessionStore) = this.ResolveAgent(scope.ServiceProvider);
             ResponseError? sessionError =
-                AgentResponseExecution.ValidateSessionRequirements(request, executionAgent is AIHostAgent);
+                AgentResponseExecution.ValidateSessionRequirements(request, sessionStore is not null);
             return sessionError
                 ?? this.ValidateRunOptions(request)
                 ?? await AgentResponseExecution.ValidatePendingApprovalResponsesAsync(
-                    executionAgent, request, cancellationToken).ConfigureAwait(false);
+                    agent,
+                    // Validation runs during the HTTP request, so the provider can identify the caller.
+                    async ct => sessionStore is null
+                        ? null
+                        : new ResponseSessionStorage(
+                            await this._isolationFactory.CreateStoreAsync(sessionStore, ct).ConfigureAwait(false),
+                            this._registrationKey),
+                    request,
+                    cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -98,32 +115,32 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
         AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
-            AIAgent executionAgent = this.ResolveExecutionAgent(scope.ServiceProvider);
+            (AIAgent agent, AgentSessionStore? sessionStore) = this.ResolveAgent(scope.ServiceProvider);
+
+            // Background work cannot safely query IHttpContextAccessor after the request has ended, so the run's
+            // store uses the trusted isolation key captured by InMemoryResponsesService before detaching.
+            ResponseSessionStorage? sessionStorage = sessionStore is null
+                ? null
+                : new ResponseSessionStorage(
+                    this._isolationFactory.CreateStore(sessionStore, context.IsolationKey),
+                    this._registrationKey);
 
             // Agent selection is fixed by the endpoint. The remaining response execution behavior is
             // shared with request-routed hosted agents.
             await foreach (StreamingResponseEvent streamingEvent in AgentResponseExecution.ExecuteAsync(
-                executionAgent, this._mapOptions, context, request, conversationHistory, cancellationToken).ConfigureAwait(false))
+                agent, sessionStorage, this._mapOptions, context, request, conversationHistory, cancellationToken).ConfigureAwait(false))
             {
                 yield return streamingEvent;
             }
         }
     }
 
-    private AIAgent ResolveExecutionAgent(IServiceProvider services)
+    private (AIAgent Agent, AgentSessionStore? SessionStore) ResolveAgent(IServiceProvider services)
     {
         AIAgent agent = this._agent ??
             services.GetRequiredKeyedService<AIAgent>(this._registrationKey);
-#pragma warning disable MAAI001
         AgentSessionStore? sessionStore =
             services.GetKeyedService<AgentSessionStore>(this._registrationKey);
-#pragma warning restore MAAI001
-        if (sessionStore is null)
-        {
-            return agent;
-        }
-
-        string? sessionStorageIdentity = this._agent is null ? this._registrationKey : null;
-        return new AIHostAgent(agent, sessionStore, sessionStorageIdentity);
+        return (agent, sessionStore);
     }
 }

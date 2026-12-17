@@ -1,7 +1,10 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Linq;
+using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.DevUI.Entities;
 using Microsoft.Agents.AI.Workflows;
@@ -10,6 +13,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
+using Moq.Protected;
 
 namespace Microsoft.Agents.AI.DevUI.UnitTests;
 
@@ -20,6 +24,159 @@ public class DevUIIntegrationTests
         protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
             => protocolBuilder.ConfigureRoutes(routeBuilder =>
                                                routeBuilder.AddHandler<object>((msg, ctx) => ctx.SendMessageAsync(msg)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WorkflowDump_PreservesConnectionsAndOptionalRoutingMetadata(bool customRouting)
+    {
+        // Arrange
+        var start = new NoOpExecutor("start");
+        var split = new NoOpExecutor("split");
+        var left = new NoOpExecutor("left");
+        var right = new NoOpExecutor("right");
+        var join = new NoOpExecutor("join");
+        var workflow = new WorkflowBuilder(start)
+            .WithName("review")
+            .WithDescription("Parallel review")
+            .AddEdge<string>(start, split, customRouting ? message => message is not null : null)
+            .AddFanOutEdge<string>(split, [left, right], customRouting ? (_, count) => Enumerable.Range(0, count) : null)
+            .AddFanInBarrierEdge([left, right], join)
+            .Build();
+
+        // Act
+        var dump = workflow.ToDevUIDict();
+
+        // Assert
+        Assert.Equal("review", dump["id"].GetString());
+        Assert.Equal("review", dump["name"].GetString());
+        Assert.Equal("Parallel review", dump["description"].GetString());
+        Assert.Equal("start", dump["start_executor_id"].GetString());
+        var executors = dump["executors"].EnumerateObject().OrderBy(executor => executor.Name, StringComparer.Ordinal).ToArray();
+        Assert.Equal(["join", "left", "right", "split", "start"], executors.Select(executor => executor.Name));
+        Assert.All(executors, executor => Assert.Equal(executor.Name, executor.Value.GetProperty("id").GetString()));
+
+        var groups = dump["edge_groups"].EnumerateArray().ToLookup(group => group.GetProperty("type").GetString());
+        var directEdge = Assert.Single(Assert.Single(groups["SingleEdgeGroup"]).GetProperty("edges").EnumerateArray());
+        Assert.Equal("start", directEdge.GetProperty("source_id").GetString());
+        Assert.Equal("split", directEdge.GetProperty("target_id").GetString());
+        Assert.Equal(customRouting, directEdge.TryGetProperty("condition_name", out var condition));
+
+        var fanOut = Assert.Single(groups["FanOutEdgeGroup"]);
+        AssertConnections(fanOut, ("split", "left"), ("split", "right"));
+        Assert.Equal(customRouting, fanOut.TryGetProperty("selection_func_name", out var selector));
+        if (customRouting)
+        {
+            Assert.Equal("predicate", condition.GetString());
+            Assert.Equal("selector", selector.GetString());
+        }
+
+        Assert.NotEmpty(groups["FanInEdgeGroup"]);
+        Assert.All(groups["FanInEdgeGroup"], group => AssertConnections(group, ("left", "join"), ("right", "join")));
+
+        static void AssertConnections(JsonElement group, params (string? Source, string? Target)[] expected)
+        {
+            var actual = group.GetProperty("edges").EnumerateArray()
+                .Select(edge => (Source: edge.GetProperty("source_id").GetString(), Target: edge.GetProperty("target_id").GetString()))
+                .OrderBy(edge => edge.Source, StringComparer.Ordinal)
+                .ThenBy(edge => edge.Target, StringComparer.Ordinal);
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    [Fact]
+    public async Task EntityInfo_FindsKeyedAgentByNameAndDefaultAgentByIdAsync()
+    {
+        // Arrange
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+
+        var providerUri = new Uri("https://chat.example.com/");
+        var chatClient = new Mock<IChatClient>();
+        chatClient.Setup(client => client.GetService(typeof(ChatClientMetadata), null))
+            .Returns(new ChatClientMetadata("test-provider", providerUri, "test-model"));
+        var tool = AIFunctionFactory.Create(static () => "ready", "status");
+        var namedAgent = new ChatClientAgent(chatClient.Object, "Summarize the result.", "reviewer", tools: [tool, tool]);
+        var unnamedAgent = new Mock<AIAgent>();
+        unnamedAgent.Protected().SetupGet<string>("IdCore").Returns("fallback-agent");
+        builder.Services.AddKeyedSingleton<AIAgent>("review-registration", namedAgent);
+        builder.Services.AddSingleton(unnamedAgent.Object);
+
+        await using WebApplication app = builder.Build();
+        app.MapEntities();
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+
+        // Act
+        var named = await client.GetFromJsonAsync<EntityInfo>(new Uri("/v1/entities/REVIEWER/info?type=Agent", UriKind.Relative));
+        var unnamed = await client.GetFromJsonAsync<EntityInfo>(new Uri("/v1/entities/FALLBACK-AGENT/info", UriKind.Relative));
+
+        // Assert
+        Assert.NotNull(named);
+        Assert.Equal("reviewer", named.Id);
+        Assert.Equal("agent", named.Type);
+        Assert.Equal("Summarize the result.", named.Instructions);
+        Assert.Equal("test-model", named.ModelId);
+        Assert.Equal("status", Assert.Single(named.Tools));
+        Assert.Equal("test-provider", named.Metadata["chat_client_provider"].GetString());
+        Assert.Equal("test-provider", named.Metadata["provider_name"].GetString());
+        Assert.Equal(providerUri.AbsoluteUri, named.Metadata["provider_uri"].GetString());
+
+        Assert.NotNull(unnamed);
+        Assert.Equal("fallback-agent", unnamed.Id);
+        Assert.Equal(unnamed.Id, unnamed.Name);
+        Assert.Null(unnamed.ChatClientType);
+        Assert.Empty(unnamed.Tools);
+    }
+
+    [Fact]
+    public async Task EntityInfo_UsesStartExecutorForUnnamedWorkflowAndHonorsTypeFilterAsync()
+    {
+        // Arrange
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+
+        var draft = new NoOpExecutor("draft");
+        var keyedWorkflow = new WorkflowBuilder(draft)
+            .WithName("draft-workflow")
+            .AddEdge(draft, new NoOpExecutor("edit"))
+            .Build();
+        var defaultWorkflow = new WorkflowBuilder(new NoOpExecutor("publish")).Build();
+        builder.Services.AddKeyedSingleton("draft-registration", keyedWorkflow);
+        builder.Services.AddSingleton(defaultWorkflow);
+
+        await using WebApplication app = builder.Build();
+        app.MapEntities();
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+
+        // Act
+        var keyed = await client.GetFromJsonAsync<EntityInfo>(new Uri("/v1/entities/draft-workflow/info", UriKind.Relative));
+        var unnamed = await client.GetFromJsonAsync<EntityInfo>(new Uri("/v1/entities/PUBLISH/info?type=Workflow", UriKind.Relative));
+        using var wrongType = await client.GetAsync(new Uri("/v1/entities/publish/info?type=agent", UriKind.Relative));
+
+        // Assert
+        Assert.NotNull(keyed);
+        Assert.Equal("draft-workflow", keyed.Id);
+        Assert.Equal("draft", keyed.StartExecutorId);
+        Assert.NotNull(keyed.Executors);
+        Assert.Equal(["draft", "edit"], keyed.Executors.Order(StringComparer.Ordinal));
+
+        Assert.NotNull(unnamed);
+        Assert.Equal("workflow", unnamed.Type);
+        Assert.Equal("publish", unnamed.Id);
+        Assert.Equal(unnamed.Id, unnamed.Name);
+        Assert.Equal("publish", unnamed.StartExecutorId);
+        Assert.Equal(["publish"], unnamed.Executors);
+        var workflowDump = unnamed.WorkflowDump;
+        Assert.NotNull(workflowDump);
+        var dump = workflowDump!.Value;
+        Assert.True(Guid.TryParse(dump.GetProperty("id").GetString(), out _));
+        Assert.False(dump.TryGetProperty("name", out _));
+        Assert.False(dump.TryGetProperty("description", out _));
+        Assert.Empty(dump.GetProperty("edge_groups").EnumerateArray());
+        Assert.Equal(HttpStatusCode.NotFound, wrongType.StatusCode);
     }
 
     [Fact]

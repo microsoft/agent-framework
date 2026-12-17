@@ -76,6 +76,30 @@ public class WorkflowVisualizerTests
         Assert.Contains("fillcolor=lightgreen", dotContent);
     }
 
+    /// <summary>DOT exports nested workflow clusters without colliding with top-level executor IDs.</summary>
+    [Fact]
+    public void ToDotString_NamespacesNodesInNestedWorkflow()
+    {
+        // Arrange
+        var nested = new WorkflowBuilder("start")
+            .AddEdge(new MockExecutor("start"), new MockExecutor("finish"))
+            .Build()
+            .BindAsExecutor("nested");
+        var workflow = new WorkflowBuilder("start")
+            .AddEdge(new MockExecutor("start"), nested)
+            .Build();
+
+        // Act
+        string dot = workflow.ToDotString();
+
+        // Assert
+        Assert.Contains("subgraph cluster_", dot, StringComparison.Ordinal);
+        Assert.Contains("label=\"sub-workflow: nested\";", dot, StringComparison.Ordinal);
+        Assert.Contains("\"start\" -> \"nested\";", dot, StringComparison.Ordinal);
+        Assert.Contains("\"nested/start\" -> \"nested/finish\";", dot, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"start\" -> \"finish\";", dot, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Test_WorkflowViz_Conditional_Edge()
     {

@@ -19,13 +19,17 @@ from agent_framework import (
     ChatResponseUpdate,
     Content,
     Executor,
+    FunctionalWorkflowAgent,
     InMemoryHistoryProvider,
     Message,
     ResponseStream,
     Workflow,
+    WorkflowAgent,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowExecutor,
     handler,
+    workflow,
 )
 
 
@@ -106,6 +110,26 @@ def agent_executor_workflow_builder(client: RecordingClient) -> WorkflowBuilder:
 def build_agent_executor_workflow(client: RecordingClient) -> Workflow:
     """Build a workflow around a new ``AgentExecutor``, which owns a new ``AgentSession``."""
     return agent_executor_workflow_builder(client).build()
+
+
+def build_nested_agent_executor_workflow(client: RecordingClient) -> Workflow:
+    """Build a workflow whose only ``AgentExecutor`` lives in a sub-workflow."""
+    sub_workflow = WorkflowExecutor(build_agent_executor_workflow(client), id="sub", allow_direct_output=True)
+    return WorkflowBuilder(start_executor=sub_workflow, output_from=[sub_workflow]).build()
+
+
+def build_workflow_agent() -> WorkflowAgent:
+    """Wrap an ``AgentExecutor`` workflow as a ``WorkflowAgent``."""
+    return build_agent_executor_workflow(RecordingClient()).as_agent()
+
+
+async def _echo_functional_workflow(text: str) -> str:
+    return text
+
+
+def build_functional_workflow_agent() -> FunctionalWorkflowAgent:
+    """Wrap a functional echo workflow as a ``FunctionalWorkflowAgent``."""
+    return workflow(name="echo")(_echo_functional_workflow).build().as_agent()
 
 
 async def run_workflow(workflow: Workflow, text: str, *, stream: bool) -> None:

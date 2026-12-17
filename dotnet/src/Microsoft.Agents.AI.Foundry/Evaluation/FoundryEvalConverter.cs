@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Foundry;
@@ -50,7 +51,9 @@ internal static class FoundryEvalConverter
                     {
                         ToolCallId = fc.CallId ?? string.Empty,
                         Name = fc.Name ?? string.Empty,
-                        Arguments = fc.Arguments is { Count: > 0 } ? fc.Arguments : null,
+                        Arguments = fc.Arguments is { Count: > 0 }
+                            ? FoundryEvalJsonUtilities.SerializeArgumentsToElement(fc.Arguments)
+                            : null,
                     });
                     break;
 
@@ -73,7 +76,7 @@ internal static class FoundryEvalConverter
                 {
                     Role = "tool",
                     ToolCallId = callId,
-                    Content = [new WireToolResultContent { ToolResult = result }],
+                    Content = [new WireToolResultContent { ToolResult = FoundryEvalJsonUtilities.SerializeToolResultToElement(result) }],
                 });
             }
         }
@@ -138,7 +141,7 @@ internal static class FoundryEvalConverter
                     {
                         Name = t.Name,
                         Description = t.Description,
-                        Parameters = t.JsonSchema,
+                        Parameters = t.JsonSchema.ValueKind != JsonValueKind.Undefined ? t.JsonSchema : null,
                     })
                     .ToList()
                 : null,
@@ -158,8 +161,7 @@ internal static class FoundryEvalConverter
     /// </param>
     /// <param name="includeToolDefinitions">
     /// Whether the mapped data items include tool definitions. Used to add a
-    /// <c>tool_definitions</c> mapping entry for rubric evaluators (built-in evaluators
-    /// derive this from their own <see cref="ToolEvaluators"/> membership).
+    /// <c>tool_definitions</c> mapping entry for rubric and supported built-in evaluators.
     /// </param>
     internal static List<WireTestingCriterion> BuildTestingCriteria(
         IEnumerable<FoundryEvaluatorSpec> evaluators,
@@ -240,7 +242,7 @@ internal static class FoundryEvalConverter
                     dataMapping["ground_truth"] = "{{item.ground_truth}}";
                 }
 
-                if (ToolEvaluators.Contains(qualified))
+                if (includeToolDefinitions && ToolDefinitionEvaluators.Contains(qualified))
                 {
                     dataMapping["tool_definitions"] = "{{item.tool_definitions}}";
                 }
@@ -365,6 +367,21 @@ internal static class FoundryEvalConverter
     // Evaluators that additionally require tool_definitions.
     internal static readonly HashSet<string> ToolEvaluators = new(StringComparer.OrdinalIgnoreCase)
     {
+        "builtin.tool_call_accuracy",
+        "builtin.tool_selection",
+        "builtin.tool_input_accuracy",
+        "builtin.tool_output_utilization",
+        "builtin.tool_call_success",
+    };
+
+    // Evaluators that accept tool_definitions in their data mapping when tool
+    // definitions are present in the evaluated items.
+    internal static readonly HashSet<string> ToolDefinitionEvaluators = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "builtin.intent_resolution",
+        "builtin.task_adherence",
+        "builtin.task_completion",
+        "builtin.task_navigation_efficiency",
         "builtin.tool_call_accuracy",
         "builtin.tool_selection",
         "builtin.tool_input_accuracy",
