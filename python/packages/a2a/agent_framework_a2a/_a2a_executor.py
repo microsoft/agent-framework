@@ -60,11 +60,11 @@ class A2AExecutor(AgentExecutor):
         .. code-block:: python
 
             from a2a.server.request_handlers import DefaultRequestHandler
-            from a2a.server.routes import create_jsonrpc_routes, create_agent_card_routes
+            from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
             from a2a.server.tasks import InMemoryTaskStore
-            from a2a.types import AgentCapabilities, AgentCard, AgentInterface
+            from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill
             from agent_framework.a2a import A2AExecutor
-            from agent_framework.openai import OpenAIResponsesClient
+            from agent_framework.openai import OpenAIChatClient
             from starlette.applications import Starlette
 
             public_agent_card = AgentCard(
@@ -75,13 +75,20 @@ class A2AExecutor(AgentExecutor):
                 default_output_modes=["text"],
                 capabilities=AgentCapabilities(streaming=True),
                 supported_interfaces=[
-                    AgentInterface(url="http://localhost:9999/", protocol_binding="JSONRPC"),
+                    AgentInterface(url="http://localhost:9999/", protocol_binding="JSONRPC", protocol_version="1.0"),
                 ],
-                skills=[],
+                skills=[
+                    AgentSkill(
+                        id="food",
+                        name="Food information",
+                        description="Answer food questions.",
+                        tags=["food"],
+                    ),
+                ],
             )
 
             # Create an agent
-            agent = OpenAIResponsesClient().as_agent(
+            agent = OpenAIChatClient().as_agent(
                 name="Food Agent",
                 instructions="A simple agent that provides food-related information.",
             )
@@ -89,7 +96,7 @@ class A2AExecutor(AgentExecutor):
             # Set up the A2A server with the A2AExecutor enabled for streaming
             # and passing custom keyword arguments to the agent's run method.
             request_handler = DefaultRequestHandler(
-                agent_executor=A2AExecutor(agent, stream=True, run_kwargs={"client_kwargs": {"max_tokens": 500}}),
+                agent_executor=A2AExecutor(agent, stream=True, run_kwargs={"options": {"max_tokens": 500}}),
                 task_store=InMemoryTaskStore(),
                 agent_card=public_agent_card,
             )

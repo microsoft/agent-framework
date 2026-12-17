@@ -89,10 +89,12 @@ class FileSearchConfig:
         vector_store_id: str,
         file_search_tool: Any,
     ) -> FileSearchConfig:
-        """Create a config for OpenAI Responses API (``OpenAIChatClient``).
+        """Create a config for an ``OpenAIChatClient`` targeting the OpenAI API.
+
+        The backend uploads files with ``purpose="user_data"``.
 
         Args:
-            client: An ``AsyncOpenAI`` or ``AsyncAzureOpenAI`` client.
+            client: The ``AsyncOpenAI`` client from ``OpenAIChatClient.client``.
             vector_store_id: The ID of the vector store to upload to.
             file_search_tool: Tool from ``OpenAIChatClient.get_file_search_tool()``.
         """

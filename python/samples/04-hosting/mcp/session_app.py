@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-foundry",
 #     "agent-framework-hosting-mcp",
@@ -27,7 +27,9 @@ copy from the source, and store the updated session under the destination.
 
 This local sample uses the caller-provided ID directly for clarity. Production
 servers must derive or authorize the session key from authenticated outer-server
-context rather than trusting an arbitrary caller-provided identifier.
+context rather than trusting an arbitrary caller-provided identifier. Pass the
+authenticated principal as ``agent_tool.call_tool(..., session_owner=...)`` so
+the same ID under another principal is a separate conversation.
 """
 
 from __future__ import annotations
@@ -52,12 +54,16 @@ from starlette.applications import Starlette
 from starlette.routing import Mount
 
 
-async def list_tools(_ctx: ServerRequestContext[dict[str, Any]], params: types.PaginatedRequestParams | None) -> types.ListToolsResult:
+async def list_tools(
+    _ctx: ServerRequestContext[dict[str, Any]], params: types.PaginatedRequestParams | None
+) -> types.ListToolsResult:
     """Return the agent-derived MCP tool definition."""
     return await agent_tool.list_tools()
 
 
-async def call_tool(_ctx: ServerRequestContext[dict[str, Any]], params: types.CallToolRequestParams) -> types.CallToolResult:
+async def call_tool(
+    _ctx: ServerRequestContext[dict[str, Any]], params: types.CallToolRequestParams
+) -> types.CallToolResult:
     """Serialize calls per app-owned session before using ``AgentState``."""
     name = params.name
     arguments = params.arguments or {}

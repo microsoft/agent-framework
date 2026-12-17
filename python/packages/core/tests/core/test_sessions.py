@@ -2,18 +2,20 @@
 
 import asyncio
 import json
+import logging
 import math
+import os
 import threading
 import time
+import tracemalloc
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from unittest.mock import patch
 
 import msgspec
 import pytest
-from typing_extensions import Self
 
 from agent_framework import (
     AgentContext,
@@ -37,6 +39,7 @@ from agent_framework import (
 from agent_framework._sessions import (
     LOCAL_HISTORY_CONVERSATION_ID,
     _adopt_run_persistence_gate_claim,
+    _approval_controls_to_keep,
     _defer_run_persistence,
     _filter_approval_control_messages,
     _offer_run_persistence_gate_claim,
@@ -55,6 +58,18 @@ if TYPE_CHECKING:
     from agent_framework._agents import SupportsAgentRun
 
 
+def test_filter_new_messages_does_not_serialize_history_outside_possible_overlap() -> None:
+    earlier = Content.from_text("earlier")
+    existing = [Message("user", [earlier])] * 64
+    incoming = [Message("assistant", ["last answer"]), Message("user", ["next question"])]
+
+    with patch.object(earlier, "to_dict", wraps=earlier.to_dict) as serialize:
+        assert filter_new_messages(existing, []) == []
+        existing.extend([Message("user", ["last question"]), Message("assistant", ["last answer"])])
+        assert filter_new_messages(existing, incoming) == incoming[1:]
+        serialize.assert_not_called()
+
+
 def test_filter_new_messages_preserves_repeated_user_turn() -> None:
     existing = [Message(role="user", contents=["yes"]), Message(role="assistant", contents=["first reply"])]
     incoming = [Message(role="user", contents=["yes"]), Message(role="assistant", contents=["second reply"])]
@@ -69,9 +84,11 @@ def test_filter_new_messages_preserves_repeated_user_after_unanswered_input() ->
 
     assert filter_new_messages([previous_input], [repeated_input]) == [repeated_input]
     assert filter_new_messages([previous_input], [repeated_input, reply]) == [repeated_input, reply]
+    assert filter_new_messages([reply, previous_input], [repeated_input]) == [repeated_input]
 
     identified_input = Message(role="user", contents=["yes"], message_id="turn-1")
     assert filter_new_messages([identified_input], [identified_input]) == []
+    assert filter_new_messages([reply, identified_input], [Message("user", ["edited"], message_id="turn-1")]) == []
 
 
 def test_filter_new_messages_aligns_partial_replay_with_repeated_content() -> None:
@@ -96,6 +113,7 @@ def test_filter_new_messages_keeps_tool_call_result_pairs_on_replay() -> None:
     new_messages = [Message(role="user", contents=["lookup"]), Message(role="assistant", contents=["again"])]
 
     assert filter_new_messages(existing, [*existing, *new_messages]) == new_messages
+    assert filter_new_messages(existing, [Message("system", ["context"]), *existing, *new_messages]) == new_messages
     assert filter_new_messages(existing, [result, *new_messages]) == new_messages
 
 
@@ -160,14 +178,15 @@ class TestSessionContext:
 
     def test_extend_messages_copies_messages(self) -> None:
         ctx = SessionContext(input_messages=[])
-        msg = Message(role="user", contents=["hello"])
-        ctx.extend_messages("src", [msg])
-        stored = ctx.context_messages["src"][0]
+        msg = Message(role="user", contents=["hello"], additional_properties={"tag": "original"})
+        ctx.extend_messages("src", [msg, msg])
+        stored, other = ctx.context_messages["src"]
         assert stored is not msg
         assert stored.text == "hello"
-        # Mutating stored copy does not affect original
-        stored.additional_properties["extra"] = True
-        assert "extra" not in msg.additional_properties
+        stored.additional_properties["tag"] = "changed"
+        stored.additional_properties["_attribution"]["source_id"] = "changed"
+        assert msg.additional_properties == {"tag": "original"}
+        assert other.additional_properties == {"tag": "original", "_attribution": {"source_id": "src"}}
 
     def test_extend_messages_sender_sets_source_type(self) -> None:
         class MyProvider:
@@ -235,6 +254,11 @@ class TestSessionContext:
                 "source_id": "memory_provider",
                 "origin_session_ids": ["session-a", "session-b"],
             },
+        ]
+        stored_messages[0].additional_properties["_attribution"]["origin_session_ids"].append("session-c")
+        assert stored_messages[1].additional_properties["_attribution"]["origin_session_ids"] == [
+            "session-a",
+            "session-b",
         ]
 
     def test_extend_messages_adds_origin_to_existing_attribution(self) -> None:
@@ -418,6 +442,27 @@ class ConcreteHistoryProvider(HistoryProvider):
 
     async def save_messages(self, session_id: str | None, messages: Sequence[Message], *, state=None, **kwargs) -> None:
         self.stored.extend(messages)
+
+
+def test_filter_approval_controls_resolves_history_once_only_when_needed() -> None:
+    ordinary = Message("assistant", ["first", "second"])
+    history = [ordinary, Message("user", [])]
+    call = Content.from_function_call(call_id="call", name="lookup", arguments={}, id="occurrence")
+    request = Content.from_function_approval_request(id="occurrence", function_call=call)
+    mixed = Message("assistant", [call, request])
+    response = Message("user", [request.to_function_approval_response(approved=True)])
+    result = Message("tool", [Content.from_function_result(call_id="call", result="done")])
+
+    with patch("agent_framework._sessions._approval_controls_to_keep", wraps=_approval_controls_to_keep) as resolve:
+        assert _filter_approval_control_messages(history) == [ordinary]
+        resolve.assert_not_called()
+
+        history.extend([mixed, response, result])
+        filtered = _filter_approval_control_messages(history)
+        resolve.assert_called_once_with(history)
+
+    assert [message.contents for message in filtered] == [ordinary.contents, [call], result.contents]
+    assert mixed.contents == [call, request]
 
 
 def test_filter_approval_controls_preserves_only_unresolved_occurrences() -> None:
@@ -837,6 +882,13 @@ register_state_type(_RegisteredSessionState)
 
 
 class TestStateTypeRegistry:
+    @pytest.fixture(autouse=True)
+    def isolate_state_registry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent_framework import _sessions
+
+        monkeypatch.setattr(_sessions, "_STATE_TYPE_REGISTRY", _sessions._STATE_TYPE_REGISTRY.copy())
+        monkeypatch.setattr(_sessions, "_STATE_CLASS_REGISTRY", _sessions._STATE_CLASS_REGISTRY.copy())
+
     def test_same_registration_is_idempotent(self) -> None:
         register_state_type(_RegisteredSessionState)
 
@@ -969,6 +1021,8 @@ class TestStateTypeRegistry:
         }
 
     def test_registered_child_tag_does_not_hijack_message_payload(self) -> None:
+        from agent_framework import _sessions
+
         @dataclass
         class TextState:
             value: str
@@ -979,13 +1033,17 @@ class TestStateTypeRegistry:
             encoder=lambda value: {"value": value.value},
             decoder=lambda value: TextState(str(value["value"])),
         )
-        session = AgentSession(session_id="message")
-        session.state["message"] = Message(role="user", contents=["hello"])
+        try:
+            session = AgentSession(session_id="message")
+            session.state["message"] = Message(role="user", contents=["hello"])
 
-        restored = AgentSession.from_dict(session.to_dict())
+            restored = AgentSession.from_dict(session.to_dict())
 
-        assert isinstance(restored.state["message"], Message)
-        assert restored.state["message"].text == "hello"
+            assert isinstance(restored.state["message"], Message)
+            assert restored.state["message"].text == "hello"
+        finally:
+            _sessions._STATE_TYPE_REGISTRY.pop("text", None)
+            _sessions._STATE_CLASS_REGISTRY.pop(TextState, None)
 
     @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
     def test_non_finite_float_preserves_legacy_dictionary_serialization(self, value: float) -> None:
@@ -1004,8 +1062,8 @@ class TestStateTypeRegistry:
 class TestSessionStore:
     def test_is_marked_experimental(self) -> None:
         for store_type in (SessionStore, FileSessionStore):
-            assert store_type.__feature_stage__ == "experimental"  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
-            assert store_type.__feature_id__ == ExperimentalFeature.SESSION_STORE.value  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
+            assert store_type.__feature_stage__ == "experimental"  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
+            assert store_type.__feature_id__ == ExperimentalFeature.SESSION_STORE.value  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
             assert store_type.__doc__ is not None
             assert ".. warning:: Experimental" in store_type.__doc__
 
@@ -1244,6 +1302,95 @@ class TestFileSessionStore:
         temp_files = await asyncio.to_thread(lambda: [*tmp_path.glob("*.tmp"), *tmp_path.glob(".*.tmp")])
         assert not temp_files
 
+    async def test_set_retries_transient_permission_error_during_atomic_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The retry is Windows-only, so pin the platform flag to exercise it on every CI OS.
+        monkeypatch.setattr("agent_framework._sessions._RETRY_REPLACE_ON_THIS_PLATFORM", True)
+        store = FileSessionStore(tmp_path)
+        await store.set("session-1", AgentSession(session_id="first"))
+
+        real_replace = os.replace
+        attempts = 0
+
+        def flaky_replace(source: Any, target: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        monkeypatch.setattr(os, "replace", flaky_replace)
+
+        await store.set("session-1", AgentSession(session_id="second"))
+
+        assert attempts >= 2
+        stored = await store.get("session-1")
+        assert stored is not None
+        assert stored.session_id == "second"
+        temp_files = await asyncio.to_thread(lambda: [*tmp_path.glob("*.tmp"), *tmp_path.glob(".*.tmp")])
+        assert not temp_files
+
+    async def test_set_retries_three_times_then_preserves_snapshot_on_persistent_permission_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Pin the Windows-only retry path so every CI OS exercises the same code.
+        monkeypatch.setattr("agent_framework._sessions._RETRY_REPLACE_ON_THIS_PLATFORM", True)
+        store = FileSessionStore(tmp_path)
+        await store.set("session-1", AgentSession(session_id="first"))
+
+        attempts = 0
+        delays: list[float] = []
+
+        def denied_replace(source: Any, target: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            raise PermissionError(13, "Access is denied")
+
+        def recording_sleep(seconds: float) -> None:
+            delays.append(seconds)
+
+        monkeypatch.setattr(os, "replace", denied_replace)
+        monkeypatch.setattr("agent_framework._sessions.time.sleep", recording_sleep)
+
+        with pytest.raises(PermissionError):
+            await store.set("session-1", AgentSession(session_id="second"))
+
+        assert attempts == 3
+        assert delays == [pytest.approx(0.01), pytest.approx(0.02)]
+        temp_files = await asyncio.to_thread(lambda: [*tmp_path.glob("*.tmp"), *tmp_path.glob(".*.tmp")])
+        assert not temp_files
+        stored = await store.get("session-1")
+        assert stored is not None
+        assert stored.session_id == "first"
+
+    async def test_set_reports_permission_error_without_retrying_off_windows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # On POSIX a PermissionError is a real one: retrying only delays the same failure.
+        monkeypatch.setattr("agent_framework._sessions._RETRY_REPLACE_ON_THIS_PLATFORM", False)
+        store = FileSessionStore(tmp_path)
+        await store.set("session-1", AgentSession(session_id="first"))
+
+        real_replace = os.replace
+        attempts = 0
+
+        def denied_replace(source: Any, target: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            raise PermissionError(13, "Access is denied")
+
+        monkeypatch.setattr(os, "replace", denied_replace)
+
+        with pytest.raises(PermissionError):
+            await store.set("session-1", AgentSession(session_id="second"))
+
+        assert attempts == 1
+        monkeypatch.setattr(os, "replace", real_replace)
+        stored = await store.get("session-1")
+        assert stored is not None
+        assert stored.session_id == "first"
+
     async def test_corrupt_session_file_is_quarantined_and_retry_returns_none(self, tmp_path: Path) -> None:
         store = FileSessionStore(tmp_path)
         await store.set("session-1", AgentSession(session_id="session-1"))
@@ -1257,6 +1404,117 @@ class TestFileSessionStore:
         quarantined_files = await asyncio.to_thread(lambda: list(tmp_path.glob(".*.corrupt")))
         assert len(quarantined_files) == 1
         assert await store.get("session-1") is None
+
+    async def test_corrupt_quarantine_name_does_not_grow_with_the_session_id(self, tmp_path: Path) -> None:
+        """The quarantine destination must not embed the snapshot name.
+
+        On Windows with legacy MAX_PATH handling, a 128-character session id already puts the
+        snapshot near the limit; adding the full snapshot name plus a UUID to the quarantine
+        destination makes the rename fail and leaves the corrupt file in place (#9885).
+        """
+        store = FileSessionStore(tmp_path)
+        session_id = "x" * FileSessionStore.MAX_SESSION_ID_LENGTH
+        session_file = store._session_file_path(session_id)
+        await asyncio.to_thread(session_file.write_bytes, b"not-json")
+
+        with pytest.raises(ValueError, match="quarantined.*retry"):
+            await store.get(session_id)
+
+        assert not session_file.exists()
+        quarantined_files = await asyncio.to_thread(lambda: list(tmp_path.glob(".*.corrupt")))
+        assert len(quarantined_files) == 1
+        assert len(quarantined_files[0].name) <= 41  # "." + 32 hex chars + ".corrupt"
+
+    async def test_corrupt_quarantine_logs_the_snapshot_path(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The bounded quarantine name drops the session id, so the warning must keep it attributable."""
+        store = FileSessionStore(tmp_path)
+        session_file = store._session_file_path("session-1")
+        await asyncio.to_thread(session_file.write_bytes, b"not-json")
+
+        with (
+            caplog.at_level(logging.WARNING, logger="agent_framework"),
+            pytest.raises(ValueError, match="quarantined.*retry"),
+        ):
+            await store.get("session-1")
+
+        messages = [record.getMessage() for record in caplog.records]
+        assert any(session_file.name in message and ".corrupt" in message for message in messages), messages
+
+    async def test_corrupt_quarantine_survives_legacy_windows_max_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 253-character snapshot path must still be quarantined when rename is capped at 260.
+
+        Simulates the Windows legacy limit on the destination of ``os.replace`` so the case runs
+        on every platform; with the snapshot name embedded in the quarantine name the destination
+        is ~295 characters and the rename raises, which is the reported failure.
+        """
+        store = FileSessionStore(tmp_path)
+        session_id = "x" * FileSessionStore.MAX_SESSION_ID_LENGTH
+        sample_path = store._session_file_path(session_id)
+        padding = 252 - len(str(tmp_path)) - 1 - len(sample_path.name)
+        if padding <= 0:
+            pytest.skip("pytest temporary root is too long to build a near-MAX_PATH case")
+        deep_root = tmp_path / ("d" * padding)
+        deep_root.mkdir()
+        deep_store = FileSessionStore(deep_root)
+        session_file = deep_store._session_file_path(session_id)
+        assert len(str(session_file)) == 253
+        await asyncio.to_thread(session_file.write_bytes, b"not-json")
+
+        real_replace = os.replace
+
+        def limited_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if len(str(dst)) >= 260:
+                raise FileNotFoundError(3, "The system cannot find the path specified", str(dst))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", limited_replace)
+
+        with pytest.raises(ValueError, match="quarantined.*retry"):
+            await deep_store.get(session_id)
+
+        assert not session_file.exists()
+        quarantined_files = await asyncio.to_thread(lambda: list(deep_root.glob(".*.corrupt")))
+        assert len(quarantined_files) == 1
+
+    async def test_corrupt_quarantine_short_id_at_deep_root_does_not_regress(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A short session id at a deep root must keep the quarantine path it had before.
+
+        The previous destination embedded the snapshot name, so for a one-character id it was 48
+        characters long. The bounded name is 41 characters, so a root where the quarantine used to
+        fit keeps fitting.
+        """
+        padding = 206 - len(str(tmp_path)) - 1
+        if padding <= 1:
+            pytest.skip("pytest temporary root is too long to build the 206-character root")
+        deep_root = tmp_path / ("d" * padding)
+        deep_root.mkdir()
+        assert len(str(deep_root)) == 206
+        store = FileSessionStore(deep_root)
+        session_file = store._session_file_path("x")
+        await asyncio.to_thread(session_file.write_bytes, b"not-json")
+
+        real_replace = os.replace
+
+        def limited_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if len(str(dst)) >= 260:
+                raise FileNotFoundError(3, "The system cannot find the path specified", str(dst))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", limited_replace)
+
+        with pytest.raises(ValueError, match="quarantined.*retry"):
+            await store.get("x")
+
+        assert not session_file.exists()
+        quarantined_files = await asyncio.to_thread(lambda: list(deep_root.glob(".*.corrupt")))
+        assert len(quarantined_files) == 1
+        assert len(str(quarantined_files[0])) < 260
 
     async def test_invalid_registered_payload_preserves_snapshot(self, tmp_path: Path) -> None:
         store = FileSessionStore(tmp_path)
@@ -1731,8 +1989,8 @@ def _damage_last_history_record(
 
 class TestFileHistoryProvider:
     def test_is_marked_experimental(self) -> None:
-        assert FileHistoryProvider.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert FileHistoryProvider.__feature_id__ == ExperimentalFeature.FILE_HISTORY.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert FileHistoryProvider.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert FileHistoryProvider.__feature_id__ == ExperimentalFeature.FILE_HISTORY.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert FileHistoryProvider.__doc__ is not None
         assert ".. warning:: Experimental" in FileHistoryProvider.__doc__
 
@@ -1980,6 +2238,95 @@ class TestFileHistoryProvider:
 
         with pytest.raises(ValueError, match="record 1.*truncated"):
             await provider.get_messages("broken")
+
+    async def test_msgpack_rejects_oversized_batch_without_mutating_history(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(FileHistoryProvider, "_MAX_MSGPACK_RECORD_BYTES", 256)
+        provider = FileHistoryProvider(tmp_path, serialization_format="msgpack")
+        session_file = provider._session_file_path("oversized")
+        await provider.save_messages("oversized", [Message(role="user", contents=["hello"])])
+        saved_bytes = await asyncio.to_thread(session_file.read_bytes)
+
+        with pytest.raises(ValueError, match="exceeds the 256-byte MessagePack history record limit"):
+            await provider.save_messages(
+                "oversized",
+                [
+                    Message(role="assistant", contents=["fits"]),
+                    Message(role="assistant", contents=["x" * 256]),
+                ],
+            )
+
+        assert await asyncio.to_thread(session_file.read_bytes) == saved_bytes
+        assert [message.text for message in await provider.get_messages("oversized")] == ["hello"]
+
+        await provider.save_messages("oversized", [Message(role="assistant", contents=["fits"])])
+        assert [message.text for message in await provider.get_messages("oversized")] == ["hello", "fits"]
+
+    async def test_msgpack_rejects_record_that_grows_after_preflight_without_mutating_history(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class GrowingMessage(Message):
+            """Fits the record limit on the first to_dict() call and exceeds it afterwards."""
+
+            to_dict_calls = 0
+
+            def to_dict(self, *, exclude: set[str] | None = None, exclude_none: bool = True) -> dict[str, Any]:
+                GrowingMessage.to_dict_calls += 1
+                if GrowingMessage.to_dict_calls > 1:
+                    return Message(role="assistant", contents=["x" * 256]).to_dict()
+                return super().to_dict(exclude=exclude, exclude_none=exclude_none)
+
+        monkeypatch.setattr(FileHistoryProvider, "_MAX_MSGPACK_RECORD_BYTES", 256)
+        provider = FileHistoryProvider(tmp_path, serialization_format="msgpack")
+        session_file = provider._session_file_path("growing")
+        await provider.save_messages("growing", [Message(role="user", contents=["hello"])])
+        saved_bytes = await asyncio.to_thread(session_file.read_bytes)
+
+        # The first message is written before the grown record is found, so the rollback must remove it too.
+        with pytest.raises(ValueError, match="exceeds the 256-byte MessagePack history record limit"):
+            await provider.save_messages(
+                "growing",
+                [
+                    Message(role="assistant", contents=["fits"]),
+                    GrowingMessage(role="assistant", contents=["grows"]),
+                ],
+            )
+
+        assert GrowingMessage.to_dict_calls == 2
+        assert await asyncio.to_thread(session_file.read_bytes) == saved_bytes
+        assert [message.text for message in await provider.get_messages("growing")] == ["hello"]
+
+        await provider.save_messages("growing", [Message(role="assistant", contents=["fits"])])
+        assert [message.text for message in await provider.get_messages("growing")] == ["hello", "fits"]
+
+    async def test_msgpack_record_at_size_limit_round_trips(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        message = Message(role="assistant", contents=["at the limit"])
+        record_length = len(msgspec.msgpack.encode(message.to_dict()))
+        monkeypatch.setattr(FileHistoryProvider, "_MAX_MSGPACK_RECORD_BYTES", record_length)
+        provider = FileHistoryProvider(tmp_path, serialization_format="msgpack")
+
+        await provider.save_messages("limit", [message])
+
+        assert [loaded.text for loaded in await provider.get_messages("limit")] == ["at the limit"]
+
+    async def test_msgpack_batch_save_memory_does_not_grow_with_batch_length(self, tmp_path: Path) -> None:
+        record_text_bytes = 1024 * 1024
+        batch = [Message(role="assistant", contents=[str(index) * record_text_bytes]) for index in range(16)]
+        provider = FileHistoryProvider(tmp_path, serialization_format="msgpack")
+
+        tracemalloc.start()
+        try:
+            await provider.save_messages("large-batch", batch)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        # Holding every encoded record at once would need about 16 MiB; one record at a time stays near 1 MiB.
+        assert peak_bytes < 6 * record_text_bytes
+        assert len(await provider.get_messages("large-batch")) == len(batch)
 
     async def test_missing_session_file_returns_empty_messages(self, tmp_path: Path) -> None:
         provider = FileHistoryProvider(tmp_path)
