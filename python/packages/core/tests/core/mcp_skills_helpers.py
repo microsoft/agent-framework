@@ -3,7 +3,7 @@
 """Helpers for the MCP Skills extension discovery tests."""
 
 import hashlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from mcp import Client
@@ -95,15 +95,8 @@ def make_secure_skills_source(
     server_ifc_policy: Any | None = None,
     options: MCPSkillsSourceOptions | None = None,
 ) -> MCPSkillsSource:
-    """Create an MCP Skills source through ``SecureMCPToolProxy``.
-
-    An SDK ``Client`` is assigned as the tool's ``mcp_client``; anything else is assigned as a caller-owned ``session``.
-    """
-    mcp_tool = (
-        MCPTool(name="skills", mcp_client=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
-        if isinstance(client, Client)
-        else MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
-    )
+    """Create an MCP Skills source through ``SecureMCPToolProxy`` over a caller-owned ``mcp_client``."""
+    mcp_tool = MCPTool(name="skills", mcp_client=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     proxy = (
         SecureMCPToolProxy(mcp_tool)
         if server_ifc_policy is None
@@ -112,3 +105,41 @@ def make_secure_skills_source(
     source = proxy.skills_source(options)
     assert isinstance(source, MCPSkillsSource)
     return source
+
+
+def make_listed_client(
+    responses: Mapping[str, Any],
+    *,
+    skills: Sequence[MCPListedSkill] | None = None,
+    read_resource: Callable[[str], Any] | None = None,
+) -> Any:
+    """Build a mock high-level ``mcp.Client`` that registered and negotiated the Skills extension.
+
+    ``list_skills`` returns ``skills`` or one dynamic ``unit-converter`` skill matching ``make_skill_md()``.
+    ``read_resource`` serves ``responses``; unknown URIs raise a resource-not-found error.
+    """
+    from unittest.mock import AsyncMock, Mock
+
+    from mcp import MCPError
+    from mcp.shared.skills import EXTENSION_ID
+
+    listed = list(skills) if skills is not None else [make_listed_skill(dynamic=True)]
+
+    async def default_read_resource(uri: str) -> Any:
+        if uri in responses:
+            return responses[uri]
+        raise MCPError(-32002, f"Resource not found: {uri}")
+
+    reader = read_resource or default_read_resource
+
+    async def read(uri: Any, **_: Any) -> Any:
+        return await reader(str(uri))
+
+    client = Mock(spec=Client)
+    client.read_resource = AsyncMock(side_effect=read)
+    client.server_capabilities.extensions = {EXTENSION_ID: {}}
+    client.server_info.name = "catalog"
+    skills_client = Mock()
+    skills_client.list_skills = AsyncMock(return_value=listed)
+    client.extension = Mock(return_value=skills_client)
+    return client

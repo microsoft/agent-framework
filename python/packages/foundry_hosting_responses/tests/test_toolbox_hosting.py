@@ -230,19 +230,7 @@ class _ToolboxLoopbackServer:
             result = {"skills": [skill]} if method == "skills/list" else {"skill": skill}
         elif method == "resources/read":
             uri = payload["params"]["uri"]
-            if uri == "skill://index.json":
-                text = json.dumps({
-                    "skills": [
-                        {
-                            "name": "loopback-skill",
-                            "description": "Records the current Toolbox request identity.",
-                            "type": "skill-md",
-                            "url": "skill://loopback-skill/SKILL.md",
-                        }
-                    ]
-                })
-                mime_type = "application/json"
-            elif self.skills_extension and uri.endswith("/SKILL.md"):
+            if self.skills_extension and uri.endswith("/SKILL.md"):
                 text = (
                     "---\nname: loopback-skill\ndescription: Records the current Toolbox request identity.\n---\nBody"
                 )
@@ -1563,13 +1551,14 @@ async def test_toolbox_concurrent_callers_use_their_own_call_id() -> None:
     assert calls_by_marker["request-c"].headers["mcp-session-id"].endswith("-CALL-C")
 
 
-async def test_toolbox_concurrent_skill_reads_use_their_own_call_id() -> None:
-    server = _ToolboxLoopbackServer()
+async def test_toolbox_skill_reads_use_their_own_call_id() -> None:
+    server = _ToolboxLoopbackServer(skills_extension=True, dynamic_skills=True)
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
         url="https://loopback.services.ai.azure.com/mcp",
         load_tools=False,
         header_provider=lambda _kwargs: {"X-Custom-Header": "resource-value"},
+        extensions=["skills"],
     )
     await _attach_loopback_transport(toolbox, server)
     source = toolbox.as_skills_provider()._source
@@ -1584,79 +1573,30 @@ async def test_toolbox_concurrent_skill_reads_use_their_own_call_id() -> None:
 
     try:
         await _run_with_request_context("CALL-A", toolbox.connect)
-        results = await asyncio.gather(
-            _run_with_request_context("CALL-B", read_skill),
-            _run_with_request_context("CALL-C", read_skill),
-        )
+        results = [
+            await _run_with_request_context("CALL-B", read_skill),
+            await _run_with_request_context("CALL-C", read_skill),
+        ]
     finally:
         await toolbox.close()
 
-    assert "CALL-B" in results[0][0]
+    assert all("Body" in content for content, _ in results)
     assert "CALL-B" in results[0][1]
-    assert "CALL-C" in results[1][0]
     assert "CALL-C" in results[1][1]
 
+    list_requests = server.requests_for("skills/list")
     resource_requests = server.requests_for("resources/read")
-    assert len(resource_requests) == 6
-    assert [request.headers["x-agent-foundry-call-id"] for request in resource_requests].count("CALL-B") == 3
-    assert [request.headers["x-agent-foundry-call-id"] for request in resource_requests].count("CALL-C") == 3
+    assert sorted(request.headers["x-agent-foundry-call-id"] for request in list_requests) == ["CALL-B", "CALL-C"]
+    assert len(resource_requests) == 4
+    assert [request.headers["x-agent-foundry-call-id"] for request in resource_requests].count("CALL-B") == 2
+    assert [request.headers["x-agent-foundry-call-id"] for request in resource_requests].count("CALL-C") == 2
     assert all(
         request.headers["mcp-session-id"].endswith(f"-{request.headers['x-agent-foundry-call-id']}")
-        for request in resource_requests
+        for request in [*list_requests, *resource_requests]
     )
-    assert all(request.headers["X-Custom-Header"] == "resource-value" for request in resource_requests)
-
-
-async def test_retained_skill_read_waits_for_replacement_initialization() -> None:
-    server = _ToolboxLoopbackServer()
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://loopback.services.ai.azure.com/mcp")  # type: ignore
-    await _attach_loopback_transport(toolbox, server)
-    source = toolbox.as_skills_provider()._source
-    initializing = asyncio.Event()
-    release = asyncio.Event()
-    tasks: list[asyncio.Task[Any]] = []
-
-    async def block_replacement(request: httpx.Request) -> None:
-        if (
-            json.loads(request.content).get("method") == "initialize"
-            and request.headers.get("x-agent-foundry-call-id") == "CALL-B"
-        ):
-            initializing.set()
-            await release.wait()
-
-    try:
-        async with asyncio.timeout(10):
-            await _run_with_request_context("CALL-A", toolbox.connect)
-            skills = await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
-            assert len(skills) == 1
-            server.before_request = block_replacement
-            transition = asyncio.create_task(
-                _run_with_request_context("CALL-B", lambda: toolbox.call_tool("record", marker="transition"))
-            )
-            tasks.append(transition)
-            await initializing.wait()
-            read = asyncio.create_task(_run_with_request_context("CALL-B", skills[0].get_content))
-            tasks.append(read)
-            await asyncio.sleep(0)
-            assert not read.done()
-            assert not any(
-                request.headers.get("x-agent-foundry-call-id") == "CALL-B"
-                for request in server.requests_for("resources/read")
-            )
-            release.set()
-            result = await transition
-            assert isinstance(result, list)
-            assert len(result) == 1 and result[0].text == "CALL-B"
-            assert "Call ID: CALL-B" in await read
-            request = server.requests_for("resources/read")[-1]
-            assert request.headers["x-agent-foundry-call-id"] == "CALL-B"
-            assert request.headers["mcp-session-id"].endswith("-CALL-B")
-    finally:
-        release.set()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await toolbox.close()
+    assert all(
+        request.headers["X-Custom-Header"] == "resource-value" for request in [*list_requests, *resource_requests]
+    )
 
 
 async def test_toolbox_skills_reject_header_provider_that_requires_runtime_kwargs() -> None:
@@ -1666,6 +1606,7 @@ async def test_toolbox_skills_reject_header_provider_that_requires_runtime_kwarg
         url="https://loopback.services.ai.azure.com/mcp",
         load_tools=False,
         header_provider=lambda kwargs: {"X-Custom-Header": kwargs["custom"]},
+        extensions=["skills"],
     )
     await _attach_loopback_transport(toolbox, server)
     source = toolbox.as_skills_provider()._source
@@ -1702,6 +1643,7 @@ def test_as_skills_provider_returns_provider() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
         url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        extensions=["skills"],
     )
     provider = toolbox.as_skills_provider(source_id="toolbox-skills")
     assert isinstance(provider, SkillsProvider)
@@ -1712,6 +1654,7 @@ def test_as_skills_provider_requires_approval_by_default() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
         url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        extensions=["skills"],
     )
     provider = toolbox.as_skills_provider()
     # By default every skill tool keeps its approval requirement.
@@ -1724,6 +1667,7 @@ def test_as_skills_provider_forwards_approval_overrides() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
         url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        extensions=["skills"],
     )
     provider = toolbox.as_skills_provider(
         disable_load_skill_approval=True,
@@ -1741,33 +1685,13 @@ async def test_skills_source_requires_connection() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
         url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        extensions=["skills"],
     )
     # The toolbox has not been connected, so there is no MCP session yet.
     assert toolbox.session is None
     source = toolbox.skills_source()
     with pytest.raises(RuntimeError, match="connected"):
         await source.get_skills(_source_context())
-
-
-async def test_direct_skills_source_rebinds_legacy_reads_to_current_identity() -> None:
-    server = _ToolboxLoopbackServer()
-    toolbox = FoundryToolbox(
-        _FakeCredential(),  # type: ignore
-        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
-        load_tools=False,
-    )
-    await _attach_loopback_transport(toolbox, server)
-    try:
-        await _run_with_request_context("CALL-A", toolbox.connect)
-        source = toolbox.skills_source()
-        skills = await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
-        content = await _run_with_request_context("CALL-B", skills[0].get_content)
-        assert "Call ID: CALL-B" in content
-        assert len(server.requests_for("initialize")) == 2
-        reads = server.requests_for("resources/read")
-        assert [request.headers["x-agent-foundry-call-id"] for request in reads] == ["CALL-A", "CALL-B"]
-    finally:
-        await toolbox.close()
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -1804,7 +1728,7 @@ async def test_extension_skills_are_bound_to_listing_identity(dynamic: bool, pro
         await toolbox.close()
 
 
-async def test_extension_discovery_failure_does_not_read_legacy_index() -> None:
+async def test_extension_discovery_failure_propagates_without_resource_reads() -> None:
     server = _ToolboxLoopbackServer(skills_extension=True)
     server.fail_skills_list = True
     toolbox = FoundryToolbox(
@@ -1823,7 +1747,9 @@ async def test_extension_discovery_failure_does_not_read_legacy_index() -> None:
         await toolbox.close()
 
 
-async def test_extension_opt_in_falls_back_when_server_does_not_advertise_it() -> None:
+async def test_extension_opt_in_without_server_advertisement_yields_no_skills(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
@@ -1834,14 +1760,23 @@ async def test_extension_opt_in_falls_back_when_server_does_not_advertise_it() -
     await _attach_loopback_transport(toolbox, server)
     try:
         await _run_with_request_context("CALL-A", toolbox.connect)
-        skills = await _run_with_request_context(
-            "CALL-B", lambda: toolbox.skills_source().get_skills(_source_context())
-        )
-        assert skills[0].frontmatter.name == "loopback-skill"
+        source = toolbox.as_skills_provider(disable_caching=True)._source
+        with caplog.at_level("WARNING"):
+            skills = await _run_with_request_context("CALL-B", lambda: source.get_skills(_source_context()))
+        assert skills == []
+        assert "does not advertise the Skills extension" in caplog.text
         assert not server.requests_for("skills/list")
-        assert server.requests_for("resources/read")[0].headers["x-agent-foundry-call-id"] == "CALL-B"
+        assert not server.requests_for("resources/read")
     finally:
         await toolbox.close()
+
+
+def test_as_skills_provider_requires_skills_extension() -> None:
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
+    with pytest.raises(ValueError, match=r'extensions=\["skills"\]'):
+        toolbox.as_skills_provider()
+    with pytest.raises(ValueError, match=r'extensions=\["skills"\]'):
+        toolbox.skills_source()
 
 
 async def test_cancelled_extension_discovery_releases_identity_admission() -> None:
@@ -1989,10 +1924,10 @@ class _FakeSkill:
 
 
 def _patch_counting_mcp_source(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Patch ``MCPSkillsSource`` with a stub that counts index reads.
+    """Patch ``MCPSkillsSource`` with a stub that counts discoveries.
 
     Returns a single-element list whose value tracks how many times
-    ``get_skills`` (i.e. a ``skill://index.json`` read) has been invoked.
+    ``get_skills`` (i.e. a ``skills/list`` call) has been invoked.
     """
     read_count = [0]
 
@@ -2017,7 +1952,7 @@ async def test_as_skills_provider_caches_by_default(monkeypatch: pytest.MonkeyPa
     for _ in range(3):
         await provider._source.get_skills(context)
 
-    # By default the toolbox index is read once and reused across agent runs.
+    # By default the toolbox catalog is listed once and reused across agent runs.
     assert read_count[0] == 1
 
 
@@ -2041,7 +1976,7 @@ async def test_as_skills_provider_rebuilds_cache_when_platform_identity_changes(
 
 
 async def test_skill_cache_and_materialized_content_are_principal_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp", extensions=["skills"])  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
     source = toolbox.as_skills_provider()._source
     try:
@@ -2085,7 +2020,7 @@ async def test_as_skills_provider_disable_caching_rereads_every_run(monkeypatch:
     for _ in range(3):
         await provider._source.get_skills(context)
 
-    # With caching disabled the index is re-read on every agent run.
+    # With caching disabled the catalog is re-listed on every agent run.
     assert read_count[0] == 3
 
 
@@ -2100,7 +2035,7 @@ async def test_as_skills_provider_cache_refresh_interval_rereads_after_staleness
     read_count = _patch_counting_mcp_source(monkeypatch)
 
     # A zero interval makes every cached result immediately stale, so each run
-    # re-reads the index -- proving cache_refresh_interval is wired through.
+    # re-lists the catalog -- proving cache_refresh_interval is wired through.
     provider = toolbox.as_skills_provider(cache_refresh_interval=timedelta(0))
     context = _source_context()
     for _ in range(3):
@@ -2113,6 +2048,7 @@ def test_as_skills_provider_forwards_limits() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
         url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        extensions=["skills"],
     )
     with patch.object(toolbox, "skills_source", wraps=toolbox.skills_source) as factory:
         toolbox.as_skills_provider(disable_caching=True)
@@ -2123,8 +2059,6 @@ def test_as_skills_provider_forwards_limits() -> None:
             mcp_skill_discovery_timeout=None,
             max_skill_resources=3,
             max_skill_size_bytes=1024,
-            archive_max_size_bytes=2048,
-            archive_resource_search_depth=1,
         )
         factory.assert_called_with(
             MCPSkillsSourceOptions(
@@ -2132,8 +2066,6 @@ def test_as_skills_provider_forwards_limits() -> None:
                 mcp_skill_discovery_timeout=None,
                 max_skill_resources=3,
                 max_skill_size_bytes=1024,
-                archive_max_size_bytes=2048,
-                archive_resource_search_depth=1,
             )
         )
         toolbox.as_skills_provider(disable_caching=True, mcp_skill_discovery_timeout=5)
@@ -2142,7 +2074,11 @@ def test_as_skills_provider_forwards_limits() -> None:
 
 @pytest.mark.parametrize("value", [0, -1])
 def test_as_skills_provider_rejects_invalid_limits(value: int) -> None:
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        extensions=["skills"],
+    )
     with pytest.raises(ValueError, match="max_discovery_items"):
         toolbox.as_skills_provider(max_discovery_items=value)
     with pytest.raises(ValueError, match="max_skill_resources"):
