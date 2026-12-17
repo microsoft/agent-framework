@@ -4,6 +4,7 @@ import importlib
 import sys
 from dataclasses import InitVar, dataclass, make_dataclass
 from dataclasses import field as dataclass_field
+from enum import Enum
 from types import ModuleType
 from typing import Annotated, Any, Generic, Literal, NewType, Optional, TypeVar, Union
 from unittest.mock import Mock
@@ -131,20 +132,20 @@ def test_resolve_type_annotation_string_custom_type() -> None:
     assert result is MyCustomType
 
     result = resolve_type_annotation("MyCustomType | str", {"MyCustomType": MyCustomType, "str": str})
-    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_typing_union() -> None:
     """Test resolve_type_annotation resolves Union[] syntax in strings."""
     result = resolve_type_annotation("Union[str, int]", {"str": str, "int": int})
-    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_optional() -> None:
     """Test resolve_type_annotation resolves Optional[] syntax in strings."""
     result = resolve_type_annotation("Optional[str]", {"str": str})
-    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_unresolvable_raises() -> None:
@@ -303,6 +304,8 @@ def test_serialize_type() -> None:
     assert serialize_type(dict) == "builtins.dict"
     assert serialize_type(tuple) == "builtins.tuple"
     assert serialize_type(set) == "builtins.set"
+    # ``type(None)`` claims the builtins module even though it is bound as ``types.NoneType``.
+    assert serialize_type(type(None)) == "builtins.NoneType"
 
     # Test custom class
     @dataclass
@@ -325,12 +328,13 @@ def test_deserialize_type() -> None:
     assert deserialize_type("builtins.dict") is dict
     assert deserialize_type("builtins.tuple") is tuple
     assert deserialize_type("builtins.set") is set
+    assert deserialize_type("builtins.NoneType") is type(None)
 
 
 def test_serialize_deserialize_roundtrip() -> None:
     """Test that serialization and deserialization are inverse operations."""
     # Test built-in types
-    types_to_test = [int, str, float, bool, list, dict, tuple, set]
+    types_to_test = [int, str, float, bool, list, dict, tuple, set, type(None)]
 
     for type_to_test in types_to_test:
         serialized = serialize_type(type_to_test)
@@ -381,6 +385,34 @@ def test_deserialize_type_does_not_import_unknown_module(monkeypatch: pytest.Mon
         deserialize_type("untrusted_request_info_payload.Attack")
 
     assert imported_modules == []
+
+
+def test_deserialize_type_does_not_subscript_untrusted_generic_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    subscriptions: list[Any] = []
+
+    class SpoofedOriginMeta(type):
+        def __hash__(cls) -> int:
+            return hash(list)
+
+        def __eq__(cls, other: object) -> bool:
+            return other is list
+
+        def __getitem__(cls, item: Any) -> Any:
+            subscriptions.append(item)
+            return item
+
+    class SpoofedOrigin(metaclass=SpoofedOriginMeta):
+        pass
+
+    module = ModuleType("_spoofed_generic_origin")
+    SpoofedOrigin.__module__ = module.__name__
+    module.__dict__["SpoofedOrigin"] = SpoofedOrigin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    with pytest.raises(ModuleNotFoundError):
+        deserialize_type(f"{module.__name__}.SpoofedOrigin[builtins.int]")
+
+    assert subscriptions == []
 
 
 def test_deserialize_type_accepts_explicit_allowed_type() -> None:
@@ -495,6 +527,38 @@ def test_type_compatibility_unions() -> None:
     # Source union - all members must be compatible with target
     assert is_type_compatible(Union[str, int], Union[str, int, float])
     assert not is_type_compatible(Union[str, int, bytes], Union[str, int])
+
+
+def test_type_compatibility_literals() -> None:
+    """Test that a Literal source is compatible when every literal value fits the target type."""
+
+    class Color(Enum):
+        RED = "red"
+        BLUE = "blue"
+
+    user_id = NewType("user_id", str)
+    t = TypeVar("t")
+
+    assert is_type_compatible(Literal["approve", "reject"], str)
+    assert is_type_compatible(Literal[1, 2], int)
+    assert is_type_compatible(Literal[b"x"], bytes)
+    assert is_type_compatible(Literal["a", 1], Union[str, int])
+    assert is_type_compatible(Literal[None], Optional[str])
+    assert is_type_compatible(Literal["a"], Literal["a", "b"])
+    assert is_type_compatible(Literal["a"], Optional[Literal["a", "b"]])
+    assert is_type_compatible(Literal["a"], Union[user_id, str])
+    assert is_type_compatible(Literal[Color.RED], Color)
+    assert is_type_compatible(list[Literal["a", "b"]], list[str])
+
+    assert not is_type_compatible(Literal["a", 1], str)
+    assert not is_type_compatible(Literal["a", "c"], Literal["a", "b"])
+    # bool literal values do not match int literal members, the same as is_instance_of
+    assert not is_type_compatible(Literal[True], Literal[1])
+    # targets that isinstance() cannot check are handled like a plain str source, without raising
+    assert not is_type_compatible(Literal["a"], user_id)
+    assert not is_type_compatible(Literal["a"], t)
+    # a plain str can hold any string, so it still does not fit a Literal target
+    assert not is_type_compatible(str, Literal["a", "b"])
 
 
 def test_type_compatibility_collections() -> None:

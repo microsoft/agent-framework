@@ -30,10 +30,9 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Self, TypeAlias
 
 from pydantic import BaseModel, Field
-from typing_extensions import Self
 
 from .._agents import (
     _LOOP_ITERATION_TOKEN_KEY,  # pyright: ignore[reportPrivateUsage] -- shared loop-turn marker, see _agents.py
@@ -49,7 +48,9 @@ from .._types import (
     Message,
     ResponseStream,
     UsageDetails,
+    _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
     add_usage_details,
+    merge_additional_properties,
     normalize_messages,
 )
 
@@ -500,7 +501,14 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         restored = AgentSession.from_dict(snapshot)
         session.service_session_id = restored.service_session_id
+        from .._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+
+        pending_settlement = session.state.get(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
         session.state = restored.state
+        if pending_settlement is None:
+            session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+        else:
+            session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_settlement
 
     async def _fire_turn_scoped_after_providers(
         self,
@@ -544,6 +552,7 @@ class AgentLoopMiddleware(AgentMiddleware):
         # injected "nudge" messages, used to build the combined response when return_final_only=False.
         aggregated: list[Message] = []
         aggregated_usage: UsageDetails | None = None
+        additional_properties: dict[str, Any] = {}
         final_result: AgentResponse | None = None
         stamped_options = dict(context.options) if context.options is not None else {}
         stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
@@ -562,6 +571,7 @@ class AgentLoopMiddleware(AgentMiddleware):
 
                 final_result = result
                 aggregated.extend(result.messages)
+                additional_properties = merge_additional_properties(additional_properties, result.additional_properties)
                 if result.usage_details is not None:
                     aggregated_usage = add_usage_details(aggregated_usage, result.usage_details)
 
@@ -619,6 +629,7 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         if not self.return_final_only:
             context.result = self._aggregate_response(final_result, aggregated, aggregated_usage)
+            context.result.additional_properties = additional_properties
         await self._fire_turn_scoped_after_providers(
             context,
             context.result if isinstance(context.result, AgentResponse) else final_result,
@@ -640,9 +651,18 @@ class AgentLoopMiddleware(AgentMiddleware):
             iteration = 0
             work_iterations = 0
             progress: list[str] = []
+            # Only a clean loop exit (should_continue stop, max_iterations, approval escape
+            # hatch, or MiddlewareTermination) should fire the turn-scoped after-providers. An
+            # exception unwinding the generator, or an early ``aclose()``, must not - otherwise
+            # they run with a stale prior-iteration final, diverging from the non-streaming path
+            # and the normal (non-loop) run contract (both of which skip after_run on error).
+            completed_cleanly = False
             stamped_options = dict(context.options) if context.options is not None else {}
             stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
             context.options = stamped_options
+            # Each iteration restarts its replace usage snapshots; keep earlier iterations' usage, as non-streaming
+            # runs do.
+            usage_projector = _CumulativeUsageProjector()
             try:
                 while True:
                     try:
@@ -654,16 +674,18 @@ class AgentLoopMiddleware(AgentMiddleware):
                                 f"got {type(inner).__name__}."
                             )
 
-                        async for update in inner:
-                            yield update
+                        async with inner:
+                            async for update in inner:
+                                yield usage_projector.project(update)
 
-                        holder["final"] = await inner.get_final_response()
+                            holder["final"] = await inner.get_final_response()
+                        usage_projector.complete_inner_stream()
                     except MiddlewareTermination:
                         # The pipeline's MiddlewareTermination suppression is no longer active once
                         # process() has returned (the stream is consumed lazily), so a termination
                         # raised by a downstream middleware or during stream consumption surfaces here.
                         # Stop cleanly and keep whatever final response we have from a prior iteration.
-                        return
+                        break
 
                     iteration += 1
 
@@ -672,7 +694,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                     # Escape hatch: if this iteration is asking for tool approval, stop the loop and
                     # let the caller approve, instead of continuing or injecting next_message.
                     if self._has_pending_approval_request(final):
-                        return
+                        break
                     loop_kwargs = self._build_loop_kwargs(
                         context=context,
                         iteration=iteration,
@@ -706,7 +728,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                             feedback=feedback,
                         )
                     if stop:
-                        return
+                        break
                     if snapshot is not None and context.session is not None:
                         # Reset the session to the pre-loop baseline before the next run. The final
                         # response was already awaited above, so the service-side conversation id has
@@ -719,9 +741,13 @@ class AgentLoopMiddleware(AgentMiddleware):
                     # transcript that non-streaming runs return).
                     for message in next_messages:
                         yield self._message_to_update(message)
+                # Reached only by breaking out of the loop on a clean stop; an exception
+                # propagates past this point straight to ``finally`` with the flag unset.
+                completed_cleanly = True
             finally:
                 context.options.pop(_LOOP_ITERATION_TOKEN_KEY, None)
-                await self._fire_turn_scoped_after_providers(context, holder["final"], original_messages)
+                if completed_cleanly:
+                    await self._fire_turn_scoped_after_providers(context, holder["final"], original_messages)
 
         def _finalize(updates: Sequence[AgentResponseUpdate]) -> AgentResponse:
             if holder["final"] is not None:

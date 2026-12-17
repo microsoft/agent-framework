@@ -7,22 +7,37 @@ items". An item is either a content part (``input_text`` / ``input_image``
 / ``input_file``) or a message envelope ``{type: "message", role,
 content: [...]}``. We translate that into an Agent Framework ``Message``
 list and remap the generation-control fields the API also carries into
-``ChatOptions``-shaped keys. App-owned route code decides which options to
-pass through to ``agent.run(...)`` and which request-owned fields to drop.
+``ChatOptions``-shaped keys. ``responses_to_run`` forwards only an allowed set
+of those options; app-owned route code chooses that set.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import logging
+import mimetypes
 import time
 import uuid
 import warnings
-from collections.abc import AsyncIterator, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping, MutableMapping, Sequence
 from copy import copy
-from typing import Any, Literal, cast
+from enum import Enum
+from typing import Any, Final, Literal, cast
 
-from agent_framework import AgentResponse, AgentResponseUpdate, ChatOptions, Content, Message, ResponseStream
+from agent_framework import (
+    AgentResponse,
+    AgentResponseUpdate,
+    ChatOptions,
+    Content,
+    Message,
+    ResponseStream,
+    get_namespaced_value,
+)
 from agent_framework._telemetry import mark_feature_used
+from agent_framework.exceptions import ContentError
+from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework_hosting import AgentRunArgs
 from openai.types.responses import (
     Response as OpenAIResponse,
@@ -38,13 +53,17 @@ from openai.types.responses import (
     ResponseOutputRefusal,
     ResponseOutputText,
 )
+from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from openai.types.responses.response_usage import ResponseUsage
 from pydantic import TypeAdapter, ValidationError
 
 from ._feature_usage import FeatureIndex
 
+logger = logging.getLogger(__name__)
+
 _MODEL_OUTPUT_KIND_KEY = "model_output_kind"
 _MODEL_OUTPUT_REFUSAL = "refusal"
+_PUBLIC_STREAM_FAILURE_MESSAGE = "An internal server error occurred."
 _RESPONSE_OUTPUT_ITEM_ADAPTER: TypeAdapter[Any] = TypeAdapter(ResponseOutputItem)
 _RESPONSE_USAGE_ADAPTER: TypeAdapter[Any] = TypeAdapter(ResponseUsage)
 
@@ -68,14 +87,89 @@ _RESPONSES_STATUSES = frozenset({"completed", "failed", "in_progress", "cancelle
 _STREAMING_TERMINAL_STATUSES = frozenset({"completed", "failed", "incomplete"})
 
 
+class _AllResponsesOptions(Enum):
+    ALL = "all"
+
+    def __repr__(self) -> str:
+        return "ALL_RESPONSES_OPTIONS"
+
+
+ALL_RESPONSES_OPTIONS: Final = _AllResponsesOptions.ALL
+"""Pass as ``allowed_options`` to forward every caller-supplied option to the run."""
+
+DEFAULT_RESPONSES_OPTIONS: Final[frozenset[str]] = frozenset({"temperature", "top_p", "max_tokens", "stop", "seed"})
+"""Options that :func:`responses_to_run` forwards by default, by Agent Framework name.
+
+These options tune generation only. Options that change the model, tools,
+instructions, storage, or the remote service request are not included.
+"""
+
+# Option names a developer may expect to pass through. A dropped option in this
+# bounded set warns once per process; other caller-chosen names log at debug level
+# so untrusted callers cannot grow the warning registry. OpenAI clients always send
+# ``model``, and hosts usually choose the model themselves, so it does not warn.
+_KNOWN_RESPONSES_OPTIONS = frozenset(
+    {
+        _RESPONSES_OPTION_REMAP.get(key, key)
+        for key in ResponseCreateParamsBase.__optional_keys__ | ResponseCreateParamsBase.__required_keys__
+    }
+    | ChatOptions.__optional_keys__
+    | ChatOptions.__required_keys__
+) - {"model"}
+_warned_dropped_options: set[str] = set()
+
+
+def _log_stream_failure(response_id: str, exc: Exception) -> None:
+    """Log a correlated stream failure under the framework's sensitive-data policy."""
+    if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
+        logger.error(
+            "Responses stream failed (phase=stream processing, response_id=%s, error_type=%s).",
+            response_id,
+            type(exc).__name__,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+    else:
+        logger.error(
+            "Responses stream failed (phase=stream processing, response_id=%s, error_type=%s).",
+            response_id,
+            type(exc).__name__,
+        )
+
+
 def _is_refusal_text_content(content: Content) -> bool:
-    return content.type == "text" and content.additional_properties.get(_MODEL_OUTPUT_KIND_KEY) == _MODEL_OUTPUT_REFUSAL
+    return (
+        content.type == "text"
+        and get_namespaced_value(
+            content.additional_properties,
+            "core",
+            _MODEL_OUTPUT_KIND_KEY,
+            content.additional_properties.get(_MODEL_OUTPUT_KIND_KEY),
+        )
+        == _MODEL_OUTPUT_REFUSAL
+    )
+
+
+def _refusal_additional_properties() -> dict[str, Any]:
+    return {
+        "core": {_MODEL_OUTPUT_KIND_KEY: _MODEL_OUTPUT_REFUSAL},
+        _MODEL_OUTPUT_KIND_KEY: _MODEL_OUTPUT_REFUSAL,
+    }
+
+
+def _openai_value(content: Content, key: str, *legacy_keys: str, default: Any = None) -> Any:
+    value = get_namespaced_value(content.additional_properties, "openai", key, None)
+    if value is not None:
+        return value
+    for legacy_key in legacy_keys:
+        if legacy_key in content.additional_properties:
+            return content.additional_properties[legacy_key]
+    return default
 
 
 def _code_interpreter_projection_key(content: Content) -> tuple[str, str] | None:
     if content.type not in {"code_interpreter_tool_call", "code_interpreter_tool_result"}:
         return None
-    call_id = content.call_id or content.additional_properties.get("item_id")
+    call_id = content.call_id or _openai_value(content, "item_id", "item_id")
     if not isinstance(call_id, str) or not call_id:
         return None
     return content.type, call_id
@@ -85,8 +179,8 @@ def _content_from_input_item(item: Mapping[str, Any]) -> Content:
     """Convert a single OpenAI Responses ``input`` item into a :class:`Content` part.
 
     Handles the ``input_text``/``output_text``/``text`` text variants,
-    ``input_image`` URL references, and ``input_file`` references via either
-    a public URL or a hosted ``file_id``. Raises ``ValueError`` for any
+    ``input_image`` URL references, and ``input_file`` references via a public
+    URL, a hosted ``file_id``, or inline ``file_data``. Raises ``ValueError`` for any
     unsupported item type so the surrounding parser can return a 422.
     """
     item_type = item.get("type")
@@ -101,7 +195,7 @@ def _content_from_input_item(item: Mapping[str, Any]) -> Content:
             raise ValueError("refusal requires a non-empty string `refusal`")
         return Content.from_text(
             text=refusal,
-            additional_properties={_MODEL_OUTPUT_KIND_KEY: _MODEL_OUTPUT_REFUSAL},
+            additional_properties=_refusal_additional_properties(),
         )
     if item_type == "input_image":
         image_url: Any = item.get("image_url")
@@ -109,19 +203,76 @@ def _content_from_input_item(item: Mapping[str, Any]) -> Content:
             image_url = cast("Mapping[str, Any]", image_url).get("url")
         if not isinstance(image_url, str) or not image_url:
             raise ValueError("input_image requires a non-empty string `image_url`")
-        return Content.from_uri(uri=image_url, media_type=None if image_url.startswith("data:image/") else "image/*")
+        detail = item.get("detail")
+        return Content.from_uri(
+            uri=image_url,
+            media_type=None if image_url.startswith("data:image/") else "image/*",
+            additional_properties={
+                "openai": {
+                    "content_type": "input_image",
+                    **({"image_detail": detail} if isinstance(detail, str) else {}),
+                },
+                "openai_content_type": "input_image",
+                **({"detail": detail} if isinstance(detail, str) else {}),
+            },
+        )
     if item_type == "input_file":
         file_url = item.get("file_url")
         if file_url is not None:
             if not isinstance(file_url, str) or not file_url:
                 raise ValueError("input_file `file_url` must be a non-empty string")
-            return Content.from_uri(uri=file_url, media_type=item.get("mime_type"))
+            filename = item.get("filename")
+            return Content.from_uri(
+                uri=file_url,
+                media_type=item.get("mime_type"),
+                name=filename if isinstance(filename, str) else None,
+                additional_properties={
+                    "openai": {"content_type": "input_file"},
+                    "openai_content_type": "input_file",
+                    **({"filename": filename} if isinstance(filename, str) else {}),
+                },
+            )
         file_id = item.get("file_id")
         if file_id is not None:
             if not isinstance(file_id, str) or not file_id:
                 raise ValueError("input_file `file_id` must be a non-empty string")
-            return Content(type="hosted_file", file_id=file_id)
-        raise ValueError("input_file requires a non-empty string `file_url` or `file_id`")
+            filename = item.get("filename")
+            return Content.from_hosted_file(
+                file_id=file_id,
+                name=filename if isinstance(filename, str) else None,
+                additional_properties={
+                    "openai": {"content_type": "input_file"},
+                    "openai_content_type": "input_file",
+                    **({"filename": filename} if isinstance(filename, str) else {}),
+                },
+            )
+        file_data = item.get("file_data")
+        if file_data is not None:
+            if not isinstance(file_data, str) or not file_data:
+                raise ValueError("input_file `file_data` must be a non-empty string")
+            filename = item.get("filename")
+            if file_data.startswith("data:"):
+                header, comma, payload = file_data.partition(",")
+                if not comma or not header.endswith(";base64"):
+                    raise ValueError("input_file `file_data` must be a base64 data URI or plain base64")
+            else:
+                # Plain base64 without a data URI prefix; take the media type from the filename.
+                guessed = mimetypes.guess_type(filename)[0] if isinstance(filename, str) else None
+                header, payload = f"data:{guessed or 'application/octet-stream'};base64", file_data
+            try:
+                base64.b64decode(payload, validate=True)
+                return Content.from_uri(
+                    uri=f"{header},{payload}",
+                    name=filename if isinstance(filename, str) else None,
+                    additional_properties={
+                        "openai": {"content_type": "input_file"},
+                        "openai_content_type": "input_file",
+                        **({"filename": filename} if isinstance(filename, str) else {}),
+                    },
+                )
+            except (binascii.Error, ContentError) as exc:
+                raise ValueError(f"input_file `file_data` is not valid base64 data: {exc}") from exc
+        raise ValueError("input_file requires a non-empty string `file_url`, `file_id`, or `file_data`")
     raise ValueError(f"Unsupported Responses input content type: {item_type!r}")
 
 
@@ -262,31 +413,83 @@ def _responses_session_id(
     return value, True
 
 
-def responses_to_run(body: Mapping[str, Any]) -> AgentRunArgs:
+def responses_to_run(
+    body: Mapping[str, Any],
+    *,
+    allowed_options: Collection[str] | Literal[_AllResponsesOptions.ALL] | None = None,
+) -> AgentRunArgs:
     """Convert a Responses request body into Agent Framework run values.
+
+    Request options are caller-controlled. By default only the generation
+    options in :data:`DEFAULT_RESPONSES_OPTIONS` reach ``options``; the
+    function drops every other option, such as ``model``, ``tools``,
+    ``instructions``, or ``store``.
 
     Args:
         body: OpenAI Responses-shaped request body.
+
+    Keyword Args:
+        allowed_options: Agent Framework option names to forward, after the
+            Responses names are mapped (``max_output_tokens`` becomes
+            ``max_tokens`` and ``parallel_tool_calls`` becomes
+            ``allow_multiple_tool_calls``). ``None`` uses
+            :data:`DEFAULT_RESPONSES_OPTIONS` and warns once per process for
+            each well-known option it drops. Pass your own collection, for
+            example ``DEFAULT_RESPONSES_OPTIONS | {"reasoning"}``, to choose
+            the options; dropped options then log at debug level only. Pass
+            :data:`ALL_RESPONSES_OPTIONS` to forward every option.
 
     Returns:
         Arguments corresponding to ``Agent.run``.
 
     Raises:
         ValueError: If the request body has invalid ``input`` or continuation fields.
+        TypeError: If ``allowed_options`` is a string.
     """
     mark_feature_used(FeatureIndex.HOSTING_RESPONSES)
+    if isinstance(allowed_options, str):
+        raise TypeError("allowed_options must be a collection of option names or ALL_RESPONSES_OPTIONS, not a str")
+    warn_on_drop = allowed_options is None
+    if allowed_options is None:
+        allowed_options = DEFAULT_RESPONSES_OPTIONS
     _responses_session_id(body, warn=False)
     messages = messages_from_responses_input(body.get("input"))
     options: dict[str, Any] = {}
+    dropped: list[str] = []
     for key, value in body.items():
         if key in _RESPONSES_RUN_TRANSPORT_KEYS or value is None:
             continue
-        options[_RESPONSES_OPTION_REMAP.get(key, key)] = value
+        option = _RESPONSES_OPTION_REMAP.get(key, key)
+        if allowed_options is ALL_RESPONSES_OPTIONS or option in allowed_options:
+            options[option] = value
+        else:
+            dropped.append(option)
+    if dropped:
+        _report_dropped_options(dropped, warn=warn_on_drop)
     return AgentRunArgs(
         messages=messages,
         options=cast("ChatOptions[Any]", options),
         stream=bool(body.get("stream", False)),
     )
+
+
+def _report_dropped_options(dropped: Sequence[str], *, warn: bool) -> None:
+    if not warn:
+        logger.debug("responses_to_run dropped %d request option(s) outside allowed_options.", len(dropped))
+        return
+    unknown_count = 0
+    for option in dropped:
+        if option not in _KNOWN_RESPONSES_OPTIONS:
+            unknown_count += 1
+        elif option not in _warned_dropped_options:
+            _warned_dropped_options.add(option)
+            warnings.warn(
+                f"responses_to_run dropped the request option {option!r}. Pass allowed_options to forward it.",
+                UserWarning,
+                stacklevel=3,
+            )
+    if unknown_count:
+        logger.debug("responses_to_run dropped %d other request option(s).", unknown_count)
 
 
 def responses_from_run(
@@ -764,12 +967,12 @@ def _function_call_output_item(content: Content, *, status: str) -> ResponseOutp
     return cast(
         ResponseOutputItem,
         ResponseFunctionToolCall(
-            id=content.additional_properties.get("fc_id") if content.additional_properties else None,
+            id=_openai_value(content, "item_id", "fc_id"),
             type="function_call",
             call_id=content.call_id or f"call_{uuid.uuid4().hex}",
             name=content.name or "tool",
             arguments=_arguments_to_str(content.arguments),
-            status=_message_status(status),  # type: ignore[arg-type]
+            status=_message_status(content.status or status),  # type: ignore[arg-type]
         ),
     )
 
@@ -794,7 +997,7 @@ def _function_result_output_item(content: Content, *, status: str) -> ResponseOu
     return cast(
         ResponseOutputItem,
         ResponseFunctionToolCallOutputItem(
-            id=f"fcout_{uuid.uuid4().hex}",
+            id=_content_item_id(content) or f"fcout_{uuid.uuid4().hex}",
             type="function_call_output",
             call_id=content.call_id or f"call_{uuid.uuid4().hex}",
             output=output,
@@ -875,7 +1078,7 @@ def _mcp_result_output_item(content: Content, *, status: str) -> ResponseOutputI
 
 def _shell_call_output_item(content: Content, *, status: str) -> ResponseOutputItem:
     return _response_output_item({
-        "id": content.additional_properties.get("item_id") or f"shell_{uuid.uuid4().hex}",
+        "id": _openai_value(content, "item_id", "item_id") or f"shell_{uuid.uuid4().hex}",
         "type": "shell_call",
         "call_id": content.call_id or f"call_{uuid.uuid4().hex}",
         "action": {
@@ -899,7 +1102,7 @@ def _shell_result_output_item(content: Content, *, status: str) -> ResponseOutpu
             outputs.append({"stdout": item.stdout or "", "stderr": item.stderr or "", "outcome": outcome})
 
     return _response_output_item({
-        "id": content.additional_properties.get("item_id") or f"shellout_{uuid.uuid4().hex}",
+        "id": _openai_value(content, "item_id", "item_id") or f"shellout_{uuid.uuid4().hex}",
         "type": "shell_call_output",
         "call_id": content.call_id or f"call_{uuid.uuid4().hex}",
         "output": outputs,
@@ -913,11 +1116,9 @@ def _function_approval_request_output_item(content: Content) -> ResponseOutputIt
     return _response_output_item({
         "id": content.id or f"approval_{uuid.uuid4().hex}",
         "type": "mcp_approval_request",
-        "server_label": (
-            function_call.additional_properties.get("server_label", "agent_framework")
-            if function_call is not None
-            else "agent_framework"
-        ),
+        "server_label": function_call.server_name
+        if function_call is not None and function_call.server_name
+        else "agent_framework",
         "name": function_call.name if function_call is not None and function_call.name else "tool",
         "arguments": _arguments_to_str(function_call.arguments if function_call is not None else None),
     })
@@ -992,21 +1193,24 @@ def _image_generation_content_result(content: Content) -> str | None:
 
 
 def _content_item_id(content: Content, result_content: Content | None = None) -> str | None:
-    item_id = content.additional_properties.get("item_id")
+    item_id = _openai_value(content, "item_id", "item_id")
     if isinstance(item_id, str) and item_id:
         return item_id
     if result_content is not None:
-        result_item_id = result_content.additional_properties.get("item_id")
+        result_item_id = _openai_value(result_content, "item_id", "item_id")
         if isinstance(result_item_id, str) and result_item_id:
             return result_item_id
-    return content.call_id or (result_content.call_id if result_content is not None else None)
+    return None
 
 
 def _content_property(content: Content, result_content: Content | None, key: str) -> Any:
-    if key in content.additional_properties:
-        return content.additional_properties[key]
-    if result_content is not None and key in result_content.additional_properties:
-        return result_content.additional_properties[key]
+    value = _openai_value(content, key, key)
+    if value is not None:
+        return value
+    if result_content is not None:
+        value = _openai_value(result_content, key, key)
+        if value is not None:
+            return value
     return None
 
 
@@ -1177,6 +1381,21 @@ async def responses_from_streaming_run(
         if part_type == "refusal":
             return {"type": "refusal", "refusal": text}
         return {"type": "output_text", "text": text, "annotations": []}
+
+    def consume_text_update(text: str, merge_mode: Literal["append", "replace"] | None) -> str:
+        nonlocal content_text
+        if merge_mode != "replace":
+            content_text += text
+            return text
+
+        previous = content_text
+        if text.startswith(previous):
+            content_text = text
+            return text[len(previous) :]
+        if not previous:
+            content_text = text
+            return text
+        raise RuntimeError("Cannot project a divergent replacement text snapshot onto an append-only Responses stream.")
 
     def close_content_part() -> list[str]:
         nonlocal content_type, content_text
@@ -1379,8 +1598,8 @@ async def responses_from_streaming_run(
                     for stream_event in close_content_part():
                         yield stream_event
                     yield open_content_part(requested_content_type)
-                content_text += text
-                if not text:
+                delta = consume_text_update(text, content.merge_mode)
+                if not delta:
                     continue
                 delta_type = (
                     "response.refusal.delta" if requested_content_type == "refusal" else "response.output_text.delta"
@@ -1389,7 +1608,7 @@ async def responses_from_streaming_run(
                     "item_id": message_id,
                     "output_index": output_index,
                     "content_index": content_index,
-                    "delta": text,
+                    "delta": delta,
                 }
                 if requested_content_type == "output_text":
                     delta_payload["logprobs"] = []
@@ -1414,6 +1633,7 @@ async def responses_from_streaming_run(
         terminal_event_type = f"response.{status}"
         yield event(terminal_event_type, response=payload)
     except Exception as exc:
+        _log_stream_failure(response_id, exc)
         for stream_event in close_message("incomplete"):
             yield stream_event
         partial_contents = [
@@ -1432,7 +1652,7 @@ async def responses_from_streaming_run(
             "metadata": {},
             "error": {
                 "code": "server_error",
-                "message": str(exc),
+                "message": _PUBLIC_STREAM_FAILURE_MESSAGE,
             },
         }
         if conversation_id is not None:
@@ -1446,6 +1666,8 @@ async def responses_from_streaming_run(
 
 
 __all__ = [
+    "ALL_RESPONSES_OPTIONS",
+    "DEFAULT_RESPONSES_OPTIONS",
     "create_response_id",
     "messages_from_responses_input",
     "responses_from_run",
