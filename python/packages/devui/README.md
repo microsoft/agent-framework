@@ -360,6 +360,8 @@ devui ./agents --mode user --host 0.0.0.0 --auth-token "<secure-dev-token>"
 ```
 
 Do not use `--no-auth` with `0.0.0.0`, LAN IPs, or hostnames. That configuration fails closed before startup.
+Even on loopback, `--no-auth` removes protection against HTTP requests sent by hostile websites to local DevUI.
+Use it only in an isolated loopback development environment.
 
 **Security features:**
 
@@ -370,6 +372,8 @@ Do not use `--no-auth` with `0.0.0.0`, LAN IPs, or hostnames. That configuration
 - Only loads entities from local directories or in-memory registration
 - No remote code execution capabilities
 - Binds to localhost (127.0.0.1) by default
+- Responses include `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, so other sites
+  cannot embed DevUI in a frame (clickjacking protection)
 
 **Best practices:**
 
