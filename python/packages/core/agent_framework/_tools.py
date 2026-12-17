@@ -7507,7 +7507,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     _add_usage_with_provenance(
                         completed_usage,
                         cumulative_unmeasured,
-                        _with_unreported_counts(turn_usage, turn_unmeasured),
+                        (turn_usage and _with_unreported_counts(turn_usage, turn_unmeasured)),
                     ),
                     cumulative_unmeasured,
                 )
@@ -7524,11 +7524,19 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             projected_update.contents = projected_contents
             return projected_update
 
+        def reported_usage(turn_response: ChatResponse[Any]) -> UsageDetails | None:
+            """Return one finalized turn's usage with never-reported counts kept as None."""
+            usage = turn_response.usage_details
+            unmeasured = turn_response._unmeasured_usage_counts  # pyright: ignore[reportPrivateUsage]
+            return usage and _with_unreported_counts(usage, unmeasured)
+
         def finish_usage_turn(final_usage: UsageDetails | None) -> ChatResponseUpdate | None:
             """Complete one provider turn and emit a correction if its final usage was not streamed."""
             nonlocal completed_usage, turn_usage, last_projected_usage
             turn_total = (
-                final_usage if final_usage is not None else _with_unreported_counts(turn_usage, turn_unmeasured)
+                final_usage
+                if final_usage is not None
+                else (turn_usage and _with_unreported_counts(turn_usage, turn_unmeasured))
             )
             turn_unmeasured.clear()
             if turn_total is None:
@@ -7774,9 +7782,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 recovery_enabled=recovery_enabled,
             )
             caller_owned_results = False
-            if usage_correction := finish_usage_turn(
-                _with_unreported_counts(response.usage_details, response._unmeasured_usage_counts)  # pyright: ignore[reportPrivateUsage]
-            ):
+            if usage_correction := finish_usage_turn(reported_usage(response)):
                 yield usage_correction
             fallback_added = False
             if options.get("tool_choice") == "none" and budget_state.get("truncated"):
@@ -7904,9 +7910,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             prepared_messages,
             recovery_enabled=recovery_enabled,
         )
-        if usage_correction := finish_usage_turn(
-            _with_unreported_counts(final_response.usage_details, final_response._unmeasured_usage_counts)  # pyright: ignore[reportPrivateUsage]
-        ):
+        if usage_correction := finish_usage_turn(reported_usage(final_response)):
             yield usage_correction
         fallback_added = _ensure_function_invocation_limit_fallback_response(final_response)
         self._update_function_invocation_continuation_state(

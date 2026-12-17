@@ -2285,23 +2285,9 @@ class Content:
         return self.arguments  # type: ignore[return-value]
 
 
-@overload
-def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails: ...
-
-
-@overload
-def _with_unreported_counts(usage: None, unmeasured: set[str]) -> None: ...
-
-
-@overload
-def _with_unreported_counts(usage: UsageDetails | None, unmeasured: set[str]) -> UsageDetails | None: ...
-
-
-def _with_unreported_counts(  # pyright: ignore[reportUnusedFunction]
-    usage: UsageDetails | None, unmeasured: set[str]
-) -> UsageDetails | None:
+def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails:  # pyright: ignore[reportUnusedFunction]
     """Return ``usage`` with the never-reported counts in ``unmeasured`` restored to ``None``."""
-    if usage is None or not unmeasured.intersection(usage):
+    if not unmeasured.intersection(usage):
         return usage
     return cast(UsageDetails, {key: None if key in unmeasured else value for key, value in usage.items()})
 

@@ -2209,7 +2209,8 @@ async def test_streaming_loop_budget_cancellation_during_timeout_cleanup_keeps_f
 
     async def consume() -> None:
         assert (await anext(response_stream)).text == "partial"
-        await asyncio.sleep(duration)
+        # Windows timers can wake up to one clock tick early, so sleep clearly past the deadline.
+        await asyncio.sleep(duration + 0.1)
         await anext(response_stream)
 
     pending = asyncio.create_task(consume())
