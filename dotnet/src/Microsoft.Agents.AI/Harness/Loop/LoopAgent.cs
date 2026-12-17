@@ -77,7 +77,7 @@ public sealed class LoopAgent : DelegatingAIAgent
     private readonly string? _onBehalfOfAuthorName;
     private readonly bool _excludeOnBehalfOfMessages;
     private readonly bool _nonStreamingReturnsLastResponseOnly;
-    private readonly System.Func<AgentSession, CancellationToken, ValueTask>? _sessionCreatedCallback;
+    private readonly Func<AgentSession, CancellationToken, ValueTask>? _sessionCreatedCallback;
     private readonly ILogger _logger;
 
     /// <summary>
@@ -87,8 +87,8 @@ public sealed class LoopAgent : DelegatingAIAgent
     /// <param name="evaluator">The <see cref="LoopEvaluator"/> that decides whether to re-invoke the agent.</param>
     /// <param name="options">Optional configuration for the loop. When <see langword="null"/>, defaults are used.</param>
     /// <param name="loggerFactory">Optional factory used to create the loop's logger.</param>
-    /// <exception cref="System.ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluator"/> is <see langword="null"/>.</exception>
-    /// <exception cref="System.ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluator"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
     public LoopAgent(AIAgent innerAgent, LoopEvaluator evaluator, LoopAgentOptions? options = null, ILoggerFactory? loggerFactory = null)
         : this(innerAgent, [Throw.IfNull(evaluator)], options, loggerFactory)
     {
@@ -104,9 +104,9 @@ public sealed class LoopAgent : DelegatingAIAgent
     /// </param>
     /// <param name="options">Optional configuration for the loop. When <see langword="null"/>, defaults are used.</param>
     /// <param name="loggerFactory">Optional factory used to create the loop's logger.</param>
-    /// <exception cref="System.ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluators"/> is <see langword="null"/>, or <paramref name="evaluators"/> contains a <see langword="null"/> element.</exception>
-    /// <exception cref="System.ArgumentException"><paramref name="evaluators"/> is empty.</exception>
-    /// <exception cref="System.ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluators"/> is <see langword="null"/>, or <paramref name="evaluators"/> contains a <see langword="null"/> element.</exception>
+    /// <exception cref="ArgumentException"><paramref name="evaluators"/> is empty.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
     public LoopAgent(AIAgent innerAgent, IEnumerable<LoopEvaluator> evaluators, LoopAgentOptions? options = null, ILoggerFactory? loggerFactory = null)
         : base(innerAgent)
     {
@@ -114,7 +114,7 @@ public sealed class LoopAgent : DelegatingAIAgent
         LoopEvaluator[] evaluatorArray = evaluators.ToArray();
         if (evaluatorArray.Length == 0)
         {
-            throw new System.ArgumentException("At least one evaluator must be supplied.", nameof(evaluators));
+            throw new ArgumentException("At least one evaluator must be supplied.", nameof(evaluators));
         }
 
         foreach (LoopEvaluator item in evaluatorArray)
@@ -421,7 +421,7 @@ public sealed class LoopAgent : DelegatingAIAgent
             // is no iteration response to inherit from, generate a ResponseId so they still group together downstream.
             if (surfacedPending)
             {
-                string fallbackResponseId = System.Guid.NewGuid().ToString("N");
+                string fallbackResponseId = Guid.NewGuid().ToString("N");
                 foreach (ChatMessage surfaced in currentSurfaced)
                 {
                     yield return CreateOnBehalfOfUpdate(surfaced, fallbackResponseId);
@@ -549,7 +549,7 @@ public sealed class LoopAgent : DelegatingAIAgent
         => new(message.Role, message.Contents)
         {
             AuthorName = message.AuthorName,
-            MessageId = message.MessageId is { Length: > 0 } messageId ? messageId : System.Guid.NewGuid().ToString("N"),
+            MessageId = message.MessageId is { Length: > 0 } messageId ? messageId : Guid.NewGuid().ToString("N"),
             ResponseId = responseId,
         };
 
@@ -583,7 +583,7 @@ public sealed class LoopAgent : DelegatingAIAgent
             string? latest = feedback.Count > 0 ? feedback[feedback.Count - 1] : null;
             if (!string.IsNullOrWhiteSpace(latest))
             {
-                var feedbackMessage = new ChatMessage(ChatRole.User, latest) { AuthorName = this._onBehalfOfAuthorName, MessageId = System.Guid.NewGuid().ToString("N") };
+                var feedbackMessage = new ChatMessage(ChatRole.User, latest) { AuthorName = this._onBehalfOfAuthorName, MessageId = Guid.NewGuid().ToString("N") };
                 messages.Add(feedbackMessage);
                 surfaced.Add(feedbackMessage);
             }
@@ -605,7 +605,7 @@ public sealed class LoopAgent : DelegatingAIAgent
             }
         }
 
-        return any ? new ChatMessage(ChatRole.User, body.ToString()) { AuthorName = this._onBehalfOfAuthorName, MessageId = System.Guid.NewGuid().ToString("N") } : null;
+        return any ? new ChatMessage(ChatRole.User, body.ToString()) { AuthorName = this._onBehalfOfAuthorName, MessageId = Guid.NewGuid().ToString("N") } : null;
     }
 
     /// <summary>
