@@ -9,7 +9,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Mutable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from copy import deepcopy
 from functools import partial
-from inspect import isawaitable
+from inspect import isasyncgenfunction, isawaitable, iscoroutinefunction
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -696,6 +696,9 @@ class BaseAgent(SerializationMixin):
         Returns:
             A FunctionTool that can be used as a tool by other agents.
 
+        Raises:
+            ValueError: If return_mode is unsupported or the extractor is detected as asynchronous.
+
         Note:
             Child function approvals are not propagated into the calling agent.
             Configure ToolApprovalMiddleware with runtime auto-approval rules on
@@ -738,7 +741,14 @@ class BaseAgent(SerializationMixin):
         if not isinstance(self, SupportsAgentRun):
             raise TypeError(f"Agent {self.__class__.__name__} must implement SupportsAgentRun to be used as a tool")
 
-        if not callable(return_mode) and return_mode not in ("all", "last"):
+        call_method = type(return_mode).__call__ if callable(return_mode) else None
+        if (
+            iscoroutinefunction(return_mode)
+            or isasyncgenfunction(return_mode)
+            or iscoroutinefunction(call_method)
+            or isasyncgenfunction(call_method)
+            or (not callable(return_mode) and return_mode not in ("all", "last"))
+        ):
             raise ValueError('return_mode must be "all", "last", or a synchronous callable returning str.')
 
         tool_name = name or _sanitize_agent_name(self.name)

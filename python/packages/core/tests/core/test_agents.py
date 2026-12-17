@@ -2281,7 +2281,31 @@ async def test_chat_agent_as_tool_return_last_without_final_text(response_update
     assert result[0].text == ""
 
 
-@pytest.mark.parametrize("return_mode", ["unknown", "LAST", None, 0])
+class _CoroutineExtractor:
+    @staticmethod
+    async def __call__(response: AgentResponse) -> str:
+        return response.text
+
+
+class _AsyncGeneratorExtractor:
+    @staticmethod
+    async def __call__(response: AgentResponse) -> AsyncIterable[str]:
+        yield response.text
+
+
+@pytest.mark.parametrize(
+    "return_mode",
+    [
+        "unknown",
+        "LAST",
+        None,
+        0,
+        pytest.param(_CoroutineExtractor.__call__, id="coroutine-function"),
+        pytest.param(_AsyncGeneratorExtractor.__call__, id="async-generator-function"),
+        pytest.param(_CoroutineExtractor(), id="coroutine-callable"),
+        pytest.param(_AsyncGeneratorExtractor(), id="async-generator-callable"),
+    ],
+)
 def test_chat_agent_as_tool_rejects_invalid_return_mode(return_mode: Any) -> None:
     client = MockBaseChatClient()
     agent = Agent(client=client, name="ChildAgent")
