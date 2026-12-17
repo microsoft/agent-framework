@@ -941,7 +941,7 @@ class _ClientMCPConnection:
             from mcp.client.extensions.skills import Skills
             from mcp.shared.skills import EXTENSION_ID
         except ImportError:
-            # Supported MCP SDK releases without the Skills extension can only use the legacy index.
+            # MCP SDK releases without the Skills extension cannot list skills.
             return None
 
         server_extensions = self._client.server_capabilities.extensions
@@ -1006,7 +1006,7 @@ class _SessionMCPConnection:
         return await self._session.read_resource(uri)
 
     def skills_extension(self) -> SkillsClient | None:
-        """ClientSession connections have no extension support and use the legacy skills index."""
+        """ClientSession connections have no extension support."""
         return None
 
 
@@ -1722,15 +1722,15 @@ class MCPTool:
         carry this tool's ``name`` as their server identity and stay bound to the
         Client they were listed on.
 
-        Discovery uses ``skills/list`` only when the Client registered the SDK
-        ``Skills()`` extension and the server advertises it. Framework-created
-        Clients register it when the tool is created with
-        ``extensions=["skills"]``; a caller-supplied ``mcp_client`` must
-        already include it. A deprecated caller-owned ``ClientSession`` uses only the
-        legacy ``skill://index.json`` index.
+        Discovery uses only ``skills/list``: the Client must register the SDK
+        ``Skills()`` extension and the server must advertise it; otherwise the
+        source logs a warning and returns no skills. A tool that creates its own
+        Client must be created with ``extensions=["skills"]``; a caller-supplied
+        ``mcp_client`` must already include it. A deprecated caller-owned
+        ``ClientSession`` is not supported.
 
         Args:
-            options: Discovery, resource, and archive limits for the source. Defaults
+            options: Discovery and resource limits for the source. Defaults
                 to ``MCPSkillsSourceOptions()``. The tool owns the connection and
                 server label.
 
@@ -1738,6 +1738,8 @@ class MCPTool:
             An :class:`MCPSkillsSource` for use with :class:`SkillsProvider`.
 
         Raises:
+            ValueError: If this tool creates its own Client without
+                ``extensions=["skills"]``.
             RuntimeError: When the source is read while this tool is disconnected.
 
         Examples:
@@ -1758,6 +1760,14 @@ class MCPTool:
         result_adapter_factory: _SkillResultAdapterFactory | None,
     ) -> MCPSkillsSource:
         from ._skills import MCPSkillsSource
+
+        connection = self._connection
+        framework_owned = connection is None or connection.is_framework_owned
+        if framework_owned and "skills" not in self._extensions:
+            raise ValueError(
+                f"MCP tool '{self.name}' cannot provide MCP Skills without the Skills extension. "
+                'Construct the tool with `extensions=["skills"]`.'
+            )
 
         return MCPSkillsSource(
             server_label=self.name,

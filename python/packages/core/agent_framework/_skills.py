@@ -48,7 +48,6 @@ import asyncio
 import base64
 import hashlib
 import inspect
-import io
 import json
 import logging
 import math
@@ -57,7 +56,6 @@ import re
 import secrets
 import time
 import weakref
-import zipfile
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
@@ -65,14 +63,12 @@ from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
-from enum import Enum
 from functools import lru_cache, partial
 from html import escape as xml_escape
 from itertools import takewhile
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import (
-    IO,
     TYPE_CHECKING,
     Any,
     ClassVar,
@@ -4729,112 +4725,37 @@ def _mcp_join_text(result: ReadResourceResult) -> str:
     return "\n".join(c.text for c in result.contents if isinstance(c, _TextResourceContents))
 
 
-def _mcp_first_blob(result: ReadResourceResult) -> tuple[bytes, str | None] | None:
-    """Extract the first binary (blob) resource content from a read result.
-
-    Args:
-        result: The result returned by the MCP server's ``resources/read`` request.
-
-    Returns:
-        A ``(data, mime_type)`` tuple for the first :class:`~mcp.types.BlobResourceContents`
-        in *result*, or ``None`` when the result carries no binary content or the blob
-        cannot be base64-decoded.
-    """
-    from mcp.types import BlobResourceContents
-
-    for content in result.contents:
-        if isinstance(content, BlobResourceContents):
-            blob = content.blob
-            # Strip a data-URI prefix if present (some servers send full data URIs).
-            if blob.startswith("data:"):
-                blob = blob.split(",", 1)[-1]
-            try:
-                data = base64.b64decode(blob)
-            except ValueError:
-                # binascii.Error (invalid base64) subclasses ValueError.
-                logger.warning("Failed to base64-decode blob resource content from the MCP server.", exc_info=True)
-                return None
-            return data, content.mime_type
-    return None
+_MCP_SKILLS_CLIENT_SESSION_MESSAGE: Final[str] = (
+    "MCPSkillsSource requires a high-level `mcp.Client` with the Skills extension registered; low-level "
+    "`ClientSession` connections are not supported. See https://github.com/microsoft/agent-framework/issues/9452."
+)
 
 
-class _McpSkillIndexEntry:  # ruff:ignore[class-as-data-structure]
-    """A single entry in the ``skill://index.json`` discovery document.
+def _require_mcp_client(client: object) -> None:
+    from mcp import Client as MCPClient
 
-    All fields are optional to support lenient deserialization; callers
-    validate required fields before use.
-    """
-
-    def __init__(
-        self,
-        *,
-        name: str | None = None,
-        type: str | None = None,
-        description: str | None = None,
-        url: str | None = None,
-        digest: str | None = None,
-    ) -> None:
-        self.name = name
-        self.type = type
-        self.description = description
-        self.url = url
-        self.digest = digest
+    if not isinstance(client, MCPClient):
+        raise TypeError(_MCP_SKILLS_CLIENT_SESSION_MESSAGE)
 
 
-class _McpSkillIndex:
-    """DTO for the ``skill://index.json`` discovery document.
-
-    Represents the Agent Skills Discovery v0.2.0 schema as bound to MCP
-    by SEP-2640.
-    """
-
-    def __init__(
-        self,
-        *,
-        schema: str | None = None,
-        skills: list[_McpSkillIndexEntry] | None = None,
-    ) -> None:
-        self.schema = schema
-        self.skills: list[_McpSkillIndexEntry] = skills if skills is not None else []
-
-
-def _parse_mcp_skill_index(text: str) -> _McpSkillIndex:
-    """Parse a JSON string into a :class:`_McpSkillIndex`.
-
-    Args:
-        text: Raw JSON text from ``skill://index.json``.
-
-    Returns:
-        A populated :class:`_McpSkillIndex` instance.
-
-    Raises:
-        json.JSONDecodeError: If the text is not valid JSON.
-        ValueError: If the top-level value is not a JSON object.
-    """
-    raw: dict[str, Any] = json.loads(text)
-
-    if not isinstance(raw, dict):
-        raise ValueError("skill://index.json must be a JSON object")
-
-    entries: list[_McpSkillIndexEntry] = []
-
-    raw_skills: list[Any] = raw.get("skills") or []
-
-    for item in raw_skills:
-        if isinstance(item, dict):
-            d = cast(dict[str, Any], item)
-
-            entries.append(
-                _McpSkillIndexEntry(
-                    name=d.get("name"),
-                    type=d.get("type"),
-                    description=d.get("description"),
-                    url=d.get("url"),
-                    digest=d.get("digest"),
-                )
-            )
-
-    return _McpSkillIndex(schema=raw.get("$schema"), skills=entries)
+def _mcp_skills_unavailable_reason(client: Client) -> str:
+    """Explain why ``skills/list`` cannot be used on a Client."""
+    try:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import EXTENSION_ID
+    except ImportError:
+        return "MCP skills are unavailable: the installed MCP SDK does not include the Skills extension."
+    try:
+        client.extension(Skills)
+    except ValueError:
+        return (
+            "MCP skills are unavailable: the Client did not register the Skills extension. "
+            'Create the MCP tool with `extensions=["skills"]`, or pass `Skills()` to your `mcp.Client`.'
+        )
+    server_extensions = client.server_capabilities.extensions
+    if not isinstance(server_extensions, Mapping) or server_extensions.get(EXTENSION_ID) is None:
+        return "MCP skills are unavailable: the MCP server does not advertise the Skills extension."
+    return "MCP skills are unavailable on this connection."
 
 
 def _resolve_mcp_connection_provider(
@@ -4971,8 +4892,7 @@ class MCPSkill(Skill):
     """A :class:`Skill` whose ``SKILL.md`` and supporting files are MCP resources.
 
     :class:`MCPSkillsSource` creates these from Skills-extension ``skills/list``
-    results or, for servers without the extension, from ``skill://index.json``
-    discovery metadata. :meth:`get_content` fetches the full ``SKILL.md`` content
+    results. :meth:`get_content` fetches the full ``SKILL.md`` content
     from the MCP server on demand via ``resources/read``.
 
     Per SEP-2640, resources referenced inside SKILL.md are fetched on demand
@@ -5395,7 +5315,7 @@ class _ListedMCPSkill(MCPSkill):
 
     Construction performs no I/O and does not discover or enable extensions.
     :class:`MCPSkillsSource` supplies a descriptor returned by ``skills/list`` and
-    the already-entered high-level Client it was listed on. Unlike legacy MCPSkill instances, this object never follows
+    the already-entered high-level Client it was listed on. Unlike plain MCPSkill instances, this object never follows
     a connection provider to a replacement connection. Its manifest belongs only to this descriptor on this
     connection. Every read is re-verified; response caching is left to the MCP SDK Client.
 
@@ -5699,497 +5619,8 @@ class _ListedMCPSkill(MCPSkill):
         self._resource_uris = frozenset(metadata)
 
 
-_DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
-"""Default maximum number of files that may be extracted from a single archive skill."""
-
-_DEFAULT_ARCHIVE_MAX_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
-"""Default maximum size, in bytes, of a downloaded archive skill resource."""
-
-_DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
-"""Default maximum total uncompressed size, in bytes, of all files extracted from an archive skill."""
-
 _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS: Final[int] = 10
 """Default total time allowed for retrieving the MCP skills catalog."""
-
-_ARCHIVE_READ_BUFFER_SIZE: Final[int] = 81920
-
-
-class _ArchiveFormat(Enum):
-    """The archive container formats supported during archive skill discovery."""
-
-    UNKNOWN = "unknown"
-    ZIP = "zip"
-
-
-def _detect_archive_format(data: bytes, media_type: str | None, url: str | None) -> _ArchiveFormat:
-    """Determine the archive format from magic bytes, media type, and URL suffix.
-
-    Magic-number sniffing takes precedence as it is the most reliable signal; the
-    advertised media type and finally the URL suffix are used as fallbacks.
-
-    Args:
-        data: The raw archive bytes.
-        media_type: The advertised MIME type, if any.
-        url: The resource URL the archive was read from, if any.
-
-    Returns:
-        The detected :class:`_ArchiveFormat`, or :attr:`_ArchiveFormat.UNKNOWN`.
-    """
-    # Reject gzip by signature before considering potentially incorrect MIME type or URL hints.
-    if len(data) >= 2 and data[0] == 0x1F and data[1] == 0x8B:
-        return _ArchiveFormat.UNKNOWN
-
-    if len(data) >= 4 and data[0] == 0x50 and data[1] == 0x4B and data[2] in (0x03, 0x05, 0x07):
-        return _ArchiveFormat.ZIP
-
-    media = (media_type or "").strip().lower()
-    if media in ("application/zip", "application/x-zip-compressed"):
-        return _ArchiveFormat.ZIP
-
-    lowered = (url or "").lower()
-    if lowered.endswith(".zip"):
-        return _ArchiveFormat.ZIP
-
-    return _ArchiveFormat.UNKNOWN
-
-
-def _normalize_archive_member_name(entry_path: str) -> str | None:
-    """Normalize an archive member path to a safe relative POSIX path, or ``None``.
-
-    A member whose path attempts to escape the skill namespace via a parent-traversal
-    (``..``) segment is treated as a hostile archive and raises, aborting extraction of
-    the whole skill (consistent with how the file-count and uncompressed-size limits
-    reject a malformed archive). Absolute/rooted paths are neutralized to relative, and
-    degenerate non-file entries that cannot escape (empty names, or paths that resolve to
-    nothing such as ``.`` or ``/``) return ``None`` so the caller skips just that member.
-    No filesystem is touched; the returned name is used only as an in-memory resource key.
-
-    Args:
-        entry_path: The archive-relative path of the member.
-
-    Returns:
-        A cleaned forward-slash-separated relative path, or ``None`` when the member is a
-        degenerate non-file entry that should be skipped.
-
-    Raises:
-        ValueError: If the member path attempts a path-traversal ("zip-slip") escape via
-            a ``..`` parent-traversal segment.
-    """
-    if not entry_path or not entry_path.strip():
-        return None
-
-    normalized = entry_path.replace("\\", "/").lstrip("/")
-    if any(segment == ".." for segment in normalized.split("/")):
-        raise ValueError(f"Skill archive member '{entry_path}' attempts to escape the skill namespace.")
-
-    parts = [segment for segment in normalized.split("/") if segment not in ("", ".")]
-    if not parts:
-        return None
-
-    return "/".join(parts)
-
-
-def _read_member_with_limit(source: IO[bytes], remaining_bytes: int) -> tuple[bytes, int]:
-    """Read one archive member fully into memory within a shared uncompressed-byte budget.
-
-    Counts bytes actually produced by the decompressor rather than trusting archive
-    metadata, the authoritative defense against decompression bombs. The member is read
-    in chunks so the running budget is enforced before the whole member is materialized.
-
-    Args:
-        source: The (possibly decompressing) input stream for a single member.
-        remaining_bytes: The remaining uncompressed-byte budget shared across the archive.
-
-    Returns:
-        A ``(data, remaining_bytes)`` tuple: the member's bytes and the budget left after
-        reading it.
-
-    Raises:
-        ValueError: If the remaining budget is exhausted.
-    """
-    chunks: list[bytes] = []
-    while True:
-        chunk = source.read(_ARCHIVE_READ_BUFFER_SIZE)
-        if not chunk:
-            break
-        remaining_bytes -= len(chunk)
-        if remaining_bytes < 0:
-            raise ValueError("Skill archive exceeds the maximum allowed uncompressed size.")
-        chunks.append(chunk)
-    return b"".join(chunks), remaining_bytes
-
-
-def _extract_archive_to_memory(
-    data: bytes,
-    archive_format: _ArchiveFormat,
-    max_file_count: int,
-    max_uncompressed_size_bytes: int,
-) -> dict[str, bytes]:
-    """Extract an archive's regular files into an in-memory ``{relative-path: bytes}`` mapping.
-
-    Supports ZIP payloads. A member that attempts to escape the skill namespace via a
-    ``..`` parent-traversal ("zip-slip") aborts extraction of the whole archive by
-    raising. Extraction is bounded by a maximum file count and total uncompressed size
-    to mitigate decompression-bomb attacks. No filesystem is touched.
-    Duplicate normalized member paths reject the archive.
-
-    Args:
-        data: The raw archive bytes.
-        archive_format: The detected container format.
-        max_file_count: The maximum number of files that may be extracted.
-        max_uncompressed_size_bytes: The maximum total uncompressed size, in bytes.
-
-    Returns:
-        A mapping of forward-slash-separated relative paths to file bytes.
-
-    Raises:
-        ValueError: If the format is unknown, a limit is exceeded, or a member attempts
-            a path-traversal ("zip-slip") escape, or two members normalize to the same path.
-        OSError: If the payload cannot be read.
-        zipfile.BadZipFile: If a ZIP payload is malformed.
-    """
-    if archive_format is _ArchiveFormat.ZIP:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            return _extract_zip_to_memory(archive, max_file_count, max_uncompressed_size_bytes)
-    raise ValueError(f"Unsupported skill archive format '{archive_format}'. Use ZIP instead.")
-
-
-def _extract_zip_to_memory(
-    archive: zipfile.ZipFile,
-    max_file_count: int,
-    max_uncompressed_size_bytes: int,
-) -> dict[str, bytes]:
-    """Read regular files from a ZIP archive into memory. See :func:`_extract_archive_to_memory`."""
-    remaining_bytes = max_uncompressed_size_bytes
-    files: dict[str, bytes] = {}
-    file_count = 0
-
-    for info in archive.infolist():
-        if info.is_dir():
-            continue
-
-        file_count += 1
-        if file_count > max_file_count:
-            raise ValueError(f"Skill archive exceeds the maximum allowed file count ({max_file_count}).")
-
-        name = _normalize_archive_member_name(info.filename)
-        if name is None:
-            continue
-        if name in files:
-            raise ValueError(f"Duplicate archive member {info.filename!r}: normalized path {name!r}.")
-
-        with archive.open(info) as source:
-            content, remaining_bytes = _read_member_with_limit(source, remaining_bytes)
-        files[name] = content
-
-    return files
-
-
-class _ArchiveEntryLoader:
-    """Loads ``archive``-type ``skill://index.json`` entries entirely in memory.
-
-    Each entry's ``url`` points to a ZIP archive resource, which is unpacked **in memory** into a
-    :class:`FileSkill` whose ``SKILL.md`` body drives the skill and whose sibling files
-    (matching the configured resource extensions, within the configured depth) become
-    in-memory :class:`InlineSkillResource` resources. Nothing is written to disk, so
-    there are no temporary directories to create, own, or prune.
-
-    Bundled scripts are never surfaced as runnable scripts: only files matching the
-    resource extensions become readable resources; a script file is at most a readable
-    resource, never a :class:`SkillScript`.
-
-    Extraction is hardened against path-traversal ("zip-slip") member names,
-    oversized downloads, excessive file counts, and decompression bombs.
-    Duplicate normalized member paths reject the archive, and resource names that
-    differ only by case reject the skill.
-    Supplied SHA-256 digests are verified before extraction; archives without
-    a digest remain supported.
-    """
-
-    def __init__(
-        self,
-        *,
-        resource_extensions: tuple[str, ...] | None,
-        resource_search_depth: int,
-        max_file_count: int,
-        max_size_bytes: int,
-        max_uncompressed_size_bytes: int,
-        result_adapter_factory: _SkillResultAdapterFactory | None,
-        operation_scope: _MCPSkillsOperationScope,
-    ) -> None:
-        self._result_adapter_factory = result_adapter_factory
-        self._operation_scope = operation_scope
-        self._resource_extensions: tuple[str, ...] = (
-            resource_extensions if resource_extensions is not None else DEFAULT_RESOURCE_EXTENSIONS
-        )
-        self._resource_search_depth = resource_search_depth
-        self._max_file_count = max_file_count
-        self._max_size_bytes = max_size_bytes
-        self._max_uncompressed_size_bytes = max_uncompressed_size_bytes
-
-    async def load(
-        self,
-        entries: list[_McpSkillIndexEntry],
-        context: SkillsSourceContext,
-        *,
-        connection: _MCPConnection,
-    ) -> list[Skill]:
-        """Download and unpack every valid archive entry into an in-memory skill.
-
-        Args:
-            entries: The ``archive`` index entries. May be empty.
-            context: Accepted for symmetry with the skill-md path; unused, since archive
-                discovery does not depend on the invoking agent or session.
-
-        Keyword Args:
-            connection: The connection selected for this discovery pass.
-
-        Returns:
-            A list of discovered :class:`FileSkill` instances (in-memory backed).
-        """
-        skills: list[Skill] = []
-        seen_names: set[str] = set()
-
-        for entry in entries:
-            if not entry.name or not entry.name.strip():
-                logger.debug("Skipping archive entry: missing required 'name' field")
-                continue
-            if not entry.url or not entry.url.strip():
-                logger.debug("Skipping entry '%s': missing required 'url' field", entry.name)
-                continue
-
-            downloaded = await self._download(entry, connection)
-            if downloaded is None:
-                continue
-
-            data, mime_type, result = downloaded
-            skill = self._build_skill(entry, data, mime_type, result)
-            if skill is None:
-                continue
-
-            if skill.frontmatter.name in seen_names:
-                logger.warning(
-                    "Duplicate archive skill name '%s': later entry skipped in favor of the first",
-                    skill.frontmatter.name,
-                )
-                continue
-
-            seen_names.add(skill.frontmatter.name)
-            skills.append(skill)
-            logger.info("Loaded archive skill: %s", skill.frontmatter.name)
-
-        return skills
-
-    async def _download(
-        self, entry: _McpSkillIndexEntry, connection: _MCPConnection
-    ) -> tuple[bytes, str | None, ReadResourceResult] | None:
-        """Download and decode the binary content of a skill's archive resource.
-
-        Only "resource not found" MCP errors are swallowed (the skill is skipped);
-        every other exception (auth failure, ``INTERNAL_ERROR``, connection drop,
-        timeout, etc.) propagates so a transient transport failure is not silently
-        turned into a missing skill — which, under :class:`CachingSkillsSource`,
-        would otherwise overwrite a previously cached list with a partial result.
-
-        Returns:
-            A ``(data, mime_type, result)`` tuple, or ``None`` when the
-            resource is not found, contains no binary content, is empty, exceeds
-            the configured size limit, or has an invalid or mismatched digest.
-
-        Raises:
-            Exception: Any error other than a "resource not found" MCP error raised
-                while reading the archive resource is re-raised.
-        """
-        try:
-            async with self._operation_scope():
-                result = await connection.read_resource(cast(str, entry.url))
-        except Exception as ex:
-            if _is_mcp_resource_not_found(ex):
-                logger.debug("Archive resource '%s' for skill '%s' not available: %s", entry.url, entry.name, ex)
-                return None
-            logger.warning("Failed to read archive resource for skill '%s'.", entry.name, exc_info=True)
-            raise
-
-        blob = _mcp_first_blob(result)
-        if blob is None:
-            logger.warning("Skipping skill '%s': archive resource returned no binary content", entry.name)
-            return None
-
-        data, mime_type = blob
-        if not data:
-            logger.warning("Skipping skill '%s': archive resource returned empty content", entry.name)
-            return None
-
-        if len(data) > self._max_size_bytes:
-            logger.warning(
-                "Skipping skill '%s': archive resource exceeds the maximum allowed size (%d bytes)",
-                entry.name,
-                self._max_size_bytes,
-            )
-            return None
-
-        if entry.digest is not None and not self._verify_digest(entry, data):
-            return None
-
-        return data, mime_type, result
-
-    @staticmethod
-    def _verify_digest(entry: _McpSkillIndexEntry, data: bytes) -> bool:
-        """Verify a supplied digest against decoded archive bytes, before extraction."""
-        digest = entry.digest
-        if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
-            logger.warning(
-                "Skipping skill '%s': archive digest must be 'sha256:' followed by 64 lowercase hexadecimal characters",
-                entry.name,
-            )
-            return False
-
-        if hashlib.sha256(data).hexdigest() != digest[7:]:
-            logger.warning("Skipping skill '%s': archive digest does not match downloaded content", entry.name)
-            return False
-
-        return True
-
-    def _build_skill(
-        self,
-        entry: _McpSkillIndexEntry,
-        data: bytes,
-        mime_type: str | None,
-        result: ReadResourceResult,
-    ) -> FileSkill | None:
-        """Detect the format of and unpack one archive entry into an in-memory :class:`FileSkill`.
-
-        Returns:
-            A :class:`FileSkill`, or ``None`` when the archive cannot be materialized
-            (unsupported format, malformed archive, missing/invalid ``SKILL.md``, or a
-            frontmatter name that does not match the advertised entry name).
-        """
-        archive_format = _detect_archive_format(data, mime_type, entry.url)
-        if archive_format is _ArchiveFormat.UNKNOWN:
-            logger.warning(
-                "Skipping skill '%s': unsupported archive media type '%s'", entry.name, mime_type or "(none)"
-            )
-            return None
-
-        try:
-            files = _extract_archive_to_memory(
-                data, archive_format, self._max_file_count, self._max_uncompressed_size_bytes
-            )
-        except (OSError, ValueError, EOFError, zipfile.BadZipFile):
-            logger.warning("Failed to extract archive for skill '%s'.", entry.name, exc_info=True)
-            return None
-
-        return self._skill_from_files(entry, files, result)
-
-    def _skill_from_files(
-        self,
-        entry: _McpSkillIndexEntry,
-        files: dict[str, bytes],
-        result: ReadResourceResult,
-    ) -> FileSkill | None:
-        """Assemble an in-memory :class:`FileSkill` from the archive's extracted files."""
-        try:
-            skill_md_key = self._find_skill_md(files)
-        except ValueError as exc:
-            logger.warning("Skipping skill '%s': %s", entry.name, exc)
-            return None
-        if skill_md_key is None:
-            logger.warning("Skipping skill '%s': archive contains no SKILL.md", entry.name)
-            return None
-
-        try:
-            content = files[skill_md_key].decode("utf-8")
-        except UnicodeDecodeError:
-            logger.warning("Skipping skill '%s': SKILL.md is not valid UTF-8", entry.name)
-            return None
-
-        frontmatter = FileSkillsSource._extract_frontmatter(  # pyright: ignore[reportPrivateUsage]
-            content, f"{cast(str, entry.name)}/{SKILL_FILE_NAME}"
-        )
-        if frontmatter is None:
-            return None
-
-        if frontmatter.name != entry.name:
-            logger.warning(
-                "Skipping skill '%s': SKILL.md frontmatter name '%s' does not match the advertised entry name",
-                entry.name,
-                frontmatter.name,
-            )
-            return None
-
-        # The SKILL.md's directory within the archive is the skill root; resources are
-        # discovered relative to it, mirroring file-based skill discovery.
-        root_prefix = skill_md_key[: skill_md_key.rfind("/") + 1] if "/" in skill_md_key else ""
-        resources = self._build_resources(files, skill_md_key, root_prefix)
-
-        # ``path`` records the archive's origin URL; it is informational only, as the
-        # skill and its resources are served entirely from memory (no filesystem access).
-        try:
-            skill = FileSkill(
-                frontmatter=frontmatter,
-                content=content,
-                path=cast(str, entry.url),
-                resources=resources,
-                scripts=[],
-            )
-        except ValueError as exc:
-            logger.warning("Skipping skill '%s': %s", entry.name, exc)
-            return None
-        if self._result_adapter_factory is not None:
-            setattr(skill, "_result_adapter", self._result_adapter_factory(result))  # ruff: ignore[set-attr-with-constant]
-        return skill
-
-    @staticmethod
-    def _find_skill_md(files: dict[str, bytes]) -> str | None:
-        """Return the shallowest ``SKILL.md`` key, rejecting manifest paths that differ only by case."""
-        candidates = [key for key in files if key.rsplit("/", 1)[-1].upper() == SKILL_FILE_NAME.upper()]
-        if not candidates:
-            return None
-        if len({key.lower() for key in candidates}) != len(candidates):
-            raise ValueError("Archive contains SKILL.md paths that differ only by case.")
-        # Prefer the shallowest SKILL.md; break ties deterministically by name.
-        return min(candidates, key=lambda key: (key.count("/"), key))
-
-    def _build_resources(self, files: dict[str, bytes], skill_md_key: str, root_prefix: str) -> list[SkillResource]:
-        """Build in-memory resources from archive files under the ``SKILL.md`` directory.
-
-        A file is included when it sits under *root_prefix*, is not the ``SKILL.md``
-        itself, matches an allowed resource extension, is within the configured search
-        depth, and decodes as UTF-8 text. Scripts are never emitted, so bundled scripts
-        can at most surface as readable resources, never as runnable scripts.
-        """
-        allowed = {ext.lower() for ext in self._resource_extensions}
-        resources: list[SkillResource] = []
-
-        for key in sorted(files):
-            if key == skill_md_key:
-                continue
-            if root_prefix and not key.startswith(root_prefix):
-                continue
-
-            rel = key[len(root_prefix) :]
-            if not rel:
-                continue
-
-            # Depth: the skill root is depth 1, one nested directory is depth 2, and so on.
-            if rel.count("/") + 1 > self._resource_search_depth:
-                continue
-
-            basename = rel.rsplit("/", 1)[-1]
-            dot = basename.rfind(".")
-            suffix = basename[dot:].lower() if dot > 0 else ""
-            if suffix not in allowed:
-                continue
-
-            try:
-                text = files[key].decode("utf-8")
-            except UnicodeDecodeError:
-                logger.debug("Skipping resource '%s': not valid UTF-8", rel)
-                continue
-
-            resources.append(InlineSkillResource(name=rel, content=text))
-
-        return resources
 
 
 @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
@@ -6216,22 +5647,6 @@ class MCPSkillsSourceOptions:
         max_skill_size_bytes: Maximum combined declared or fetched resource size, in
             bytes, per extension-listed skill. Defaults to 16 MiB. This does not limit
             the encoded response received by the SDK.
-        archive_resource_extensions: Allowed file extensions for resources discovered
-            in ``archive``-type skills. When ``None`` (the default), the file-source
-            default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
-            ``.txt``) is used. Files that would otherwise be scripts are never exposed
-            as runnable.
-        archive_resource_search_depth: Maximum depth to search for resource files
-            within each archive skill. ``1`` searches only the skill root; ``2`` (the
-            default) searches the root plus one level of subdirectories.
-        archive_max_file_count: Maximum number of files that may be extracted from a
-            single archive skill (excessive-file-count DoS guard). Defaults to ``20``.
-            An archive that exceeds the limit is skipped.
-        archive_max_size_bytes: Maximum size, in bytes, of a downloaded archive skill
-            resource. Defaults to 1 MiB. An archive that exceeds the limit is skipped.
-        archive_max_uncompressed_size_bytes: Maximum total uncompressed size, in bytes,
-            of all files extracted from a single archive skill (decompression-bomb
-            guard). Defaults to 1 MiB. An archive that exceeds the limit is skipped.
 
     Raises:
         ValueError: If a limit is not a positive integer, except that
@@ -6242,7 +5657,7 @@ class MCPSkillsSourceOptions:
 
             from agent_framework import MCPSkillsSourceOptions, SkillsProvider
 
-            options = MCPSkillsSourceOptions(max_discovery_items=100, archive_max_file_count=10)
+            options = MCPSkillsSourceOptions(max_discovery_items=100, max_skill_resources=64)
             skills_provider = SkillsProvider(tool.skills_source(options))
     """
 
@@ -6250,11 +5665,6 @@ class MCPSkillsSourceOptions:
     mcp_skill_discovery_timeout: int | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS
     max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES
     max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES
-    archive_resource_extensions: tuple[str, ...] | None = None
-    archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH
-    archive_max_file_count: int = _DEFAULT_ARCHIVE_MAX_FILE_COUNT
-    archive_max_size_bytes: int = _DEFAULT_ARCHIVE_MAX_SIZE_BYTES
-    archive_max_uncompressed_size_bytes: int = _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -6266,10 +5676,6 @@ class MCPSkillsSourceOptions:
         for name, value in (
             ("max_skill_resources", self.max_skill_resources),
             ("max_skill_size_bytes", self.max_skill_size_bytes),
-            ("archive_resource_search_depth", self.archive_resource_search_depth),
-            ("archive_max_file_count", self.archive_max_file_count),
-            ("archive_max_size_bytes", self.archive_max_size_bytes),
-            ("archive_max_uncompressed_size_bytes", self.archive_max_uncompressed_size_bytes),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer.")
@@ -6279,97 +5685,56 @@ class MCPSkillsSourceOptions:
 class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
-    When the Client registered the SDK ``Skills()`` extension and the server
-    advertises it, discovery uses ``skills/list``. Listed skills with a static
-    manifest read only its exact URIs. Skills with a ``dynamic`` manifest read
-    any safe relative path within their skill directory on demand, without
-    listing files in advance. Extension errors propagate without falling back
-    to the legacy index.
+    Discovery uses the MCP Skills extension's ``skills/list`` request. It runs only
+    when both are true: the Client registered the SDK ``Skills()`` extension, and the
+    server advertises the extension. When either is missing, this source logs a
+    warning and returns no skills. The deprecated SEP-2640 ``skill://index.json``
+    resource and ``archive`` skills are not supported. Listed skills with a static
+    manifest read only its exact URIs. Skills with a ``dynamic`` manifest read any
+    safe relative path within their skill directory on demand, without listing files
+    in advance. Extension errors propagate.
 
-    Each extension-listed skill defaults to at most 512 resources and 16 MiB
-    of combined resource content, including SKILL.md. Static manifest sizes and
-    digests are validated, and each fetched resource is checked against any
-    declared size and SHA-256 digest. The SKILL.md frontmatter must match the
-    complete listed descriptor; server-provided ``allowed-tools`` never grants
-    tool permissions. Limits are applied after the SDK receives each response.
-    Legacy index and archive skills do not use these extension-specific checks.
+    Each listed skill defaults to at most 512 resources and 16 MiB of combined
+    resource content, including SKILL.md. Static manifest sizes and digests are
+    validated, and each fetched resource is checked against any declared size and
+    SHA-256 digest. The SKILL.md frontmatter must match the complete listed
+    descriptor; server-provided ``allowed-tools`` never grants tool permissions.
+    Limits are applied after the SDK receives each response.
 
     Skills catalog discovery publishes at most 1,000 entries per fetch by
     default; ``None`` disables the limit. The MCP SDK fetches every page before
     the limit applies, so it bounds what is published, not network traffic.
 
-    Otherwise, the source falls back to the deprecated SEP-2640 ``skill://index.json``
-    resource and constructs one :class:`Skill` per index entry. This fallback is a
-    compatibility path for servers and SDKs without the Skills extension and will
-    be removed in a future release.
+    Because Python's :class:`CachingSkillsSource` decorator already provides
+    refresh/caching for any source, this source does not offer a separate refresh
+    interval; wrap it in :class:`CachingSkillsSource` to cache.
 
-    Index entries are dispatched by their ``type`` (matched case-insensitively):
-
-    * ``skill-md`` — one :class:`MCPSkill` is created directly from the entry's
-      ``name``, ``description``, and ``url`` fields. The referenced ``SKILL.md``
-      resource is **not** read during discovery; the host fetches its body on
-      demand via ``resources/read`` when the skill content is needed.
-    * ``archive`` — the entry's ``url`` points to a ZIP archive resource
-      whose content unpacks into the skill's
-      namespace. The archive is downloaded and unpacked **in memory** into a
-      skill whose ``SKILL.md`` body drives it and whose sibling files become
-      in-memory resources; nothing is written to disk. Scripts bundled inside an
-      archive are surfaced as read-only resources only; MCP-delivered scripts
-      are never discovered as runnable.
-
-    Archive resource names that differ only by case, or members that normalize
-    to the same path, skip the whole archive skill with a warning.
-
-    Entries whose type has no registered handler (e.g. ``mcp-resource-template``)
-    are skipped.
-
-    If ``skill://index.json`` is absent, unreadable, empty, or fails to
-    parse, this source returns an empty list.
-
-    Archive extraction behavior is configured via the ``archive_*`` fields of
-    :class:`MCPSkillsSourceOptions`. Because Python's :class:`CachingSkillsSource` decorator
-    already provides refresh/caching for any source, this source does not offer
-    a separate refresh interval; wrap it in :class:`CachingSkillsSource` to cache.
-
-    When backed by a high-level MCP ``Client``, individual resource reads honor
-    modern server ``ttlMs`` / ``cacheScope`` hints through the SDK response cache.
-    A caller-supplied ``ClientSession`` remains uncached. This wire-response cache
-    is separate from :class:`CachingSkillsSource`, which caches the parsed skill list.
-    Extension-listed resources are re-verified on every read, including reads served
-    from this cache. When content differs from the listing, the resource is read once
-    more with ``cache_mode="refresh"`` to bypass a stale SDK response. If it still differs,
-    the read fails and the skill object stays unchanged; the listing is out of date. This
-    source lists the full catalog on every :meth:`get_skills` call, so the next call
-    returns current descriptors. When wrapped in :class:`CachingSkillsSource`, its
-    *refresh_interval* bounds how long an outdated listing is served (by default, until
-    the cache is discarded).
+    Individual resource reads honor modern server ``ttlMs`` / ``cacheScope`` hints
+    through the SDK response cache. This wire-response cache is separate from
+    :class:`CachingSkillsSource`, which caches the parsed skill list. Listed
+    resources are re-verified on every read, including reads served from this
+    cache. When content differs from the listing, the resource is read once more
+    with ``cache_mode="refresh"`` to bypass a stale SDK response. If it still differs,
+    the read fails and the skill object stays unchanged; the listing is out of date.
+    This source lists the full catalog on every :meth:`get_skills` call, so the next
+    call returns current descriptors. When wrapped in :class:`CachingSkillsSource`,
+    its *refresh_interval* bounds how long an outdated listing is served (by default,
+    until the cache is discarded).
 
     Connection ownership:
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
         at construction to opt into the Skills extension; this source never modifies
         their extension registration. MCP tools register it when created with
         ``extensions=["skills"]``; use :meth:`MCPTool.skills_source`
-        to create a source from such a tool.
-        Caller-owned ``ClientSession`` connections remain legacy-only
-        (``skill://index.json``). Listed skills stay bound to the Client they
+        to create a source from such a tool. Low-level ``ClientSession``
+        connections are not supported. Listed skills stay bound to the Client they
         were listed on; after a reconnect, re-list them to use the new Client.
-
-    Archive digests:
-        An archive entry's non-null ``digest`` must be ``sha256:`` followed by
-        64 lowercase hexadecimal characters. It is verified against the decoded
-        archive bytes before extraction. Invalid, unsupported, or mismatched
-        digests cause a warning and the archive is skipped; other entries remain
-        available. A cache refresh therefore replaces its list without rejected
-        archives. Omitted or null digests remain allowed. This verification
-        applies only to ``archive`` entries, not lazily fetched ``skill-md``
-        entries or their supporting resources.
 
     Security considerations:
         Supporting resource names are checked for absolute paths, parent
         traversal (including percent-encoded forms), and control characters
-        before an MCP request is sent. Index URLs retain their MCP resource
-        schemes: they are sent to the connected server, not opened locally.
-        This client-side guard does not replace server-side authorization.
+        before an MCP request is sent. This client-side guard does not replace
+        server-side authorization.
 
         Discovering skills over MCP means an *external* MCP server controls
         what skill content (including instructions and, for script-capable
@@ -6381,14 +5746,10 @@ class MCPSkillsSource(SkillsSource):
         instructions/scripts designed to exfiltrate data once loaded and, for
         script-capable skills, executed. Only connect this source to MCP
         servers you have vetted and trust, and treat their responses as
-        untrusted input. Archive extraction is hardened against path-traversal
-        ("zip-slip") and decompression bombs, but the skill *content* is still
-        untrusted. A matching digest proves consistency with the index, not
-        trustworthiness: a server controlling both the index and archive can
-        replace both, or omit the digest. The SDK follows every page of the
-        ``skills/list`` catalog; a 10-second total timeout bounds the default
-        discovery time, but does not limit the catalog size or individual page
-        size. Disabling the timeout is appropriate only for trusted servers.
+        untrusted input. The SDK follows every page of the ``skills/list``
+        catalog; a 10-second total timeout bounds the default discovery time,
+        but does not limit the catalog size or individual page size. Disabling
+        the timeout is appropriate only for trusted servers.
 
     Examples:
         .. code-block:: python
@@ -6403,15 +5764,11 @@ class MCPSkillsSource(SkillsSource):
                 skills = await source.get_skills(context)
     """
 
-    _INDEX_URI: Final[str] = "skill://index.json"
-    _SKILL_MD_TYPE: Final[str] = "skill-md"
-    _ARCHIVE_TYPE: Final[str] = "archive"
-
     def __init__(
         self,
-        client: Client | ClientSession | None = None,
+        client: Client | None = None,
         *,
-        session_provider: Callable[[], Client | ClientSession] | None = None,
+        session_provider: Callable[[], Client] | None = None,
         server_label: str | None = None,
         options: MCPSkillsSourceOptions | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
@@ -6423,22 +5780,19 @@ class MCPSkillsSource(SkillsSource):
         Provide **exactly one** of *client* or *session_provider*.
 
         Args:
-            client: A fixed, already-entered high-level MCP Client or a deprecated
-                caller-owned ClientSession connected to a server that exposes
-                Agent Skills resources. MCPSkillsSource borrows the connection;
-                it never enters or closes it.
+            client: A fixed, already-entered high-level MCP Client connected to a
+                server that serves Agent Skills. MCPSkillsSource borrows the
+                connection; it never enters or closes it.
 
         Keyword Args:
             session_provider: Compatibility-named callable returning the current
-                high-level Client or low-level ClientSession. It is resolved on
-                every discovery and on-demand fetch, so cached skills can follow
-                a replacement connection without reading ``MCPTool.session``.
-                MCPSkillsSource borrows every returned connection and never enters
-                or closes it.
+                high-level Client. It is resolved on every discovery, so a later
+                discovery can follow a replacement connection. MCPSkillsSource
+                borrows every returned Client and never enters or closes it.
             server_label: Host-assigned label recorded as each extension-listed
                 skill's ``server_name``. When omitted, the server's self-reported
                 ``serverInfo.name`` is used; treat that fallback as untrusted.
-            options: Discovery, resource, and archive limits. Defaults to
+            options: Discovery and resource limits. Defaults to
                 ``MCPSkillsSourceOptions()``.
             _result_adapter_factory: Private factory for adapting successful
                 MCP resource reads at the built-in skill tool boundary.
@@ -6449,29 +5803,18 @@ class MCPSkillsSource(SkillsSource):
 
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are provided.
+            TypeError: If *client* is a low-level ``ClientSession``.
         """
+        if client is not None:
+            _require_mcp_client(client)
         self._options = options if options is not None else MCPSkillsSourceOptions()
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider, _connection_provider)
         self._server_label = server_label
         self._result_adapter_factory = _result_adapter_factory
         self._operation_scope = _operation_scope or nullcontext
-        self._archive_loader = _ArchiveEntryLoader(
-            resource_extensions=self._options.archive_resource_extensions,
-            resource_search_depth=self._options.archive_resource_search_depth,
-            max_file_count=self._options.archive_max_file_count,
-            max_size_bytes=self._options.archive_max_size_bytes,
-            max_uncompressed_size_bytes=self._options.archive_max_uncompressed_size_bytes,
-            result_adapter_factory=_result_adapter_factory,
-            operation_scope=self._operation_scope,
-        )
 
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
-        """Discover and return skills from the MCP server.
-
-        Uses ``skills/list`` when the Skills extension is both registered on the
-        Client and advertised by the server. Otherwise reads ``skill://index.json``,
-        parses it, dispatches each entry to the handler for its ``type``
-        (``skill-md`` or ``archive``), and returns the aggregated skill list.
+        """Discover and return skills from the MCP server through ``skills/list``.
 
         Args:
             context: Contextual information about the agent and session
@@ -6480,60 +5823,27 @@ class MCPSkillsSource(SkillsSource):
                 context.
 
         Returns:
-            A list of discovered :class:`Skill` instances.
+            A list of discovered :class:`Skill` instances, or an empty list when
+            the installed MCP SDK lacks the Skills extension, the Client did not
+            register it, or the server does not advertise it.
 
         Raises:
+            TypeError: If the connection is a low-level ``ClientSession``.
             TimeoutError: If fetching the complete ``skills/list`` catalog exceeds
                 *mcp_skill_discovery_timeout*.
         """
         mark_feature_used(FeatureIndex.CORE_MCP_SKILLS_SOURCE)
         async with self._operation_scope():
             connection = self._connection_provider()
-            skills_client = connection.skills_extension()
-            if skills_client is not None and connection.client is not None:
-                return await self._get_listed_skills(connection.client)
-
-            # Deprecated compatibility fallback; remove with ClientSession support in vNext.
-            # Reuse the connection that was checked for Skills so discovery stays on one server.
-            index = await self._try_read_index(connection)
-
-        skill_md_entries: list[_McpSkillIndexEntry] = []
-        archive_entries: list[_McpSkillIndexEntry] = []
-        if index is not None:
-            for entry in index.skills:
-                entry_type = (entry.type or "").strip().lower()
-                if entry_type == self._SKILL_MD_TYPE:
-                    skill_md_entries.append(entry)
-                elif entry_type == self._ARCHIVE_TYPE:
-                    archive_entries.append(entry)
-                else:
-                    logger.debug(
-                        "Skipping entry '%s': unsupported type '%s'",
-                        entry.name or "(unnamed)",
-                        entry.type or "(none)",
-                    )
-
-        skills: list[Skill] = []
-        for entry in skill_md_entries:
-            result = self._try_create_skill(entry)
-            if result is not None:
-                skills.append(result)
-                logger.info("Loaded MCP skill: %s", result.frontmatter.name)
-            else:
-                logger.debug(
-                    "Skipping skill index entry '%s'",
-                    entry.name or "(unnamed)",
-                )
-
-        # Always invoke the archive loader (even with no archive entries) so the
-        # dispatch mirrors the skill-md path; it simply returns an empty list.
-        skills.extend(await self._archive_loader.load(archive_entries, context, connection=connection))
-
-        logger.info("Successfully loaded %d skills from MCP server", len(skills))
-        return skills
+            if connection.client is None:
+                raise TypeError(_MCP_SKILLS_CLIENT_SESSION_MESSAGE)
+            if connection.skills_extension() is None:
+                logger.warning(_mcp_skills_unavailable_reason(connection.client))
+                return []
+            return await self._get_listed_skills(connection.client)
 
     async def _get_listed_skills(self, client: Client) -> list[Skill]:
-        """List skills through the negotiated extension without falling back to the legacy index."""
+        """List skills through the negotiated Skills extension."""
         try:
             advertised_skills = await self._list_skills_pages(client)
         except Exception as ex:
@@ -6643,75 +5953,6 @@ class MCPSkillsSource(SkillsSource):
             )
             skills = skills[: self._options.max_discovery_items]
         return skills
-
-    async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
-        """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
-
-        Args:
-            connection: The connection selected for this discovery pass.
-
-        Returns:
-            A parsed :class:`_McpSkillIndex`, or ``None`` if the index is
-            absent, empty, or malformed.
-        """
-        try:
-            result = await connection.read_resource(self._INDEX_URI)
-        except Exception as ex:
-            if _is_mcp_resource_not_found(ex):
-                logger.debug("No skill://index.json resource available on MCP server: %s", ex)
-                return None
-            logger.warning("Failed to read skill://index.json from MCP server.", exc_info=True)
-            raise
-
-        index_text = _mcp_join_text(result)
-        if not index_text:
-            logger.debug("skill://index.json on MCP server returned empty/non-text contents")
-            return None
-
-        try:
-            return _parse_mcp_skill_index(index_text)
-        except (json.JSONDecodeError, ValueError):
-            logger.warning("Failed to parse skill://index.json JSON document.", exc_info=True)
-            return None
-
-    def _try_create_skill(self, entry: _McpSkillIndexEntry) -> MCPSkill | None:
-        """Attempt to create an :class:`MCPSkill` from a ``skill-md`` index entry.
-
-        The caller has already dispatched the entry to this handler by its
-        ``type``; this method validates the remaining required fields.
-
-        Args:
-            entry: A single ``skill-md`` entry from the skill index.
-
-        Returns:
-            An :class:`MCPSkill` if the entry is valid, or ``None`` if the
-            entry should be skipped.
-        """
-        if not entry.name or not entry.name.strip():
-            logger.debug("Skipping entry: missing required 'name' field")
-            return None
-
-        if not entry.description or not entry.description.strip():
-            logger.debug("Skipping entry '%s': missing required 'description' field", entry.name)
-            return None
-
-        if not entry.url or not entry.url.strip():
-            logger.debug("Skipping entry '%s': missing required 'url' field", entry.name)
-            return None
-
-        try:
-            fm = SkillFrontmatter(name=entry.name, description=entry.description)
-        except ValueError as ex:
-            logger.debug("Skipping entry '%s': invalid metadata: %s", entry.name, ex)
-            return None
-
-        return MCPSkill(
-            frontmatter=fm,
-            skill_md_uri=entry.url,
-            _connection_provider=self._connection_provider,
-            _result_adapter_factory=self._result_adapter_factory,
-            _operation_scope=self._operation_scope,
-        )
 
 
 # endregion

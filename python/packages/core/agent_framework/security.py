@@ -6521,9 +6521,11 @@ class SecureMCPToolProxy:
             agent = Agent(client=client, tools=proxy.tools, ...)
 
     The same secured connection can supply MCP Skills with identical IFC
-    policy by passing :meth:`skills_source` to ``SkillsProvider``::
+    policy by passing :meth:`skills_source` to ``SkillsProvider``. Skills need
+    a wrapped tool created with ``extensions=["skills"]``::
 
-        async with SecureMCPToolProxy(url="https://mcp.example.com/") as proxy:
+        tool = MCPStreamableHTTPTool(name="my-mcp", url="https://mcp.example.com/", extensions=["skills"])
+        async with SecureMCPToolProxy(tool) as proxy:
             skills = SkillsProvider(proxy.skills_source())
 
     The URL mode ensures the MCP server is called **locally** by your
@@ -6762,8 +6764,13 @@ class SecureMCPToolProxy:
         MCP tools and prompts. Direct :class:`MCPSkillsSource` construction and
         ``MCPTool.skills_source()`` remain unlabeled.
 
+        Skills are discovered only through the MCP Skills extension. A wrapped tool
+        that creates its own Client must be created with ``extensions=["skills"]``;
+        ``url`` mode does not enable the extension. A caller-supplied Client must
+        register the SDK ``Skills()`` extension itself.
+
         Args:
-            options: Discovery, resource, and archive limits for the source. Defaults
+            options: Discovery and resource limits for the source. Defaults
                 to ``MCPSkillsSourceOptions()``. Connection, server label, and result
                 adapter are owned by this proxy.
 
@@ -6771,6 +6778,8 @@ class SecureMCPToolProxy:
             A configured ``MCPSkillsSource`` for use with ``SkillsProvider``.
 
         Raises:
+            ValueError: If the wrapped tool creates its own Client without
+                ``extensions=["skills"]``.
             RuntimeError: When the source is read while the proxy is disconnected.
         """
         from ._mcp import _retain_mcp_result_security_meta  # pyright: ignore[reportPrivateUsage]
