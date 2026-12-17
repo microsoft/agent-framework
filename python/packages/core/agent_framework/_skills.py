@@ -5000,6 +5000,14 @@ class MCPSkill(Skill):
         return skill_md_uri + "/"
 
 
+def _drop_current_directory_segments(normalized: str) -> str:
+    """Remove literal ``.`` path segments from a validated relative name, leaving any query or fragment unchanged."""
+    match = re.search(r"[?#]", normalized)
+    split_at = match.start() if match is not None else len(normalized)
+    path, suffix = normalized[:split_at], normalized[split_at:]
+    return "/".join(segment for segment in path.split("/") if segment != ".") + suffix
+
+
 class _ListedMCPSkill(MCPSkill):
     """Retain a static Skills-extension descriptor and borrow its originating Client.
 
@@ -5071,6 +5079,7 @@ class _ListedMCPSkill(MCPSkill):
         normalized = self._validate_resource_name(name)
         if normalized is None:
             return None
+        normalized = _drop_current_directory_segments(normalized)
 
         escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
         raw = self._skill_root_uri + normalized
