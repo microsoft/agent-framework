@@ -405,6 +405,7 @@ class LocalShellTool:
         *,
         name: str = "run_shell",
         description: str | None = None,
+        kind: str | None = SHELL_TOOL_KIND_VALUE,
     ) -> FunctionTool:
         """Return an :class:`~agent_framework.FunctionTool` bound to this instance.
 
@@ -425,6 +426,11 @@ class LocalShellTool:
                     other registered tool uses.
             description: Optional description surfaced to the model. When
                 ``None`` a mode-appropriate default is used.
+            kind: Tool classification passed to providers. Defaults to ``"shell"``,
+                which lets providers that support it, such as OpenAI Responses and
+                Anthropic, expose their native shell tool. Set ``None`` to expose a
+                plain function tool instead, for example when history is replayed from
+                local storage such as ``FileHistoryProvider`` with ``store=False``.
         """
 
         async def _run_shell(command: str) -> str:
@@ -441,7 +447,7 @@ class LocalShellTool:
             name=name,
             description=effective_description,
             approval_mode=self._approval_mode,
-            kind=SHELL_TOOL_KIND_VALUE,
+            kind=kind,
             result_parser=_parse_shell_result,
         )
 

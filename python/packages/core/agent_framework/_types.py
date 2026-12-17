@@ -2285,6 +2285,36 @@ class Content:
         return self.arguments  # type: ignore[return-value]
 
 
+def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails:  # pyright: ignore[reportUnusedFunction]
+    """Return ``usage`` with the never-reported counts in ``unmeasured`` restored to ``None``."""
+    if not unmeasured.intersection(usage):
+        return usage
+    return cast(UsageDetails, {key: None if key in unmeasured else value for key, value in usage.items()})
+
+
+def _add_usage_with_provenance(
+    previous: UsageDetails | None,
+    unmeasured: set[str],
+    incoming: UsageDetails | None,
+) -> UsageDetails:
+    """Add usage like ``add_usage_details`` and update which counts were never reported.
+
+    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps the keys
+    whose combined value is zero only because no addend reported a count, so metering can tell an
+    unknown count from a real zero without changing the public totals.
+    """
+    previous_usage = previous or UsageDetails()
+    incoming_usage = incoming or UsageDetails()
+    combined = add_usage_details(previous_usage, incoming_usage)
+    unmeasured.intersection_update(combined)
+    for key in combined:
+        if incoming_usage.get(key) is not None:
+            unmeasured.discard(key)
+        elif previous_usage.get(key) is None:
+            unmeasured.add(key)
+    return combined
+
+
 def _combine_additional_props(
     self_additional_properties: dict[str, Any], other_additional_properties: dict[str, Any]
 ) -> dict[str, Any]:
@@ -2655,12 +2685,14 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
                 case "usage":
                     if content.merge_mode == "replace":
                         response.usage_details = deepcopy(content.usage_details)
-                    elif response.usage_details is None:
-                        response.usage_details = UsageDetails()
-                        response.usage_details = add_usage_details(response.usage_details, content.usage_details)
+                        response._unmeasured_usage_counts.clear()  # pyright: ignore[reportPrivateUsage]
                     else:
-                        # mypy doesn't narrow type based on match/case, but we know this is UsageContent
-                        response.usage_details = add_usage_details(response.usage_details, content.usage_details)
+                        # Keep metering provenance without changing the public usage totals.
+                        response.usage_details = _add_usage_with_provenance(
+                            response.usage_details,
+                            response._unmeasured_usage_counts,  # pyright: ignore[reportPrivateUsage]
+                            content.usage_details,
+                        )
                 case _:
                     message.contents.append(content)
     # Incorporate the update's properties into the response.
@@ -2668,6 +2700,8 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
         response.response_id = update.response_id
     if update.created_at is not None:
         response.created_at = update.created_at
+    if update.model is not None:
+        response.model = update.model
     if update.additional_properties is not None:
         response.additional_properties = merge_additional_properties(
             response.additional_properties,
@@ -2686,8 +2720,6 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
             response.conversation_id = update.conversation_id
         if update.finish_reason is not None:
             response.finish_reason = update.finish_reason
-        if update.model is not None:
-            response.model = update.model
     if isinstance(response, AgentResponse) and isinstance(update, AgentResponseUpdate) and update.agent_id is not None:
         response.agent_id = update.agent_id
     if (
@@ -3331,6 +3363,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         self.finish_reason = finish_reason
         self.usage_details = usage_details
         self._value: ResponseModelT | None = value
+        self._unmeasured_usage_counts: set[str] = set()
         self._response_format: StructuredResponseFormat = response_format
         self._value_parsed: bool = value is not None
         self.additional_properties = (
@@ -3780,6 +3813,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
         messages: Message | Sequence[Message] | None = None,
         response_id: str | None = None,
         agent_id: str | None = None,
+        model: str | None = None,
         created_at: CreatedAtT | None = None,
         finish_reason: FinishReasonLiteral | FinishReason | None = None,
         usage_details: UsageDetails | None = None,
@@ -3796,6 +3830,8 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             response_id: The ID of the chat response.
             agent_id: The identifier of the agent that produced this response. Useful in multi-agent
                 scenarios to track which agent generated the response.
+            model: The provider-reported model, if available. It does not attribute usage
+                to individual models when the response aggregates several model requests.
             created_at: A timestamp for the chat response.
             finish_reason: The reason the model stopped generating. Common values include
                 ``"stop"`` (natural completion), ``"length"`` (token limit), and
@@ -3825,10 +3861,12 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             self.messages = processed_messages
         self.response_id = response_id
         self.agent_id = agent_id
+        self.model = model
         self.created_at = created_at
         self.finish_reason = finish_reason
         self.usage_details = usage_details
         self._value: ResponseModelT | None = value
+        self._unmeasured_usage_counts: set[str] = set()
         self._response_format: type[BaseModel] | Mapping[str, Any] | None = response_format
         self._value_parsed: bool = value is not None
         self.additional_properties = (
@@ -4010,6 +4048,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
                 message_id=message.message_id,
                 response_id=self.response_id,
                 agent_id=self.agent_id,
+                model=self.model,
                 created_at=self.created_at,
             )
             for message in self.messages
@@ -4020,6 +4059,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
                     role="assistant",
                     response_id=self.response_id,
                     agent_id=self.agent_id,
+                    model=self.model,
                     created_at=self.created_at,
                 )
             ]
@@ -4040,6 +4080,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
     agent_response = AgentResponse(
         messages=response.messages,
         response_id=None if suppress_response_id else response.response_id,
+        model=response.model,
         created_at=response.created_at,
         finish_reason=cast(FinishReasonLiteral | FinishReason | None, response.finish_reason),
         usage_details=response.usage_details,
@@ -4051,6 +4092,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
     if response._value_parsed:  # pyright: ignore[reportPrivateUsage]
         agent_response._value = response._value  # pyright: ignore[reportPrivateUsage]
         agent_response._value_parsed = True  # pyright: ignore[reportPrivateUsage]
+    agent_response._unmeasured_usage_counts = set(response._unmeasured_usage_counts)  # pyright: ignore[reportPrivateUsage]
     _copy_operation_state(response, agent_response)
     return agent_response
 
@@ -4070,6 +4112,7 @@ class AgentResponseUpdate(SerializationMixin):
         agent_id: The identifier of the agent that produced this update. Useful in multi-agent
             scenarios to track which agent generated specific parts of the response.
         response_id: The ID of the response of which this update is a part.
+        model: The provider-reported model, if available.
         message_id: The ID of the message of which this update is a part.
         merge_mode: Whether this update appends to or replaces the current logical message contents.
         created_at: A timestamp for the response update.
@@ -4116,6 +4159,7 @@ class AgentResponseUpdate(SerializationMixin):
         author_name: str | None = None,
         agent_id: str | None = None,
         response_id: str | None = None,
+        model: str | None = None,
         message_id: str | None = None,
         merge_mode: Literal["append", "replace"] | None = None,
         created_at: CreatedAtT | None = None,
@@ -4133,6 +4177,7 @@ class AgentResponseUpdate(SerializationMixin):
                 scenarios to identify which agent generated this update.
             agent_id: Optional identifier of the agent that produced this update.
             response_id: Optional ID of the response of which this update is a part.
+            model: The provider-reported model, if available.
             message_id: Optional ID of the message of which this update is a part.
             merge_mode: Whether this update appends to or replaces the current logical message contents.
             created_at: Optional timestamp for the chat response update.
@@ -4166,6 +4211,7 @@ class AgentResponseUpdate(SerializationMixin):
         self.author_name = author_name
         self.agent_id = agent_id
         self.response_id = response_id
+        self.model = model
         self.message_id = message_id
         self.merge_mode: Literal["append", "replace"] | None = merge_mode
         self.created_at = created_at
@@ -4223,6 +4269,7 @@ def map_chat_to_agent_update(update: ChatResponseUpdate, agent_name: str | None)
         role=update.role,
         author_name=update.author_name or agent_name,
         response_id=update.response_id,
+        model=update.model,
         message_id=update.message_id,
         merge_mode=getattr(update, "merge_mode", None),
         created_at=update.created_at,
@@ -4386,6 +4433,7 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
         self._cleanup_hooks: list[Callable[[], Awaitable[None] | None]] = list(cleanup_hooks or ())
         self._cleanup_run: bool = False
         self._stream_error: BaseException | None = None
+        self._closing_error: BaseException | None = None
         self._stream_updates = stream_updates
         self._result_to_updates = result_to_updates
         self._terminal_result_to_updates: Callable[[FinalT], Sequence[UpdateT]] | None = None
@@ -5013,19 +5061,22 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
             exc: The error that ended the stream, recorded on this and nested streams while cleanup hooks run.
         """
         iterator_failed = False
+        # A source that owns nested streams reads this while it closes, so it can forward the failure.
+        self._closing_error = exc
         try:
-            iterator: AsyncIterator[UpdateT] | None = self._iterator
-            if iterator is not None:
-                if isinstance(iterator, ResponseStream):
-                    await cast(ResponseStream[UpdateT, Any], iterator).close(exc)
+            source = self._iterator if self._iterator is not None else self._stream
+            if source is not None:
+                if isinstance(source, ResponseStream):
+                    await cast(ResponseStream[UpdateT, Any], source).close(exc)
                 else:
-                    close = getattr(iterator, "aclose", None)
+                    close = getattr(source, "aclose", None)
                     if close is not None:
                         await close()
         except BaseException:
             iterator_failed = True
             raise
         finally:
+            self._closing_error = None
             self._consumed = True
             try:
                 if exc is None:
