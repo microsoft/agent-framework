@@ -1,0 +1,67 @@
+{
+  "tag": "python-1.28.0",
+  "packages": {
+    "agent-framework": "1.28.0",
+    "agent-framework-a2a": "1.0.0b261215",
+    "agent-framework-ag-ui": "1.8.3",
+    "agent-framework-anthropic": "1.0.0b261215",
+    "agent-framework-azure-contentunderstanding": "1.0.0b261215",
+    "agent-framework-claude": "1.0.0b261215",
+    "agent-framework-core": "1.28.0",
+    "agent-framework-foundry": "2.1.0",
+    "agent-framework-foundry-hosting": "1.0.0rc1",
+    "agent-framework-foundry-hosting-a2a": "1.0.0a261215",
+    "agent-framework-foundry-hosting-invocations": "1.0.0rc1",
+    "agent-framework-foundry-hosting-responses": "1.0.0rc1",
+    "agent-framework-github-copilot": "2.2.2",
+    "agent-framework-openai": "1.19.0",
+    "agent-framework-redis": "1.0.0b261215"
+  },
+  "smoke_imports": {
+    "agent-framework": [
+      "agent_framework:Agent"
+    ],
+    "agent-framework-a2a": [
+      "agent_framework.a2a:A2AAgent"
+    ],
+    "agent-framework-ag-ui": [
+      "agent_framework.ag_ui:AgentFrameworkAgent"
+    ],
+    "agent-framework-anthropic": [
+      "agent_framework.anthropic:AnthropicClient"
+    ],
+    "agent-framework-azure-contentunderstanding": [
+      "agent_framework.foundry:ContentUnderstandingContextProvider"
+    ],
+    "agent-framework-claude": [
+      "agent_framework.anthropic:ClaudeAgent"
+    ],
+    "agent-framework-core": [
+      "agent_framework:Message"
+    ],
+    "agent-framework-foundry": [
+      "agent_framework.foundry:FoundryAgent"
+    ],
+    "agent-framework-foundry-hosting": [
+      "agent_framework.foundry:FoundryAgentSessionStore"
+    ],
+    "agent-framework-foundry-hosting-a2a": [
+      "agent_framework.foundry:A2AHostServer"
+    ],
+    "agent-framework-foundry-hosting-invocations": [
+      "agent_framework.foundry:InvocationsHostServer"
+    ],
+    "agent-framework-foundry-hosting-responses": [
+      "agent_framework.foundry:ResponsesHostServer"
+    ],
+    "agent-framework-github-copilot": [
+      "agent_framework.github:GitHubCopilotAgent"
+    ],
+    "agent-framework-openai": [
+      "agent_framework.openai:OpenAIChatClient"
+    ],
+    "agent-framework-redis": [
+      "agent_framework.redis:RedisStore"
+    ]
+  }
+}

@@ -2,8 +2,8 @@
 
 """File-access harness provider exposing CRUD/search tools backed by an ``AgentFileStore``.
 
-Unlike :class:`~agent_framework.MemoryContextProvider`, which provides
-session-scoped memory that may be isolated per session, :class:`FileAccessProvider`
+Unlike :class:`~agent_framework.FileMemoryProvider`, which provides memory
+isolated per session by default, :class:`FileAccessProvider`
 operates on a shared, persistent storage area whose contents are visible across
 sessions and agents. The provider exposes tools — ``file_access_write``,
 ``file_access_read``, ``file_access_read_lines``, ``file_access_delete``,
@@ -2027,8 +2027,8 @@ class FileAccessProvider(ContextProvider):
     When ``disable_write_tools`` is set, only the read-only tools (``file_access_read``,
     ``file_access_read_lines``, ``file_access_ls``, ``file_access_grep``) are advertised.
 
-    Unlike :class:`~agent_framework.MemoryContextProvider`, which provides
-    session-scoped memory that may be isolated per session,
+    Unlike :class:`~agent_framework.FileMemoryProvider`, which provides memory
+    isolated per session by default,
     :class:`FileAccessProvider` operates by default on a shared, persistent
     store whose contents are visible across sessions and agents. Pass
     ``session_scoped=True`` (with an optional explicit ``scope``) to confine
@@ -2065,6 +2065,7 @@ class FileAccessProvider(ContextProvider):
 
         create_harness_agent(
             chat_client,
+            file_access_store=store,
             auto_approval_rules=[FileAccessProvider.read_only_tools_auto_approval_rule],
         )
     """
@@ -2205,14 +2206,14 @@ class FileAccessProvider(ContextProvider):
 
     @staticmethod
     def _is_local_tool_call(function_call: Content) -> bool:
-        """Return whether a function call targets this provider's local tools.
+        """Return whether a function call is a local (not hosted) tool call.
 
         Hosted-tool calls set ``hosted=True`` and are a separate server-scoped approval
         boundary that must be passed through untouched (see
-        :func:`agent_framework._tools._is_hosted_tool_approval`). These rules
-        only ever auto-approve the provider's own local tools, so any call that
-        is hosted is rejected even if its name collides with a
-        file-access tool name.
+        :func:`agent_framework._tools._is_hosted_tool_approval`), so any call that
+        is hosted is rejected even if its name collides with a file-access tool name.
+        This check does not identify which local tool the call targets: tools
+        loaded from a directly connected MCP server are local tools too.
         """
         return not function_call.hosted
 
@@ -2230,7 +2231,7 @@ class FileAccessProvider(ContextProvider):
 
         Hosted-tool calls are never
         auto-approved, even when their name matches a file-access tool, so the
-        rule stays scoped to this provider's local tools.
+        rule stays scoped to local tool calls.
 
         .. warning::
             **Security — avoid tool-name collisions.** This rule approves local
@@ -2238,9 +2239,14 @@ class FileAccessProvider(ContextProvider):
             ``file_access_read_lines``, ``file_access_ls``, and
             ``file_access_grep``). Any other local tool registered under one of
             these names — for example a tool with a caller-configurable name such
-            as the shell tool — may also be auto-approved, bypassing the human
-            approval boundary. Ensure no other tool collides with these reserved
-            names.
+            as the shell tool, or a tool loaded from a directly connected MCP
+            server, which chooses its own tool names — may also be auto-approved,
+            bypassing the human approval boundary. Ensure no other tool collides
+            with these reserved names: set ``tool_name_prefix`` or
+            ``allowed_tools`` on MCP tools, and pass this rule only to agents
+            where this provider registers these tools under these names. When
+            the provider sets ``tool_name_prefix``, use
+            :meth:`get_read_only_tools_auto_approval_rule` instead.
 
         Args:
             function_call: The pending ``function_call`` content.
@@ -2267,7 +2273,7 @@ class FileAccessProvider(ContextProvider):
 
         Hosted-tool calls are never
         auto-approved, even when their name matches a file-access tool, so the
-        rule stays scoped to this provider's local tools.
+        rule stays scoped to local tool calls.
 
         .. warning::
             **Security — avoid tool-name collisions.** This rule approves local
@@ -2276,9 +2282,16 @@ class FileAccessProvider(ContextProvider):
             ``file_access_delete``, ``file_access_ls``, ``file_access_grep``,
             ``file_access_replace``, and ``file_access_replace_lines``). Any
             other local tool registered under one of these names — for example a
-            tool with a caller-configurable name such as the shell tool — may
-            also be auto-approved, bypassing the human approval boundary. Ensure
-            no other tool collides with these reserved names.
+            tool with a caller-configurable name such as the shell tool, or a
+            tool loaded from a directly connected MCP server, which chooses its
+            own tool names — may also be auto-approved, bypassing the human
+            approval boundary. Ensure no other tool collides with these reserved
+            names: set ``tool_name_prefix`` or ``allowed_tools`` on MCP tools,
+            and pass this rule only to agents where this provider registers
+            these tools under these names (``disable_write_tools=True``
+            registers no write tools). When the provider sets
+            ``tool_name_prefix``, use :meth:`get_all_tools_auto_approval_rule`
+            instead.
 
         Args:
             function_call: The pending ``function_call`` content.
@@ -2296,7 +2309,11 @@ class FileAccessProvider(ContextProvider):
         return f"{self.tool_name_prefix}_{name}" if self.tool_name_prefix else name
 
     def get_read_only_tools_auto_approval_rule(self) -> Callable[[Content], bool]:
-        """Create an auto-approval rule for this provider's read-only tool names."""
+        """Create an auto-approval rule for this provider's read-only tool names.
+
+        The rule matches local tool calls by tool name only. See the name-collision
+        warning on :meth:`read_only_tools_auto_approval_rule`.
+        """
         tool_names = frozenset(self._prefixed_tool_name(name) for name in self._READ_ONLY_TOOL_NAMES)
 
         def rule(function_call: Content) -> bool:
@@ -2305,7 +2322,11 @@ class FileAccessProvider(ContextProvider):
         return rule
 
     def get_all_tools_auto_approval_rule(self) -> Callable[[Content], bool]:
-        """Create an auto-approval rule for all of this provider's tool names."""
+        """Create an auto-approval rule for all of this provider's tool names.
+
+        The rule matches local tool calls by tool name only. See the name-collision
+        warning on :meth:`all_tools_auto_approval_rule`.
+        """
         tool_names = frozenset(self._prefixed_tool_name(name) for name in self._ALL_TOOL_NAMES)
 
         def rule(function_call: Content) -> bool:

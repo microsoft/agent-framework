@@ -134,6 +134,29 @@ public sealed class ClientHeadersExtensionsTests
     // 4. WithClientHeaders (bulk) is all-or-nothing on first invalid key
     // -------------------------------------------------------------------------------------------
 
+    /// <summary>An empty batch does not allocate a carrier or disturb existing client headers.</summary>
+    [Fact]
+    public void WithClientHeaders_EmptyBatchLeavesOptionsUnchanged()
+    {
+        // Arrange
+        ChatOptions empty = new();
+        ChatOptions populated = new ChatOptions().WithClientHeader("x-client-chat-id", "chat-1");
+
+        // Act
+        var emptyResult = empty.WithClientHeaders([]);
+        var populatedResult = populated.WithClientHeaders([]);
+
+        // Assert
+        Assert.Same(empty, emptyResult);
+        Assert.Null(empty.AdditionalProperties);
+        Assert.Same(populated, populatedResult);
+        var headers = populated.GetClientHeaders();
+        Assert.NotNull(headers);
+        var header = Assert.Single(headers);
+        Assert.Equal("x-client-chat-id", header.Key);
+        Assert.Equal("chat-1", header.Value);
+    }
+
     [Fact]
     public void WithClientHeaders_AllOrNothing_OnInvalidKey()
     {
@@ -684,56 +707,77 @@ public sealed class ClientHeadersExtensionsTests
     }
 
     // -------------------------------------------------------------------------------------------
-    // 13. Reflection dedup catches duplicate registration on a single OpenAIRequestPolicies
+    // 13. Registry dedup catches duplicate registration on a single OpenAIRequestPolicies
     // -------------------------------------------------------------------------------------------
 
     [Fact]
-    public void OpenAIRequestPoliciesReflection_DedupsDuplicateRegistration()
+    public void OpenAIRequestPoliciesRegistry_DedupsDuplicateRegistration()
     {
         // Arrange
         var policies = new OpenAIRequestPolicies();
 
         // Act
-        var firstAdded = OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies, ClientHeadersPolicy.Instance);
-        var secondAdded = OpenAIRequestPoliciesReflection.AddPolicyIfMissing(policies, ClientHeadersPolicy.Instance);
+        var firstAdded = OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies, ClientHeadersPolicy.Instance);
+        var secondAdded = OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies, ClientHeadersPolicy.Instance);
 
         // Assert
         Assert.True(firstAdded);
         Assert.False(secondAdded);
+        Assert.True(OpenAIRequestPoliciesRegistry.ContainsPolicy(policies, ClientHeadersPolicy.Instance));
         Assert.Equal(1, EntriesCount(policies));
     }
 
     // -------------------------------------------------------------------------------------------
-    // 14. Reflection dedup gracefully fails when shape is wrong (use a fake type to simulate)
+    // 14. Registry tracks each OpenAIRequestPolicies instance and policy independently
     // -------------------------------------------------------------------------------------------
 
     [Fact]
-    public void OpenAIRequestPoliciesReflection_ContainsPolicy_ReturnsFalse_OnNullEntries()
+    public void OpenAIRequestPoliciesRegistry_ContainsPolicy_ReturnsFalse_BeforeRegistration()
     {
-        // Arrange: a fresh OpenAIRequestPolicies (Entries field exists, but is empty).
+        // Arrange: a fresh OpenAIRequestPolicies with no policies registered via the registry.
         var policies = new OpenAIRequestPolicies();
 
         // Act / Assert
-        Assert.False(OpenAIRequestPoliciesReflection.ContainsPolicy(policies, ClientHeadersPolicy.Instance));
+        Assert.False(OpenAIRequestPoliciesRegistry.ContainsPolicy(policies, ClientHeadersPolicy.Instance));
     }
 
-    // -------------------------------------------------------------------------------------------
-    // 15. CI guardrail: assert OpenAIRequestPolicies._entries field shape
-    // -------------------------------------------------------------------------------------------
+    [Fact]
+    public void OpenAIRequestPoliciesRegistry_TracksInstancesAndPoliciesIndependently()
+    {
+        // Arrange
+        var policiesA = new OpenAIRequestPolicies();
+        var policiesB = new OpenAIRequestPolicies();
+
+        // Act
+        bool aClientHeaders = OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policiesA, ClientHeadersPolicy.Instance);
+        bool aUserIdentity = OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policiesA, UserIdentityPolicy.Instance);
+        bool aClientHeadersAgain = OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policiesA, ClientHeadersPolicy.Instance);
+        bool bClientHeaders = OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policiesB, ClientHeadersPolicy.Instance);
+
+        // Assert
+        Assert.True(aClientHeaders);
+        Assert.True(aUserIdentity);
+        Assert.False(aClientHeadersAgain);
+        Assert.True(bClientHeaders);
+        Assert.True(OpenAIRequestPoliciesRegistry.ContainsPolicy(policiesA, ClientHeadersPolicy.Instance));
+        Assert.True(OpenAIRequestPoliciesRegistry.ContainsPolicy(policiesA, UserIdentityPolicy.Instance));
+        Assert.True(OpenAIRequestPoliciesRegistry.ContainsPolicy(policiesB, ClientHeadersPolicy.Instance));
+        Assert.False(OpenAIRequestPoliciesRegistry.ContainsPolicy(policiesB, UserIdentityPolicy.Instance));
+        Assert.Equal(2, EntriesCount(policiesA));
+        Assert.Equal(1, EntriesCount(policiesB));
+    }
 
     [Fact]
-    public void OpenAIRequestPolicies_EntriesField_ShapeGuardrail()
+    public void OpenAIRequestPoliciesRegistry_NullArguments_AreHandledSafely()
     {
-        // Arrange / Act
-        var field = typeof(OpenAIRequestPolicies).GetField("_entries", BindingFlags.Instance | BindingFlags.NonPublic);
+        // Arrange
+        var policies = new OpenAIRequestPolicies();
 
-        // Assert: this test fails loudly if MEAI renames the field, so we know to update
-        // OpenAIRequestPoliciesReflection. The Entry array element type is private so we only
-        // assert that the field is an Array; the ContainsPolicy method itself reflects the Policy
-        // member dynamically so it survives Entry-shape changes too.
-        Assert.NotNull(field);
-        Assert.True(typeof(Array).IsAssignableFrom(field!.FieldType),
-            $"Expected _entries to be an Array, got {field.FieldType}.");
+        // Act / Assert
+        Assert.False(OpenAIRequestPoliciesRegistry.ContainsPolicy(null!, ClientHeadersPolicy.Instance));
+        Assert.False(OpenAIRequestPoliciesRegistry.ContainsPolicy(policies, null!));
+        Assert.Throws<ArgumentNullException>(() => OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(null!, ClientHeadersPolicy.Instance));
+        Assert.Throws<ArgumentNullException>(() => OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(policies, null!));
     }
 
     // -------------------------------------------------------------------------------------------

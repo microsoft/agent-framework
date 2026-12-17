@@ -62,8 +62,7 @@ card with the same policy, replace its mapping with:
 app.MapWellKnownAgentCard(policyAgentCard).RequireAuthorization("InvokeAgent");
 ```
 
-Configure caller isolation for retained sessions and tasks, including tasks kept
-in memory when session persistence is disabled. Reference
+Configure caller isolation for retained agent sessions. Reference
 `Microsoft.Agents.AI.Hosting.AspNetCore` and register the provider before
 `builder.Build()`:
 
@@ -78,7 +77,7 @@ With `MapInboundClaims = false`, `sub` is the token's unmapped subject claim.
 This example assumes a single trusted issuer and tenant. For multiple issuers or
 tenants, choose a validated identity boundary that prevents subject collisions;
 see [Choose the isolation boundary](../../04-hosting/README.md#choose-the-isolation-boundary)
-in the shared hosting guide. Never use a caller-supplied context or task ID as
+in the shared hosting guide. Never use a caller-supplied context ID as
 proof of ownership. Authentication and endpoint authorization do not replace
 isolation of retained caller data.
 
@@ -158,7 +157,7 @@ foreach (var service in card.SupportedInterfaces)
     }
 }
 
-AIAgent policyAgent = card.AsAIAgent(httpClient);
+AIAgent policyAgent = card.AsAIAgent([trustedOrigin.Host], httpClient);
 ```
 
 The configured discovery origin must be trusted before sending it a token.
