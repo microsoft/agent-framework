@@ -70,6 +70,15 @@ echo $AZURE_OPENAI_ENDPOINT
 
 ## How to Run a Sample (General Pattern)
 
+For file-based app samples (e.g., `01-get-started/`):
+
+```bash
+cd dotnet/samples/01-get-started
+dotnet 01_hello_agent.cs
+```
+
+For project-based samples:
+
 ```bash
 cd dotnet/samples/<category>/<sample-dir>
 dotnet run

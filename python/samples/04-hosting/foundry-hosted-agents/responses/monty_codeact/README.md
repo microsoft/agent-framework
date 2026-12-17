@@ -21,11 +21,11 @@ events) and non-streaming (JSON) response modes.
 
 See [main.py](main.py) for the full implementation.
 
-`ResponsesHostServer(agent=create_agent, history_source="agent_server")`
+`ResponsesHostServer(agent=create_agent, history_source="host_managed")`
 constructs a fresh CodeAct provider, client and credential for each request.
 No interpreter/provider instance, tool connection or model client is reused
-from an earlier caller. The factory's client context closes its owned SDK
-transports and credential after the request. Local calls use
+from an earlier caller. The factory's client context closes its owned model-client
+HTTP transports and credential after the request. Local calls use
 `AzureCliCredential`; hosted calls use managed identity.
 
 The host supplies conversation history and disables inner model storage. The
@@ -54,7 +54,7 @@ sandbox; the registered host tools retain full Python access.
 
 ### Observability
 
-Agent Framework's [native OpenTelemetry instrumentation](https://learn.microsoft.com/en-us/agent-framework/agents/observability?pivots=programming-language-python) is enabled by setting these env vars in `agent.yaml` / `agent.manifest.yaml`:
+Agent Framework's [native OpenTelemetry instrumentation](https://learn.microsoft.com/en-us/agent-framework/agents/observability?pivots=programming-language-python) is enabled by setting these env vars in [`azure.yaml`](azure.yaml):
 
 - `ENABLE_INSTRUMENTATION=true` — turns on the framework's span/metric/log emitters.
 - `ENABLE_SENSITIVE_DATA=false` — the default; sensitive payload capture is opt-in for approved debugging only.

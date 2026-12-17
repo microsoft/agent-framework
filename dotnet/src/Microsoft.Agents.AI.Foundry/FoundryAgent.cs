@@ -325,15 +325,15 @@ public sealed class FoundryAgent : DelegatingAIAgent
 #pragma warning disable MEAI001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
         if (innerAgent.ChatClient.GetService<OpenAIRequestPolicies>() is { } policies)
         {
-            OpenAIRequestPoliciesReflection.AddPolicyIfMissing(
+            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
                 policies,
                 ClientHeadersPolicy.Instance,
                 PipelinePosition.PerCall);
-            OpenAIRequestPoliciesReflection.AddPolicyIfMissing(
+            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
                 policies,
                 UserIdentityPolicy.Instance,
                 PipelinePosition.PerCall);
-            OpenAIRequestPoliciesReflection.AddPolicyIfMissing(
+            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
                 policies,
                 HostedSessionIdCapturePolicy.Instance,
                 PipelinePosition.PerCall);

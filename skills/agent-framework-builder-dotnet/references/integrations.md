@@ -31,7 +31,7 @@ otherwise see [Extensibility](extensibility.md#custom-providers).
   `Microsoft.Agents.AI.Valkey`, `Microsoft.Agents.AI.Mem0`, and the vector-store-backed `TextSearchProvider` and
   `ChatHistoryMemoryProvider`.
 - Remote agents and agent services: `Microsoft.Agents.AI.A2A`, `Microsoft.Agents.AI.CopilotStudio`,
-  `Microsoft.Agents.AI.GitHub.Copilot`, and `Microsoft.Agents.AI.AzureAI.Persistent`.
+  `Microsoft.Agents.AI.Copilot`, and `Microsoft.Agents.AI.AzureAI.Persistent`.
 - Governance and policy: `Microsoft.Agents.AI.Purview`.
 - Code execution: `Microsoft.Agents.AI.LocalCodeAct`, `Microsoft.Agents.AI.Hyperlight`, and
   `Microsoft.Agents.AI.Tools.Shell`; treat all of them as security-sensitive and sandbox accordingly.
@@ -45,6 +45,10 @@ LocalCodeAct and Hyperlight redact host tool exception diagnostics by default. E
 stack traces and inner exceptions. This is separate from the
 outer `FunctionInvokingChatClient` error policy and sensitive-data logging; outer redaction cannot repair
 diagnostics already caught and returned by generated code.
+
+Hyperlight bounds guest execution and supports caller cancellation, but these protections
+do not interrupt runtime initialization or host tool callbacks. Host tools must enforce
+their own limits.
 
 For AG-UI, remember that thread and run IDs are correlation identifiers, not authentication boundaries. The
 application owns authorization, durable snapshots, scaling, and rendering policy.

@@ -31,7 +31,7 @@ public static class A2AEndpointRouteBuilderExtensions
     /// See <see cref="MapA2AHttpJson(IEndpointRouteBuilder, string, string)"/> for endpoint authorization
     /// and caller isolation requirements.
     /// </remarks>
-    public static IEndpointConventionBuilder MapA2AHttpJson(this IEndpointRouteBuilder endpoints, IHostedAgentBuilder agentBuilder, string path)
+    public static IEndpointConventionBuilder MapA2AHttpJson(this IEndpointRouteBuilder endpoints, IAgentHostBuilder agentBuilder, string path)
     {
         ArgumentNullException.ThrowIfNull(agentBuilder);
 
@@ -71,8 +71,9 @@ public static class A2AEndpointRouteBuilderExtensions
     /// <remarks>
     /// This method does not require authorization automatically. Configure authentication and enforce
     /// endpoint authorization, for example with <c>RequireAuthorization()</c> on the returned builder.
-    /// Multi-user hosts also need an <see cref="AgentIsolationKeyProvider"/> to isolate sessions and tasks;
-    /// task isolation remains necessary without session persistence. For claims-based isolation, register
+    /// The default server rejects task operations and requires no task store registration.
+    /// Multi-user hosts need an <see cref="IsolationKeyProvider"/> to isolate retained sessions
+    /// and any tasks produced by a custom handler. For claims-based isolation, register
     /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>, using a claim that uniquely identifies the caller.
     /// Protect each enabled protocol binding, not just one of the HTTP+JSON and JSON-RPC endpoints.
@@ -106,7 +107,7 @@ public static class A2AEndpointRouteBuilderExtensions
     /// See <see cref="MapA2AHttpJson(IEndpointRouteBuilder, string, string)"/> for endpoint authorization
     /// and caller isolation requirements, which also apply to this JSON-RPC binding.
     /// </remarks>
-    public static IEndpointConventionBuilder MapA2AJsonRpc(this IEndpointRouteBuilder endpoints, IHostedAgentBuilder agentBuilder, string path)
+    public static IEndpointConventionBuilder MapA2AJsonRpc(this IEndpointRouteBuilder endpoints, IAgentHostBuilder agentBuilder, string path)
     {
         ArgumentNullException.ThrowIfNull(agentBuilder);
 
