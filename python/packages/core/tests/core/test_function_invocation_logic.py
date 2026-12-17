@@ -1112,12 +1112,12 @@ async def test_null_arguments_with_label_tracking_never_execute_the_tool(
 
     function_call = Content.from_function_call("null-call", "null_target", arguments="null", id="null-occurrence")
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message("assistant", [function_call])),
             ChatResponse(messages=Message("assistant", ["done"])),
         ]
@@ -1205,12 +1205,12 @@ async def test_hidden_reference_expansion_inside_a_wrapper_never_executes_the_to
         id="expansion-occurrence",
     )
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message("assistant", [function_call])),
             ChatResponse(messages=Message("assistant", ["done"])),
         ]
@@ -1280,12 +1280,12 @@ async def test_declared_raw_rewritten_by_middleware_reaches_the_tool_with_its_de
     arguments = '{"raw":"2024-01-01T00:00:00+00:00"}' if object_payload else '"2024-01-01T00:00:00+00:00"'
     function_call = Content.from_function_call("raw-call", "raw_target", arguments=arguments)
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message("assistant", [function_call])),
             ChatResponse(messages=Message("assistant", ["done"])),
         ]
