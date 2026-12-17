@@ -1,0 +1,23 @@
+﻿#nullable enable
+[MAAI001]Microsoft.Agents.AI.ChatClientAgentOptions.PersistPartialMessagesOnCancellation.get -> bool
+[MAAI001]Microsoft.Agents.AI.ChatClientAgentOptions.PersistPartialMessagesOnCancellation.set -> void
+[MAAI001]Microsoft.Agents.AI.ChatClientAgentRunOptions.PersistPartialMessagesOnCancellation.get -> bool?
+[MAAI001]Microsoft.Agents.AI.ChatClientAgentRunOptions.PersistPartialMessagesOnCancellation.set -> void
+[MAAI001]Microsoft.Agents.AI.InMemoryAgentSessionStore
+[MAAI001]Microsoft.Agents.AI.InMemoryAgentSessionStore.InMemoryAgentSessionStore() -> void
+[MAAI001]const Microsoft.Agents.AI.ChatClientAgent.PartialResponseMessageMarkerKey = "agent_framework.partial_response_message" -> string!
+[MAAI001]override Microsoft.Agents.AI.InMemoryAgentSessionStore.DeleteSessionAsync(Microsoft.Agents.AI.AIAgent! agent, Microsoft.Agents.AI.AgentSessionStoreKey! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+[MAAI001]override Microsoft.Agents.AI.InMemoryAgentSessionStore.GetSessionAsync(Microsoft.Agents.AI.AIAgent! agent, Microsoft.Agents.AI.AgentSessionStoreKey! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Microsoft.Agents.AI.AgentSession?>
+[MAAI001]override Microsoft.Agents.AI.InMemoryAgentSessionStore.SaveSessionAsync(Microsoft.Agents.AI.AIAgent! agent, Microsoft.Agents.AI.AgentSessionStoreKey! key, Microsoft.Agents.AI.AgentSession! session, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+[MAAI001]Microsoft.Agents.AI.LoopExitReason
+[MAAI001]Microsoft.Agents.AI.SignalProtocolLoopEvaluator
+[MAAI001]Microsoft.Agents.AI.SignalProtocolLoopEvaluator.SignalProtocolLoopEvaluator(string? feedbackMessage = null) -> void
+[MAAI001]const Microsoft.Agents.AI.LoopExitReason.AdditionalPropertiesKey = "loop_exit_reason" -> string!
+[MAAI001]const Microsoft.Agents.AI.LoopExitReason.Cancelled = "cancelled" -> string!
+[MAAI001]const Microsoft.Agents.AI.LoopExitReason.Completed = "completed" -> string!
+[MAAI001]const Microsoft.Agents.AI.LoopExitReason.IterationCapReached = "iteration_cap_reached" -> string!
+[MAAI001]const Microsoft.Agents.AI.LoopExitReason.NeedInput = "need_input" -> string!
+[MAAI001]const Microsoft.Agents.AI.SignalProtocolLoopEvaluator.DefaultFeedbackMessage = "Continue working on the task. When done, start a new line with 'TASK_COMPLETE: <summary>'. If you need input, start a new line with 'NEED_INPUT: <question>'." -> string!
+[MAAI001]const Microsoft.Agents.AI.SignalProtocolLoopEvaluator.NeedInputToken = "NEED_INPUT:" -> string!
+[MAAI001]const Microsoft.Agents.AI.SignalProtocolLoopEvaluator.TaskCompleteToken = "TASK_COMPLETE:" -> string!
+[MAAI001]override Microsoft.Agents.AI.SignalProtocolLoopEvaluator.EvaluateAsync(Microsoft.Agents.AI.LoopContext! context, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Microsoft.Agents.AI.LoopEvaluation!>

@@ -459,7 +459,7 @@ public class OpenTelemetryAgentTests
         Assert.Equal(6.0f, activity.GetTagItem("gen_ai.request.temperature"));
         Assert.Equal(7, activity.GetTagItem("gen_ai.request.top_k"));
         Assert.Equal(123, activity.GetTagItem("gen_ai.request.max_tokens"));
-        Assert.Equal("""["hello", "world"]""", activity.GetTagItem("gen_ai.request.stop_sequences"));
+        Assert.Equal(["hello", "world"], Assert.IsType<string[]>(activity.GetTagItem("gen_ai.request.stop_sequences")));
         Assert.Equal(enableSensitiveData ? "value1" : null, activity.GetTagItem("service_tier"));
         Assert.Equal(enableSensitiveData ? "value2" : null, activity.GetTagItem("SomethingElse"));
         Assert.Equal(42L, activity.GetTagItem("gen_ai.request.seed"));
@@ -1316,6 +1316,23 @@ public class OpenTelemetryAgentTests
         var target = slot.GetService(typeof(OpenTelemetryChatClient));
         slot.Activate(sourceName);
         Assert.Same(target, slot.GetService(typeof(OpenTelemetryChatClient)));
+    }
+
+    /// <summary>Opt-in telemetry configuration is not retained while the slot is inactive.</summary>
+    [Fact]
+    public void DeferredOpenTelemetryChatClient_InertConfigurationDoesNotCarryOver()
+    {
+        // Arrange
+        using var slot = new DeferredOpenTelemetryChatClient(new AutoWireTestChatClient());
+
+        // Act
+        slot.EnableSensitiveData = true;
+        bool enabledWhileInert = slot.EnableSensitiveData;
+        slot.Activate(Guid.NewGuid().ToString());
+
+        // Assert
+        Assert.False(enabledWhileInert);
+        Assert.False(slot.EnableSensitiveData);
     }
 
     private sealed class AutoWireTestChatClient : IChatClient

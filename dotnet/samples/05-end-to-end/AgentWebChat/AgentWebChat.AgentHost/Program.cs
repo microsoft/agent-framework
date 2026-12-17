@@ -29,7 +29,7 @@ builder.AddDevUI();
 builder.AddOpenAIChatCompletions();
 builder.AddOpenAIResponses();
 
-// IMPORTANT: In production, register an AgentIsolationKeyProvider to isolate sessions, tasks, conversations,
+// IMPORTANT: In production, register an IsolationKeyProvider to isolate sessions, tasks, conversations,
 // and responses by authenticated caller. Without this, contextId/taskId/conversation_id/response_id alone are
 // the lookup keys — any caller who knows them can access another caller's data.
 // Example using claims-based identity:
@@ -41,31 +41,25 @@ builder.AddOpenAIResponses();
 // their own state even without an agent session store. DevUI access controls do not replace these controls.
 // See the shared hosting guide in dotnet/samples/04-hosting/README.md for configuration and client requirements.
 
-// The session stores below enable isolation, which is strict by default and rejects every request when no
-// AgentIsolationKeyProvider is registered. Require an isolation key only when a provider is registered, so this
-// local sample runs as a single shared caller and becomes strict once a provider (see above) is added.
-builder.Services.AddSingleton(sp => new IsolationKeyScopedAgentSessionStoreOptions
-{
-    Strict = sp.GetService<AgentIsolationKeyProvider>() is not null,
-});
+// By default, the session stores below require an isolation key and reject every request without one, including
+// when no IsolationKeyProvider is registered. This local sample sets AllowMissingIsolationKey, so it runs as a
+// single shared caller. Remove that setting once a provider (see above) is added.
 
 // By default, NoopAgentSessionStore is used — sessions are not persisted across requests.
 // To enable multi-turn conversations, register a session store explicitly, e.g.:
 // agentBuilder.WithInMemorySessionStore();
 
-var pirateAgentBuilder = builder.AddAIAgent(
-    "pirate",
+var pirateAgentBuilder = builder.AddChatClientAgent("pirate",
     instructions: "You are a pirate. Speak like a pirate",
     description: "An agent that speaks like a pirate.",
-    chatClientServiceKey: "chat-model")
-    .WithAITool(new CustomAITool())
-    .WithAITool(new CustomFunctionTool());
+    tools: [new CustomAITool(), new CustomFunctionTool()],
+    chatClientServiceKey: "chat-model");
 
 // Set both environment variables to replace development-only in-memory storage with Azure Blob Storage.
 string? blobConnectionString = Environment.GetEnvironmentVariable("AZURE_STORAGE_BLOB_CONNECTION_STRING");
 if (string.IsNullOrWhiteSpace(blobConnectionString))
 {
-    pirateAgentBuilder.WithInMemorySessionStore();
+    pirateAgentBuilder.WithInMemorySessionStore(o => o.AllowMissingIsolationKey = true);
 }
 else
 {
@@ -77,7 +71,7 @@ else
     }
 
     BlobContainerClient containerClient = new(blobConnectionString, blobContainerName);
-    pirateAgentBuilder.WithAzureBlobSessionStore(containerClient);
+    pirateAgentBuilder.WithAzureBlobSessionStore(containerClient, configureIsolation: o => o.AllowMissingIsolationKey = true);
 }
 
 var knightsKnavesAgentBuilder = builder.AddAIAgent("knights-and-knaves", (sp, key) =>
@@ -116,45 +110,45 @@ var knightsKnavesAgentBuilder = builder.AddAIAgent("knights-and-knaves", (sp, ke
 });
 
 // Workflow consisting of multiple specialized agents
-var chemistryAgent = builder.AddAIAgent("chemist",
+var chemistryAgent = builder.AddChatClientAgent("chemist",
     instructions: "You are a chemistry expert. Answer thinking from the chemistry perspective",
     description: "An agent that helps with chemistry.",
     chatClientServiceKey: "chat-model");
 
-var mathsAgent = builder.AddAIAgent("mathematician",
+var mathsAgent = builder.AddChatClientAgent("mathematician",
     instructions: "You are a mathematics expert. Answer thinking from the maths perspective",
     description: "An agent that helps with mathematics.",
     chatClientServiceKey: "chat-model");
 
-var literatureAgent = builder.AddAIAgent("literator",
+var literatureAgent = builder.AddChatClientAgent("literator",
     instructions: "You are a literature expert. Answer thinking from the literature perspective",
     description: "An agent that helps with literature.",
     chatClientServiceKey: "chat-model");
 
 var scienceSequentialWorkflow = builder.AddWorkflow("science-sequential-workflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
+    List<IAgentHostBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
 }).AddAsAIAgent();
 
 var scienceConcurrentWorkflow = builder.AddWorkflow("science-concurrent-workflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
+    List<IAgentHostBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildConcurrent(workflowName: key, agents: agents);
 }).AddAsAIAgent();
 
 builder.AddWorkflow("nonAgentWorkflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
+    List<IAgentHostBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
 });
 
 builder.Services.AddKeyedSingleton("NonAgentAndNonmatchingDINameWorkflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
+    List<IAgentHostBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildSequential(workflowName: "random-name", agents: agents);
 });
@@ -191,7 +185,7 @@ builder.Services.AddKeyedSingleton<AIAgent>("my-di-matchingname-agent", (sp, nam
 pirateAgentBuilder.AddA2AServer();
 knightsKnavesAgentBuilder.AddA2AServer();
 
-// IMPORTANT: In production, register an AgentIsolationKeyProvider to isolate sessions, tasks, conversations,
+// IMPORTANT: In production, register an IsolationKeyProvider to isolate sessions, tasks, conversations,
 // and responses by authenticated caller. Without this, contextId/taskId/conversation_id/response_id alone are
 // the lookup keys — any caller who knows them can access another caller's data.
 // Example using claims-based identity:
