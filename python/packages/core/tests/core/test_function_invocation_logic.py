@@ -1139,7 +1139,7 @@ async def test_tool_context_exposes_call_identity_metadata(
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [
                 ChatResponseUpdate(
                     role="assistant",
@@ -1170,7 +1170,7 @@ async def test_tool_context_exposes_call_identity_metadata(
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
         ]
     else:
-        chat_client_base.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     agent = Agent(client=chat_client_base, tools=[lookup], middleware=[ObserveCall()] if with_middleware else [])
     session = agent.create_session()
