@@ -1184,6 +1184,20 @@ async def test_posix_graceful_timeout_preserves_shell_state() -> None:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
 @pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_shell_starts_with_errexit_enabled(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell, "-e"]) as session:
+        result = await session.run("printf ready", timeout=5)
+        assert result.exit_code == 0
+        assert result.stdout == "ready"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
 @pytest.mark.parametrize("command", ["printf one; }; printf two", "printf one; echo 'unclosed"])
 async def test_posix_malformed_command_reports_syntax_error(shell: str, command: str, tmp_path: Path) -> None:
     from agent_framework_tools.shell._session import ShellSession

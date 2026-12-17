@@ -523,8 +523,9 @@ class ShellSession:
         # ZSH_VERSION contains. Shells usually exit when a fork fails. If one
         # survives, a second subshell checks that it can fork, so a failed fork
         # in zsh reports status 2 instead of being mistaken for another shell.
+        # Test the probe in a conditional so its nonzero status is safe under errexit.
         return (
-            "( __af_zsh=${+ZSH_VERSION}; exit 7 ) 2>/dev/null; __af_rc=$?;"
+            "if ( __af_zsh=${+ZSH_VERSION}; exit 7 ) 2>/dev/null; then __af_rc=0; else __af_rc=$?; fi;"
             " case $__af_rc in 7) __af_rc=1;;"
             " *) if ( exit 0 ) 2>/dev/null; then __af_rc=0; else __af_rc=2; fi;; esac;"
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"; unset __af_rc\n"
