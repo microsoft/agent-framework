@@ -15,6 +15,7 @@ from agent_framework import (
     AgentMiddleware,
     AgentModeProvider,
     AgentResponse,
+    AgentResponseUpdate,
     AgentSession,
     BackgroundTaskInfo,
     BackgroundTaskStatus,
@@ -1947,3 +1948,223 @@ async def test_concurrent_same_agent_run_during_stream_pause_is_not_suppressed()
 
     # once for the loop boundary, once for the concurrent run's own boundary
     assert turn_scoped.after_calls == 2
+
+
+# --- Framework stop-reason tests ---
+
+LOOP_EXIT_REASON_KEY = "loop_exit_reason"
+
+
+async def test_loop_sets_iteration_cap_reason_in_additional_properties() -> None:
+    client = RecordingChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    response = await agent.run("task")
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_loop_sets_iteration_cap_reason_streaming() -> None:
+    client = RecordingChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    stream = agent.run("task", stream=True)
+    async for _ in stream:
+        pass
+    response = await stream.get_final_response()
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+class StaleExitReasonChatClient(RecordingChatClient):
+    """Stamps a stale ``loop_exit_reason`` on every response, emulating an inner provider or nested loop."""
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool = False,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        inner = super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+        if isinstance(inner, ResponseStream):
+
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                async for update in inner:
+                    update.additional_properties = {LOOP_EXIT_REASON_KEY: "stale_reason"}
+                    yield update
+
+            return ResponseStream(_gen(), finalizer=ChatResponse.from_updates)
+
+        async def _get() -> ChatResponse:
+            response = await inner
+            response.additional_properties = {LOOP_EXIT_REASON_KEY: "stale_reason"}
+            return response
+
+        return _get()
+
+
+async def test_loop_cap_overwrites_pre_existing_exit_reason() -> None:
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    response = await agent.run("task")
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_loop_cap_overwrites_pre_existing_exit_reason_streaming() -> None:
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    stream = agent.run("task", stream=True)
+    async for _ in stream:
+        pass
+    response = await stream.get_final_response()
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_judge_sets_completed_in_additional_properties() -> None:
+    """Judge marks the response as completed when the task is answered."""
+    agent_client = RecordingChatClient(texts=["The task is fully complete."])
+    judge_client = RecordingChatClient(texts=['{"answered": true, "reasoning": "done"}'], honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    response = await agent.run("do the task")
+
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+async def test_judge_sets_completed_in_additional_properties_streaming() -> None:
+    agent_client = RecordingChatClient(texts=["The task is fully complete."])
+    judge_client = RecordingChatClient(texts=['{"answered": true, "reasoning": "done"}'], honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    stream = agent.run("do the task", stream=True)
+    async for _ in stream:
+        pass
+    response = await stream.get_final_response()
+
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+async def test_judge_sets_completed_only_once_answered() -> None:
+    """Judge does not stamp completed until the task is actually answered."""
+    agent_client = RecordingChatClient(texts=["Still working...", "Now done."])
+    judge_client = RecordingChatClient(
+        texts=['{"answered": false, "reasoning": "needs more"}', '{"answered": true, "reasoning": "done"}'],
+        honor_response_format=True,
+    )
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    response = await agent.run("do the task")
+
+    assert agent_client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_judge_is_skipped_when_cap_fires(stream: bool) -> None:
+    agent_client = RecordingChatClient()
+    judge_client = RecordingChatClient(texts=['{"answered": false}'] * 2, honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client, max_iterations=2)])
+
+    if stream:
+        updates = agent.run("do the task", stream=True)
+        async for _ in updates:
+            pass
+        response = await updates.get_final_response()
+    else:
+        response = await agent.run("do the task")
+
+    assert judge_client.call_count == 1
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_stale_inner_exit_reason_is_cleared_before_outer_evaluation() -> None:
+    """A stale inner loop_exit_reason must not leak into, or block, the outer loop's decision."""
+    agent_client = StaleExitReasonChatClient(texts=["The task is fully complete."])
+    judge_client = RecordingChatClient(texts=['{"answered": true, "reasoning": "done"}'], honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    response = await agent.run("do the task")
+
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_stale_inner_exit_reason_is_cleared_when_loop_stops_without_reason(stream: bool) -> None:
+    """If the outer loop stops without stamping a reason, the inner stale value must not survive."""
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: False, max_iterations=5)])
+
+    if stream:
+        updates = agent.run("task", stream=True)
+        async for _ in updates:
+            pass
+        response = await updates.get_final_response()
+    else:
+        response = await agent.run("task")
+
+    assert LOOP_EXIT_REASON_KEY not in response.additional_properties
+
+
+async def test_loop_clears_stale_exit_reason_when_stream_terminates_before_finalizing() -> None:
+    class TerminateAfterUpdate(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Any) -> None:
+            async def generate() -> AsyncIterable[AgentResponseUpdate]:
+                yield AgentResponseUpdate(
+                    contents=[Content.from_text("partial answer")],
+                    role="assistant",
+                    additional_properties={LOOP_EXIT_REASON_KEY: "completed", "other_metadata": True},
+                )
+                raise MiddlewareTermination
+
+            context.result = ResponseStream(generate(), finalizer=AgentResponse.from_updates)
+
+    agent = Agent(
+        client=RecordingChatClient(),
+        middleware=[AgentLoopMiddleware(always_continue), TerminateAfterUpdate()],
+    )
+
+    stream = agent.run("task", stream=True)
+    updates = [update async for update in stream]
+    response = await stream.get_final_response()
+
+    assert updates[0].text == "partial answer"
+    assert response.additional_properties == {"other_metadata": True}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_preserves_metadata_written_by_should_continue(stream: bool) -> None:
+    def should_continue(*, last_result: AgentResponse, iteration: int, **_: Any) -> bool:
+        assert LOOP_EXIT_REASON_KEY not in last_result.additional_properties
+        last_result.additional_properties["review"] = {"iteration": iteration}
+        if iteration == 1:
+            last_result.additional_properties["first_pass"] = True
+            return True
+        last_result.additional_properties[LOOP_EXIT_REASON_KEY] = "need_input"
+        return False
+
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(should_continue, max_iterations=3)])
+
+    if stream:
+        updates = agent.run("task", stream=True)
+        async for _ in updates:
+            pass
+        response = await updates.get_final_response()
+    else:
+        response = await agent.run("task")
+
+    assert client.call_count == 2
+    assert response.additional_properties["review"] == {"iteration": 2}
+    assert response.additional_properties[LOOP_EXIT_REASON_KEY] == "need_input"
+    if not stream:
+        assert response.additional_properties["first_pass"] is True
