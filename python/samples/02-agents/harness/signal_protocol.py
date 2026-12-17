@@ -1,5 +1,13 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "agent-framework-foundry",
+#     "python-dotenv",
+# ]
+# ///
+
 """Signal-protocol sample: agent signals task completion via TASK_COMPLETE: / NEED_INPUT:.
 
 This sample shows how to implement a signal protocol as a ``should_continue`` callback
@@ -21,35 +29,29 @@ Iteration-cap precedence:
    explicitly. Use ``return_final_only=True`` to classify only the last iteration.
    Keep the framework reason intact and treat the signal as a separate application outcome.
 
-The demo at the bottom uses a scripted in-memory chat client, so it runs without an LLM.
+Environment variables:
+    FOUNDRY_PROJECT_ENDPOINT - Microsoft Foundry project endpoint.
+    FOUNDRY_MODEL - Model deployment name.
+
+Authentication:
+    Run ``az login`` before running this sample.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-import warnings
-from collections.abc import Awaitable, Mapping, Sequence
-from typing import Any
 
-# The harness is experimental; silence the warning for this sample.
-warnings.filterwarnings("ignore", message=r"\[HARNESS\]")
-
-from agent_framework import (  # noqa: E402
-    Agent,
-    AgentLoopMiddleware,
-    AgentResponse,
-    BaseChatClient,
-    ChatOptions,
-    ChatResponse,
-    Message,
-)
+from agent_framework import Agent, AgentLoopMiddleware, AgentResponse
+from agent_framework.foundry import FoundryChatClient
+from azure.identity.aio import AzureCliCredential
+from dotenv import load_dotenv
 
 LOOP_EXIT_REASON_KEY = "loop_exit_reason"
 SIGNAL_INSTRUCTIONS = (
     "When the task is done, start a line with TASK_COMPLETE: and add a summary. "
     "If you need the user to answer a question, start a line with NEED_INPUT: and add the question. "
-    "Put the signal outside quotations and code blocks."
+    "Keep the summary or question on the same line as the signal, outside quotations and code blocks."
 )
 _FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 
@@ -85,7 +87,7 @@ def _find_signal(response: AgentResponse) -> tuple[str, str] | None:
     return need_input
 
 
-def signal_should_continue(*, last_result: AgentResponse, **kwargs: Any) -> tuple[bool, str | None]:
+def signal_should_continue(*, last_result: AgentResponse, **kwargs: object) -> tuple[bool, str | None]:
     """``should_continue`` callback for :class:`~agent_framework.AgentLoopMiddleware`.
 
     Returns ``(False, text)`` when the agent emits a terminal signal and ``(True, None)``
@@ -100,73 +102,43 @@ def signal_should_continue(*, last_result: AgentResponse, **kwargs: Any) -> tupl
     return False, text or None
 
 
-class ScriptedChatClient(BaseChatClient[ChatOptions[None]]):
-    """Minimal chat client that replays scripted texts, then echoes a filler reply."""
-
-    def __init__(self, texts: list[str]) -> None:
-        super().__init__()
-        self._texts = list(texts)
-
-    def _inner_get_response(
-        self, *, messages: Sequence[Message], stream: bool = False, options: Mapping[str, Any], **kwargs: Any
-    ) -> Awaitable[ChatResponse]:
-        if stream:
-            raise NotImplementedError("This scripted client supports non-streaming runs only.")
-
-        async def _get() -> ChatResponse:
-            text = self._texts.pop(0) if self._texts else "still working"
-            return ChatResponse(messages=Message(role="assistant", contents=[text]))
-
-        return _get()
-
-
 async def main() -> None:
-    # Scenario 1: the agent signals completion on the first pass.
-    agent = Agent(
-        client=ScriptedChatClient(["TASK_COMPLETE: all steps finished"]),
-        instructions=SIGNAL_INSTRUCTIONS,
-        middleware=[AgentLoopMiddleware(signal_should_continue, max_iterations=10)],
-    )
-    response = await agent.run("complete the task")
-    reason = response.additional_properties.get(LOOP_EXIT_REASON_KEY)
-    print(f"Exit reason: {reason}")
-    assert reason == "completed"
+    load_dotenv()
 
-    # Scenario 2: the agent asks the user a question.
-    agent = Agent(
-        client=ScriptedChatClient(["NEED_INPUT: which file should I edit?"]),
-        instructions=SIGNAL_INSTRUCTIONS,
-        middleware=[AgentLoopMiddleware(signal_should_continue, max_iterations=10)],
-    )
-    response = await agent.run("edit the file")
-    reason = response.additional_properties.get(LOOP_EXIT_REASON_KEY)
-    print(f"Exit reason: {reason}")
-    assert reason == "need_input"
+    # 1. Use one Foundry chat client for all three examples.
+    task = "Give me one tip for taking useful meeting notes."
+    async with AzureCliCredential() as credential, FoundryChatClient(credential=credential) as client:
+        # 2. Run a task that can finish, one that needs input, and the first task with a cap of one.
+        for prompt, max_iterations in (
+            (task, 3),
+            ("Draft a meeting invitation, but ask me for the meeting date before you draft it.", 3),
+            (task, 1),
+        ):
+            agent = Agent(
+                client=client,
+                instructions=SIGNAL_INSTRUCTIONS,
+                middleware=[
+                    AgentLoopMiddleware(signal_should_continue, max_iterations=max_iterations, return_final_only=True)
+                ],
+            )
+            response = await agent.run(prompt, session=agent.create_session())
+            reason = response.additional_properties.get(LOOP_EXIT_REASON_KEY)
+            print(f"Exit reason: {reason}")
+            print(response.text)
 
-    # Scenario 3: quoted and fenced examples do not stop the loop. A real signal on
-    # the last allowed pass needs explicit classification because the cap wins.
-    agent = Agent(
-        client=ScriptedChatClient([
-            "> TASK_COMPLETE: quoted\n`NEED_INPUT: quoted`\n```text\nTASK_COMPLETE: example\nNEED_INPUT: example\n```",
-            "TASK_COMPLETE: finished on the last pass",
-        ]),
-        instructions=SIGNAL_INSTRUCTIONS,
-        middleware=[AgentLoopMiddleware(signal_should_continue, max_iterations=2, return_final_only=True)],
-    )
-    response = await agent.run("complete the task")
-    reason = response.additional_properties.get(LOOP_EXIT_REASON_KEY)
-    print(f"Exit reason: {reason}")
-    assert reason == "iteration_cap_reached"
-    signal = _find_signal(response) if reason == "iteration_cap_reached" else None
-    assert signal == ("completed", "finished on the last pass")
-    print(f"Final signal: {signal}")
+            # 3. The cap skipped the callback. Classify the last response without changing the exit reason.
+            if reason == "iteration_cap_reached":
+                print(f"Final signal: {_find_signal(response)}")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
 
-# Expected output:
+# Example output (the model's replies may vary):
 # Exit reason: completed
+# TASK_COMPLETE: Record each action item with its owner and due date.
 # Exit reason: need_input
+# NEED_INPUT: What date is the meeting?
 # Exit reason: iteration_cap_reached
-# Final signal: ('completed', 'finished on the last pass')
+# TASK_COMPLETE: Record each action item with its owner and due date.
+# Final signal: ('completed', 'Record each action item with its owner and due date.')
