@@ -1,26 +1,18 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-using System.Diagnostics.CodeAnalysis;
-using Microsoft.Shared.DiagnosticIds;
-
 namespace Microsoft.Agents.AI;
 
 /// <summary>
-/// Provides typed exit-reason strings for <see cref="LoopAgent"/> runs.
-/// Values are plain strings to remain JSON-transparent. The reason is surfaced under
-/// <see cref="AdditionalPropertiesKey"/> in <c>AgentResponse.AdditionalProperties</c>.
+/// Exit-reason values that <see cref="LoopAgent"/> records in <c>AgentResponse.AdditionalProperties</c> under
+/// <see cref="AdditionalPropertiesKey"/>.
 /// </summary>
 /// <remarks>
-/// <para>
-/// Exit reasons are stamped by <see cref="LoopAgent"/> on <strong>non-streaming</strong> runs only.
-/// In streaming mode the response is assembled from yielded updates by the caller, so there is no
-/// single <c>AgentResponse</c> object available inside the generator to stamp.
-/// </para>
+/// Exit reasons are recorded on <strong>non-streaming</strong> runs only. In streaming mode the caller assembles the
+/// response from the yielded updates, so there is no single <c>AgentResponse</c> for the loop to update.
 /// </remarks>
-[Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
-public static class LoopExitReason
+internal static class LoopExitReason
 {
-    /// <summary>The key used in <c>AgentResponse.AdditionalProperties</c> to surface the loop exit reason.</summary>
+    /// <summary>The key under which the loop exit reason is recorded.</summary>
     public const string AdditionalPropertiesKey = "loop_exit_reason";
 
     /// <summary>The <see cref="LoopAgentOptions.MaxIterations"/> cap was reached before the evaluators stopped the loop.</summary>
