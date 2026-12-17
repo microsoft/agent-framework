@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any, Protocol, TypeGuard, TypeVar, cast
 from urllib.parse import urlparse
@@ -754,6 +754,11 @@ def _normalize_mount_path(mount_path: str) -> str:
     if not raw_path:
         raise ValueError("mount_path must not be empty.")
 
+    windows_path = PureWindowsPath(raw_path)
+    is_input_absolute = raw_path == "/input" or raw_path.startswith("/input/")
+    if windows_path.drive or (PurePosixPath(raw_path).is_absolute() and not is_input_absolute):
+        raise ValueError("mount_path must be a relative path under /input.")
+
     pure_path = PurePosixPath(raw_path)
     parts = [part for part in pure_path.parts if part not in {"", "/", "."}]
     if parts and parts[0] == "input":
@@ -762,7 +767,10 @@ def _normalize_mount_path(mount_path: str) -> str:
         raise ValueError("mount_path must stay within /input.")
     if not parts:
         raise ValueError("mount_path must point to a concrete path under /input.")
-    return "/".join(parts)
+    normalized_path = "/".join(parts)
+    if PureWindowsPath(normalized_path).drive or PurePosixPath(normalized_path).is_absolute():
+        raise ValueError("mount_path must be a relative path under /input.")
+    return normalized_path
 
 
 def _display_mount_path(mount_path: str) -> str:

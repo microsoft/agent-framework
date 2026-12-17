@@ -1972,6 +1972,25 @@ def test_execute_code_tool_normalizers_reject_invalid_inputs() -> None:
         execute_code_module._normalize_mount_path("/input/../escape")
     with pytest.raises(ValueError, match="must point to a concrete path under /input"):
         execute_code_module._normalize_mount_path("/input")
+    for mount_path in (
+        "//tmp/escape",
+        "///tmp/escape",
+        r"C:\temp\a.txt",
+        "C:/temp/a.txt",
+        r"C:temp\a.txt",
+        r"\\server\share\a.txt",
+        "/tmp/escape",
+        "/input/C:/temp/a.txt",
+        "input/C:/temp/a.txt",
+    ):
+        with pytest.raises(ValueError, match="must be a relative path under /input"):
+            execute_code_module._normalize_mount_path(mount_path)
+
+
+def test_execute_code_tool_normalizer_keeps_relative_mount_paths() -> None:
+    assert execute_code_module._normalize_mount_path("input/file.txt") == "file.txt"
+    assert execute_code_module._normalize_mount_path("/input/file.txt") == "file.txt"
+    assert execute_code_module._normalize_mount_path("./input/nested/file.txt") == "nested/file.txt"
 
 
 def test_execute_code_tool_shape_guards_validate_pairs() -> None:
