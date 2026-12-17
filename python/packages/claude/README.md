@@ -12,8 +12,7 @@ Requires Claude Agent SDK 0.2.158 or later.
 
 The Claude agent enables integration with Claude Agent SDK, allowing you to interact with Claude's agentic capabilities through the Agent Framework.
 
-The agent sends prompt text verbatim. Claude Code does not expand file mentions or run slash commands in that text.
-Claude Code may defer attaching project context until after the first tool call.
-Install an SDK wheel with the bundled Claude Code CLI, or configure `cli_path` to use Claude Code 2.1.248 or later.
-If you supply `client=`, pass a disconnected `ClaudeSDKClient` configured with `verbatim_prompts=True`.
-Ensure that client uses a compatible CLI or a custom transport that forwards verbatim prompts to a compatible backend.
+By default, the agent sends prompt text verbatim: Claude Code does not expand `@path` file mentions or run slash
+commands in that text. This requires Claude Code 2.1.248 or later, which the SDK bundles. Set
+`verbatim_prompts=False` in `default_options` only when every prompt comes from a trusted source; the agent logs a
+warning when you do. If you pass your own `client=`, configure it with `verbatim_prompts=True` for the same protection.

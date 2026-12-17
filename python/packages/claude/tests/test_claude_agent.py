@@ -2,7 +2,6 @@
 
 import copy
 import json
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -117,7 +116,6 @@ class TestClaudeAgentInit:
             agent_type()
 
         client = MagicMock(spec=ClaudeSDKClient)
-        client.options = SDKOptions(verbatim_prompts=True)
         agent = agent_type(client=client)
         assert agent._client is client
 
@@ -126,7 +124,6 @@ class TestClaudeAgentInit:
         self, tmp_path: Path, agent_type: type[RawClaudeAgent[Any]]
     ) -> None:
         client = MagicMock(spec=ClaudeSDKClient)
-        client.options = SDKOptions(verbatim_prompts=True)
         client.connect = AsyncMock()
         client.disconnect = AsyncMock()
         with (
@@ -675,7 +672,6 @@ class TestClaudeAgentSessionManagement:
     def _make_mock_client(self) -> MagicMock:
         """Build a mock ClaudeSDKClient exposing the methods a run exercises."""
         mock_client = MagicMock()
-        mock_client.options = SDKOptions(verbatim_prompts=True)
         mock_client.connect = AsyncMock()
         mock_client.disconnect = AsyncMock()
         mock_client.query = AsyncMock()
@@ -683,44 +679,6 @@ class TestClaudeAgentSessionManagement:
         mock_client.set_permission_mode = AsyncMock()
         mock_client.receive_response = MagicMock(return_value=self._create_async_generator([]))
         return mock_client
-
-    async def test_unconfigured_injected_client_is_not_connected(self) -> None:
-        client = self._make_mock_client()
-        client.options = SDKOptions()
-        agent = ClaudeAgent(client=client)
-
-        with pytest.raises(AgentInvalidRequestException, match="verbatim_prompts=True"):
-            await agent.start()
-
-        client.connect.assert_not_awaited()
-
-    @pytest.mark.parametrize("version", [b"2.1.247 (Claude Code)\n", b"unrecognized version\n"])
-    async def test_incompatible_custom_cli_is_not_started(self, version: bytes, tmp_path: Path) -> None:
-        cli_path = str(tmp_path / "claude")
-        agent = ClaudeAgent(default_options={"cli_path": cli_path})
-        result = subprocess.CompletedProcess([cli_path, "--version"], 0, stdout=version)
-
-        with (
-            patch("agent_framework_claude._agent.subprocess.run", return_value=result) as probe,
-            patch("agent_framework_claude._agent.ClaudeSDKClient") as factory,
-            pytest.raises(AgentInvalidRequestException, match="Claude Code 2.1.248 or later"),
-        ):
-            await agent.run("Hello")
-
-        assert probe.call_args.args[0] == [cli_path, "--version"]
-        factory.assert_not_called()
-
-    async def test_missing_bundled_cli_does_not_fall_back_to_system_cli(self, tmp_path: Path) -> None:
-        agent = ClaudeAgent()
-
-        with (
-            patch("agent_framework_claude._agent.files", return_value=tmp_path),
-            patch("agent_framework_claude._agent.ClaudeSDKClient") as factory,
-            pytest.raises(AgentInvalidRequestException, match="bundled Claude Code CLI is missing"),
-        ):
-            await agent.run("Hello")
-
-        factory.assert_not_called()
 
     async def test_acquire_client_creates_fresh_owned_client(self) -> None:
         """A fresh run creates and owns a newly connected client."""
@@ -1344,13 +1302,34 @@ class TestFormatPrompt:
 class TestPrepareClientOptions:
     """Tests for _prepare_client_options method."""
 
-    @pytest.mark.parametrize("default_options", [None, {"verbatim_prompts": False}])
-    def test_prepare_client_options_enforces_verbatim_prompts(self, default_options: dict[str, Any] | None) -> None:
-        agent = ClaudeAgent(default_options=default_options)
+    def test_prepare_client_options_enables_verbatim_prompts_by_default(self, caplog: pytest.LogCaptureFixture) -> None:
+        agent = ClaudeAgent()
 
         options = agent._prepare_client_options()  # type: ignore[reportPrivateUsage]
 
         assert options.verbatim_prompts is True
+        assert "verbatim_prompts" not in caplog.text
+
+    def test_prepare_client_options_allows_verbatim_opt_out_with_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        agent = ClaudeAgent(default_options={"verbatim_prompts": False})
+
+        options = agent._prepare_client_options()  # type: ignore[reportPrivateUsage]
+
+        assert options.verbatim_prompts is False
+        assert "verbatim_prompts is disabled" in caplog.text
+
+    @pytest.mark.parametrize(("enabled", "warns"), [(True, False), (False, True)])
+    def test_injected_client_warns_without_verbatim_prompts(
+        self, caplog: pytest.LogCaptureFixture, enabled: bool, warns: bool
+    ) -> None:
+        client = MagicMock(spec=ClaudeSDKClient)
+        client.options = SDKOptions(verbatim_prompts=enabled)
+
+        ClaudeAgent(client=client)
+
+        assert ("does not set verbatim_prompts=True" in caplog.text) is warns
 
     def test_prepare_client_options_with_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test preparing options with settings."""
