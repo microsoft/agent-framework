@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,20 +15,39 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 /// <param name="handler">The handler that runs the agent and produces message replies.</param>
 /// <param name="logger">The logger used by the A2A server.</param>
 /// <param name="options">The server options, or <see langword="null"/> to use the SDK defaults.</param>
+/// <param name="resolveFallbackKeyAsync">Optional isolation key resolver used for direct non-HTTP invocations.</param>
+/// <param name="isolationDisabled">Indicates whether isolation is explicitly disabled for this agent's session store.</param>
 /// <remarks>
 /// Retrieving, listing, canceling, or subscribing to tasks returns
 /// <see cref="A2AErrorCode.UnsupportedOperation"/>. Sending or streaming a message that refers to a task
 /// returns the same error before the agent runs or a stream opens. A message can still use a context ID
 /// to continue a conversation without a task.
 /// </remarks>
-internal sealed class MessageOnlyA2AServer(IAgentHandler handler, ILogger<A2AServer> logger, A2AServerOptions? options)
-    : A2AServer(handler, NoTaskStore.Instance, new ChannelEventNotifier(), logger, options)
+internal sealed class MessageOnlyA2AServer(
+    IAgentHandler handler,
+    ILogger<A2AServer> logger,
+    A2AServerOptions? options,
+    Func<CancellationToken, ValueTask<string?>>? resolveFallbackKeyAsync = null,
+    bool isolationDisabled = false)
+    : A2AServer(handler, NoTaskStore.Instance, new ChannelEventNotifier(), logger, options), IA2AIsolationPolicy
 {
+    bool IA2AIsolationPolicy.IsIsolationDisabled => isolationDisabled;
+
+    IsolationKeyProvider? IA2AIsolationPolicy.OverrideKeyProvider => null;
+
     /// <inheritdoc />
     public override Task<SendMessageResponse> SendMessageAsync(SendMessageRequest request, A2ARequestContext? requestContext, CancellationToken cancellationToken = default)
     {
         RejectTaskReferences(request.Message);
-        return base.SendMessageAsync(request, requestContext, cancellationToken);
+        if (resolveFallbackKeyAsync is null || A2AIsolationKeyScope.Current.IsResolved)
+        {
+            return base.SendMessageAsync(request, requestContext, cancellationToken);
+        }
+
+        return A2AIsolationKeyScope.ExecuteWithCapturedKeyAsync(
+            resolveFallbackKeyAsync,
+            () => base.SendMessageAsync(request, requestContext, cancellationToken),
+            cancellationToken);
     }
 
     /// <inheritdoc />
@@ -35,7 +55,15 @@ internal sealed class MessageOnlyA2AServer(IAgentHandler handler, ILogger<A2ASer
     {
         // Validate before the binding starts the event stream.
         RejectTaskReferences(request.Message);
-        return base.SendStreamingMessageAsync(request, requestContext, cancellationToken);
+        if (resolveFallbackKeyAsync is null || A2AIsolationKeyScope.Current.IsResolved)
+        {
+            return base.SendStreamingMessageAsync(request, requestContext, cancellationToken);
+        }
+
+        return A2AIsolationKeyScope.ExecuteStreamingWithCapturedKeyAsync(
+            resolveFallbackKeyAsync,
+            () => base.SendStreamingMessageAsync(request, requestContext, cancellationToken),
+            cancellationToken);
     }
 
     /// <inheritdoc />

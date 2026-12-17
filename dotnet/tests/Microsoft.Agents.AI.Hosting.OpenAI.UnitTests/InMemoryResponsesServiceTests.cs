@@ -140,7 +140,10 @@ public sealed class InMemoryResponsesServiceTests
 
     private sealed class StubResponseExecutor : IResponseExecutor
     {
-        public ValueTask<ResponseError?> ValidateRequestAsync(CreateResponse request, CancellationToken cancellationToken = default)
+        public ValueTask<ResponseError?> ValidateRequestAsync(
+            CreateResponse request,
+            ResolvedIsolationKey isolationKey = default,
+            CancellationToken cancellationToken = default)
             => ValueTask.FromResult<ResponseError?>(null);
 
         public async IAsyncEnumerable<StreamingResponseEvent> ExecuteAsync(

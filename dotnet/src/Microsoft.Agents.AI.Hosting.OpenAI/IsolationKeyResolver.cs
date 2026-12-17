@@ -7,6 +7,12 @@ using System.Threading.Tasks;
 namespace Microsoft.Agents.AI.Hosting.OpenAI;
 
 /// <summary>
+/// Represents an isolation key resolution result, distinguishing an explicitly resolved key
+/// (including <see langword="null"/> when no provider is registered) from an unresolved state.
+/// </summary>
+internal readonly record struct ResolvedIsolationKey(bool IsResolved, string? Key, bool HasProvider = false);
+
+/// <summary>
 /// Resolves the isolation key for the caller and composes storage identifiers that are scoped to it.
 /// </summary>
 /// <remarks>
@@ -32,31 +38,65 @@ internal sealed class IsolationKeyResolver
         this._strict = strict;
     }
 
+    internal bool HasProvider => this._keyProvider is not null;
+
     /// <summary>
-    /// Resolves the isolation key for the current caller.
+    /// Resolves a required isolation key from <paramref name="provider"/> using the explicit <paramref name="context"/>.
+    /// </summary>
+    public static async ValueTask<string> ResolveStrictKeyAsync(
+        IsolationKeyProvider provider,
+        IsolationKeyContext context,
+        CancellationToken cancellationToken)
+    {
+        string? key = await provider.GetIsolationKeyAsync(context, cancellationToken).ConfigureAwait(false);
+        key = string.IsNullOrWhiteSpace(key) ? null : key;
+
+        if (key is null)
+        {
+            throw CreateMissingKeyException();
+        }
+
+        return key;
+    }
+
+    /// <summary>
+    /// Resolves the isolation key for the current caller without request-specific context.
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The isolation key, or <see langword="null"/> when no key is available and strict mode is off.</returns>
     /// <exception cref="InvalidOperationException">Isolation is configured but no key could be resolved.</exception>
-    public async ValueTask<string?> GetKeyAsync(CancellationToken cancellationToken)
+    public ValueTask<string?> GetKeyAsync(CancellationToken cancellationToken)
+        => this.GetKeyAsync(IsolationKeyContext.Empty, cancellationToken);
+
+    /// <summary>
+    /// Resolves the isolation key for the specified explicit <paramref name="context"/>.
+    /// </summary>
+    /// <param name="context">The explicit caller and request context.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The isolation key, or <see langword="null"/> when no key is available and strict mode is off.</returns>
+    /// <exception cref="InvalidOperationException">Isolation is configured but no key could be resolved.</exception>
+    public async ValueTask<string?> GetKeyAsync(IsolationKeyContext context, CancellationToken cancellationToken)
     {
         string? key = this._keyProvider is null
             ? null
-            : await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
+            : await this._keyProvider.GetIsolationKeyAsync(context, cancellationToken).ConfigureAwait(false);
 
         // Match session storage: blank keys count as missing.
         key = string.IsNullOrWhiteSpace(key) ? null : key;
 
         if (this._strict && key is null)
         {
-            throw new InvalidOperationException(
-                "Agent isolation key is required but was not provided by the configured IsolationKeyProvider. " +
-                "Ensure the endpoints require an authenticated caller (for example by calling RequireAuthorization()) " +
-                "and that the configured claim type is present on that caller.");
+            throw CreateMissingKeyException();
         }
 
         return key;
     }
+
+    private static InvalidOperationException CreateMissingKeyException() =>
+        new(
+            "Agent isolation key is required but was not provided by the configured IsolationKeyProvider. " +
+            "Ensure the endpoints require an authenticated caller (for example by calling RequireAuthorization()) " +
+            "and that the configured claim type is present on that caller.");
 
     /// <summary>
     /// Resolves the isolation key and composes a storage identifier scoped to it.

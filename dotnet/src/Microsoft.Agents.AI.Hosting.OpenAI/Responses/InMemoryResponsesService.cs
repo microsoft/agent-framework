@@ -35,6 +35,7 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         public CreateResponse? Request { get; set; }
         public string? ConversationStorageId { get; set; }
         public string? IsolationKey { get; set; }
+        public bool HasIsolationKeyProvider { get; set; }
         public List<StreamingResponseEvent> StreamingUpdates { get; } = [];
         public Task? CompletionTask { get; set; }
         public CancellationTokenSource? CancellationTokenSource { get; set; }
@@ -162,6 +163,7 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
 
     public async ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        ResolvedIsolationKey isolationKey = default,
         CancellationToken cancellationToken = default)
     {
         if (request.Conversation is not null && !string.IsNullOrEmpty(request.Conversation.Id) &&
@@ -180,7 +182,9 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         // mid-execution and reporting a generic server error.
         if (this._conversationStorage is not null && request.Conversation?.Id is { Length: > 0 } conversationId)
         {
-            var conversationStorageId = await this.GetStorageIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
+            ResolvedIsolationKey resolved = await this.ResolveEffectiveKeyAsync(isolationKey, cancellationToken).ConfigureAwait(false);
+            isolationKey = resolved;
+            var conversationStorageId = IsolationKeyResolver.ScopeId(conversationId, resolved.Key);
             var conversation = await this._conversationStorage.GetConversationAsync(conversationStorageId, cancellationToken).ConfigureAwait(false);
             if (conversation is null)
             {
@@ -192,11 +196,12 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
             }
         }
 
-        return await this._executor.ValidateRequestAsync(request, cancellationToken).ConfigureAwait(false);
+        return await this._executor.ValidateRequestAsync(request, isolationKey, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<Response> CreateResponseAsync(
         CreateResponse request,
+        ResolvedIsolationKey isolationKey = default,
         CancellationToken cancellationToken = default)
     {
         if (request.Stream == true)
@@ -207,12 +212,12 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         var idGenerator = new IdGenerator(responseId: null, conversationId: request.Conversation?.Id);
         var responseId = idGenerator.ResponseId;
 
-        // Resolve ambient caller identity before a background response detaches from the HTTP request.
-        string? isolationKey = await this.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
-        string responseStorageId = IsolationKeyResolver.ScopeId(responseId, isolationKey);
+        // Resolve caller identity explicitly before a background response detaches from the HTTP request.
+        ResolvedIsolationKey resolved = await this.ResolveEffectiveKeyAsync(isolationKey, cancellationToken).ConfigureAwait(false);
+        string responseStorageId = IsolationKeyResolver.ScopeId(responseId, resolved.Key);
 
         var conversationStorageId = request.Conversation?.Id is { } conversationId
-            ? IsolationKeyResolver.ScopeId(conversationId, isolationKey)
+            ? IsolationKeyResolver.ScopeId(conversationId, resolved.Key)
             : null;
 
         var ct = request.Background switch
@@ -222,7 +227,7 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         };
 
         var state = this.InitializeResponse(
-            responseId, responseStorageId, conversationStorageId, isolationKey, request);
+            responseId, responseStorageId, conversationStorageId, resolved, request);
         state.CompletionTask = this.ExecuteResponseAsync(responseId, state, ct);
 
         // For background responses, start execution and return immediately
@@ -238,6 +243,7 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
 
     public async IAsyncEnumerable<StreamingResponseEvent> CreateResponseStreamingAsync(
         CreateResponse request,
+        ResolvedIsolationKey isolationKey = default,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         if (request.Stream == false)
@@ -248,17 +254,17 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         var idGenerator = new IdGenerator(responseId: null, conversationId: request.Conversation?.Id);
         var responseId = idGenerator.ResponseId;
 
-        // Streaming execution is also detached from the request cancellation token, so capture identity now.
-        string? isolationKey = await this.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
-        string responseStorageId = IsolationKeyResolver.ScopeId(responseId, isolationKey);
+        // Streaming execution is also detached from the request cancellation token, so use the resolved key now.
+        ResolvedIsolationKey resolved = await this.ResolveEffectiveKeyAsync(isolationKey, cancellationToken).ConfigureAwait(false);
+        string responseStorageId = IsolationKeyResolver.ScopeId(responseId, resolved.Key);
 
         var conversationStorageId = request.Conversation?.Id is { } conversationId
-            ? IsolationKeyResolver.ScopeId(conversationId, isolationKey)
+            ? IsolationKeyResolver.ScopeId(conversationId, resolved.Key)
             : null;
 
         // Start execution
         var state = this.InitializeResponse(
-            responseId, responseStorageId, conversationStorageId, isolationKey, request);
+            responseId, responseStorageId, conversationStorageId, resolved, request);
         state.CompletionTask = this.ExecuteResponseAsync(responseId, state, CancellationToken.None);
 
         // Stream updates as they become available
@@ -268,9 +274,12 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         }
     }
 
-    public async Task<Response?> GetResponseAsync(string responseId, CancellationToken cancellationToken = default)
+    public async Task<Response?> GetResponseAsync(
+        string responseId,
+        ResolvedIsolationKey isolationKey = default,
+        CancellationToken cancellationToken = default)
     {
-        var responseStorageId = await this.GetStorageIdAsync(responseId, cancellationToken).ConfigureAwait(false);
+        var responseStorageId = await this.GetStorageIdAsync(responseId, isolationKey, cancellationToken).ConfigureAwait(false);
         this._cache.TryGetValue(responseStorageId, out ResponseState? state);
         return state?.Response;
     }
@@ -278,9 +287,10 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
     public async IAsyncEnumerable<StreamingResponseEvent> GetResponseStreamingAsync(
         string responseId,
         int? startingAfter = null,
+        ResolvedIsolationKey isolationKey = default,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var responseStorageId = await this.GetStorageIdAsync(responseId, cancellationToken).ConfigureAwait(false);
+        var responseStorageId = await this.GetStorageIdAsync(responseId, isolationKey, cancellationToken).ConfigureAwait(false);
         if (!this._cache.TryGetValue(responseStorageId, out ResponseState? state) || state is null)
         {
             yield break;
@@ -293,9 +303,12 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         }
     }
 
-    public async Task<Response> CancelResponseAsync(string responseId, CancellationToken cancellationToken = default)
+    public async Task<Response> CancelResponseAsync(
+        string responseId,
+        ResolvedIsolationKey isolationKey = default,
+        CancellationToken cancellationToken = default)
     {
-        var responseStorageId = await this.GetStorageIdAsync(responseId, cancellationToken).ConfigureAwait(false);
+        var responseStorageId = await this.GetStorageIdAsync(responseId, isolationKey, cancellationToken).ConfigureAwait(false);
         if (!this._cache.TryGetValue(responseStorageId, out ResponseState? state) || state is null)
         {
             throw new InvalidOperationException($"Response '{responseId}' not found.");
@@ -322,9 +335,12 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         return state.Response;
     }
 
-    public async Task<bool> DeleteResponseAsync(string responseId, CancellationToken cancellationToken = default)
+    public async Task<bool> DeleteResponseAsync(
+        string responseId,
+        ResolvedIsolationKey isolationKey = default,
+        CancellationToken cancellationToken = default)
     {
-        var responseStorageId = await this.GetStorageIdAsync(responseId, cancellationToken).ConfigureAwait(false);
+        var responseStorageId = await this.GetStorageIdAsync(responseId, isolationKey, cancellationToken).ConfigureAwait(false);
         if (!this._cache.TryGetValue(responseStorageId, out ResponseState? state))
         {
             return false;
@@ -344,12 +360,13 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         SortOrder? order = null,
         string? after = null,
         string? before = null,
+        ResolvedIsolationKey isolationKey = default,
         CancellationToken cancellationToken = default)
     {
         int effectiveLimit = Math.Clamp(limit ?? IResponsesService.DefaultListLimit, 1, 100);
         SortOrder effectiveOrder = order ?? SortOrder.Descending;
 
-        var responseStorageId = await this.GetStorageIdAsync(responseId, cancellationToken).ConfigureAwait(false);
+        var responseStorageId = await this.GetStorageIdAsync(responseId, isolationKey, cancellationToken).ConfigureAwait(false);
         if (!this._cache.TryGetValue(responseStorageId, out ResponseState? state))
         {
             throw new InvalidOperationException($"Response '{responseId}' not found.");
@@ -409,26 +426,45 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
         };
     }
 
-    private ValueTask<string> GetStorageIdAsync(string id, CancellationToken cancellationToken)
+    private async ValueTask<string> GetStorageIdAsync(
+        string id,
+        ResolvedIsolationKey isolationKey,
+        CancellationToken cancellationToken)
     {
-        if (this._isolationKeyResolver is null)
-        {
-            return new ValueTask<string>(id);
-        }
-
-        return this._isolationKeyResolver.ScopeIdAsync(id, cancellationToken);
+        ResolvedIsolationKey resolved = await this.ResolveEffectiveKeyAsync(isolationKey, cancellationToken).ConfigureAwait(false);
+        return IsolationKeyResolver.ScopeId(id, resolved.Key);
     }
 
-    private ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken) =>
-        this._isolationKeyResolver is null
-            ? new ValueTask<string?>((string?)null)
-            : this._isolationKeyResolver.GetKeyAsync(cancellationToken);
+    private ValueTask<ResolvedIsolationKey> ResolveEffectiveKeyAsync(
+        ResolvedIsolationKey isolationKey,
+        CancellationToken cancellationToken)
+    {
+        if (isolationKey.IsResolved)
+        {
+            return new ValueTask<ResolvedIsolationKey>(isolationKey);
+        }
+
+        if (this._isolationKeyResolver is null)
+        {
+            return new ValueTask<ResolvedIsolationKey>(new ResolvedIsolationKey(IsResolved: true, Key: null, HasProvider: false));
+        }
+
+        return ResolveFromFallbackAsync(this._isolationKeyResolver, cancellationToken);
+
+        static async ValueTask<ResolvedIsolationKey> ResolveFromFallbackAsync(
+            IsolationKeyResolver resolver,
+            CancellationToken ct)
+        {
+            string? key = await resolver.GetKeyAsync(ct).ConfigureAwait(false);
+            return new ResolvedIsolationKey(IsResolved: true, Key: key, HasProvider: resolver.HasProvider);
+        }
+    }
 
     private ResponseState InitializeResponse(
         string responseId,
         string responseStorageId,
         string? conversationStorageId,
-        string? isolationKey,
+        ResolvedIsolationKey isolationKey,
         CreateResponse request)
     {
         var metadata = request.Metadata ?? [];
@@ -479,7 +515,8 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
             Response = response,
             Request = request,
             ConversationStorageId = conversationStorageId,
-            IsolationKey = isolationKey,
+            IsolationKey = isolationKey.Key,
+            HasIsolationKeyProvider = isolationKey.HasProvider,
             CancellationTokenSource = new CancellationTokenSource()
         };
 
@@ -508,7 +545,8 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
             // Create agent invocation context
             var context = new AgentInvocationContext(
                 new IdGenerator(responseId: responseId, conversationId: state.Response?.Conversation?.Id),
-                isolationKey: state.IsolationKey);
+                isolationKey: state.IsolationKey,
+                hasIsolationKeyProvider: state.HasIsolationKeyProvider);
 
             // Load conversation history if a conversation ID is provided
             IReadOnlyList<Extensions.AI.ChatMessage>? conversationHistory = null;

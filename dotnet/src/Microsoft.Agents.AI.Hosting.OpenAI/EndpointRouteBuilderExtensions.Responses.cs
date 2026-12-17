@@ -55,7 +55,6 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
         var executor = new AIAgentResponseExecutor(
             agentBuilder.Name,
             scopeFactory,
-            IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentBuilder.Name),
             mapOptions);
         return MapOpenAIResponses(
             endpoints,
@@ -107,7 +106,6 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
             agent,
             agent.Name,
             scopeFactory,
-            IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agent.Name),
             mapOptions);
         return MapOpenAIResponses(
             endpoints,
@@ -123,17 +121,13 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
         string endpointAgentName)
     {
         // Resolve the response storage settings and optional conversation storage.
+        // Caller isolation is resolved per request from HttpContext.RequestServices inside ResponsesHttpHandler
+        // so scoped providers are supported without relying on IHttpContextAccessor.
         var storageOptions = endpoints.ServiceProvider.GetService<InMemoryStorageOptions>() ?? new InMemoryStorageOptions();
         var conversationStorage = endpoints.ServiceProvider.GetService<IConversationStorage>();
 
-        // Resolve the optional caller isolation provider.
-        var isolationKeyProvider = endpoints.ServiceProvider.GetService<IsolationKeyProvider>();
-
-        // Require a key whenever isolation is configured.
-        var isolationKeyResolver = new IsolationKeyResolver(isolationKeyProvider, strict: isolationKeyProvider is not null);
-
         // Create the response service so response and conversation operations are scoped by the caller's isolation key.
-        var responsesService = new InMemoryResponsesService(executor, storageOptions, conversationStorage, isolationKeyResolver);
+        var responsesService = new InMemoryResponsesService(executor, storageOptions, conversationStorage, isolationKeyResolver: null);
         var handlers = new ResponsesHttpHandler(responsesService);
         var group = endpoints.MapGroup(responsesPath);
 
@@ -193,7 +187,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// and conversations. Response and conversation storage can retain data even without an
     /// <see cref="AgentSessionStore"/>. Session and approval state in a configured agent session store is also
     /// scoped to the caller unless the store was registered with <c>WithSessionStore(..., o => o.DisableIsolationKeyProvider = true)</c>. For claims-based isolation, register
-    /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
+    /// <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>, using a claim that uniquely identifies the caller.
     /// Response and conversation identifiers are not authorization tokens. Clients must authenticate
     /// every operation, including continuations, approval responses, retrieval, cancellation, and deletion.

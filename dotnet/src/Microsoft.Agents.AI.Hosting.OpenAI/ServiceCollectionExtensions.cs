@@ -50,7 +50,7 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
     /// Without a provider, all callers share the same in-memory namespace.
     /// <para>
     /// This method does not configure authentication or endpoint authorization. For claims-based
-    /// isolation, also register <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c>
+    /// isolation, also register <c>UseClaimsBasedAgentIsolation(...)</c>
     /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>. Protect each mapped Responses and Conversations
     /// route group. Their storage needs caller isolation even without an <see cref="AgentSessionStore"/>.
     /// Sessions in a configured agent session store are also scoped to the caller unless the store was registered
@@ -80,9 +80,9 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
             var executor = sp.GetRequiredService<IResponseExecutor>();
             var options = sp.GetRequiredService<InMemoryStorageOptions>();
             var conversationStorage = sp.GetService<IConversationStorage>();
-            var isolationKeyProvider = sp.GetService<IsolationKeyProvider>();
-            var isolationKeyResolver = new IsolationKeyResolver(isolationKeyProvider, strict: isolationKeyProvider is not null);
-            return new InMemoryResponsesService(executor, options, conversationStorage, isolationKeyResolver);
+            // Caller isolation is resolved per request from HttpContext.RequestServices inside ResponsesHttpHandler
+            // so scoped providers do not fail root-scope validation or rely on IHttpContextAccessor.
+            return new InMemoryResponsesService(executor, options, conversationStorage, isolationKeyResolver: null);
         });
         services.TryAddSingleton<IResponseExecutor, HostedAgentResponseExecutor>();
 

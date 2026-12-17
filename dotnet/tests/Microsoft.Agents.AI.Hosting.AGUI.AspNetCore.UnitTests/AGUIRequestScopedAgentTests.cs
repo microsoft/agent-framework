@@ -41,7 +41,6 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
             services =>
             {
                 services.AddScoped<RequestDependency>();
-                services.AddHttpContextAccessor();
                 services.AddScoped<IsolationKeyProvider, HeaderIsolationKeyProvider>();
                 services.AddAIAgent(
                     "assistant",
@@ -160,7 +159,6 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         await this.StartAsync(
             services =>
             {
-                services.AddHttpContextAccessor();
                 services.AddScoped<IsolationKeyProvider, HeaderIsolationKeyProvider>();
                 services.AddKeyedSingleton<AgentSessionStore>("assistant", new InMemoryAgentSessionStore());
             },
@@ -207,7 +205,6 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         await this.StartAsync(
             services =>
             {
-                services.AddHttpContextAccessor();
                 services.AddScoped<IsolationKeyProvider, HeaderIsolationKeyProvider>();
                 services.AddKeyedSingleton<AgentSessionStore>(KeyedService.AnyKey, new InMemoryAgentSessionStore());
             },
@@ -407,10 +404,12 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
-    private sealed class HeaderIsolationKeyProvider(IHttpContextAccessor httpContextAccessor) : IsolationKeyProvider
+    private sealed class HeaderIsolationKeyProvider : IsolationKeyProvider
     {
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default) =>
-            new(httpContextAccessor.HttpContext?.Request.Headers[IsolationKeyHeader].ToString() is { Length: > 0 } key ? key : null);
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            IsolationKeyContext context,
+            CancellationToken cancellationToken = default) =>
+            new(context.GetHttpContext()?.Request.Headers[IsolationKeyHeader].ToString() is { Length: > 0 } key ? key : null);
     }
 
     [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]

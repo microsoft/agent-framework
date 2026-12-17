@@ -4,10 +4,13 @@ using System;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
+using System.Security.Claims;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http;
@@ -15,6 +18,9 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 
 namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 
@@ -345,6 +351,119 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingIsolationKey_StreamingAndControlEndpoints_FailClosedAsync(bool mapRegisteredResponseService)
+    {
+        // Arrange
+        HttpClient client = await this.CreateTestServerAsync(mapRegisteredResponseService);
+        string responsesPath = mapRegisteredResponseService ? "/v1/responses" : $"/{AgentName}/v1/responses";
+        string responseId = await CreateResponseAsync(client, Alice, responsesPath);
+        string streamBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            input = "Unauthenticated streaming message",
+            stream = true
+        });
+
+        // Act & Assert - streaming creation, cancel, and input item listing must fail closed before streaming or masking as 400/404.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SendAsync(client, HttpMethod.Post, principal: null, responsesPath, streamBody));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SendAsync(client, HttpMethod.Post, principal: null, $"{responsesPath}/{responseId}/cancel"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SendAsync(client, HttpMethod.Get, principal: null, $"{responsesPath}/{responseId}/input_items"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClaimsBasedIsolation_WithoutHttpContextAccessor_IsolatesResponsesConversationsAndBackgroundSessionsAsync(
+        bool mapRegisteredResponseService)
+    {
+        // Arrange
+        HttpClient client = await this.CreateTestServerAsync(
+            mapRegisteredResponseService,
+            withSessionStore: true,
+            recordSessionKeys: true,
+            useClaimsBasedIsolation: true);
+        string responsesPath = mapRegisteredResponseService ? "/v1/responses" : $"/{AgentName}/v1/responses";
+        string conversationId = await CreateConversationAsync(client, Alice);
+        string requestBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            conversation = conversationId,
+            input = "Claims-isolated background turn",
+            background = true,
+            stream = false
+        });
+
+        // Act
+        using HttpResponseMessage createResponse = await SendAsync(client, HttpMethod.Post, Alice, responsesPath, requestBody);
+        createResponse.EnsureSuccessStatusCode();
+        using JsonDocument created = JsonDocument.Parse(await createResponse.Content.ReadAsStringAsync());
+        string responseId = created.RootElement.GetProperty("id").GetString()!;
+        await WaitForResponseCompletionAsync(client, Alice, responseId, responsesPath);
+
+        using HttpResponseMessage bobGet = await SendAsync(client, HttpMethod.Get, Bob, $"{responsesPath}/{responseId}");
+
+        // Assert
+        Assert.Null(this._app!.Services.GetService<IHttpContextAccessor>());
+        Assert.Equal(HttpStatusCode.NotFound, bobGet.StatusCode);
+        Assert.NotEmpty(this._recordedSaveKeys);
+        Assert.All(this._recordedSaveKeys, key =>
+        {
+            Assert.Equal(AgentName, key.Partitions![AgentSessionStoreKey.AgentIdPartitionName]);
+            Assert.Equal(Alice, key.Partitions![IsolationKeyScopedAgentSessionStore.IsolationPartitionName]);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScopedIsolationKeyProvider_WorksUnderScopeValidationAndRunsOncePerBackgroundRequestAsync(
+        bool mapRegisteredResponseService)
+    {
+        // Arrange
+        int constructionCount = 0;
+        int resolutionCount = 0;
+        HttpClient client = await this.CreateTestServerAsync(
+            mapRegisteredResponseService,
+            withSessionStore: true,
+            recordSessionKeys: true,
+            configureScopedProvider: services => services.AddScoped<IsolationKeyProvider>(_ =>
+            {
+                Interlocked.Increment(ref constructionCount);
+                return new CountingHeaderIsolationKeyProvider(() => Interlocked.Increment(ref resolutionCount));
+            }));
+        string responsesPath = mapRegisteredResponseService ? "/v1/responses" : $"/{AgentName}/v1/responses";
+        string requestBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            input = "Scoped provider background turn",
+            background = true,
+            stream = false
+        });
+
+        // Act
+        using HttpResponseMessage createResponse = await SendAsync(client, HttpMethod.Post, Alice, responsesPath, requestBody);
+        createResponse.EnsureSuccessStatusCode();
+        using JsonDocument created = JsonDocument.Parse(await createResponse.Content.ReadAsStringAsync());
+        string responseId = created.RootElement.GetProperty("id").GetString()!;
+
+        int constructionsAfterCreate = Volatile.Read(ref constructionCount);
+        int resolutionsAfterCreate = Volatile.Read(ref resolutionCount);
+        await WaitForResponseCompletionAsync(client, Alice, responseId, responsesPath);
+
+        // Assert - POST resolved the scoped provider once; detached background execution never constructed another instance.
+        Assert.Equal(1, constructionsAfterCreate);
+        Assert.Equal(1, resolutionsAfterCreate);
+        Assert.NotEmpty(this._recordedSaveKeys);
+        Assert.All(this._recordedSaveKeys, key =>
+            Assert.Equal(Alice, key.Partitions![IsolationKeyScopedAgentSessionStore.IsolationPartitionName]));
+    }
+
     [Fact]
     public async Task WithoutIsolationKeyProvider_ResponsesRemainSharedAsync()
     {
@@ -503,10 +622,17 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         bool mapRegisteredResponseService = false,
         bool withIsolation = true,
         bool withSessionStore = false,
-        bool recordSessionKeys = false)
+        bool recordSessionKeys = false,
+        bool useClaimsBasedIsolation = false,
+        Action<IServiceCollection>? configureScopedProvider = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
+        builder.Host.UseDefaultServiceProvider(options =>
+        {
+            options.ValidateScopes = true;
+            options.ValidateOnBuild = true;
+        });
 
         builder.Services.AddKeyedSingleton<IChatClient>(
             "chat-client",
@@ -528,15 +654,30 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
             }
         }
 
-        if (withIsolation)
+        if (configureScopedProvider is not null)
         {
-            builder.Services.AddHttpContextAccessor();
+            configureScopedProvider(builder.Services);
+        }
+        else if (withIsolation && useClaimsBasedIsolation)
+        {
+            builder.Services
+                .AddAuthentication("Test")
+                .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>("Test", _ => { });
+            builder.Services.UseClaimsBasedAgentIsolation();
+        }
+        else if (withIsolation)
+        {
             builder.Services.AddSingleton<IsolationKeyProvider, HeaderAgentIsolationKeyProvider>();
         }
         builder.AddOpenAIConversations();
         builder.AddOpenAIResponses();
 
         this._app = builder.Build();
+
+        if (withIsolation && useClaimsBasedIsolation)
+        {
+            this._app.UseAuthentication();
+        }
 
         AIAgent agent = this._app.Services.GetRequiredKeyedService<AIAgent>(AgentName);
         this._app.MapOpenAIConversations();
@@ -572,17 +713,44 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
 
     private sealed class HeaderAgentIsolationKeyProvider : IsolationKeyProvider
     {
-        private readonly IHttpContextAccessor _httpContextAccessor;
-
-        public HeaderAgentIsolationKeyProvider(IHttpContextAccessor httpContextAccessor)
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            IsolationKeyContext context,
+            CancellationToken cancellationToken = default)
         {
-            this._httpContextAccessor = httpContextAccessor;
-        }
-
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
-        {
-            string? key = this._httpContextAccessor.HttpContext?.Request.Headers[UserHeader].ToString();
+            string? key = context.GetHttpContext()?.Request.Headers[UserHeader].ToString();
             return new ValueTask<string?>(string.IsNullOrEmpty(key) ? null : key);
+        }
+    }
+
+    private sealed class CountingHeaderIsolationKeyProvider(Action onResolve) : IsolationKeyProvider
+    {
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            IsolationKeyContext context,
+            CancellationToken cancellationToken = default)
+        {
+            onResolve();
+            string? key = context.GetHttpContext()?.Request.Headers[UserHeader].ToString();
+            return new ValueTask<string?>(string.IsNullOrEmpty(key) ? null : key);
+        }
+    }
+
+    private sealed class TestAuthenticationHandler(
+        IOptionsMonitor<AuthenticationSchemeOptions> options,
+        ILoggerFactory logger,
+        UrlEncoder encoder)
+        : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+        {
+            if (this.Request.Headers.TryGetValue(UserHeader, out StringValues userHeader) &&
+                !StringValues.IsNullOrEmpty(userHeader))
+            {
+                var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, userHeader.ToString())], this.Scheme.Name);
+                var principal = new ClaimsPrincipal(identity);
+                return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, this.Scheme.Name)));
+            }
+
+            return Task.FromResult(AuthenticateResult.NoResult());
         }
     }
 

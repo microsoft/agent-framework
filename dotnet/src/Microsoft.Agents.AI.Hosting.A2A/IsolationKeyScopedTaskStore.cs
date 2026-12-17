@@ -28,7 +28,7 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 internal sealed class IsolationKeyScopedTaskStore : ITaskStore
 {
     private readonly ITaskStore _innerStore;
-    private readonly IsolationKeyProvider? _keyProvider;
+    private readonly Func<CancellationToken, ValueTask<string?>>? _resolveFallbackKeyAsync;
     private readonly bool _strict;
 
     /// <summary>
@@ -47,13 +47,35 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
         ITaskStore innerStore,
         IsolationKeyProvider? keyProvider,
         bool strict)
+        : this(
+            innerStore,
+            keyProvider is null ? null : ct => keyProvider.GetIsolationKeyAsync(IsolationKeyContext.Empty, ct),
+            strict,
+            keyProvider)
+    {
+    }
+
+    private IsolationKeyScopedTaskStore(
+        ITaskStore innerStore,
+        Func<CancellationToken, ValueTask<string?>>? resolveFallbackKeyAsync,
+        bool strict,
+        IsolationKeyProvider? keyProvider)
     {
         ArgumentNullException.ThrowIfNull(innerStore);
 
         this._innerStore = innerStore;
-        this._keyProvider = keyProvider;
+        this._resolveFallbackKeyAsync = resolveFallbackKeyAsync;
         this._strict = strict;
+        this.KeyProvider = keyProvider;
     }
+
+    internal static IsolationKeyScopedTaskStore CreateWithDeferredProvider(
+        ITaskStore innerStore,
+        Func<CancellationToken, ValueTask<string?>>? resolveFallbackKeyAsync,
+        bool strict)
+        => new(innerStore, resolveFallbackKeyAsync, strict, keyProvider: null);
+
+    internal IsolationKeyProvider? KeyProvider { get; }
 
     /// <inheritdoc />
     public async Task<AgentTask?> GetTaskAsync(string taskId, CancellationToken cancellationToken = default)
@@ -125,13 +147,18 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
     }
 
     /// <summary>
-    /// Asynchronously retrieves the isolation key from the provider and validates it if in strict mode.
+    /// Asynchronously retrieves the isolation key from the captured scope or fallback provider and validates it if in strict mode.
     /// </summary>
     private async ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken)
     {
-        string? key = this._keyProvider != null
-                    ? await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false)
-                    : null;
+        // Prefer the immutable key resolved at the A2A entry boundary so HTTP requests do not rely on
+        // IHttpContextAccessor and detached executions keep the originating caller's key after request teardown.
+        ResolvedIsolationKey captured = A2AIsolationKeyScope.Current;
+        string? key = captured.IsResolved
+            ? captured.Key
+            : this._resolveFallbackKeyAsync is not null
+                ? await this._resolveFallbackKeyAsync(cancellationToken).ConfigureAwait(false)
+                : null;
 
         // Match session storage: blank keys count as missing.
         key = string.IsNullOrWhiteSpace(key) ? null : key;
