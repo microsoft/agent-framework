@@ -837,9 +837,12 @@ class TestListedMCPSkill:
     async def test_current_directory_segments_resolve_to_the_listed_uri(
         self, descriptor: MCPListedSkill, client: AsyncMock, name: str
     ) -> None:
+        client.read_resource.return_value = _make_text_result("Checklist")
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
 
-        assert await skill.get_resource(name) is not None
+        resource = await skill.get_resource(name)
+        assert resource is not None
+        assert await resource.read() == "Checklist"
         client.read_resource.assert_awaited_once_with(
             "skill://unit-converter/references/checklist.md", cache_mode="use"
         )
