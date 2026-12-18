@@ -2812,6 +2812,22 @@ def test_response_update_propagates_fields_and_metadata():
     assert resp.messages[0].message_id == "mid"
 
 
+def test_text_coalescing_routes_late_updates_by_opaque_part_id() -> None:
+    parts: list[tuple[str, str, Literal["append", "replace"]]] = [
+        ("a", "Fir", "append"),
+        ("b", "Second", "append"),
+        ("a", "First", "replace"),
+    ]
+    response = ChatResponse.from_updates([
+        ChatResponseUpdate(
+            contents=[Content.from_text(text, merge_mode=mode, additional_properties={"core": {"stream_part_id": key}})]
+        )
+        for key, text, mode in parts
+    ])
+
+    assert [content.text for content in response.messages[0].contents] == ["First", "Second"]
+
+
 def test_text_coalescing_preserves_first_serializable_properties():
     t1 = Content.from_text("A", raw_representation={"r": 1}, additional_properties={"p": 1})
     t2 = Content.from_text("B")
@@ -7804,6 +7820,20 @@ def test_agent_response_update_serialization_includes_finish_reason() -> None:
     data = update.to_dict()
     assert "finish_reason" in data
     assert data["finish_reason"] == "tool_calls"
+
+
+def test_agent_response_model_survives_updates_and_serialization() -> None:
+    updates = [
+        AgentResponseUpdate(model="first-model", contents=[Content.from_text("first")]),
+        AgentResponseUpdate(model="final-model", contents=[Content.from_text("final")]),
+        AgentResponseUpdate(),
+    ]
+    response = AgentResponse.from_updates([AgentResponseUpdate.from_json(update.to_json()) for update in updates])
+    restored = AgentResponse.from_json(response.to_json())
+
+    assert restored.model == "final-model"
+    assert AgentResponse.from_updates(restored.to_updates()).model == "final-model"
+    assert "model" not in AgentResponse().to_dict()
 
 
 def test_chat_response_preserves_continuation_token_for_explicitly_in_progress_updates() -> None:

@@ -121,6 +121,11 @@ that existed before `merge_mode`: text and reasoning text concatenate, function-
 incrementally, usage values add, and code-interpreter inputs and outputs use their existing field-wise list merge.
 This compatibility mode exists for older adapters; new provider updates must state `append` or `replace` explicitly.
 
+For multipart text and reasoning streams, adapters may set `additional_properties["core"]["stream_part_id"]`
+to an opaque, nonempty string. Within a contiguous run of the same content type in one message, updates with
+the same part ID merge into the same part in first-seen order. A replacement applies only to that part.
+Adapters translate provider IDs and indices into part IDs; core does not interpret their format.
+
 Content-level modes are serialized on individual content items. Update-level modes are serialized on
 `ChatResponseUpdate` and `AgentResponseUpdate`. `ChatResponse.from_updates()`,
 `AgentResponse.from_updates()`, and `ResponseStream.get_final_response()` consume update-level modes and recursively
