@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **agent-framework**: Pin the standard install to Core `1.29.0` and include the updated integration cohort.
 - **agent-framework-ag-ui**: Stop including executor input and completion data in executor `ACTIVITY_SNAPSHOT` events. Use workflow output or intermediate output events for results instead of reading `content.data` from activity events ([#10794](https://github.com/microsoft/agent-framework/pull/10794)).
 - **agent-framework-claude**: Send prompt text verbatim by default and require Claude Agent SDK `0.2.158` or later ([#10797](https://github.com/microsoft/agent-framework/pull/10797)).
+- **tests**: Verify that Redis context index schema checks reuse the active client, whether the provider creates the index or receives it from the caller ([#9063](https://github.com/microsoft/agent-framework/pull/9063)).
 
 ### Fixed
 - **agent-framework-core**, **agent-framework-openai**, **agent-framework-foundry-hosting-responses**: Keep streamed text and reasoning summary parts separate so completed parts and late citations apply to the correct part ([#10799](https://github.com/microsoft/agent-framework/pull/10799)).
