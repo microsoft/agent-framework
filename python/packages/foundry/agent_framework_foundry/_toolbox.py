@@ -30,7 +30,11 @@ from agent_framework import (
     SkillsSourceContext,
 )
 from agent_framework._feature_stage import ReleaseCandidateFeature, release_candidate
-from agent_framework._mcp import _MCP_IS_TOOL_KEY, _MCP_REMOTE_NAME_KEY  # pyright: ignore[reportPrivateUsage]
+from agent_framework._mcp import (
+    _MCP_IS_TOOL_KEY,  # pyright: ignore[reportPrivateUsage]
+    _MCP_REMOTE_NAME_KEY,  # pyright: ignore[reportPrivateUsage]
+    _mcp_skills_runtime_kwargs,  # pyright: ignore[reportPrivateUsage]
+)
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import (
     _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT,  # pyright: ignore[reportPrivateUsage]
@@ -56,7 +60,6 @@ if TYPE_CHECKING:
 
     from agent_framework import SkillFrontmatter
     from agent_framework._mcp import MCPSpecificApproval
-    from agent_framework._skills import _MCPSkillsOperationScope  # pyright: ignore[reportPrivateUsage]
     from azure.core.credentials import AccessToken, TokenCredential
     from azure.core.credentials_async import AsyncTokenCredential
     from mcp.types import CallToolResult, Prompt, ReadResourceResult
@@ -463,8 +466,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 Foundry host or a local test server.
             kwargs: Additional options forwarded to :class:`~agent_framework.MCPStreamableHTTPTool`.
                 A custom ``header_provider`` used with :meth:`as_skills_provider`
-                must resolve without runtime kwargs; skill/resource reads do not
-                have a function invocation context.
+                receives the agent run's ``function_invocation_kwargs`` when available.
 
         Raises:
             ValueError: If the endpoint cannot be resolved, or is not an HTTPS Foundry endpoint while
@@ -845,37 +847,33 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
     async def _read_resource(self, uri: AnyUrl) -> ReadResourceResult:
         """Read a Toolbox resource under the current platform-header identity."""
-        async with self._toolbox_skills_operation():
+        async with self._skills_http_operation():
             return await self._require_connection().read_resource(str(uri))
 
     @override
-    def _skills_operation_scope(self) -> _MCPSkillsOperationScope:
-        return self._toolbox_skills_operation
+    def _skills_operation_headers(self) -> dict[str, str]:
+        return self._effective_resource_headers()
 
-    @asynccontextmanager
-    async def _toolbox_skills_operation(self) -> AsyncGenerator[None]:
-        headers = self._effective_resource_headers()
+    @override
+    def _skills_admission_required(self, headers: Mapping[str, str]) -> bool:
         connection = self._connection
         if not headers and connection is not None and not connection.is_framework_owned:
             if get_request_context().user_id != self._toolbox_principal:
                 raise ToolExecutionException("A caller-supplied Toolbox session cannot change principal.")
-            yield
-            return
-        with self._http_headers(headers):
-            async with self._http_operation():
-                yield
+            return False
+        return True
 
     def _effective_resource_headers(self) -> dict[str, str]:
-        """Resolve headers for a resource operation without caller runtime kwargs."""
+        """Resolve resource headers using the current run's runtime kwargs, if any."""
         token = _strict_toolbox_header_provider.set(True)
         try:
             try:
-                return self._effective_headers({})
+                return self._effective_headers(_mcp_skills_runtime_kwargs.get() or {})
             except KeyError as ex:
                 raise ToolExecutionException(
-                    "FoundryToolbox skill and resource reads cannot use a header_provider "
-                    "that requires runtime kwargs. Read required values from a closure or "
-                    "ContextVar, or use a request-owned Toolbox."
+                    "FoundryToolbox cannot use a header_provider whose required runtime kwargs are unavailable "
+                    "for this skill or resource operation. Supply them through function_invocation_kwargs "
+                    "on the agent run, or read required values from a closure or ContextVar."
                 ) from ex
         finally:
             _strict_toolbox_header_provider.reset(token)
@@ -909,10 +907,9 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         When the server does not advertise it, a warning is logged and no skills are
         discovered.
 
-        A custom Toolbox ``header_provider`` used with skills must resolve from
-        ambient state such as a closure or :class:`~contextvars.ContextVar`.
-        Skill/resource reads do not receive function runtime kwargs, so a provider
-        that requires them fails explicitly instead of sending incomplete headers.
+        A custom Toolbox ``header_provider`` receives the agent run's ``function_invocation_kwargs``
+        for skill discovery and reads. Outside an agent run, a provider can use ambient state
+        such as a closure or :class:`~contextvars.ContextVar`.
 
         The toolbox must be **connected** before its skills are discovered (which
         happens lazily on the first agent run). Connect it by passing the toolbox to

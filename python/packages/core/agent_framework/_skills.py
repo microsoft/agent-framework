@@ -108,6 +108,7 @@ from ._mcp import (
     _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,  # pyright: ignore[reportPrivateUsage]
     _as_mcp_connection,  # pyright: ignore[reportPrivateUsage]
     _log_mcp_exception,  # pyright: ignore[reportPrivateUsage]
+    _mcp_skills_runtime_scope,  # pyright: ignore[reportPrivateUsage]
     _MCPConnection,  # pyright: ignore[reportPrivateUsage]
 )
 from ._middleware import FunctionInvocationContext
@@ -2816,11 +2817,12 @@ class SkillsProvider(ContextProvider):
 
         async def _load(ctx: FunctionInvocationContext, skill_name: str) -> str:
             # Verify the approved skill and connection before any read, so a different target asks for approval again.
-            held = self._find_skill(skills, skill_name)
-            skill = await _verify_mcp_skill_approval(ctx, held, _mcp_skill_load_binding)
-            return await self._load_skill(
-                skills if skill is None or skill is held else [skill], skill_name, context=ctx
-            )
+            with _mcp_skills_runtime_scope(ctx.kwargs):
+                held = self._find_skill(skills, skill_name)
+                skill = await _verify_mcp_skill_approval(ctx, held, _mcp_skill_load_binding)
+                return await self._load_skill(
+                    skills if skill is None or skill is held else [skill], skill_name, context=ctx
+                )
 
         # The runtime kwargs these handlers forward come from the host's
         # ``agent.run(function_invocation_kwargs=...)``, never from the model. Two
@@ -2849,13 +2851,14 @@ class SkillsProvider(ContextProvider):
             skill_name: str,
             resource_name: str,
         ) -> Any:
-            return await self._read_skill_resource(
-                skills,
-                skill_name,
-                resource_name,
-                runtime_kwargs=ctx.kwargs,
-                context=ctx,
-            )
+            with _mcp_skills_runtime_scope(ctx.kwargs):
+                return await self._read_skill_resource(
+                    skills,
+                    skill_name,
+                    resource_name,
+                    runtime_kwargs=ctx.kwargs,
+                    context=ctx,
+                )
 
         async def _list_directory(
             ctx: FunctionInvocationContext,
@@ -2863,11 +2866,12 @@ class SkillsProvider(ContextProvider):
             directory_path: str | None = None,
         ) -> str:
             # Verify the approved skill and connection before any directory I/O, so a changed target asks again.
-            held = self._find_skill(skills, skill_name)
-            skill = await _verify_mcp_skill_approval(ctx, held, _mcp_skill_directory_binding)
-            return await self._list_skill_directory(
-                skills if skill is None or skill is held else [skill], skill_name, directory_path, context=ctx
-            )
+            with _mcp_skills_runtime_scope(ctx.kwargs):
+                held = self._find_skill(skills, skill_name)
+                skill = await _verify_mcp_skill_approval(ctx, held, _mcp_skill_directory_binding)
+                return await self._list_skill_directory(
+                    skills if skill is None or skill is held else [skill], skill_name, directory_path, context=ctx
+                )
 
         def _directory_approval_binding(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
             skill_name = arguments.get("skill_name")
@@ -3310,7 +3314,8 @@ async def _verify_mcp_skill_approval(
 
     *binder* returns the approval binding for a skill. The resolved *skill*'s connection token is
     replaced by the token of the connection an operation would use now, so an approval recorded on
-    one connection is asked again on another, and the new request names the current connection.
+    one connection is asked again on another, and the new request names the current connection. Call it inside the
+    run's MCP identity scope.
 
     Returns:
         The skill to operate on: *skill*, or, when *skill* is held from a replaced connection and the
@@ -5517,7 +5522,9 @@ class _ListedMCPSkill(MCPSkill):
 
         It differs from :attr:`_approval_origin` once the source has moved to another connection.
         """
-        return _mcp_connection_token(self._current_client())
+        # Admission under the run's identity can reconnect, so resolve the connection inside it.
+        async with self._operation_scope():
+            return _mcp_connection_token(self._current_client())
 
     async def _on_current_connection(self) -> _ListedMCPSkill | None:
         """Return this skill as listed on the connection the source uses now, or ``None`` if not listed there.

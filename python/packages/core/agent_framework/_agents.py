@@ -1746,14 +1746,35 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                         provider.source_id,
                     )
 
-        session_context, chat_options = await self._prepare_session_and_messages(
-            session=active_session,
-            input_messages=input_messages,
-            options=opts,
-            conversation_id=resolved_conversation_id,
-            service_stores_history=bool(service_stores_history),
-            service_continuation=service_continuation,
+        from ._mcp import (
+            MCPTool,
+            _mcp_skills_runtime_scope,  # pyright: ignore[reportPrivateUsage]
         )
+        from ._tools import (
+            _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+            _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        # Context providers run before MCP tools prepare for this run, so MCP Skills requests they issue need
+        # the same runtime kwargs that MCP header providers receive for this run's tool calls.
+        provider_function_arguments = {
+            key: value
+            for key, value in (function_invocation_kwargs or {}).items()
+            if key != _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY
+        }
+        default_options_additional_args = (self.default_options or {}).get("additional_function_arguments")
+        if isinstance(default_options_additional_args, Mapping):
+            provider_function_arguments.update(cast(Mapping[str, Any], default_options_additional_args))
+        provider_function_arguments.update(existing_additional_args)
+        with _mcp_skills_runtime_scope(provider_function_arguments):
+            session_context, chat_options = await self._prepare_session_and_messages(
+                session=active_session,
+                input_messages=input_messages,
+                options=opts,
+                conversation_id=resolved_conversation_id,
+                service_stores_history=bool(service_stores_history),
+                service_continuation=service_continuation,
+            )
         recovery_input_messages = session_context.input_messages
         if pending_settlement is None and recovery_input_messages is not input_messages:
             recovery_input_messages = _ReplacedRunInput(recovery_input_messages, _repeatable_input_keys(input_messages))
@@ -1782,11 +1803,6 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             }
 
         agent_name = self._get_agent_name()
-        from ._mcp import MCPTool
-        from ._tools import (
-            _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
-            _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
-        )
 
         base_tools = _normalize_tools(chat_options.pop("tools", None))
         mcp_duplicate_message = "Tool names must be unique. Consider setting `tool_name_prefix` on the MCPTool."

@@ -1990,6 +1990,41 @@ async def test_listed_skill_fails_after_identity_reconnect_without_downgrade() -
         await toolbox.close()
 
 
+async def test_toolbox_skills_and_run_preparation_use_the_same_runtime_headers() -> None:
+    from agent_framework._mcp import _mcp_skills_runtime_scope  # pyright: ignore[reportPrivateUsage]
+
+    server = _ToolboxLoopbackServer(skills_extension=True)
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        load_tools=False,
+        extensions=["skills"],
+        header_provider=lambda kwargs: {"X-Test-Identity": kwargs.get("identity", "ambient")},
+    )
+    await _attach_loopback_transport(toolbox, server)
+
+    async def run() -> None:
+        await toolbox.connect()
+        provider = toolbox.as_skills_provider(disable_load_skill_approval=True)
+        kwargs = {"identity": "run"}
+        with _mcp_skills_runtime_scope(kwargs):
+            _, _, tools = await provider._create_context(_source_context())
+        await toolbox._prepare_for_run(kwargs)
+
+        assert [r.headers["x-test-identity"] for r in server.requests_for("skills/list")] == ["run"]
+        load = next(tool for tool in tools if tool.name == "load_skill")
+        context = FunctionInvocationContext(function=load, arguments={}, kwargs=kwargs)
+        result = await load.invoke(arguments={"skill_name": "loopback-skill"}, context=context)
+        assert "Body" in result[0].text
+        assert [r.headers["x-test-identity"] for r in server.requests_for("resources/read")] == ["run"]
+        assert [r.headers["x-test-identity"] for r in server.requests_for("initialize")] == ["ambient", "run"]
+
+    try:
+        await _run_with_request_context("CALL-A", run)
+    finally:
+        await toolbox.close()
+
+
 async def test_cached_extension_skills_relist_after_same_identity_reconnect() -> None:
     server = _ToolboxLoopbackServer(skills_extension=True)
     toolbox = FoundryToolbox(

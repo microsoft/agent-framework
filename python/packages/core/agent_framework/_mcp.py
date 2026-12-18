@@ -469,6 +469,21 @@ class _MCPHTTPInvocation:
 
 _mcp_http_invocation: ContextVar[_MCPHTTPInvocation | None] = ContextVar("_mcp_http_invocation", default=None)
 
+# Host runtime kwargs of the agent run or skill tool call that issues MCP Skills requests.
+_mcp_skills_runtime_kwargs: ContextVar[Mapping[str, Any] | None] = ContextVar(
+    "_mcp_skills_runtime_kwargs", default=None
+)
+
+
+@contextmanager
+def _mcp_skills_runtime_scope(runtime_kwargs: Mapping[str, Any]) -> Generator[None]:
+    """Make *runtime_kwargs* available to MCP Skills requests issued in this scope."""
+    token = _mcp_skills_runtime_kwargs.set(dict(runtime_kwargs))
+    try:
+        yield
+    finally:
+        _mcp_skills_runtime_kwargs.reset(token)
+
 
 class _MCPDiscoveryRestart(Exception):
     """Restart staged discovery when its connection is replaced."""
@@ -1720,7 +1735,12 @@ class MCPTool:
         The source resolves the tool's current connection on every discovery, so
         a new discovery after a reconnect uses the new connection. Skills it lists
         carry this tool's ``name`` as their server identity and stay bound to the
-        Client they were listed on.
+        Client they were listed on. On :class:`MCPStreamableHTTPTool`, every skill
+        request resolves headers and waits for connection admission like a prompt
+        call: ``header_provider`` receives the requesting agent run's
+        ``function_invocation_kwargs`` (during :class:`SkillsProvider` discovery
+        and in its skill tools; empty kwargs when used outside an agent run), and
+        a header identity change reconnects before the request is sent.
 
         Discovery uses only ``skills/list``: the Client must register the SDK
         ``Skills()`` extension and the server must advertise it; otherwise the
@@ -5446,6 +5466,27 @@ class MCPStreamableHTTPTool(MCPTool):
         headers = self._effective_headers({})
         with self._http_headers(headers):
             return await super().get_prompt(prompt_name, **kwargs)
+
+    def _skills_operation_scope(self) -> _MCPSkillsOperationScope:
+        return self._skills_http_operation
+
+    def _skills_operation_headers(self) -> dict[str, str]:
+        """Resolve headers for an MCP Skills request from the requesting run's runtime kwargs."""
+        return self._effective_headers(_mcp_skills_runtime_kwargs.get() or {})
+
+    def _skills_admission_required(self, headers: Mapping[str, str]) -> bool:
+        return True
+
+    @asynccontextmanager
+    async def _skills_http_operation(self) -> AsyncGenerator[None]:
+        """Run an MCP Skills request under this tool's header admission, like tool and prompt calls."""
+        headers = self._skills_operation_headers()
+        if not self._skills_admission_required(headers):
+            yield
+            return
+        with self._http_headers(headers, _mcp_skills_runtime_kwargs.get()):
+            async with self._http_operation():
+                yield
 
     async def _prepare_for_run(self, kwargs: Mapping[str, Any]) -> None:
         if not self.is_connected:
