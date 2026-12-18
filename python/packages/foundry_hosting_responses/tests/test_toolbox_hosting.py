@@ -1696,7 +1696,7 @@ async def test_skills_source_requires_connection() -> None:
 
 @pytest.mark.parametrize("dynamic", [False, True])
 async def test_extension_dynamic_skill_loads_keep_their_fresh_approval_binding(dynamic: bool) -> None:
-    from agent_framework._skills import _mcp_skill_load_binding
+    from agent_framework._skills import _mcp_connection_token, _mcp_skill_load_binding
 
     server = _ToolboxLoopbackServer(skills_extension=True, dynamic_skills=dynamic)
     toolbox = FoundryToolbox(
@@ -1711,8 +1711,21 @@ async def test_extension_dynamic_skill_loads_keep_their_fresh_approval_binding(d
         source = toolbox.as_skills_provider(disable_caching=True)._source
         skills = await _run_with_request_context("CALL-B", lambda: source.get_skills(_source_context()))
         assert isinstance(skills[0], _FoundryToolboxSkill)
+        connection = toolbox._connection  # pyright: ignore[reportPrivateUsage]
+        assert connection is not None
+        # The live Toolbox connection, not its name, identifies where the approved skill came from.
+        origin = _mcp_connection_token(connection.client)
+        assert origin is not None
+        assert origin.startswith("connection:")
+        current_origin = await _run_with_request_context("CALL-B", skills[0]._current_approval_origin)
+        assert current_origin == origin
         expected = (
-            {"fresh_approval": True, "server_name": "tb", "skill_uri": "skill://loopback-skill/SKILL.md"}
+            {
+                "fresh_approval": True,
+                "origin": origin,
+                "server_name": "tb",
+                "skill_uri": "skill://loopback-skill/SKILL.md",
+            }
             if dynamic
             else None
         )
