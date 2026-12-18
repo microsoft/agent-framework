@@ -3114,6 +3114,12 @@ def _finalize_response(response: ChatResponse | AgentResponse) -> None:
         _coalesce_text_content(msg.contents, "text")
         _coalesce_text_content(msg.contents, "text_reasoning")
         _coalesce_code_interpreter_content(msg.contents)
+    if isinstance(response, AgentResponse):
+        # Remember the final assistant boundary before coalescing strips empty messages.
+        last_assistant = next((msg for msg in reversed(response.messages) if msg.role == "assistant"), None)
+        response._last_assistant_message_was_empty = (  # pyright: ignore[reportPrivateUsage]
+            last_assistant is not None and not last_assistant.contents
+        )
     _coalesce_function_call_occurrences(response)
     for message in response.messages:
         for content in message.contents:
@@ -3869,6 +3875,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
         self._unmeasured_usage_counts: set[str] = set()
         self._response_format: type[BaseModel] | Mapping[str, Any] | None = response_format
         self._value_parsed: bool = value is not None
+        self._last_assistant_message_was_empty = False
         self.additional_properties = (
             _restore_compaction_annotation_in_additional_properties(additional_properties) or {}
         )

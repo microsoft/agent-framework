@@ -9,7 +9,7 @@ import inspect
 import json
 import logging
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableSequence, Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -1965,7 +1965,8 @@ async def test_chat_agent_as_tool_auto_approves_child_tool_with_middleware() -> 
     assert result[0].text == "The weather is cloudy."
 
 
-async def test_chat_agent_as_tool_fails_closed_for_unresolved_child_approval() -> None:
+@pytest.mark.parametrize("custom_return_mode", [False, True])
+async def test_chat_agent_as_tool_fails_closed_for_unresolved_child_approval(custom_return_mode: bool) -> None:
     """Test that an unresolved child approval cannot escape into the caller's tool registry."""
     executions = 0
 
@@ -1996,6 +1997,11 @@ async def test_chat_agent_as_tool_fails_closed_for_unresolved_child_approval() -
         tools=[delete_weather_data],
         middleware=[ToolApprovalMiddleware(auto_approval_rules=[lambda function_call: False])],
     )
+    extracted_responses: list[AgentResponse] = []
+
+    def extract_result(response: AgentResponse) -> str:
+        extracted_responses.append(response)
+        return "Approval must not be hidden"
 
     with raises(
         ToolExecutionException,
@@ -2004,9 +2010,12 @@ async def test_chat_agent_as_tool_fails_closed_for_unresolved_child_approval() -
             "ToolApprovalMiddleware.*Use a workflow for interactive, delayed, or durable approval"
         ),
     ):
-        await agent.as_tool().invoke(arguments={"task": "Delete weather data"})
+        await agent.as_tool(return_mode=extract_result if custom_return_mode else "all").invoke(
+            arguments={"task": "Delete weather data"}
+        )
 
     assert executions == 0
+    assert extracted_responses == []
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -2208,6 +2217,272 @@ async def test_chat_agent_as_tool_preserves_non_approval_requests_from_mixed_chi
     tool_approval_state = parent_session.state.get("tool_approval", {})
     assert isinstance(tool_approval_state, dict)
     assert not tool_approval_state.get("pending_approval_requests")
+
+
+@pytest.mark.parametrize("with_stream_callback", [False, True])
+@pytest.mark.parametrize(
+    ("return_mode", "expected"),
+    [
+        ("all", "Searching...Final answer"),
+        ("last", "Final answer"),
+        (
+            lambda response: f"{len(response.messages)} messages: {response.messages[0].text}",
+            "3 messages: Searching...",
+        ),
+    ],
+    ids=["all", "last", "callable"],
+)
+async def test_chat_agent_as_tool_return_mode(
+    return_mode: Literal["all", "last"] | Callable[[AgentResponse], str],
+    expected: str,
+    with_stream_callback: bool,
+) -> None:
+    client = MockBaseChatClient()
+    client.streaming_responses = [
+        [
+            ChatResponseUpdate(role="assistant", message_id="progress", contents=[Content.from_text("Searching...")]),
+            ChatResponseUpdate(role="assistant", message_id="answer", contents=[Content.from_text("Final answer")]),
+            ChatResponseUpdate(
+                role="tool", message_id="result", contents=[Content.from_function_result("call", result="Tool output")]
+            ),
+        ]
+    ]
+    agent = Agent(client=client, name="ChildAgent")
+    updates: list[AgentResponseUpdate] = []
+    agent_tool = agent.as_tool(
+        return_mode=return_mode,
+        stream_callback=updates.append if with_stream_callback else None,
+    )
+
+    result = await agent_tool.invoke(arguments={"task": "Find an answer"})
+
+    assert isinstance(result, list)
+    assert result[0].text == expected
+    assert set(agent_tool.parameters()["properties"]) == {"task"}
+    assert client.call_count == 1
+    if with_stream_callback:
+        assert "".join(update.text for update in updates) == "Searching...Final answer"
+        assert any(content.type == "function_result" for update in updates for content in update.contents)
+    else:
+        assert updates == []
+
+
+@pytest.mark.parametrize(
+    "response_updates",
+    [
+        [],
+        [ChatResponseUpdate(role="tool", contents=[Content.from_function_result("call", result="Tool output")])],
+        [
+            ChatResponseUpdate(role="assistant", message_id="progress", contents=[Content.from_text("Searching...")]),
+            ChatResponseUpdate(role="assistant", message_id="answer", contents=[Content.from_text("")]),
+        ],
+        [
+            ChatResponseUpdate(role="assistant", message_id="progress", contents=[Content.from_text("Searching...")]),
+            ChatResponseUpdate(
+                role="assistant", message_id="answer", contents=[Content.from_text_reasoning(text="Reasoning only")]
+            ),
+        ],
+    ],
+    ids=["empty-response", "no-assistant", "empty-final-assistant", "non-text-final-assistant"],
+)
+async def test_chat_agent_as_tool_return_last_without_final_text(response_updates: list[ChatResponseUpdate]) -> None:
+    client = MockBaseChatClient()
+    client.streaming_responses = [response_updates]
+    agent = Agent(client=client, name="ChildAgent")
+
+    result = await agent.as_tool(return_mode="last").invoke(arguments={"task": "Find an answer"})
+
+    assert isinstance(result, list)
+    assert result[0].text == ""
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming-parent", "streaming-parent"])
+@pytest.mark.parametrize(
+    ("final_message_id", "usage_only", "expected"),
+    [
+        ("final", True, ""),
+        ("final", False, ""),
+        ("progress", True, "Searching..."),
+    ],
+    ids=["usage-only-final-turn", "empty-final-turn", "usage-for-existing-turn"],
+)
+async def test_chat_agent_as_tool_return_last_preserves_final_turn(
+    stream: bool, final_message_id: str, usage_only: bool, expected: str
+) -> None:
+    child_client = MockBaseChatClient()
+    child_client.streaming_responses = [
+        [
+            ChatResponseUpdate(role="assistant", message_id="progress", contents=[Content.from_text("Searching...")]),
+            ChatResponseUpdate(
+                role="assistant",
+                message_id=final_message_id,
+                contents=[Content.from_usage({"output_token_count": 1})] if usage_only else [],
+            ),
+        ]
+    ]
+    child_agent = Agent(client=child_client, name="ChildAgent")
+    parent_client = MockBaseChatClient()
+    parent_call = Content.from_function_call(call_id="delegate-call", name="delegate", arguments={"task": "Search"})
+    parent_answer = Content.from_text("Parent completed.")
+    if stream:
+        parent_client.streaming_responses = [
+            [ChatResponseUpdate(role="assistant", contents=[parent_call])],
+            [ChatResponseUpdate(role="assistant", contents=[parent_answer])],
+        ]
+    else:
+        parent_client.run_responses = [
+            ChatResponse(messages=Message(role="assistant", contents=[parent_call])),
+            ChatResponse(messages=Message(role="assistant", contents=[parent_answer])),
+        ]
+    parent_agent = Agent(
+        client=parent_client, name="ParentAgent", tools=[child_agent.as_tool(name="delegate", return_mode="last")]
+    )
+
+    if stream:
+        response = await parent_agent.run("Delegate the task.", stream=True).get_final_response()
+    else:
+        response = await parent_agent.run("Delegate the task.", stream=False)
+
+    delegated_result = next(
+        content
+        for message in response.messages
+        for content in message.contents
+        if content.type == "function_result" and content.call_id == "delegate-call"
+    )
+    assert delegated_result.exception is None
+    assert delegated_result.result == expected
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming-parent", "streaming-parent"])
+async def test_chat_agent_as_tool_extractor_cannot_mutate_propagated_history(stream: bool) -> None:
+    @tool
+    def lookup() -> str:
+        return "Found it"
+
+    history = InMemoryHistoryProvider("child_history")
+    child_client = MockBaseChatClient()
+    child_client.streaming_responses = [
+        [
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(call_id="lookup-call", name="lookup", raw_representation=object())
+                ],
+            )
+        ],
+        [ChatResponseUpdate(role="assistant", contents=[Content.from_text("Child completed.")])],
+    ]
+    child_agent = Agent(client=child_client, name="ChildAgent", tools=[lookup], context_providers=[history])
+
+    def extract_result(response: AgentResponse) -> str:
+        assert response.raw_representation is None
+        contents = [content for message in response.messages for content in message.contents]
+        assert any(content.type == "function_call" for content in contents)
+        assert all(message.raw_representation is None for message in response.messages)
+        assert all(content.raw_representation is None for content in contents)
+        for message in response.messages:
+            message.contents[:] = [content for content in message.contents if content.type != "function_call"]
+            for content in message.contents:
+                if content.type == "function_result":
+                    content.call_id = "modified"
+        return response.text
+
+    parent_client = MockBaseChatClient()
+    replies = [
+        ChatResponse(
+            messages=Message(
+                "assistant",
+                [Content.from_function_call(call_id="delegate-call", name="delegate", arguments={"task": "Search"})],
+            )
+        ),
+        ChatResponse(messages=Message("assistant", ["Parent completed."])),
+    ]
+    if stream:
+        parent_client.streaming_responses = [reply.to_updates() for reply in replies]
+    else:
+        parent_client.run_responses = replies
+    parent_agent = Agent(
+        client=parent_client,
+        name="ParentAgent",
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True, return_mode=extract_result)],
+    )
+    session = AgentSession()
+
+    if stream:
+        result = await parent_agent.run("Delegate the task.", session=session, stream=True).get_final_response()
+    else:
+        result = await parent_agent.run("Delegate the task.", session=session, stream=False)
+
+    delegated_result = next(
+        content
+        for message in result.messages
+        for content in message.contents
+        if content.type == "function_result" and content.call_id == "delegate-call"
+    )
+    assert delegated_result.exception is None
+    assert delegated_result.result == "Child completed."
+    saved_messages = await history.get_messages(session.session_id, state=session.state[history.source_id])
+    assert [
+        (content.type, content.call_id)
+        for message in saved_messages
+        for content in message.contents
+        if content.type in ("function_call", "function_result")
+    ] == [("function_call", "lookup-call"), ("function_result", "lookup-call")]
+
+
+class _CoroutineExtractor:
+    @staticmethod
+    async def __call__(response: AgentResponse) -> str:
+        return response.text
+
+
+class _AsyncGeneratorExtractor:
+    @staticmethod
+    async def __call__(response: AgentResponse) -> AsyncIterable[str]:
+        yield response.text
+
+
+@pytest.mark.parametrize(
+    "return_mode",
+    [
+        "unknown",
+        "LAST",
+        None,
+        0,
+        pytest.param(_CoroutineExtractor.__call__, id="coroutine-function"),
+        pytest.param(_AsyncGeneratorExtractor.__call__, id="async-generator-function"),
+        pytest.param(_CoroutineExtractor(), id="coroutine-callable"),
+        pytest.param(_AsyncGeneratorExtractor(), id="async-generator-callable"),
+    ],
+)
+def test_chat_agent_as_tool_rejects_invalid_return_mode(return_mode: Any) -> None:
+    client = MockBaseChatClient()
+    agent = Agent(client=client, name="ChildAgent")
+
+    with raises(ValueError, match="return_mode must be"):
+        agent.as_tool(return_mode=return_mode)
+
+    assert client.call_count == 0
+
+
+async def test_chat_agent_as_tool_rejects_non_string_extraction() -> None:
+    agent = Agent(client=MockBaseChatClient(), name="ChildAgent")
+
+    def extract_result(response: AgentResponse) -> Any:
+        return 42
+
+    with raises(TypeError, match="return_mode callable must return a str"):
+        await agent.as_tool(return_mode=extract_result).invoke(arguments={"task": "Find an answer"})
+
+
+async def test_chat_agent_as_tool_propagates_extraction_error() -> None:
+    agent = Agent(client=MockBaseChatClient(), name="ChildAgent")
+
+    def extract_result(response: AgentResponse) -> str:
+        raise ValueError("Extraction failed")
+
+    with raises(ValueError, match="Extraction failed"):
+        await agent.as_tool(return_mode=extract_result).invoke(arguments={"task": "Find an answer"})
 
 
 async def test_chat_agent_as_tool_with_stream_callback(
@@ -5143,7 +5418,8 @@ async def test_shared_local_storage_cross_provider_responses_history_does_not_le
 # region as_tool user_input_request propagation
 
 
-async def test_as_tool_raises_on_user_input_request(client: SupportsChatGetResponse) -> None:
+@pytest.mark.parametrize("custom_return_mode", [False, True])
+async def test_as_tool_raises_on_user_input_request(client: SupportsChatGetResponse, custom_return_mode: bool) -> None:
     """Test that as_tool raises when the wrapped sub-agent requests user input."""
     from agent_framework.exceptions import UserInputRequiredException
 
@@ -5155,7 +5431,13 @@ async def test_as_tool_raises_on_user_input_request(client: SupportsChatGetRespo
     ]
 
     agent = Agent(client=client, name="OAuthAgent", description="Agent requiring consent")
-    agent_tool = agent.as_tool()
+    extracted_responses: list[AgentResponse] = []
+
+    def extract_result(response: AgentResponse) -> str:
+        extracted_responses.append(response)
+        return "Consent must not be hidden"
+
+    agent_tool = agent.as_tool(return_mode=extract_result if custom_return_mode else "all")
 
     with raises(UserInputRequiredException) as exc_info:
         await agent_tool.invoke(arguments={"task": "Do something"})
@@ -5163,6 +5445,7 @@ async def test_as_tool_raises_on_user_input_request(client: SupportsChatGetRespo
     assert len(exc_info.value.contents) == 1
     assert exc_info.value.contents[0].type == "oauth_consent_request"
     assert exc_info.value.contents[0].consent_link == "https://login.microsoftonline.com/consent"
+    assert extracted_responses == []
 
 
 # region Per-service-call history persistence scenario matrix
