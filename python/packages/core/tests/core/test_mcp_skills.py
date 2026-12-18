@@ -37,6 +37,7 @@ from agent_framework import (
     MCPSkillsSourceOptions,
     SkillFrontmatter,
     SkillsProvider,
+    SkillsSource,
     SkillsSourceContext,
 )
 from agent_framework._middleware import FunctionInvocationContext
@@ -3620,3 +3621,113 @@ class TestDynamicMCPSkillLoadApproval:
             reapproved = await agent.run(fresh.to_function_approval_response(approved=True), session=session)
             assert reapproved.text == "done"
             assert (reads_a, reads_b) == ([], [self._SKILL_MD_URI])
+
+
+class TestDirectoryReadApprovalBinding:
+    """Directory-read approvals bind the originating server label and skill URI (SEP-2640)."""
+
+    _V2_URI = "skill://v2/unit-converter/SKILL.md"
+
+    class _SwappableSkillsSource(SkillsSource):
+        def __init__(self, skills: list[Any]) -> None:
+            self.skills = skills
+
+        async def get_skills(self, context: SkillsSourceContext) -> list[Any]:
+            return list(self.skills)
+
+    @staticmethod
+    def _queue(chat_client: Any, *contents: Any) -> None:
+        from agent_framework import ChatResponse, ChatResponseUpdate, Message
+
+        chat_client.run_responses.append(ChatResponse(messages=Message(role="assistant", contents=list(contents))))
+        chat_client.streaming_responses.append([
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[Content.from_text(item) if isinstance(item, str) else item for item in contents],
+                finish_reason="stop",
+            )
+        ])
+
+    @staticmethod
+    async def _run(agent: Any, message: Any, session: Any, stream: bool) -> Any:
+        if stream:
+            return await agent.run(message, session=session, stream=True).get_final_response()
+        return await agent.run(message, session=session)
+
+    @staticmethod
+    def _approval_requests(response: Any) -> list[Any]:
+        return [
+            content
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_approval_request"
+        ]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("change", [None, "server", "uri"])
+    async def test_directory_approval_is_bound_to_the_approved_server_and_skill_uri(
+        self, chat_client_base: Any, stream: bool, change: str | None
+    ) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ReadDirectoryResult
+
+        from agent_framework import Agent, AgentSession
+
+        directory_reads: list[str] = []
+
+        async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
+            directory_reads.append(params.uri)
+            return ReadDirectoryResult(
+                resources=[Resource(uri=f"{params.uri}/README.md", name="README.md", mime_type="text/markdown", size=4)]
+            )
+
+        server, _ = make_skills_server({}, dynamic_skills=True, read_directory=read_directory)
+        async with Client(server, extensions=[Skills()]) as client:
+            approved_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="catalog", client=client)
+            current_skill = approved_skill
+            if change == "server":
+                current_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="other", client=client)
+            elif change == "uri":
+                current_skill = _ListedMCPSkill(
+                    MCPListedSkill(
+                        uri=self._V2_URI,
+                        frontmatter={"name": "unit-converter", "description": "The unit-converter skill."},
+                        resources="dynamic",
+                    ),
+                    server_name="catalog",
+                    client=client,
+                )
+            source = self._SwappableSkillsSource([approved_skill])
+            agent = Agent(client=chat_client_base, context_providers=[SkillsProvider(source, disable_caching=True)])
+            session = AgentSession(session_id="directory-approval")
+
+            self._queue(
+                chat_client_base,
+                Content.from_function_call(
+                    call_id="list-call",
+                    name=SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME,
+                    arguments={"skill_name": "unit-converter"},
+                ),
+            )
+            [request] = self._approval_requests(await self._run(agent, "list it", session, stream))
+            source.skills = [current_skill]
+            self._queue(chat_client_base, "done")
+
+            response = request.to_function_approval_response(approved=True)
+            # A caller cannot re-bind the approval to the current target through its response.
+            response.additional_properties["_approval_binding"] = {
+                "server_name": current_skill.server_name,
+                "skill_uri": current_skill.skill_uri,
+            }
+            resumed = await self._run(agent, response, session, stream)
+            if change is None:
+                assert resumed.text == "done"
+                assert directory_reads == ["skill://unit-converter"]
+                return
+
+            assert directory_reads == []
+            [fresh] = self._approval_requests(resumed)
+            assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+            reapproved = await self._run(agent, fresh.to_function_approval_response(approved=True), session, stream)
+            assert reapproved.text == "done"
+            assert directory_reads == [current_skill.skill_uri.removesuffix("/SKILL.md")]
