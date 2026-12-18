@@ -5472,13 +5472,19 @@ def test_cumulative_usage_projector_append_only_completion_then_replace() -> Non
     assert replace.contents[0].usage_details == {"input_token_count": 25}
 
 
-def test_cumulative_usage_projector_preserves_unreported_totals() -> None:
+@pytest.mark.parametrize(
+    ("first_total", "second_total", "second_merge_mode"),
+    [(None, None, "append"), (None, 22, "append"), (11, None, "append"), (11, None, "replace")],
+)
+def test_cumulative_usage_projector_preserves_unreported_totals(
+    first_total: int | None, second_total: int | None, second_merge_mode: Literal["append", "replace"]
+) -> None:
     projector = _CumulativeUsageProjector()
     first = projector.project(
         ChatResponseUpdate(
             contents=[
                 Content.from_usage(
-                    {"input_token_count": 10, "output_token_count": 1, "total_token_count": None},
+                    {"input_token_count": 10, "output_token_count": 1, "total_token_count": first_total},
                     merge_mode="append",
                 ),
             ]
@@ -5490,8 +5496,8 @@ def test_cumulative_usage_projector_preserves_unreported_totals() -> None:
         ChatResponseUpdate(
             contents=[
                 Content.from_usage(
-                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": None},
-                    merge_mode="append",
+                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": second_total},
+                    merge_mode=second_merge_mode,
                 ),
             ]
         )
@@ -5506,6 +5512,53 @@ def test_cumulative_usage_projector_preserves_unreported_totals() -> None:
         "total_token_count": None,
     }
     assert _tokens(response.usage_details) == 33
+
+
+def test_cumulative_usage_projector_preserves_unknown_total_after_replace_append() -> None:
+    projector = _CumulativeUsageProjector()
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[Content.from_usage({"input_token_count": 10, "output_token_count": 1, "total_token_count": 11})]
+        )
+    )
+    projector.complete_inner_stream()
+
+    replacement = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": 22},
+                    merge_mode="replace",
+                ),
+            ]
+        )
+    )
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 1, "output_token_count": 1, "total_token_count": None},
+                    merge_mode="append",
+                ),
+            ]
+        )
+    )
+    response = ChatResponse.from_updates([first, replacement, append])
+
+    assert replacement.contents[0].usage_details == {
+        "input_token_count": 30,
+        "output_token_count": 3,
+        "total_token_count": 33,
+    }
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {
+        "input_token_count": 31,
+        "output_token_count": 4,
+        "total_token_count": None,
+    }
+    assert response.usage_details == append.contents[0].usage_details
+    assert response.usage_details is not None
+    assert _tokens(response.usage_details) == 35
 
 
 def test_response_metadata_merges_namespaces_with_incoming_values_winning() -> None:

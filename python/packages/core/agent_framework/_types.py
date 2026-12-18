@@ -2299,19 +2299,22 @@ def _add_usage_with_provenance(
 ) -> UsageDetails:
     """Add usage like ``add_usage_details`` and update which counts were never reported.
 
-    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps the keys
-    whose combined value is zero only because no addend reported a count, so metering can tell an
-    unknown count from a real zero without changing the public totals.
+    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps keys
+    whose combined value is incomplete because at least one addend explicitly reported ``None``, so
+    metering can fall back to input and output counts rather than treating a partial total as complete.
     """
     previous_usage = previous or UsageDetails()
     incoming_usage = incoming or UsageDetails()
     combined = add_usage_details(previous_usage, incoming_usage)
     unmeasured.intersection_update(combined)
     for key in combined:
-        if incoming_usage.get(key) is not None:
-            unmeasured.discard(key)
-        elif previous_usage.get(key) is None:
+        if key in unmeasured or (
+            (key in previous_usage and previous_usage.get(key) is None)
+            or (key in incoming_usage and incoming_usage.get(key) is None)
+        ):
             unmeasured.add(key)
+        else:
+            unmeasured.discard(key)
     return combined
 
 
@@ -4352,7 +4355,6 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
                         if self._inner_append_usage is not None
                         else None
                     )
-                    cumulative_inner_unmeasured_counts = set(self._inner_append_unmeasured_counts)
                 else:
                     cumulative_inner_unmeasured_counts = set(self._inner_replace_unmeasured_counts)
                     append_usage = (
@@ -4367,6 +4369,9 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
                         self._inner_replace_usage,
                         cumulative_inner_unmeasured_counts,
                         append_usage,
+                    )
+                    cumulative_inner_usage = _with_unreported_counts(
+                        cumulative_inner_usage, cumulative_inner_unmeasured_counts
                     )
                 projected_unmeasured_counts = set(self._completed_unmeasured_counts)
                 projected_usage = _add_usage_with_provenance(
