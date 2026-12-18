@@ -2285,7 +2285,7 @@ class Content:
         return self.arguments  # type: ignore[return-value]
 
 
-def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails:  # pyright: ignore[reportUnusedFunction]
+def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails:
     """Return ``usage`` with the never-reported counts in ``unmeasured`` restored to ``None``."""
     if not unmeasured.intersection(usage):
         return usage
@@ -2299,19 +2299,22 @@ def _add_usage_with_provenance(
 ) -> UsageDetails:
     """Add usage like ``add_usage_details`` and update which counts were never reported.
 
-    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps the keys
-    whose combined value is zero only because no addend reported a count, so metering can tell an
-    unknown count from a real zero without changing the public totals.
+    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps keys
+    whose combined value is incomplete because at least one addend explicitly reported ``None``, so
+    metering can fall back to input and output counts rather than treating a partial total as complete.
     """
     previous_usage = previous or UsageDetails()
     incoming_usage = incoming or UsageDetails()
     combined = add_usage_details(previous_usage, incoming_usage)
     unmeasured.intersection_update(combined)
     for key in combined:
-        if incoming_usage.get(key) is not None:
-            unmeasured.discard(key)
-        elif previous_usage.get(key) is None:
+        if key in unmeasured or (
+            (key in previous_usage and previous_usage.get(key) is None)
+            or (key in incoming_usage and incoming_usage.get(key) is None)
+        ):
             unmeasured.add(key)
+        else:
+            unmeasured.discard(key)
     return combined
 
 
@@ -4290,15 +4293,19 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
 
     Each inner stream (for example one agent run) restarts its cumulative ``replace`` usage snapshots. Once an
     inner stream completes, later ``replace`` snapshots are rebased onto the usage of the completed inner streams,
-    so a consumer that honors ``replace`` keeps that earlier usage. ``append`` usage passes through unchanged, and
-    the first inner stream is never changed.
+    so a consumer that honors ``replace`` keeps that earlier usage. Append usage is converted to cumulative
+    ``replace`` usage after earlier inner streams have completed, while the first inner stream is unchanged.
 
     Call ``project`` for every update the outer stream yields and ``complete_inner_stream`` after each inner stream.
     """
 
     def __init__(self) -> None:
         self._completed_usage: UsageDetails | None = None
-        self._inner_usage: UsageDetails | None = None
+        self._completed_unmeasured_counts: set[str] = set()
+        self._inner_replace_usage: UsageDetails | None = None
+        self._inner_replace_unmeasured_counts: set[str] = set()
+        self._inner_append_usage: UsageDetails | None = None
+        self._inner_append_unmeasured_counts: set[str] = set()
 
     def project(self, update: _UsageUpdateT) -> _UsageUpdateT:
         """Return ``update`` with its ``replace`` usage rebased onto completed inner streams, without mutating it."""
@@ -4307,16 +4314,75 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
             if content.type != "usage":
                 continue
             if content.merge_mode == "replace":
-                self._inner_usage = deepcopy(content.usage_details)
+                self._inner_replace_usage = deepcopy(content.usage_details)
+                self._inner_replace_unmeasured_counts = {
+                    key for key, value in (content.usage_details or {}).items() if value is None
+                }
+                self._inner_append_usage = None
+                self._inner_append_unmeasured_counts.clear()
             else:
-                self._inner_usage = add_usage_details(self._inner_usage, content.usage_details)
-            if self._completed_usage is None or content.merge_mode != "replace":
+                previous_append_usage = (
+                    _with_unreported_counts(
+                        self._inner_append_usage,
+                        self._inner_append_unmeasured_counts,
+                    )
+                    if self._inner_append_usage is not None
+                    else None
+                )
+                self._inner_append_usage = _add_usage_with_provenance(
+                    previous_append_usage, self._inner_append_unmeasured_counts, content.usage_details
+                )
+            if self._completed_usage is None:
                 continue
-            if projected_contents is None:
-                projected_contents = list(update.contents)
-            projected_content = shallow_copy(content)
-            projected_content.usage_details = add_usage_details(self._completed_usage, content.usage_details)
-            projected_contents[index] = projected_content
+            completed_usage = _with_unreported_counts(self._completed_usage, set(self._completed_unmeasured_counts))
+            if content.merge_mode == "replace":
+                if projected_contents is None:
+                    projected_contents = list(update.contents)
+                projected_content = shallow_copy(content)
+                projected_unmeasured_counts = set(self._completed_unmeasured_counts)
+                projected_usage = _add_usage_with_provenance(
+                    completed_usage, projected_unmeasured_counts, content.usage_details
+                )
+                projected_content.usage_details = _with_unreported_counts(projected_usage, projected_unmeasured_counts)
+                projected_contents[index] = projected_content
+            else:
+                if self._inner_replace_usage is None:
+                    cumulative_inner_usage = (
+                        _with_unreported_counts(
+                            self._inner_append_usage,
+                            set(self._inner_append_unmeasured_counts),
+                        )
+                        if self._inner_append_usage is not None
+                        else None
+                    )
+                else:
+                    cumulative_inner_unmeasured_counts = set(self._inner_replace_unmeasured_counts)
+                    append_usage = (
+                        _with_unreported_counts(
+                            self._inner_append_usage,
+                            set(self._inner_append_unmeasured_counts),
+                        )
+                        if self._inner_append_usage is not None
+                        else None
+                    )
+                    cumulative_inner_usage = _add_usage_with_provenance(
+                        self._inner_replace_usage,
+                        cumulative_inner_unmeasured_counts,
+                        append_usage,
+                    )
+                    cumulative_inner_usage = _with_unreported_counts(
+                        cumulative_inner_usage, cumulative_inner_unmeasured_counts
+                    )
+                projected_unmeasured_counts = set(self._completed_unmeasured_counts)
+                projected_usage = _add_usage_with_provenance(
+                    completed_usage, projected_unmeasured_counts, cumulative_inner_usage
+                )
+                if projected_contents is None:
+                    projected_contents = list(update.contents)
+                projected_content = shallow_copy(content)
+                projected_content.merge_mode = "replace"
+                projected_content.usage_details = _with_unreported_counts(projected_usage, projected_unmeasured_counts)
+                projected_contents[index] = projected_content
         if projected_contents is None:
             return update
         projected_update = shallow_copy(update)
@@ -4325,9 +4391,34 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
 
     def complete_inner_stream(self) -> None:
         """Fold the usage of the current inner stream into the completed usage."""
-        if self._inner_usage is not None:
-            self._completed_usage = add_usage_details(self._completed_usage, self._inner_usage)
-        self._inner_usage = None
+        if self._inner_replace_usage is None:
+            inner_usage = self._inner_append_usage
+            inner_unmeasured_counts = set(self._inner_append_unmeasured_counts)
+        else:
+            inner_unmeasured_counts = set(self._inner_replace_unmeasured_counts)
+            append_usage = (
+                _with_unreported_counts(
+                    self._inner_append_usage,
+                    set(self._inner_append_unmeasured_counts),
+                )
+                if self._inner_append_usage is not None
+                else None
+            )
+            inner_usage = _add_usage_with_provenance(self._inner_replace_usage, inner_unmeasured_counts, append_usage)
+        if inner_usage is not None:
+            completed_usage = (
+                _with_unreported_counts(self._completed_usage, set(self._completed_unmeasured_counts))
+                if self._completed_usage is not None
+                else None
+            )
+            inner_usage = _with_unreported_counts(inner_usage, inner_unmeasured_counts)
+            self._completed_usage = _add_usage_with_provenance(
+                completed_usage, self._completed_unmeasured_counts, inner_usage
+            )
+        self._inner_replace_usage = None
+        self._inner_replace_unmeasured_counts.clear()
+        self._inner_append_usage = None
+        self._inner_append_unmeasured_counts.clear()
 
 
 # Type variables for ResponseStream
