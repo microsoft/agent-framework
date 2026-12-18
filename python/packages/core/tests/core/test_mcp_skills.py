@@ -3505,3 +3505,65 @@ class TestDynamicMCPSkillLoadApproval:
             reapproved = await agent.run(fresh.to_function_approval_response(approved=True), session=session)
             assert reapproved.text == "done"
             assert reads == [self._SKILL_MD_URI]
+
+    @pytest.mark.parametrize("change", [None, "source", "connection", "stale"])
+    async def test_dynamic_load_approval_is_bound_to_the_listing_connection(
+        self, chat_client_base: Any, change: str | None
+    ) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        from agent_framework import Agent, AgentSession, InMemorySkillsSource, SkillsSource
+
+        class _DelegatingSkillsSource(SkillsSource):
+            def __init__(self, inner: SkillsSource) -> None:
+                self.inner = inner
+
+            async def get_skills(self, context: SkillsSourceContext) -> list[Any]:
+                return await self.inner.get_skills(context)
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill(dynamic=True)])
+
+        server_a, reads_a = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        server_b, reads_b = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        async with (
+            Client(server_a, extensions=[Skills()]) as client_a,
+            Client(server_b, extensions=[Skills()]) as client_b,
+        ):
+            current: dict[str, Client] = {"client": client_a}
+            # One source whose caller-managed connection can be replaced, as after a reconnect.
+            provided = MCPSkillsSource(session_provider=lambda: current["client"])
+            source = _DelegatingSkillsSource(provided)
+            if change == "stale":
+                # Keep the skill listed on the first connection, as a long-lived cache would.
+                source.inner = InMemorySkillsSource(await provided.get_skills(_SOURCE_CTX))
+            agent = Agent(client=chat_client_base, context_providers=[SkillsProvider(source, disable_caching=True)])
+            session = AgentSession(session_id="listing-connection")
+
+            chat_client_base.run_responses = [self._load_call("call-1", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load it", session=session))
+            if change == "source":
+                # A different server that advertises the same server name and skill URI.
+                source.inner = MCPSkillsSource(client=client_b)
+            elif change in ("connection", "stale"):
+                current["client"] = client_b
+
+            resumed = await agent.run(request.to_function_approval_response(approved=True), session=session)
+            if change is None:
+                # Rediscovery on the same connection builds new skill objects; the approval still applies.
+                assert resumed.text == "done"
+                assert (reads_a, reads_b) == ([self._SKILL_MD_URI], [])
+                return
+
+            assert (reads_a, reads_b) == ([], [])
+            if change == "stale":
+                # A cached skill listed on the replaced connection fails closed instead of reading through it.
+                assert self._approval_requests(resumed) == []
+                return
+
+            [fresh] = self._approval_requests(resumed)
+            assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+            reapproved = await agent.run(fresh.to_function_approval_response(approved=True), session=session)
+            assert reapproved.text == "done"
+            assert (reads_a, reads_b) == ([], [self._SKILL_MD_URI])
