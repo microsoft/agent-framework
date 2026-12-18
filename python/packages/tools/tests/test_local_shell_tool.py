@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -140,6 +141,7 @@ async def test_stateless_echo() -> None:
 @pytest.mark.parametrize("mode", ["persistent", "stateless"])
 @pytest.mark.parametrize("stream", ["stdout", "stderr", "both"])
 @pytest.mark.parametrize(("max_stdout_bytes", "max_stderr_bytes"), [(32768, 49152), (49152, 32768), (32768, 1024)])
+@pytest.mark.usefixtures("shell_records")
 async def test_output_is_bounded_during_finite_command(
     mode: ShellMode,
     stream: str,
@@ -148,18 +150,18 @@ async def test_output_is_bounded_during_finite_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     caps = {"stdout": max_stdout_bytes, "stderr": max_stderr_bytes}
-    observed: list[int] = []
+    truncated_caps: set[int] = set()
     append = _OutputBuffer.append
 
     def checked_append(self: _OutputBuffer, data: bytes) -> None:
         append(self, data)
+        # The persistent shell's working-directory probe has a separate cap.
         retained = len(self._head) + len(self._tail)
-        # Persistent commands can capture a separate 64 KiB workdir probe.
+        assert retained <= self._cap
         if self._cap not in caps.values():
             assert mode == "persistent" and self._cap == 64 * 1024
-        else:
-            observed.append(retained)
-        assert retained <= self._cap
+        elif self.total_bytes > self._cap and retained == self._cap:
+            truncated_caps.add(self._cap)
 
     monkeypatch.setattr(_OutputBuffer, "append", checked_append)
     if sys.platform == "win32":
@@ -191,6 +193,7 @@ async def test_output_is_bounded_during_finite_command(
             text = getattr(result, name)
             if stream in (name, "both"):
                 assert text.count(char) == caps[name]
+                assert caps[name] in truncated_caps
             else:
                 assert not text
         if mode == "persistent":
@@ -200,7 +203,6 @@ async def test_output_is_bounded_during_finite_command(
         healthy = await tool.run(followup)
         assert healthy.stdout.strip() == "healthy"
         assert not healthy.stderr and healthy.exit_code == 0
-    assert observed
 
 
 @pytest.mark.parametrize("cap", [0, -1])
@@ -767,6 +769,39 @@ async def test_persistent_powershell_does_not_inherit_previous_exit_code() -> No
         assert readback.stdout.strip() == "3", (
             f"$LASTEXITCODE no longer visible to the user's command: {readback.stdout!r}"
         )
+
+
+@pytest.mark.skipif(_POWERSHELL is None, reason="PowerShell is not installed")
+async def test_persistent_powershell_reports_repeated_native_exit_code(tmp_path: os.PathLike[str]) -> None:
+    """A native command failing with the same code as the previous one must still report it.
+
+    ``$LASTEXITCODE`` keeps the same value in that case, and ``$?`` reflects
+    ``Invoke-Expression`` rather than the native command, so the second
+    failure used to be reported as ``exit_code=0``.
+    Runs wherever PowerShell is installed, not just on Windows.
+    """
+    assert _POWERSHELL is not None
+    failing = f"& '{sys.executable}' -c 'import sys; sys.exit(3)'"
+    async with LocalShellTool(
+        mode="persistent",
+        shell=[_POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+        workdir=str(tmp_path),
+    ) as tool:
+        for attempt in range(1, 4):
+            result = await tool.run(failing)
+            assert result.exit_code == 3, f"attempt {attempt} reported rc {result.exit_code}"
+
+        succeeding = await tool.run("Write-Output ok")
+        assert succeeding.exit_code == 0
+
+        readback = await tool.run("Write-Output $LASTEXITCODE")
+        assert readback.exit_code == 0
+        # Outside Windows, pwsh writes DECCKM sequences around every command it
+        # reads from stdin (ESC[?1h before reading, ESC[?1l before running)
+        # unless TERM=dumb, so the output starts with ESC[?1l there.
+        assert re.sub(r"\x1b\[\?1[hl]", "", readback.stdout).strip() == "3"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell-specific encoding")
