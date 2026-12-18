@@ -613,6 +613,29 @@ def test_restricted_decode_does_not_allow_replaced_zoneinfo_descriptor(monkeypat
         unpickler._restricted_getattr(ZoneInfo, "_unpickle")
 
 
+def test_restricted_decode_blocks_zoneinfo_via_framework_alias():
+    """The encoding module must not re-export ZoneInfo as an always-allowed framework type."""
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset())
+
+    with pytest.raises(pickle.UnpicklingError, match="blocked for type"):
+        unpickler.find_class(
+            "agent_framework._workflows._checkpoint_encoding",
+            "ZoneInfo",
+        )
+
+
+def test_restricted_decode_blocks_zoneinfo_without_explicit_opt_in():
+    """ZoneInfo remains blocked unless zoneinfo:ZoneInfo is explicitly allowlisted."""
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset())
+
+    with pytest.raises(pickle.UnpicklingError, match="To allow this type"):
+        unpickler.find_class("zoneinfo", "ZoneInfo")
+
+
 def test_restricted_decode_blocks_unpopulated_enum_reexported_under_framework_prefix():
     """``agent_framework._serialization`` re-exports the stdlib ``Enum`` base class (used for
     ``isinstance`` checks). ``Enum`` has no members of its own, so ``EnumMeta.__call__`` would

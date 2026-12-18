@@ -51,9 +51,9 @@ import base64
 import io
 import logging
 import pickle  # nosec  # ruff:ignore[suspicious-pickle-import]
+import zoneinfo
 from enum import EnumMeta
 from typing import Any, cast
-from zoneinfo import ZoneInfo
 
 from ..exceptions import WorkflowCheckpointException
 
@@ -107,6 +107,7 @@ _BLOCKED_FRAMEWORK_GLOBAL_KEYS: frozenset[str] = frozenset({
     "agent_framework._workflows._checkpoint_encoding:_base64_to_unpickle",
     "agent_framework._workflows._checkpoint_encoding:decode_checkpoint_value",
     "agent_framework._workflows._checkpoint_encoding:encode_checkpoint_value",
+    "agent_framework._workflows._checkpoint_encoding:ZoneInfo",
 })
 
 # Built-in globals considered safe for checkpoint deserialization.
@@ -171,7 +172,8 @@ _RESTRICTED_TYPE_GLOBAL_KEYS: frozenset[str] = frozenset({
 })
 
 _ZONEINFO_UNPICKLE_ATTRIBUTE = "_unpickle"
-_ZONEINFO_UNPICKLE_DESCRIPTOR = ZoneInfo.__dict__["_unpickle"]
+_ZONEINFO_TYPE = zoneinfo.ZoneInfo
+_ZONEINFO_UNPICKLE_DESCRIPTOR = _ZONEINFO_TYPE.__dict__["_unpickle"]
 
 
 def _restricted_type(*args: Any, **kwargs: Any) -> Any:
@@ -272,12 +274,12 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
         # ZoneInfo.__reduce__ uses this bound classmethod reconstruction hook.
         # Permit only this exact stdlib type and hook when ZoneInfo is explicitly allowlisted.
         if (
-            obj is ZoneInfo
+            obj is _ZONEINFO_TYPE
             and name == _ZONEINFO_UNPICKLE_ATTRIBUTE
             and self._is_allowed_type(obj)
-            and getattr(resolved, "__self__", None) is ZoneInfo
+            and getattr(resolved, "__self__", None) is _ZONEINFO_TYPE
             and getattr(resolved, "__name__", None) == _ZONEINFO_UNPICKLE_ATTRIBUTE
-            and ZoneInfo.__dict__.get(_ZONEINFO_UNPICKLE_ATTRIBUTE) is _ZONEINFO_UNPICKLE_DESCRIPTOR
+            and _ZONEINFO_TYPE.__dict__.get(_ZONEINFO_UNPICKLE_ATTRIBUTE) is _ZONEINFO_UNPICKLE_DESCRIPTOR
         ):
             return resolved
 
