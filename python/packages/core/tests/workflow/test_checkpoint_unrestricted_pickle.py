@@ -14,6 +14,7 @@ unpickler by default:
 import asyncio
 import base64
 import enum
+import importlib
 import json
 import os
 import pickle
@@ -597,6 +598,19 @@ def test_restricted_decode_does_not_allow_spoofed_zoneinfo_identity():
 
     with pytest.raises(pickle.UnpicklingError, match="non-type attribute"):
         unpickler._restricted_getattr(_ZoneInfoLike, "_unpickle")
+
+
+def test_restricted_decode_does_not_allow_replaced_zoneinfo_descriptor(monkeypatch: pytest.MonkeyPatch):
+    """A replacement for the captured ZoneInfo descriptor must not cross the reconstruction boundary."""
+    from zoneinfo import ZoneInfo
+
+    checkpoint_encoding = importlib.import_module("agent_framework._workflows._checkpoint_encoding")
+
+    monkeypatch.setattr(checkpoint_encoding, "_ZONEINFO_UNPICKLE_DESCRIPTOR", object())
+    unpickler = checkpoint_encoding._RestrictedUnpickler(pickle.dumps(object), frozenset({"zoneinfo:ZoneInfo"}))
+
+    with pytest.raises(pickle.UnpicklingError, match="non-type attribute"):
+        unpickler._restricted_getattr(ZoneInfo, "_unpickle")
 
 
 def test_restricted_decode_blocks_unpopulated_enum_reexported_under_framework_prefix():

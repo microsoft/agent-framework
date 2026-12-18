@@ -171,6 +171,7 @@ _RESTRICTED_TYPE_GLOBAL_KEYS: frozenset[str] = frozenset({
 })
 
 _ZONEINFO_UNPICKLE_ATTRIBUTE = "_unpickle"
+_ZONEINFO_UNPICKLE_DESCRIPTOR = ZoneInfo.__dict__["_unpickle"]
 
 
 def _restricted_type(*args: Any, **kwargs: Any) -> Any:
@@ -270,7 +271,14 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
 
         # ZoneInfo.__reduce__ uses this bound classmethod reconstruction hook.
         # Permit only this exact stdlib type and hook when ZoneInfo is explicitly allowlisted.
-        if obj is ZoneInfo and name == _ZONEINFO_UNPICKLE_ATTRIBUTE and self._is_allowed_type(obj):
+        if (
+            obj is ZoneInfo
+            and name == _ZONEINFO_UNPICKLE_ATTRIBUTE
+            and self._is_allowed_type(obj)
+            and getattr(resolved, "__self__", None) is ZoneInfo
+            and getattr(resolved, "__name__", None) == _ZONEINFO_UNPICKLE_ATTRIBUTE
+            and ZoneInfo.__dict__.get(_ZONEINFO_UNPICKLE_ATTRIBUTE) is _ZONEINFO_UNPICKLE_DESCRIPTOR
+        ):
             return resolved
 
         # enum.pickle_by_enum_name reconstructs a member with getattr(EnumClass, member_name).
