@@ -1192,12 +1192,14 @@ public class HandoffOrchestrationTests
             return call switch
             {
                 1 => new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent(BookTableCallId, BookTableName)])),
-                _ => new(new ChatMessage(ChatRole.Assistant, "Booked.")),
+                2 => new(new ChatMessage(ChatRole.Assistant, "Booked.")),
+                _ => new(new ChatMessage(ChatRole.Assistant, "Anything else?")),
             };
         }), name: "booker", description: "Books tables", tools: [bookTable]);
 
         var workflow = AgentWorkflowBuilder.CreateHandoffBuilderWith(coordinator)
             .WithHandoff(coordinator, booker)
+            .EnableReturnToPrevious()
             .Build();
 
         AIAgent workflowAgent = workflow.AsAIAgent(name: "BookingWorkflow", includeExceptionDetails: true);
@@ -1227,6 +1229,14 @@ public class HandoffOrchestrationTests
         Assert.Equal(1, coordinatorCallCount);
         Assert.Single(resumed.Messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>());
         Assert.Equal("Booked.", resumed.Messages.Last(m => m.Role == ChatRole.Assistant).Text);
+
+        // The conversation goes on: the next message is answered by the agent holding it.
+        AgentResponse next = await workflowAgent.RunAsync("Thanks.", session);
+
+        Assert.Empty(next.Messages.SelectMany(m => m.Contents).OfType<ErrorContent>());
+        Assert.Equal(1, bookTableCallCount);
+        Assert.Equal(1, coordinatorCallCount);
+        Assert.Equal("Anything else?", next.Messages.Last(m => m.Role == ChatRole.Assistant).Text);
     }
 
     [Fact]
