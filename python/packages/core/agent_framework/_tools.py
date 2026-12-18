@@ -3060,6 +3060,11 @@ async def _auto_invoke_function(
             # Explicit control-flow signals escape the loop, with or without function middleware; only ordinary
             # exceptions are absorbed into tool-error results below.
             raise
+        except _ApprovalTargetChanged as exc:
+            raise MiddlewareTermination(
+                exc.reason,
+                result=_replacement_approval_request(function_call_content, exc.arguments, tool, exc.reason),
+            ) from exc
         except _FunctionArgumentValidationError as exc:
             return _function_argument_validation_error_result(function_call_content, exc, config)
         except Exception as exc:
