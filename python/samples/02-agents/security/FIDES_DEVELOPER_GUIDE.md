@@ -886,6 +886,13 @@ response = await agent.run(messages=[
 
 ### Example 2: Manual Setup (More Control)
 
+> [!WARNING]
+> Prefer `SecureAgentConfig`, which installs the middleware in the required order.
+> In manual setups, `LabelTrackingFunctionMiddleware` must run before
+> `PolicyEnforcementFunctionMiddleware` in the same middleware stack.
+> FIDES policy enforcement requires a valid context label. Without one, do not
+> assume that FIDES checks or blocks tool calls.
+
 ```python
 from agent_framework.security import (
     LabelTrackingFunctionMiddleware,
