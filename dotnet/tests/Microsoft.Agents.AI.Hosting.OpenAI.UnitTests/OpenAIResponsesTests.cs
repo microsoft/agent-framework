@@ -1799,6 +1799,112 @@ public class OpenAIResponsesTests
         Assert.True(allocatedBytes < 40 * 1024 * 1024, $"Expected linear allocations under 40 MiB, allocated {allocatedBytes / (1024.0 * 1024.0):F2} MiB.");
     }
 
+    [Fact]
+    public void WriteResponse_AliasArgumentEquivalence_MatchesSerializedJsonAndDistinguishesDifferentArguments()
+    {
+        // Arrange — deserialized JsonElement arguments match CLR equivalents as one alias,
+        // while same-named calls with differing argument counts or values remain distinct executions.
+        using JsonDocument firstJson = JsonDocument.Parse("""{"city":"Valencia","count":2,"dryRun":true,"flag":false,"note":null,"nested":{"k":1}}""");
+        using JsonDocument secondJson = JsonDocument.Parse("""{"nested":{"k":1}}""");
+        var approvalArgs = new Dictionary<string, object?>
+        {
+            ["city"] = firstJson.RootElement.GetProperty("city").Clone(),
+            ["count"] = firstJson.RootElement.GetProperty("count").Clone(),
+            ["dryRun"] = firstJson.RootElement.GetProperty("dryRun").Clone(),
+            ["flag"] = firstJson.RootElement.GetProperty("flag").Clone(),
+            ["note"] = firstJson.RootElement.GetProperty("note").Clone(),
+            ["nested"] = firstJson.RootElement.GetProperty("nested").Clone()
+        };
+        var directClrArgs = new Dictionary<string, object?>
+        {
+            ["city"] = "Valencia",
+            ["count"] = 2,
+            ["dryRun"] = true,
+            ["flag"] = false,
+            ["note"] = null,
+            ["nested"] = secondJson.RootElement.GetProperty("nested").Clone()
+        };
+
+#pragma warning disable MEAI001
+        var serializedAliasResponse = new AgentResponse(
+        [
+            new ChatMessage(ChatRole.Assistant,
+            [
+                new ToolApprovalRequestContent("req_1", new FunctionCallContent("call_1", "get_weather", approvalArgs) { InformationalOnly = true }),
+                new FunctionCallContent("call_1", "get_weather", directClrArgs) { InformationalOnly = true }
+            ]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call_1", "server_result")]),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call_1", "client_tool")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call_1", "CLIENT_RESULT")])
+        ]);
+
+        var distinctArgsResponse = new AgentResponse(
+        [
+            new ChatMessage(ChatRole.Assistant,
+            [
+                new ToolApprovalRequestContent("req_a", new FunctionCallContent(string.Empty, "get_weather", new Dictionary<string, object?> { ["city"] = "Valencia" }) { InformationalOnly = true }),
+                new FunctionCallContent(string.Empty, "get_weather", new Dictionary<string, object?> { ["city"] = "Madrid" }) { InformationalOnly = true },
+                new FunctionCallContent(string.Empty, "get_weather", new Dictionary<string, object?> { ["city"] = "Madrid", ["unit"] = "c" }) { InformationalOnly = true },
+                new FunctionCallContent(string.Empty, "client_tool")
+            ]),
+            new ChatMessage(ChatRole.Tool,
+            [
+                new FunctionResultContent(string.Empty, "SECRET_VALENCIA"),
+                new FunctionResultContent(string.Empty, "SECRET_MADRID"),
+                new FunctionResultContent(string.Empty, "SECRET_MADRID_C")
+            ])
+        ]);
+#pragma warning restore MEAI001
+
+        // Act
+        JsonElement aliasPayload = OpenAIResponses.WriteResponse(serializedAliasResponse, "resp_json_alias");
+        JsonElement distinctPayload = OpenAIResponses.WriteResponse(distinctArgsResponse, "resp_distinct_args");
+
+        // Assert
+        List<JsonElement> aliasOutput = aliasPayload.GetProperty("output").EnumerateArray().ToList();
+        Assert.Equal(2, aliasOutput.Count);
+        Assert.Equal("client_tool", aliasOutput[0].GetProperty("name").GetString());
+        Assert.Equal("CLIENT_RESULT", aliasOutput[1].GetProperty("output").GetString());
+
+        Assert.DoesNotContain("SECRET_", distinctPayload.GetRawText(), StringComparison.Ordinal);
+        List<JsonElement> distinctOutput = distinctPayload.GetProperty("output").EnumerateArray().ToList();
+        JsonElement onlyClient = Assert.Single(distinctOutput);
+        Assert.Equal("client_tool", onlyClient.GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public void WriteResponse_ReversedDuplicateServerResultsAndInformationalApproval_AreAllOmitted()
+    {
+        // Arrange
+#pragma warning disable MEAI001
+        var response = new AgentResponse(
+        [
+            new ChatMessage(ChatRole.Tool,
+            [
+                new FunctionResultContent("call_srv", "SECRET_DUP_1"),
+                new FunctionResultContent("call_srv", "SECRET_DUP_2")
+            ]),
+            new ChatMessage(ChatRole.Assistant,
+            [
+                new ToolApprovalRequestContent(
+                    "req_srv",
+                    new FunctionCallContent("call_srv", "server_tool") { InformationalOnly = true }),
+                new TextContent("Done.")
+            ])
+        ]);
+#pragma warning restore MEAI001
+
+        // Act
+        JsonElement payload = OpenAIResponses.WriteResponse(response, "resp_rev_dup_approval");
+
+        // Assert
+        Assert.DoesNotContain("SECRET_", payload.GetRawText(), StringComparison.Ordinal);
+        List<JsonElement> output = payload.GetProperty("output").EnumerateArray().ToList();
+        JsonElement messageItem = Assert.Single(output);
+        Assert.Equal("message", messageItem.GetProperty("type").GetString());
+        Assert.Equal("Done.", messageItem.GetProperty("content")[0].GetProperty("text").GetString());
+    }
+
     private sealed class DisposableThrowOnToString : IDisposable
     {
         private bool _disposed;
