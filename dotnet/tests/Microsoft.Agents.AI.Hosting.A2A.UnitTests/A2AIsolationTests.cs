@@ -454,7 +454,8 @@ public sealed class A2AIsolationTests
 
         // Assert
         Assert.NotNull(completed);
-        Assert.Equal(TaskState.Completed, completed.Status.State);
+        AgentTask completedTask = completed ?? throw new InvalidOperationException("Expected completed task to be non-null.");
+        Assert.Equal(TaskState.Completed, completedTask.Status.State);
 
         currentCaller = Bob;
         await Assert.ThrowsAsync<A2AException>(() => server.GetTaskAsync(new GetTaskRequest { Id = taskId }, requestContext: null, cts.Token));
@@ -532,6 +533,7 @@ public sealed class A2AIsolationTests
         {
             await foreach (StreamResponse _ in server.SendStreamingMessageAsync(request, requestContext: null, cts.Token))
             {
+                // Intentionally empty: enumerate the stream to trigger the missing-key exception.
             }
         });
         Assert.Equal(0, Volatile.Read(ref handlerInvocations));
@@ -849,7 +851,7 @@ public sealed class A2AIsolationTests
         return payload.GetProperty("task").GetProperty("id").GetString()!;
     }
 
-    private static Task<HttpResponseMessage> SendMessageRawAsync(
+    private static async Task<HttpResponseMessage> SendMessageRawAsync(
         HttpClient client,
         bool jsonRpc,
         bool streaming,
@@ -857,68 +859,61 @@ public sealed class A2AIsolationTests
         SendMessageRequest request,
         CancellationToken cancellationToken)
     {
-        HttpRequestMessage httpRequest;
-        if (jsonRpc)
-        {
-            string payload = JsonSerializer.Serialize(new
+        using HttpRequestMessage httpRequest = jsonRpc
+            ? new HttpRequestMessage(HttpMethod.Post, new Uri("/a2a", UriKind.Relative))
             {
-                jsonrpc = "2.0",
-                id = "1",
-                method = streaming ? "SendStreamingMessage" : "SendMessage",
-                @params = JsonSerializer.SerializeToElement(request, A2AJsonUtilities.DefaultOptions)
-            });
-            httpRequest = new HttpRequestMessage(HttpMethod.Post, new Uri("/a2a", UriKind.Relative))
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0",
+                        id = "1",
+                        method = streaming ? "SendStreamingMessage" : "SendMessage",
+                        @params = JsonSerializer.SerializeToElement(request, A2AJsonUtilities.DefaultOptions)
+                    }),
+                    Encoding.UTF8,
+                    "application/json")
+            }
+            : new HttpRequestMessage(HttpMethod.Post, new Uri(streaming ? "/a2a/message:stream" : "/a2a/message:send", UriKind.Relative))
             {
-                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                Content = new StringContent(
+                    JsonSerializer.Serialize(request, A2AJsonUtilities.DefaultOptions),
+                    Encoding.UTF8,
+                    "application/a2a+json")
             };
-        }
-        else
-        {
-            string path = streaming ? "/a2a/message:stream" : "/a2a/message:send";
-            string payload = JsonSerializer.Serialize(request, A2AJsonUtilities.DefaultOptions);
-            httpRequest = new HttpRequestMessage(HttpMethod.Post, new Uri(path, UriKind.Relative))
-            {
-                Content = new StringContent(payload, Encoding.UTF8, "application/a2a+json")
-            };
-        }
 
         if (user is not null)
         {
             httpRequest.Headers.Add(UserHeader, user);
         }
 
-        return client.SendAsync(httpRequest, cancellationToken);
+        return await client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
     }
 
-    private static Task<HttpResponseMessage> GetTaskAsync(
+    private static async Task<HttpResponseMessage> GetTaskAsync(
         HttpClient client,
         bool jsonRpc,
         string user,
         string taskId,
         CancellationToken cancellationToken)
     {
-        HttpRequestMessage httpRequest;
-        if (jsonRpc)
-        {
-            string payload = JsonSerializer.Serialize(new
+        using HttpRequestMessage httpRequest = jsonRpc
+            ? new HttpRequestMessage(HttpMethod.Post, new Uri("/a2a", UriKind.Relative))
             {
-                jsonrpc = "2.0",
-                id = "2",
-                method = "GetTask",
-                @params = new { id = taskId }
-            });
-            httpRequest = new HttpRequestMessage(HttpMethod.Post, new Uri("/a2a", UriKind.Relative))
-            {
-                Content = new StringContent(payload, Encoding.UTF8, "application/json")
-            };
-        }
-        else
-        {
-            httpRequest = new HttpRequestMessage(HttpMethod.Get, new Uri($"/a2a/tasks/{taskId}", UriKind.Relative));
-        }
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0",
+                        id = "2",
+                        method = "GetTask",
+                        @params = new { id = taskId }
+                    }),
+                    Encoding.UTF8,
+                    "application/json")
+            }
+            : new HttpRequestMessage(HttpMethod.Get, new Uri($"/a2a/tasks/{taskId}", UriKind.Relative));
 
         httpRequest.Headers.Add(UserHeader, user);
-        return client.SendAsync(httpRequest, cancellationToken);
+        return await client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<JsonDocument> ListTasksAsync(
@@ -927,30 +922,26 @@ public sealed class A2AIsolationTests
         string user,
         CancellationToken cancellationToken)
     {
-        HttpRequestMessage httpRequest;
-        if (jsonRpc)
-        {
-            string payload = JsonSerializer.Serialize(new
+        using HttpRequestMessage httpRequest = jsonRpc
+            ? new HttpRequestMessage(HttpMethod.Post, new Uri("/a2a", UriKind.Relative))
             {
-                jsonrpc = "2.0",
-                id = "3",
-                method = "ListTasks",
-                @params = new { pageSize = 50 }
-            });
-            httpRequest = new HttpRequestMessage(HttpMethod.Post, new Uri("/a2a", UriKind.Relative))
-            {
-                Content = new StringContent(payload, Encoding.UTF8, "application/json")
-            };
-        }
-        else
-        {
-            httpRequest = new HttpRequestMessage(HttpMethod.Get, new Uri("/a2a/tasks?pageSize=50", UriKind.Relative));
-        }
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0",
+                        id = "3",
+                        method = "ListTasks",
+                        @params = new { pageSize = 50 }
+                    }),
+                    Encoding.UTF8,
+                    "application/json")
+            }
+            : new HttpRequestMessage(HttpMethod.Get, new Uri("/a2a/tasks?pageSize=50", UriKind.Relative));
 
         httpRequest.Headers.Add(UserHeader, user);
-        using HttpResponseMessage response = await client.SendAsync(httpRequest, cancellationToken);
+        using HttpResponseMessage response = await client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        return JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
     }
 
     private static async Task AssertTaskNotFoundAsync(HttpResponseMessage response, bool jsonRpc, CancellationToken cancellationToken)
