@@ -2,6 +2,7 @@
 
 """Helpers for the MCP Skills extension discovery tests."""
 
+import hashlib
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -11,15 +12,35 @@ from mcp.shared.skills import GetSkillResult, ListSkillsResult
 from mcp.shared.skills import Skill as MCPListedSkill
 from mcp.shared.skills import SkillResource as MCPListedSkillResource
 
+CHECKLIST_TEXT = "Checklist"
 
-def make_listed_skill(name: str = "unit-converter", *, dynamic: bool = False) -> MCPListedSkill:
-    """Build a listed skill with a static SKILL.md and checklist manifest, or a dynamic one."""
+
+def make_skill_md(name: str = "unit-converter") -> str:
+    """Build the SKILL.md content that matches ``make_listed_skill(name)``."""
+    return f"---\nname: {name}\ndescription: The {name} skill.\n---\n# {name}\n"
+
+
+def _listed_resource(uri: str, content: str) -> MCPListedSkillResource:
+    data = content.encode()
+    return MCPListedSkillResource(uri=uri, digest="sha256:" + hashlib.sha256(data).hexdigest(), size=len(data))
+
+
+def make_listed_skill(
+    name: str = "unit-converter",
+    *,
+    dynamic: bool = False,
+    checklist: str = CHECKLIST_TEXT,
+) -> MCPListedSkill:
+    """Build a listed skill with a static SKILL.md and checklist manifest, or a dynamic one.
+
+    Static manifests carry the real size and SHA-256 of ``make_skill_md(name)`` and ``checklist``.
+    """
     skill_md_uri = f"skill://{name}/SKILL.md"
     resources: Any = "dynamic"
     if not dynamic:
         resources = [
-            MCPListedSkillResource(uri=skill_md_uri, digest="sha256:" + "0" * 64, size=1),
-            MCPListedSkillResource(uri=f"skill://{name}/references/checklist.md", digest="sha256:" + "0" * 64, size=1),
+            _listed_resource(skill_md_uri, make_skill_md(name)),
+            _listed_resource(f"skill://{name}/references/checklist.md", checklist),
         ]
     return MCPListedSkill(
         uri=skill_md_uri,
