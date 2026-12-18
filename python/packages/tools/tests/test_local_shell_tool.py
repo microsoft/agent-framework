@@ -154,9 +154,12 @@ async def test_output_is_bounded_during_finite_command(
     def checked_append(self: _OutputBuffer, data: bytes) -> None:
         append(self, data)
         retained = len(self._head) + len(self._tail)
-        assert self._cap in caps.values()
+        # Persistent commands can capture a separate 64 KiB workdir probe.
+        if self._cap not in caps.values():
+            assert mode == "persistent" and self._cap == 64 * 1024
+        else:
+            observed.append(retained)
         assert retained <= self._cap
-        observed.append(retained)
 
     monkeypatch.setattr(_OutputBuffer, "append", checked_append)
     if sys.platform == "win32":
