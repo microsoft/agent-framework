@@ -53,7 +53,9 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
+import weakref
 import zipfile
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -2785,8 +2787,9 @@ class SkillsProvider(ContextProvider):
             return _mcp_skill_load_binding(self._find_skill(skills, skill_name))
 
         async def _load(ctx: FunctionInvocationContext, skill_name: str) -> str:
-            # Verify the approved skill before any read, so a different target asks for approval again.
-            _verify_approval_binding(ctx, _load_approval_binding({"skill_name": skill_name}))
+            # Verify the approved skill and connection before any read, so a different target asks for approval again.
+            binding = _load_approval_binding({"skill_name": skill_name})
+            await _verify_mcp_skill_approval(ctx, self._find_skill(skills, skill_name), binding)
             return await self._load_skill(skills, skill_name, context=ctx)
 
         # The runtime kwargs these handlers forward come from the host's
@@ -3138,15 +3141,68 @@ def _mcp_skill_load_binding(skill: Skill | None) -> dict[str, Any] | None:
     """Return the approval binding for loading *skill*, or ``None`` when ordinary approval applies.
 
     A dynamic MCP skill can change between loads, so SEP-2640 calls for a fresh approval each time.
-    The binding marks the request as one-time and records the selected skill's origin and URI.
+    The binding marks the request as one-time and records the selected skill's URI and the MCP
+    connection it was listed on. The advertised server name is not unique, so the connection is bound
+    through an opaque token rather than by name.
     """
     if skill is None or getattr(skill, "requires_fresh_approval", False) is not True:
         return None
     return {
         _FRESH_APPROVAL_BINDING_KEY: True,
+        "origin": getattr(skill, "_approval_origin", None),
         "server_name": getattr(skill, "server_name", None),
         "skill_uri": getattr(skill, "skill_uri", None),
     }
+
+
+_MCP_CONNECTION_TOKENS: dict[int, tuple[weakref.ref[Any], str]] = {}
+
+
+def _mcp_connection_token(client: Any) -> str | None:
+    """Return an opaque random token naming one live MCP Client, or `None` for no Client.
+
+    The token carries no endpoint, header, or credential data. A reconnect, including one caused
+    by a changed caller identity at the same URL, creates a new Client and therefore a new token.
+    """
+    if client is None:
+        return None
+    key = id(client)
+    entry = _MCP_CONNECTION_TOKENS.get(key)
+    if entry is not None and entry[0]() is client:
+        return entry[1]
+
+    def _forget(ref: weakref.ref[Any]) -> None:
+        if _MCP_CONNECTION_TOKENS.get(key, (None, ""))[0] is ref:
+            del _MCP_CONNECTION_TOKENS[key]
+
+    token = f"connection:{secrets.token_hex(16)}"
+    _MCP_CONNECTION_TOKENS[key] = (weakref.ref(client, _forget), token)
+    return token
+
+
+async def _verify_mcp_skill_approval(
+    context: FunctionInvocationContext,
+    skill: Skill | None,
+    binding: Mapping[str, Any] | None,
+) -> None:
+    """Check an approved call against the skill and connection it resolves to now, before any I/O.
+
+    *binding* is the binding for the currently resolved *skill*. Its connection token is replaced by
+    the token of the connection an operation would use now, so an approval recorded on one
+    connection is asked again on another.
+
+    Raises:
+        ValueError: If the skill was listed on a connection the source no longer uses.
+    """
+    if context.metadata.get("approval_response") is None:
+        return
+    if binding is not None and binding.get("origin") is not None:
+        current_origin = getattr(skill, "_current_approval_origin", None)
+        origin = await current_origin() if current_origin is not None else None
+        if origin is None:
+            raise ValueError("The MCP connection this skill was listed on is no longer in use; list skills again.")
+        binding = {**binding, "origin": origin}
+    _verify_approval_binding(context, binding)
 
 
 def _create_script_element(script: SkillScript) -> str:
@@ -5088,8 +5144,12 @@ class _ListedMCPSkill(MCPSkill):
         server_name: str | None,
         client: Client,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+        _current_client: Callable[[], Any] | None = None,
     ) -> None:
         self._advertised_skill = advertised_skill.model_copy(deep=True)
+        self._origin = _mcp_connection_token(client)
+        # The connection a later operation would select; a fixed skill only ever has its listing Client.
+        self._current_client: Callable[[], Any] = _current_client or (lambda: client)
         resources = self._advertised_skill.resources
         self._dynamic_resources = resources == "dynamic"
         self._server_name = server_name
@@ -5125,6 +5185,19 @@ class _ListedMCPSkill(MCPSkill):
     def requires_fresh_approval(self) -> bool:
         """Whether loading this skill needs a fresh, one-time approval because its content is dynamic."""
         return self._dynamic_resources
+
+    @property
+    def _approval_origin(self) -> str | None:
+        """Return the opaque token of the MCP connection this skill was listed on, for approval bindings."""
+        return self._origin
+
+    async def _current_approval_origin(self) -> str | None:
+        """Return the listing connection's token if it is still the connection an operation would use now.
+
+        ``None`` means the source has since moved to another connection, so this skill is stale.
+        """
+        current = _mcp_connection_token(self._current_client())
+        return current if current == self._origin else None
 
     async def get_content(self) -> str:
         """Fetch SKILL.md, requiring exact manifest membership for static descriptors.
@@ -5974,6 +6047,7 @@ class MCPSkillsSource(SkillsSource):
                     server_name=server_name,
                     client=client,
                     _result_adapter_factory=self._result_adapter_factory,
+                    _current_client=lambda: self._connection_provider().client,
                 )
             except Exception as ex:
                 _log_mcp_exception(
