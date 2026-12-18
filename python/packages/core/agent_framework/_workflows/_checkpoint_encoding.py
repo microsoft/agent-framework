@@ -53,6 +53,7 @@ import logging
 import pickle  # nosec  # ruff:ignore[suspicious-pickle-import]
 from enum import EnumMeta
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from ..exceptions import WorkflowCheckpointException
 
@@ -169,6 +170,8 @@ _RESTRICTED_TYPE_GLOBAL_KEYS: frozenset[str] = frozenset({
     "__builtin__:type",
 })
 
+_ZONEINFO_UNPICKLE_ATTRIBUTE = "_unpickle"
+
 
 def _restricted_type(*args: Any, **kwargs: Any) -> Any:
     """Restrict ``type`` to its introspective one-argument form over a non-class value.
@@ -263,6 +266,11 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
                     f"Checkpoint deserialization blocked for nested type '{type_key}'. "
                     f"Include the nested type in 'allowed_types' before loading the checkpoint."
                 )
+            return resolved
+
+        # ZoneInfo.__reduce__ uses this bound classmethod reconstruction hook.
+        # Permit only this exact stdlib type and hook when ZoneInfo is explicitly allowlisted.
+        if obj is ZoneInfo and name == _ZONEINFO_UNPICKLE_ATTRIBUTE and self._is_allowed_type(obj):
             return resolved
 
         # enum.pickle_by_enum_name reconstructs a member with getattr(EnumClass, member_name).

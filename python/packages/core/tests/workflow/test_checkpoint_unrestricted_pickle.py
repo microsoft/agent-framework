@@ -563,6 +563,42 @@ def test_restricted_decode_blocks_type_via_restricted_getattr():
         unpickler._restricted_getattr(dict, "__class__")
 
 
+def test_restricted_decode_does_not_allow_unpickle_on_arbitrary_allowed_class():
+    """The ZoneInfo reconstruction exception must not generalize to arbitrary classes."""
+
+    class _ReconstructionLike:
+        @classmethod
+        def _unpickle(cls, value: str) -> str:
+            return value
+
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    type_key = f"{_ReconstructionLike.__module__}:{_ReconstructionLike.__qualname__}"
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset({type_key}))
+
+    with pytest.raises(pickle.UnpicklingError, match="non-type attribute"):
+        unpickler._restricted_getattr(_ReconstructionLike, "_unpickle")
+
+
+def test_restricted_decode_does_not_allow_spoofed_zoneinfo_identity():
+    """Mutable class metadata must not impersonate the actual ZoneInfo class."""
+
+    class _ZoneInfoLike:
+        @classmethod
+        def _unpickle(cls, value: str) -> str:
+            return value
+
+    _ZoneInfoLike.__module__ = "zoneinfo"
+    _ZoneInfoLike.__qualname__ = "ZoneInfo"
+
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset({"zoneinfo:ZoneInfo"}))
+
+    with pytest.raises(pickle.UnpicklingError, match="non-type attribute"):
+        unpickler._restricted_getattr(_ZoneInfoLike, "_unpickle")
+
+
 def test_restricted_decode_blocks_unpopulated_enum_reexported_under_framework_prefix():
     """``agent_framework._serialization`` re-exports the stdlib ``Enum`` base class (used for
     ``isinstance`` checks). ``Enum`` has no members of its own, so ``EnumMeta.__call__`` would

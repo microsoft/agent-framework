@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1929,6 +1930,37 @@ async def test_file_checkpoint_storage_roundtrip_datetime():
         assert loaded.state["specific_time"] == specific_datetime
         assert loaded.state["nested"]["created_at"] == now
         assert loaded.state["nested"]["updated_at"] == specific_datetime
+
+
+async def test_file_checkpoint_storage_roundtrip_allowlisted_zoneinfo_datetime():
+    """Allowlisted ZoneInfo values roundtrip inside datetime checkpoint state."""
+    from zoneinfo import ZoneInfoNotFoundError
+
+    try:
+        paris = ZoneInfo("Europe/Paris")
+    except ZoneInfoNotFoundError:
+        pytest.skip("No IANA time zone database is available for ZoneInfo.")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        storage = FileCheckpointStorage(temp_dir, allowed_checkpoint_types=["zoneinfo:ZoneInfo"])
+        ambiguous = datetime(2025, 10, 26, 2, 30, fold=1, tzinfo=paris)
+        checkpoint = WorkflowCheckpoint(
+            workflow_name="test-workflow",
+            graph_signature_hash="test-hash",
+            state={
+                "utc": datetime(2026, 10, 15, 12, 30, tzinfo=ZoneInfo("UTC")),
+                "paris": ambiguous,
+            },
+        )
+
+        await storage.save(checkpoint)
+        loaded = await storage.load(checkpoint.checkpoint_id)
+
+        assert loaded.state["utc"] == checkpoint.state["utc"]
+        assert loaded.state["utc"].tzinfo is ZoneInfo("UTC")
+        assert loaded.state["paris"] == ambiguous
+        assert loaded.state["paris"].tzinfo is paris
+        assert loaded.state["paris"].fold == ambiguous.fold
 
 
 async def test_file_checkpoint_storage_roundtrip_dataclass():
