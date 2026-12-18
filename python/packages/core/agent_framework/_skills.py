@@ -59,7 +59,7 @@ import weakref
 import zipfile
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
@@ -106,6 +106,7 @@ from ._tools import (
     _FUNCTION_RESULT_CARRIER_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
     ApprovalMode,
     FunctionTool,
+    _ApprovalTargetChanged,  # pyright: ignore[reportPrivateUsage]
     _FunctionResultAdapter,  # pyright: ignore[reportPrivateUsage]
     _FunctionResultCarrier,  # pyright: ignore[reportPrivateUsage]
     _set_approval_binder,  # pyright: ignore[reportPrivateUsage]
@@ -2788,9 +2789,11 @@ class SkillsProvider(ContextProvider):
 
         async def _load(ctx: FunctionInvocationContext, skill_name: str) -> str:
             # Verify the approved skill and connection before any read, so a different target asks for approval again.
-            binding = _load_approval_binding({"skill_name": skill_name})
-            await _verify_mcp_skill_approval(ctx, self._find_skill(skills, skill_name), binding)
-            return await self._load_skill(skills, skill_name, context=ctx)
+            held = self._find_skill(skills, skill_name)
+            skill = await _verify_mcp_skill_approval(ctx, held, _mcp_skill_load_binding)
+            return await self._load_skill(
+                skills if skill is None or skill is held else [skill], skill_name, context=ctx
+            )
 
         # The runtime kwargs these handlers forward come from the host's
         # ``agent.run(function_invocation_kwargs=...)``, never from the model. Two
@@ -3183,26 +3186,48 @@ def _mcp_connection_token(client: Any) -> str | None:
 async def _verify_mcp_skill_approval(
     context: FunctionInvocationContext,
     skill: Skill | None,
-    binding: Mapping[str, Any] | None,
-) -> None:
+    binder: Callable[[Skill | None], dict[str, Any] | None],
+) -> Skill | None:
     """Check an approved call against the skill and connection it resolves to now, before any I/O.
 
-    *binding* is the binding for the currently resolved *skill*. Its connection token is replaced by
-    the token of the connection an operation would use now, so an approval recorded on one
-    connection is asked again on another.
+    *binder* returns the approval binding for a skill. The resolved *skill*'s connection token is
+    replaced by the token of the connection an operation would use now, so an approval recorded on
+    one connection is asked again on another, and the new request names the current connection.
+
+    Returns:
+        The skill to operate on: *skill*, or, when *skill* is held from a replaced connection and the
+        approval names the current one, the same skill listed again on the current connection.
 
     Raises:
-        ValueError: If the skill was listed on a connection the source no longer uses.
+        ValueError: If the source has no connection, or the approved skill is not listed unchanged on
+            the connection the approval names.
     """
+    binding = binder(skill)
+    current_origin = getattr(skill, "_current_approval_origin", None)
     if context.metadata.get("approval_response") is None:
-        return
-    if binding is not None and binding.get("origin") is not None:
-        current_origin = getattr(skill, "_current_approval_origin", None)
-        origin = await current_origin() if current_origin is not None else None
-        if origin is None:
-            raise ValueError("The MCP connection this skill was listed on is no longer in use; list skills again.")
-        binding = {**binding, "origin": origin}
-    _verify_approval_binding(context, binding)
+        return skill
+    if binding is None or binding.get("origin") is None or current_origin is None:
+        _verify_approval_binding(context, binding)
+        return skill
+    origin = await current_origin()
+    if origin is None:
+        raise ValueError("The MCP skills source has no connection.")
+    _verify_approval_binding(context, {**binding, "origin": origin})
+    if origin == binding["origin"]:
+        return skill
+
+    # The approval names the current connection, but this skill was listed on a replaced one, and a
+    # listed skill never reads through another connection. Use its listing on the current connection.
+    on_current = getattr(skill, "_on_current_connection", None)
+    current_skill = await on_current() if on_current is not None else None
+    if current_skill is None:
+        raise ValueError("The approved MCP skill is not listed on the current connection; list skills again.")
+    try:
+        _verify_approval_binding(context, binder(current_skill))
+    except _ApprovalTargetChanged as ex:
+        # Asking again would name this held skill's binding once more, so fail instead of looping.
+        raise ValueError("The approved MCP skill changed on the current connection; list skills again.") from ex
+    return current_skill
 
 
 def _create_script_element(script: SkillScript) -> str:
@@ -5136,6 +5161,8 @@ class _ListedMCPSkill(MCPSkill):
     """
 
     selection_alias: str | None = None
+    _relist: Callable[[], Awaitable[Sequence[Skill]]] | None = None
+    """Lists the source's skills again on the connection it uses now; set by :class:`MCPSkillsSource`."""
 
     def __init__(
         self,
@@ -5192,12 +5219,34 @@ class _ListedMCPSkill(MCPSkill):
         return self._origin
 
     async def _current_approval_origin(self) -> str | None:
-        """Return the listing connection's token if it is still the connection an operation would use now.
+        """Return the token of the connection an operation would use now, or ``None`` without one.
 
-        ``None`` means the source has since moved to another connection, so this skill is stale.
+        It differs from :attr:`_approval_origin` once the source has moved to another connection.
         """
-        current = _mcp_connection_token(self._current_client())
-        return current if current == self._origin else None
+        return _mcp_connection_token(self._current_client())
+
+    async def _on_current_connection(self) -> _ListedMCPSkill | None:
+        """Return this skill as listed on the connection the source uses now, or ``None`` if not listed there.
+
+        A listed skill never reads through another connection, so a skill held from a replaced
+        connection is listed again rather than redirected.
+        """
+        current = await self._current_approval_origin()
+        if current == self._origin:
+            return self
+        if current is None or self._relist is None:
+            return None
+        for skill in await self._relist():
+            if (
+                isinstance(skill, _ListedMCPSkill)
+                and skill._origin == current
+                and skill.skill_uri == self.skill_uri
+                and skill.frontmatter.name == self.frontmatter.name
+            ):
+                # Keep the label the model selected, which the new listing may not have assigned.
+                skill.selection_alias = self.selection_alias
+                return skill
+        return None
 
     async def get_content(self) -> str:
         """Fetch SKILL.md, requiring exact manifest membership for static descriptors.
@@ -6067,8 +6116,14 @@ class MCPSkillsSource(SkillsSource):
             logger.info("Loaded MCP skill: %s", skill.frontmatter.name)
 
         self._assign_selection_aliases(skills.values())
+        for skill in skills.values():
+            skill._relist = self._relist_skills  # pyright: ignore[reportPrivateUsage]
         logger.info("Successfully listed %d skills from MCP server", len(skills))
         return list(skills.values())
+
+    async def _relist_skills(self) -> list[Skill]:
+        """List skills again on the connection this source uses now."""
+        return await self.get_skills(SkillsSourceContext(agent=cast("SupportsAgentRun", None)))
 
     @staticmethod
     def _assign_selection_aliases(skills: Collection[_ListedMCPSkill]) -> None:
