@@ -766,7 +766,7 @@ requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
     { name = "agent-framework-openai", editable = "packages/openai" },
     { name = "aiohttp", specifier = ">=3.9,<4" },
-    { name = "azure-ai-projects", specifier = ">=2.2.0,<3" },
+    { name = "azure-ai-projects", specifier = ">=2.12.1,<3" },
     { name = "azure-identity", specifier = ">=1.15.0" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "httpx2", specifier = ">=2.0.0,<3" },
@@ -1687,7 +1687,7 @@ wheels = [
 
 [[package]]
 name = "azure-ai-projects"
-version = "2.10.0"
+version = "2.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "azure-core" },
@@ -1697,9 +1697,9 @@ dependencies = [
     { name = "openai" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c7/d7/974be6e67c0245f20718f00e4814a76ea0c30d41975d309728780d7219eb/azure_ai_projects-2.10.0.tar.gz", hash = "sha256:c1edbb1241c973538a85de45a467edf9d6c244916c01cf68751eedbe65e7f37f", size = 40071589, upload-time = "2026-10-30T21:51:18.18Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ce/7f/bffcef0672bb0882a2e9f15429db7e0dbefa9e6d0d9dac6623a2bd848869/azure_ai_projects-2.12.1.tar.gz", hash = "sha256:b763aa45385156b088913367348aef587b01b43da673f08b0926b583d036df4e", size = 1428819, upload-time = "2026-12-16T22:25:33.813Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/be/65/8f5b76467bb778206ef2aa71a7e4d5b44bde0526dcf076fe6349b2f2f9f1/azure_ai_projects-2.10.0-py3-none-any.whl", hash = "sha256:bc549ec352740af8e313bc215b2e8e37d5df59d5f6b3c6a74ee8517104baa952", size = 557162, upload-time = "2026-10-30T21:51:22.549Z" },
+    { url = "https://files.pythonhosted.org/packages/74/b0/225ec799fcbd5cb067be0379683cf35bf9edcca6c570dfb26796b83c3c55/azure_ai_projects-2.12.1-py3-none-any.whl", hash = "sha256:3aff7d9be4bec91ab935ec4c3804a598d990daecbea1363fe296267fc7badc7d", size = 706036, upload-time = "2026-12-16T22:25:35.793Z" },
 ]
 
 [[package]]

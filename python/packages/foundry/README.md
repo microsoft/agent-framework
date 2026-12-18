@@ -4,9 +4,7 @@ This package contains the Microsoft Foundry integrations for Microsoft Agent Fra
 
 ## SDK compatibility
 
-This package supports `azure-ai-projects>=2.2.0,<2.8.0`. Projects 2.5 and later require
-`openai>=3.0.0`, so `agent-framework-foundry` requires `agent-framework-openai>=1.14.2`,
-which supports both OpenAI 2.x and 3.x.
+This package requires `azure-ai-projects>=2.12.1,<3`. The SDK requires `openai>=3.0.0`.
 
 ## Chat client lifecycle
 
@@ -130,9 +128,7 @@ Toolboxes can be authored two ways:
 - **Foundry portal** — create and version toolboxes through the UI without touching code.
 - **Programmatically** — use the [`azure-ai-projects`](https://pypi.org/project/azure-ai-projects/) SDK to create, update, and version toolboxes from Python.
 
-> In `azure-ai-projects` 2.2, toolbox authoring is available through
-> `project_client.beta.toolboxes`. Projects 2.3 and later expose stable
-> `project_client.toolboxes` operations.
+Use `project_client.toolboxes` to author toolboxes with the SDK.
 
 ### Using toolboxes with `FoundryAgent`
 
@@ -184,9 +180,7 @@ Non-preview factories: `get_computer_tool`, `get_code_interpreter_tool`,
 `get_file_search_tool`, `get_web_search_tool`,
 `get_image_generation_tool`, `get_mcp_tool`.
 
-`get_computer_tool()` returns the Foundry SDK's `ComputerTool` (available in
-`azure-ai-projects>=2.3.0`). The package still supports 2.2.x for other tools:
-only calling this factory on an older SDK raises `ImportError` with upgrade guidance.
+`get_computer_tool()` returns the Foundry SDK's `ComputerTool`.
 `get_computer_use_tool(...)` remains available for the separate preview API.
 The OpenAI Responses client also exposes `OpenAIChatClient.get_computer_tool()`.
 The new `ComputerSafetyCheck` type and `Content.from_computer_tool_call` /
