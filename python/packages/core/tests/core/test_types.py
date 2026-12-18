@@ -54,6 +54,7 @@ from agent_framework._compaction import (
 from agent_framework._types import (
     _MODEL_OUTPUT_KIND_KEY,
     _append_instructions,
+    _CumulativeUsageProjector,
     _get_annotation_text_span_regions,
     _get_data_bytes,
     _get_data_bytes_as_str,
@@ -5368,6 +5369,106 @@ def test_response_usage_replace_snapshot() -> None:
     ])
 
     assert response.usage_details == {"input_token_count": 20}
+
+
+def test_cumulative_usage_projector_replace_and_append_mixed_stream() -> None:
+    projector = _CumulativeUsageProjector()
+
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 10}, merge_mode="replace"),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 3}, merge_mode="append"),
+            ]
+        )
+    )
+
+    assert first.contents[0].usage_details == {"input_token_count": 10}
+    assert replace.contents[0].usage_details == {"input_token_count": 30}
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {"input_token_count": 33}
+
+    projector.complete_inner_stream()
+
+    next_replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 7}, merge_mode="replace"),
+            ]
+        )
+    )
+    assert next_replace.contents[0].usage_details == {"input_token_count": 40}
+
+
+def test_cumulative_usage_projector_append_then_replace_preserves_replace_snapshot() -> None:
+    projector = _CumulativeUsageProjector()
+
+    projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 10}, merge_mode="replace"),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 5}, merge_mode="append"),
+            ]
+        )
+    )
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {"input_token_count": 15}
+    assert replace.contents[0].usage_details == {"input_token_count": 30}
+
+
+def test_cumulative_usage_projector_append_only_completion_then_replace() -> None:
+    projector = _CumulativeUsageProjector()
+
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 5}, merge_mode="append"),
+            ]
+        )
+    )
+    assert append.contents[0].merge_mode == "append"
+    assert append.contents[0].usage_details == {"input_token_count": 5}
+    projector.complete_inner_stream()
+
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+    assert replace.contents[0].usage_details == {"input_token_count": 25}
 
 
 def test_response_metadata_merges_namespaces_with_incoming_values_winning() -> None:

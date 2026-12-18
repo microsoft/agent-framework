@@ -4290,15 +4290,16 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
 
     Each inner stream (for example one agent run) restarts its cumulative ``replace`` usage snapshots. Once an
     inner stream completes, later ``replace`` snapshots are rebased onto the usage of the completed inner streams,
-    so a consumer that honors ``replace`` keeps that earlier usage. ``append`` usage passes through unchanged, and
-    the first inner stream is never changed.
+    so a consumer that honors ``replace`` keeps that earlier usage. Append usage is converted to cumulative
+    ``replace`` usage after earlier inner streams have completed, while the first inner stream is unchanged.
 
     Call ``project`` for every update the outer stream yields and ``complete_inner_stream`` after each inner stream.
     """
 
     def __init__(self) -> None:
         self._completed_usage: UsageDetails | None = None
-        self._inner_usage: UsageDetails | None = None
+        self._inner_replace_usage: UsageDetails | None = None
+        self._inner_append_usage: UsageDetails | None = None
 
     def project(self, update: _UsageUpdateT) -> _UsageUpdateT:
         """Return ``update`` with its ``replace`` usage rebased onto completed inner streams, without mutating it."""
@@ -4307,16 +4308,32 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
             if content.type != "usage":
                 continue
             if content.merge_mode == "replace":
-                self._inner_usage = deepcopy(content.usage_details)
+                self._inner_replace_usage = deepcopy(content.usage_details)
+                self._inner_append_usage = None
             else:
-                self._inner_usage = add_usage_details(self._inner_usage, content.usage_details)
-            if self._completed_usage is None or content.merge_mode != "replace":
+                self._inner_append_usage = add_usage_details(self._inner_append_usage, content.usage_details)
+            if self._completed_usage is None:
                 continue
-            if projected_contents is None:
-                projected_contents = list(update.contents)
-            projected_content = shallow_copy(content)
-            projected_content.usage_details = add_usage_details(self._completed_usage, content.usage_details)
-            projected_contents[index] = projected_content
+            if content.merge_mode == "replace":
+                if projected_contents is None:
+                    projected_contents = list(update.contents)
+                projected_content = shallow_copy(content)
+                projected_content.usage_details = add_usage_details(self._completed_usage, content.usage_details)
+                projected_contents[index] = projected_content
+            else:
+                cumulative_inner_usage = (
+                    add_usage_details(self._inner_replace_usage, self._inner_append_usage)
+                    if self._inner_replace_usage is not None
+                    else self._inner_append_usage
+                )
+                projected_usage = add_usage_details(self._completed_usage, cumulative_inner_usage)
+                if projected_usage is not None:
+                    if projected_contents is None:
+                        projected_contents = list(update.contents)
+                    projected_content = shallow_copy(content)
+                    projected_content.merge_mode = "replace"
+                    projected_content.usage_details = projected_usage
+                    projected_contents[index] = projected_content
         if projected_contents is None:
             return update
         projected_update = shallow_copy(update)
@@ -4325,9 +4342,15 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
 
     def complete_inner_stream(self) -> None:
         """Fold the usage of the current inner stream into the completed usage."""
-        if self._inner_usage is not None:
-            self._completed_usage = add_usage_details(self._completed_usage, self._inner_usage)
-        self._inner_usage = None
+        inner_usage = (
+            add_usage_details(self._inner_replace_usage, self._inner_append_usage)
+            if self._inner_replace_usage is not None
+            else self._inner_append_usage
+        )
+        if inner_usage is not None:
+            self._completed_usage = add_usage_details(self._completed_usage, inner_usage)
+        self._inner_replace_usage = None
+        self._inner_append_usage = None
 
 
 # Type variables for ResponseStream
