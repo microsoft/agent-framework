@@ -12,7 +12,8 @@ import itertools
 import json
 import warnings
 import zipfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, call, patch
@@ -3346,3 +3347,110 @@ class TestArchiveExtractor:
 
         with pytest.raises(ValueError, match="Unsupported skill archive format"):
             _extract_archive_to_memory(b"", _ArchiveFormat.UNKNOWN, 20, 1024 * 1024)
+
+
+class TestDynamicMCPSkillLoadApproval:
+    """Dynamic MCP skill loads need a fresh, one-time approval (SEP-2640)."""
+
+    _SKILL_MD_URI = "skill://unit-converter/SKILL.md"
+    _SKILL_MD = "---\nname: unit-converter\ndescription: The unit-converter skill.\n---\n# Dynamic body\n"
+
+    @staticmethod
+    def _load_call(call_id: str, skill_name: str) -> Any:
+        from agent_framework import ChatResponse, Content, Message
+
+        return ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(call_id=call_id, name="load_skill", arguments={"skill_name": skill_name})
+                ],
+            )
+        )
+
+    @staticmethod
+    def _done() -> Any:
+        from agent_framework import ChatResponse, Message
+
+        return ChatResponse(messages=Message(role="assistant", contents=["done"]))
+
+    @staticmethod
+    def _approval_requests(response: Any) -> list[Any]:
+        return [
+            content
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_approval_request"
+        ]
+
+    @asynccontextmanager
+    async def _agent(self, chat_client: Any, auto_approval_rules: Any = ()) -> AsyncIterator[tuple[Any, list[str]]]:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        from agent_framework import Agent, InMemorySkillsSource, ToolApprovalMiddleware
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill(dynamic=True)])
+
+        server, reads = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            [dynamic_skill] = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            local_skill = InlineSkill(
+                frontmatter=SkillFrontmatter(name="local-skill", description="Local test skill."),
+                instructions="Local instructions.",
+            )
+            provider = SkillsProvider(InMemorySkillsSource([dynamic_skill, local_skill]))
+            agent = Agent(
+                client=chat_client,
+                context_providers=[provider],
+                middleware=[ToolApprovalMiddleware(auto_approval_rules=auto_approval_rules)],
+            )
+            yield agent, reads
+
+    async def test_dynamic_load_approval_is_one_time_and_records_no_standing_rule(self, chat_client_base: Any) -> None:
+        from agent_framework import AgentSession, create_always_approve_tool_response
+
+        async with self._agent(chat_client_base) as (agent, reads):
+            session = AgentSession(session_id="dynamic-load")
+            chat_client_base.run_responses = [self._load_call("call-1", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load it", session=session))
+            assert reads == []
+
+            approved = await agent.run(create_always_approve_tool_response(request), session=session)
+            assert approved.text == "done"
+            assert reads == [self._SKILL_MD_URI]
+            assert session.state["tool_approval"].get("rules", []) == []
+
+            chat_client_base.run_responses = [self._load_call("call-2", "unit-converter"), self._done()]
+            again = await agent.run("load it again", session=session)
+            assert len(self._approval_requests(again)) == 1
+            assert reads == [self._SKILL_MD_URI]
+
+    async def test_standing_and_built_in_auto_rules_do_not_approve_dynamic_loads(self, chat_client_base: Any) -> None:
+        from agent_framework import AgentSession, ToolApprovalRule
+        from agent_framework._harness._tool_approval import ToolApprovalState
+
+        async with self._agent(
+            chat_client_base, auto_approval_rules=[SkillsProvider.all_tools_auto_approval_rule]
+        ) as (agent, reads):
+            session = AgentSession(session_id="standing-rules")
+            session.state["tool_approval"] = ToolApprovalState(
+                rules=[
+                    ToolApprovalRule("load_skill"),
+                    ToolApprovalRule("load_skill", {"skill_name": json.dumps("unit-converter")}),
+                ]
+            ).to_dict(exclude={"type"})
+
+            chat_client_base.run_responses = [self._load_call("call-local", "local-skill"), self._done()]
+            local = await agent.run("load local", session=session)
+            assert local.text == "done"
+            assert self._approval_requests(local) == []
+
+            chat_client_base.run_responses = [self._load_call("call-dynamic", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load dynamic", session=session))
+            assert reads == []
+
+            approved = await agent.run(request.to_function_approval_response(approved=True), session=session)
+            assert approved.text == "done"
+            assert reads == [self._SKILL_MD_URI]
