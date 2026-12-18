@@ -884,10 +884,7 @@ async def test_skill_approval_is_bound_to_the_runs_connection(
 
         # The run selected another identity at the same URL, so it reconnected; nothing is read before re-approval.
         assert skill_io_identities() == []
-        if discovery == "pinned":
-            # A held skill belongs to the replaced connection, so it fails closed rather than asking forever.
-            assert approval_requests(resumed) == []
-            return
+        # A held skill is asked again too, and once approved is listed again on the run's connection.
         [fresh] = approval_requests(resumed)
         assert fresh.additional_properties["reason"] == "The approved target changed after approval."
         reapproved = await run(fresh.to_function_approval_response(approved=True), "token-b")
