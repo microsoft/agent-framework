@@ -3735,3 +3735,66 @@ class TestDirectoryReadApprovalBinding:
             reapproved = await self._run(agent, fresh.to_function_approval_response(approved=True), session, stream)
             assert reapproved.text == "done"
             assert directory_reads == [current_skill.skill_uri.removesuffix("/SKILL.md")]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("close_replaced", [False, True])
+    async def test_held_directory_skill_asks_again_on_the_replacement_connection(
+        self, chat_client_base: Any, stream: bool, close_replaced: bool
+    ) -> None:
+        from contextlib import AsyncExitStack
+
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ReadDirectoryResult
+
+        from agent_framework import Agent, AgentSession, InMemorySkillsSource
+
+        def make_server() -> tuple[Any, list[str]]:
+            directory_reads: list[str] = []
+
+            async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
+                directory_reads.append(params.uri)
+                return ReadDirectoryResult(
+                    resources=[
+                        Resource(uri=f"{params.uri}/README.md", name="README.md", mime_type="text/markdown", size=4)
+                    ]
+                )
+
+            server, _ = make_skills_server({}, dynamic_skills=True, read_directory=read_directory)
+            return server, directory_reads
+
+        server_a, reads_a = make_server()
+        server_b, reads_b = make_server()
+        async with Client(server_b, extensions=[Skills()]) as client_b, AsyncExitStack() as replaced:
+            client_a = await replaced.enter_async_context(Client(server_a, extensions=[Skills()]))
+            current: dict[str, Client] = {"client": client_a}
+            provided = MCPSkillsSource(session_provider=lambda: current["client"])
+            # Keep the skill listed on the first connection, as a long-lived cache would.
+            source = InMemorySkillsSource(await provided.get_skills(_SOURCE_CTX))
+            agent = Agent(client=chat_client_base, context_providers=[SkillsProvider(source, disable_caching=True)])
+            session = AgentSession(session_id="held-directory-skill")
+
+            self._queue(
+                chat_client_base,
+                Content.from_function_call(
+                    call_id="list-call",
+                    name=SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME,
+                    arguments={"skill_name": "unit-converter"},
+                ),
+            )
+            [request] = self._approval_requests(await self._run(agent, "list it", session, stream))
+            # The caller replaces the source's connection, as after a reconnect, which may close the old one.
+            current["client"] = client_b
+            if close_replaced:
+                await replaced.aclose()
+
+            resumed = await self._run(agent, request.to_function_approval_response(approved=True), session, stream)
+            assert (reads_a, reads_b) == ([], [])
+            [fresh] = self._approval_requests(resumed)
+            assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+            # The fresh request names the connection the next read would use.
+            assert fresh.additional_properties["_approval_binding"]["origin"] == _mcp_connection_token(client_b)
+
+            self._queue(chat_client_base, "done")
+            reapproved = await self._run(agent, fresh.to_function_approval_response(approved=True), session, stream)
+            assert reapproved.text == "done"
+            assert (reads_a, reads_b) == ([], ["skill://unit-converter"])
