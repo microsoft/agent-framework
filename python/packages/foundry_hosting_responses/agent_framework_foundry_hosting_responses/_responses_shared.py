@@ -1886,10 +1886,10 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                     message_done_dict = cast(dict[str, Any], message_done)
                     item = cast(dict[str, Any], message_done_dict["item"])
                     content_parts = cast(list[dict[str, Any]], item["content"])
-                    for content_index, annotations in self._message_text_annotations.items():
+                    for content_index, content_annotations in self._message_text_annotations.items():
                         if content_index >= len(content_parts):
                             raise RuntimeError("Container file citation content index is out of range.")
-                        content_parts[content_index]["annotations"] = annotations
+                        content_parts[content_index]["annotations"] = content_annotations
 
                     response_output = self._stream.response.get("output")
                     output_index = self._message_item.output_index

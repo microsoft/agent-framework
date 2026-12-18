@@ -140,6 +140,7 @@ async def test_stateless_echo() -> None:
 @pytest.mark.parametrize("mode", ["persistent", "stateless"])
 @pytest.mark.parametrize("stream", ["stdout", "stderr", "both"])
 @pytest.mark.parametrize(("max_stdout_bytes", "max_stderr_bytes"), [(32768, 49152), (49152, 32768), (32768, 1024)])
+@pytest.mark.usefixtures("shell_records")
 async def test_output_is_bounded_during_finite_command(
     mode: ShellMode,
     stream: str,
@@ -148,15 +149,16 @@ async def test_output_is_bounded_during_finite_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     caps = {"stdout": max_stdout_bytes, "stderr": max_stderr_bytes}
-    observed: list[int] = []
+    truncated_caps: set[int] = set()
     append = _OutputBuffer.append
 
     def checked_append(self: _OutputBuffer, data: bytes) -> None:
         append(self, data)
+        # The persistent shell's working-directory probe has a separate cap.
         retained = len(self._head) + len(self._tail)
-        assert self._cap in caps.values()
         assert retained <= self._cap
-        observed.append(retained)
+        if self.total_bytes > self._cap and retained == self._cap:
+            truncated_caps.add(self._cap)
 
     monkeypatch.setattr(_OutputBuffer, "append", checked_append)
     if sys.platform == "win32":
@@ -188,6 +190,7 @@ async def test_output_is_bounded_during_finite_command(
             text = getattr(result, name)
             if stream in (name, "both"):
                 assert text.count(char) == caps[name]
+                assert caps[name] in truncated_caps
             else:
                 assert not text
         if mode == "persistent":
@@ -197,7 +200,6 @@ async def test_output_is_bounded_during_finite_command(
         healthy = await tool.run(followup)
         assert healthy.stdout.strip() == "healthy"
         assert not healthy.stderr and healthy.exit_code == 0
-    assert observed
 
 
 @pytest.mark.parametrize("cap", [0, -1])
