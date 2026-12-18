@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -30,12 +31,18 @@ internal sealed class IsolationKeyScopedAgentSessionStoreFactory
     private readonly IsolationKeyProvider? _keyProvider;
     private readonly bool _disabled;
     private readonly bool _keyRequired;
+    private readonly bool _hasOptions;
 
-    private IsolationKeyScopedAgentSessionStoreFactory(IsolationKeyProvider? keyProvider, bool disabled, bool keyRequired)
+    private IsolationKeyScopedAgentSessionStoreFactory(
+        IsolationKeyProvider? keyProvider,
+        bool disabled,
+        bool keyRequired,
+        bool hasOptions)
     {
         this._keyProvider = keyProvider;
         this._disabled = disabled;
         this._keyRequired = keyRequired;
+        this._hasOptions = hasOptions;
     }
 
     /// <summary>
@@ -59,12 +66,12 @@ internal sealed class IsolationKeyScopedAgentSessionStoreFactory
             : services.GetKeyedService<AgentSessionIsolationOptions>(agentName);
         if (options is { DisableIsolationKeyProvider: true })
         {
-            return new IsolationKeyScopedAgentSessionStoreFactory(keyProvider: null, disabled: true, keyRequired: false);
+            return new IsolationKeyScopedAgentSessionStoreFactory(keyProvider: null, disabled: true, keyRequired: false, hasOptions: true);
         }
 
         IsolationKeyProvider? keyProvider = services.GetService<IsolationKeyProvider>();
         bool keyRequired = options is null ? keyProvider is not null : !options.AllowMissingIsolationKey;
-        return new IsolationKeyScopedAgentSessionStoreFactory(keyProvider, disabled: false, keyRequired);
+        return new IsolationKeyScopedAgentSessionStoreFactory(keyProvider, disabled: false, keyRequired, hasOptions: options is not null);
     }
 
     /// <summary>
@@ -83,7 +90,7 @@ internal sealed class IsolationKeyScopedAgentSessionStoreFactory
 
         if (this._disabled)
         {
-            return store;
+            return this.CreateStore(store, isolationKey: null);
         }
 
         string? isolationKey = this._keyProvider is null
@@ -109,24 +116,53 @@ internal sealed class IsolationKeyScopedAgentSessionStoreFactory
             throw new ArgumentNullException(nameof(store));
         }
 
+        // Unwrap any DI-level ambient isolation decorator added by WithSessionStore before applying
+        // per-run isolation. Otherwise hosting endpoints would re-query IsolationKeyProvider on every
+        // store call, breaking background execution after the originating HTTP request has ended.
+        bool unwrappedRequiresKey = false;
+        while (store is AmbientIsolationKeyAgentSessionStore ambientStore)
+        {
+            unwrappedRequiresKey |= !ambientStore.AllowMissingIsolationKey;
+            store = ambientStore.Unwrap();
+        }
+
+        HashSet<AmbientIsolationKeyAgentSessionStore>? nestedAmbientStores =
+            AmbientIsolationKeyAgentSessionStore.CollectNestedAmbientStores(store);
+        if (nestedAmbientStores is not null)
+        {
+            foreach (AmbientIsolationKeyAgentSessionStore nestedStore in nestedAmbientStores)
+            {
+                unwrappedRequiresKey |= !nestedStore.AllowMissingIsolationKey;
+            }
+        }
+
         if (this._disabled)
         {
-            return store;
+            return nestedAmbientStores is null
+                ? store
+                : IsolationSuppressionAgentSessionStore.Create(store, nestedAmbientStores, ownsInnerStore: false);
         }
 
         if (!string.IsNullOrWhiteSpace(isolationKey))
         {
-            return new IsolationKeyScopedAgentSessionStore(store, isolationKey!);
+            return new IsolationKeyScopedAgentSessionStore(store, isolationKey!, nestedAmbientStores);
         }
 
-        if (this._keyRequired)
+        // Preserve strict isolation when an agent without its own AgentSessionIsolationOptions shares a store
+        // originally registered via WithSessionStore with AllowMissingIsolationKey = false.
+        if (this._keyRequired || (!this._hasOptions && unwrappedRequiresKey))
         {
-            throw new InvalidOperationException(
-                "An agent isolation key is required for this agent's sessions, but none was available. " +
-                "Register an IsolationKeyProvider (for example with UseClaimsBasedAgentIsolation) that returns a key " +
-                "for every caller, or set AgentSessionIsolationOptions.AllowMissingIsolationKey for the agent's session store.");
+            throw CreateMissingIsolationKeyException();
         }
 
-        return store;
+        return nestedAmbientStores is null
+            ? store
+            : IsolationSuppressionAgentSessionStore.Create(store, nestedAmbientStores, ownsInnerStore: false);
     }
+
+    internal static InvalidOperationException CreateMissingIsolationKeyException()
+        => new(
+            "An agent isolation key is required for this agent's sessions, but none was available. " +
+            "Register an IsolationKeyProvider (for example with UseClaimsBasedAgentIsolation) that returns a key " +
+            "for every caller, or set AgentSessionIsolationOptions.AllowMissingIsolationKey for the agent's session store.");
 }

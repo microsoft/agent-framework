@@ -1,8 +1,10 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Shared.DiagnosticIds;
 using Microsoft.Shared.Diagnostics;
 
@@ -22,8 +24,9 @@ public static class AgentHostBuilderExtensions
     /// <param name="lifetime">The dependency injection lifetime of the session store. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
     /// <returns>The same <paramref name="builder"/> instance, configured to use an in-memory session store.</returns>
     /// <remarks>
-    /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
-    /// reject requests without a key. See <see cref="AgentSessionIsolationOptions"/>.
+    /// By default, the registered session store adds the key from <see cref="IsolationKeyProvider"/> to every session
+    /// key and rejects operations without a key, both when resolved directly from dependency injection and when used
+    /// through hosting endpoints. See <see cref="AgentSessionIsolationOptions"/>.
     /// This does not configure authentication or endpoint authorization.
     /// <para>
     /// Sessions are stored in each store instance. Use <see cref="ServiceLifetime.Singleton"/> to share sessions
@@ -33,7 +36,10 @@ public static class AgentHostBuilderExtensions
     /// </remarks>
     [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
     public static IAgentHostBuilder WithInMemorySessionStore(this IAgentHostBuilder builder, Action<AgentSessionIsolationOptions>? configureIsolation = null, ServiceLifetime lifetime = ServiceLifetime.Singleton)
-        => builder.WithSessionStore(static (_, _) => new InMemoryAgentSessionStore(), configureIsolation, lifetime);
+    {
+        Throw.IfNull(builder);
+        return builder.WithSessionStore(static (_, _) => new InMemoryAgentSessionStore(), configureIsolation, lifetime);
+    }
 
     /// <summary>
     /// Registers the specified agent session store instance as a singleton.
@@ -46,13 +52,18 @@ public static class AgentHostBuilderExtensions
     /// <remarks>
     /// To use a different lifetime, use the <see cref="WithSessionStore(IAgentHostBuilder, Func{IServiceProvider, string, AgentSessionStore}, Action{AgentSessionIsolationOptions}, ServiceLifetime)"/>
     /// overload to create store instances as needed.
-    /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
-    /// reject requests without a key. See <see cref="AgentSessionIsolationOptions"/>.
+    /// By default, the registered session store adds the key from <see cref="IsolationKeyProvider"/> to every session
+    /// key and rejects operations without a key, both when resolved directly from dependency injection and when used
+    /// through hosting endpoints. See <see cref="AgentSessionIsolationOptions"/>.
     /// This does not configure authentication or endpoint authorization.
     /// </remarks>
     [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
     public static IAgentHostBuilder WithSessionStore(this IAgentHostBuilder builder, AgentSessionStore store, Action<AgentSessionIsolationOptions>? configureIsolation = null)
-        => builder.WithSessionStore((sp, key) => store, configureIsolation);
+    {
+        Throw.IfNull(builder);
+        Throw.IfNull(store);
+        return builder.WithSessionStore((sp, key) => store, configureIsolation);
+    }
 
     /// <summary>
     /// Configures the agent host builder to use a custom session store implementation for agent sessions.
@@ -66,28 +77,72 @@ public static class AgentHostBuilderExtensions
     /// because session stores persist conversation state across requests and are consumed independently of the agent's lifetime.</param>
     /// <returns>The same agent host builder instance, enabling further configuration.</returns>
     /// <remarks>
-    /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
-    /// reject requests without a key, including when no <see cref="IsolationKeyProvider"/> is registered.
-    /// See <see cref="AgentSessionIsolationOptions"/>. Hosts must resolve identity from a trusted
-    /// source and separately enforce authentication and authorization at their entry points.
+    /// By default, the registered session store adds the key from <see cref="IsolationKeyProvider"/> to every session
+    /// key and rejects operations without a key, including when no <see cref="IsolationKeyProvider"/> is registered.
+    /// This applies both when resolving <see cref="AgentSessionStore"/> directly from dependency injection and when
+    /// running through hosting endpoints. See <see cref="AgentSessionIsolationOptions"/>. Hosts must resolve identity
+    /// from a trusted source and separately enforce authentication and authorization at their entry points.
     /// </remarks>
     [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
     public static IAgentHostBuilder WithSessionStore(this IAgentHostBuilder builder, Func<IServiceProvider, string, AgentSessionStore> createAgentSessionStore, Action<AgentSessionIsolationOptions>? configureIsolation = null, ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
+        Throw.IfNull(builder);
+        Throw.IfNull(createAgentSessionStore);
+
+        // Hosting endpoints and direct DI consumers both honor these settings.
+        var isolationOptions = new AgentSessionIsolationOptions();
+        configureIsolation?.Invoke(isolationOptions);
+        builder.Services.AddKeyedSingleton(builder.Name, isolationOptions);
+        builder.Services.TryAddSingleton(sp => new RootServiceProviderMarker(sp));
+
         builder.Services.AddKeyedService(builder.Name, (sp, key) =>
         {
             Throw.IfNull(key);
             var keyString = key as string;
             Throw.IfNullOrEmpty(keyString);
 
-            return createAgentSessionStore(sp, keyString) ??
+            AgentSessionStore store = createAgentSessionStore(sp, keyString) ??
                 throw new InvalidOperationException($"The agent session store factory did not return a valid {nameof(AgentSessionStore)} instance for key '{keyString}'.");
+
+            // Unwrap any outer ambient isolation decorator returned by a nested store resolution so this
+            // registration's own isolationOptions control the effective policy. When unwrapped, the original
+            // DI registration still owns disposal of the underlying store.
+            bool unwrappedOuter = false;
+            while (store is AmbientIsolationKeyAgentSessionStore existingWrapper)
+            {
+                unwrappedOuter = true;
+                store = existingWrapper.Unwrap();
+            }
+
+            bool ownsInnerStore = !unwrappedOuter;
+
+            if (isolationOptions.DisableIsolationKeyProvider)
+            {
+                HashSet<AmbientIsolationKeyAgentSessionStore>? nestedAmbientStores =
+                    AmbientIsolationKeyAgentSessionStore.CollectNestedAmbientStores(store);
+                if (nestedAmbientStores is not null)
+                {
+                    return IsolationSuppressionAgentSessionStore.Create(store, nestedAmbientStores, ownsInnerStore);
+                }
+
+                // Prevent DI from tracking and double-disposing (or prematurely disposing on a shorter scope)
+                // a disposable store unwrapped from another agent's registration.
+                return !ownsInnerStore && (store is IDisposable || store is IAsyncDisposable)
+                    ? new NonOwningAgentSessionStore(store)
+                    : store;
+            }
+
+            // Wrap the registered store so direct DI consumers (such as application-owned endpoints) enforce
+            // configureIsolation automatically. Built-in hosting endpoints unwrap this decorator to pin the
+            // caller's isolation key once per run.
+            return AmbientIsolationKeyAgentSessionStore.Create(
+                store,
+                sp,
+                sp.GetService<RootServiceProviderMarker>(),
+                isolationOptions.AllowMissingIsolationKey,
+                ownsInnerStore);
         }, lifetime);
 
-        // Hosting endpoints read these settings when they build session keys for this agent.
-        var isolationOptions = new AgentSessionIsolationOptions();
-        configureIsolation?.Invoke(isolationOptions);
-        builder.Services.AddKeyedSingleton(builder.Name, isolationOptions);
         return builder;
     }
 }
