@@ -5511,7 +5511,12 @@ def test_cumulative_usage_projector_preserves_unreported_totals(
         "output_token_count": 3,
         "total_token_count": None,
     }
-    assert _tokens(response.usage_details) == 33
+    usage = {
+        "input_token_count": response.usage_details.get("input_token_count"),
+        "output_token_count": response.usage_details.get("output_token_count"),
+        "total_token_count": response.usage_details.get("total_token_count"),
+    }
+    assert _tokens(usage) == 33
 
 
 def test_cumulative_usage_projector_preserves_unknown_total_after_replace_append() -> None:
@@ -5558,7 +5563,12 @@ def test_cumulative_usage_projector_preserves_unknown_total_after_replace_append
     }
     assert response.usage_details == append.contents[0].usage_details
     assert response.usage_details is not None
-    assert _tokens(response.usage_details) == 35
+    usage = {
+        "input_token_count": response.usage_details.get("input_token_count"),
+        "output_token_count": response.usage_details.get("output_token_count"),
+        "total_token_count": response.usage_details.get("total_token_count"),
+    }
+    assert _tokens(usage) == 35
 
 
 def test_response_metadata_merges_namespaces_with_incoming_values_winning() -> None:
