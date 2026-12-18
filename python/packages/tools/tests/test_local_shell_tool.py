@@ -158,7 +158,9 @@ async def test_output_is_bounded_during_finite_command(
         # The persistent shell's working-directory probe has a separate cap.
         retained = len(self._head) + len(self._tail)
         assert retained <= self._cap
-        if self.total_bytes > self._cap and retained == self._cap:
+        if self._cap not in caps.values():
+            assert mode == "persistent" and self._cap == 64 * 1024
+        elif self.total_bytes > self._cap and retained == self._cap:
             truncated_caps.add(self._cap)
 
     monkeypatch.setattr(_OutputBuffer, "append", checked_append)
