@@ -267,6 +267,14 @@ internal sealed class WorkflowSession : AgentSession
 
             foreach (AIContent content in message.Contents)
             {
+                // A host can send back the approval request this session surfaced along with its answer, as the
+                // AG-UI hosting does on a resume. The workflow still holds that request, so it is not new input.
+                if (content is ToolApprovalRequestContent toolApprovalRequestContent
+                    && this.TryGetPendingRequest(toolApprovalRequestContent.RequestId) is not null)
+                {
+                    continue;
+                }
+
                 string? contentId = GetResponseContentId(content);
 
                 // Skip duplicate response content for an already-matched content ID

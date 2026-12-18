@@ -1158,8 +1158,10 @@ public class HandoffOrchestrationTests
         Assert.Contains("thirdAgent", result[7].AuthorName);
     }
 
-    [Fact]
-    public async Task Handoffs_AsAgent_ApprovalResponse_ResumesTheAgentHoldingTheRequestWithoutANewTurnAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Handoffs_AsAgent_ApprovalResponse_ResumesTheAgentHoldingTheRequestWithoutANewTurnAsync(bool sendRequestBack)
     {
         const string BookTableCallId = "call_book_1";
         const string BookTableName = "BookTable";
@@ -1211,7 +1213,13 @@ public class HandoffOrchestrationTests
         Assert.Equal(BookTableCallId, request.ToolCall.CallId);
         Assert.Equal(0, bookTableCallCount);
 
-        AgentResponse resumed = await workflowAgent.RunAsync([new ChatMessage(ChatRole.User, [request.CreateResponse(approved: true)])], session);
+        // A host can send the answered request back along with the answer, as the AG-UI hosting does on a resume.
+        List<ChatMessage> resumeMessages = sendRequestBack
+            ? [new ChatMessage(ChatRole.Assistant, [new ToolApprovalRequestContent(request.RequestId, request.ToolCall)])]
+            : [];
+        resumeMessages.Add(new ChatMessage(ChatRole.User, [request.CreateResponse(approved: true)]));
+
+        AgentResponse resumed = await workflowAgent.RunAsync(resumeMessages, session);
 
         // The approval resumes the booker's turn; the coordinator does not start another one.
         Assert.Empty(resumed.Messages.SelectMany(m => m.Contents).OfType<ErrorContent>());
