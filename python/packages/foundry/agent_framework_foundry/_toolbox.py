@@ -1101,6 +1101,14 @@ class _FoundryToolboxSkill(Skill):
         resource = await self._skill.get_resource(name)
         return _FoundryToolboxSkillResource(resource, self._guard) if resource is not None else None
 
+    @property
+    def supports_directory_listing(self) -> bool:
+        return getattr(self._skill, "supports_directory_listing", False) is True
+
+    async def list_directory(self, directory_path: str | None = None) -> str:
+        self._guard.check_identity()
+        return cast("str", await cast(Any, self._skill).list_directory(directory_path))
+
 
 class _FoundryToolboxSkillsSource(SkillsSource):
     """Bind skills discovered from a :class:`FoundryToolbox` to the listing caller identity."""
