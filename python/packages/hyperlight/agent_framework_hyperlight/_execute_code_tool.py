@@ -749,6 +749,12 @@ def _should_retry_allowed_domain_registration(
     )
 
 
+def _is_windows_dot_component(part: str) -> bool:
+    if part in {".", ".."}:
+        return part == ".."
+    return part.rstrip(" .") in {"", ".", ".."}
+
+
 def _normalize_mount_path(mount_path: str) -> str:
     raw_path = mount_path.strip().replace("\\", "/")
     if not raw_path:
@@ -763,7 +769,7 @@ def _normalize_mount_path(mount_path: str) -> str:
     parts = [part for part in pure_path.parts if part not in {"", "/", "."}]
     if parts and parts[0] == "input":
         parts = parts[1:]
-    if any(part == ".." for part in parts):
+    if any(_is_windows_dot_component(part) for part in parts):
         raise ValueError("mount_path must stay within /input.")
     if not parts:
         raise ValueError("mount_path must point to a concrete path under /input.")
