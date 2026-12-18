@@ -2862,8 +2862,8 @@ class SkillsProvider(ContextProvider):
             skill_name: str,
             directory_path: str | None = None,
         ) -> str:
-            # Verify the approved server and skill before any directory I/O, so a changed target asks again.
-            _verify_approval_binding(ctx, _directory_approval_binding({"skill_name": skill_name}))
+            # Verify the approved skill and connection before any directory I/O, so a changed target asks again.
+            await _verify_mcp_skill_approval(ctx, self._find_skill(skills, skill_name), _mcp_skill_directory_binding)
             return await self._list_skill_directory(skills, skill_name, directory_path, context=ctx)
 
         def _directory_approval_binding(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -3239,14 +3239,17 @@ def _supports_mcp_directory_listing(skill: Skill) -> bool:
 
 
 def _mcp_skill_directory_binding(skill: Skill | None) -> dict[str, Any] | None:
-    """Return the originating server label and SKILL.md URI a directory-read approval covers.
+    """Return the originating server and SKILL.md URI a directory-read approval covers.
 
+    The advertised server name is not unique, so the MCP connection the skill was listed on is bound
+    through an opaque token as well.
     ``None`` means the skill cannot list directories now; an approval bound to a target is then
     asked again rather than reused.
     """
     if skill is None or not _supports_mcp_directory_listing(skill):
         return None
     return {
+        "origin": getattr(skill, "_approval_origin", None),
         "server_name": getattr(skill, "server_name", None),
         "skill_uri": getattr(skill, "skill_uri", None),
     }
