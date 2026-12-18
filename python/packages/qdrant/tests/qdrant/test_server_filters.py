@@ -204,6 +204,45 @@ async def test_server_dict_presence_ignores_missing_keys(expression, expected):
             await collection.ensure_collection_deleted()
 
 
+async def test_server_version_drives_presence_translation(server_collection: QdrantCollection):
+    # values_count stops detecting a missing key in Qdrant 1.19.0; older servers keep the compact translation.
+    version = (await server_collection.async_client.info()).version
+    legacy = tuple(int(part) for part in version.split("-")[0].split(".")[:3]) < (1, 19, 0)
+    await server_collection.async_client.upsert(
+        server_collection.collection_name,
+        points=[
+            models.PointStruct(id=index, vector={}, payload=payload)
+            for index, payload in enumerate([{}, {"body": None}, {"body": "a"}])
+        ],
+        wait=True,
+    )
+    native = await server_collection._prepare_native_filter(Filter("text", "exists"))
+    assert server_collection._legacy_presence is legacy
+    points, _ = await server_collection.async_client.scroll(
+        server_collection.collection_name, scroll_filter=native, limit=100
+    )
+    assert [point.id for point in points] == [1, 2]
+
+
+async def test_server_rejects_untyped_presence_on_1_19_and_later():
+    definition = VectorStoreCollectionDefinition([
+        VectorStoreField("key", name="id", type_="int"),
+        VectorStoreField("data", name="extra"),
+    ])
+    async with QdrantCollection(
+        dict,
+        definition=definition,
+        collection_name=f"af_qdrant_test_{uuid4().hex}",
+        async_client=AsyncQdrantClient(url=os.environ["QDRANT_TEST_URL"], check_compatibility=False),
+        managed_client=True,
+    ) as collection:
+        version = (await collection.async_client.info()).version
+        if tuple(int(part) for part in version.split("-")[0].split(".")[:3]) < (1, 19, 0):
+            pytest.skip("values_count still detects missing keys before Qdrant 1.19.0.")
+        with pytest.raises(NotImplementedError, match="untyped field 'extra'"):
+            await collection._prepare_native_filter(Filter("extra", "exists"))
+
+
 async def test_filtered_get_search_and_tool_params(server_collection, record):
     collection = server_collection
     await collection.upsert(

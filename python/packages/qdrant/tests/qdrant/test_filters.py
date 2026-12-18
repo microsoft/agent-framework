@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from agent_framework import Filter, FilterGroup, VectorStoreCollectionDefinition, VectorStoreField
 from agent_framework._vector_filters import validate_filter
-from qdrant_client import AsyncQdrantClient
+from qdrant_client import AsyncQdrantClient, models
 
 from agent_framework_qdrant import QdrantCollection
 
@@ -120,6 +120,95 @@ def test_dict_presence_and_null_do_not_depend_on_values_count():
         assert native is not None
         assert native.model_dump(exclude_none=True) == {"must": [condition]}
         assert "values_count" not in str(native.model_dump(exclude_none=True))
+
+
+def _count_leaves(condition) -> int:
+    if isinstance(condition, dict):
+        if {"must", "should", "must_not"} & condition.keys():
+            groups = (condition.get(key, []) for key in ("must", "should", "must_not"))
+            return sum(_count_leaves(child) for group in groups for child in group)
+        return 1
+    return sum(_count_leaves(child) for child in condition)
+
+
+def test_legacy_server_keeps_presence_and_null_compact(collection):
+    # Before Qdrant 1.19.0, values_count still separates a missing key, so each predicate stays one condition.
+    collection._legacy_presence = True
+    presence = {"key": "body", "values_count": {"gte": 0}}
+    expected = {
+        "exists": presence,
+        "is_null": {"is_null": {"key": "body"}},
+        "is_not_null": {"must": [presence], "must_not": [{"is_null": {"key": "body"}}]},
+    }
+    for operator, condition in expected.items():
+        native = collection._prepare_filter(Filter("text", operator))
+        assert native is not None
+        assert native.model_dump(exclude_none=True) == {"must": [condition]}
+
+
+def test_legacy_server_presence_fits_filter_max_conditions(collection):
+    # Qdrant 1.16.2 counts nested leaf conditions against filter_max_conditions.
+    expression = FilterGroup("and", [Filter(name, "exists") for name in ("text", "number", "integer", "flag")])
+    collection._legacy_presence = True
+    legacy = collection._prepare_filter(expression)
+    assert legacy is not None
+    assert _count_leaves(legacy.model_dump(exclude_none=True)) == 4
+    collection._legacy_presence = False
+    modern = collection._prepare_filter(expression)
+    assert modern is not None
+    assert _count_leaves(modern.model_dump(exclude_none=True)) == 12
+
+
+def _untyped_collection():
+    client = AsyncMock(spec=AsyncQdrantClient)
+    client.init_options = {}
+    return QdrantCollection(
+        dict,
+        definition=VectorStoreCollectionDefinition([
+            VectorStoreField("key", name="id", type_="int"),
+            VectorStoreField("data", name="extra"),
+        ]),
+        collection_name="test",
+        async_client=client,
+    )
+
+
+@pytest.mark.parametrize("operator", ["exists", "is_not_null"])
+def test_untyped_presence_is_rejected_on_modern_servers(operator):
+    # An untyped field may hold [], which Qdrant 1.19+ cannot tell apart from a missing key.
+    collection = _untyped_collection()
+    with pytest.raises(NotImplementedError, match="untyped field 'extra'"):
+        collection._prepare_filter(Filter("extra", operator))
+    collection._legacy_presence = True
+    native = collection._prepare_filter(Filter("extra", operator))
+    assert native is not None
+    assert "values_count" in str(native.model_dump(exclude_none=True))
+
+
+@pytest.mark.parametrize(
+    ("version", "legacy"),
+    [("1.16.2", True), ("1.18.9-dev", True), ("1.19.0", False), ("1.19.1", False), ("unknown", False)],
+)
+async def test_server_version_selects_translation_once(collection, version, legacy):
+    collection.async_client.info.return_value = models.VersionInfo(title="qdrant", version=version)
+    for _ in range(2):
+        native = await collection._prepare_native_filter(Filter("text", "exists"))
+        assert native is not None
+    assert collection._legacy_presence is legacy
+    collection.async_client.info.assert_awaited_once()
+
+
+async def test_unreadable_server_version_uses_modern_translation(collection):
+    collection.async_client.info.side_effect = ConnectionError("no version endpoint")
+    native = await collection._prepare_native_filter(Filter("text", "exists"))
+    assert native is not None
+    assert collection._legacy_presence is False
+    assert "values_count" not in str(native.model_dump(exclude_none=True))
+
+
+async def test_unfiltered_requests_do_not_read_the_server_version(collection):
+    assert await collection._prepare_native_filter(None) is None
+    collection.async_client.info.assert_not_awaited()
 
 
 def test_numeric_equality_preserves_bool_distinction(collection):
