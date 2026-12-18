@@ -3624,7 +3624,7 @@ class TestDynamicMCPSkillLoadApproval:
 
 
 class TestDirectoryReadApprovalBinding:
-    """Directory-read approvals bind the originating server label and skill URI (SEP-2640)."""
+    """Directory-read approvals bind the originating server and skill URI (SEP-2640)."""
 
     _V2_URI = "skill://v2/unit-converter/SKILL.md"
 
@@ -3664,7 +3664,7 @@ class TestDirectoryReadApprovalBinding:
         ]
 
     @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize("change", [None, "server", "uri"])
+    @pytest.mark.parametrize("change", [None, "server", "uri", "connection"])
     async def test_directory_approval_is_bound_to_the_approved_server_and_skill_uri(
         self, chat_client_base: Any, stream: bool, change: str | None
     ) -> None:
@@ -3682,11 +3682,14 @@ class TestDirectoryReadApprovalBinding:
             )
 
         server, _ = make_skills_server({}, dynamic_skills=True, read_directory=read_directory)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[Skills()]) as client, Client(server, extensions=[Skills()]) as other:
             approved_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="catalog", client=client)
             current_skill = approved_skill
             if change == "server":
                 current_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="other", client=client)
+            elif change == "connection":
+                # Another live connection that reuses the approved server's label and skill URI.
+                current_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="catalog", client=other)
             elif change == "uri":
                 current_skill = _ListedMCPSkill(
                     MCPListedSkill(
@@ -3716,6 +3719,7 @@ class TestDirectoryReadApprovalBinding:
             response = request.to_function_approval_response(approved=True)
             # A caller cannot re-bind the approval to the current target through its response.
             response.additional_properties["_approval_binding"] = {
+                "origin": current_skill._approval_origin,  # pyright: ignore[reportPrivateUsage]
                 "server_name": current_skill.server_name,
                 "skill_uri": current_skill.skill_uri,
             }
