@@ -111,13 +111,13 @@ What to look for:
 ### `github_mcp_example.py`
 
 This sample connects directly to `https://api.githubcopilot.com/mcp/` through
-`MCPStreamableHTTPTool`, then wraps the MCP client in `SecureMCPToolProxy` so
+`MCPStreamableHTTPTool` (created with `extensions=["skills"]`), then wraps it in `SecureMCPToolProxy` so
 FIDES middleware can inspect tool results and enforce policy locally. The
 `X-MCP-Features: ifc_labels` header is passed to opt in to server-side IFC label
 emission in result `_meta`. The same proxy supplies
 `SkillsProvider(secure_github.skills_source())`, so MCP Skills resource reads
-use the same IFC policy. Servers without `skill://index.json` contribute no
-skills.
+use the same IFC policy. Servers that do not advertise the MCP Skills extension
+contribute no skills.
 
 Run it with:
 

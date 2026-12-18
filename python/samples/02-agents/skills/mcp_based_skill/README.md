@@ -4,19 +4,18 @@ This sample demonstrates how to discover **Agent Skills served over MCP** with a
 
 ## What it demonstrates
 
-- Connecting to a remote MCP server (over streamable HTTP) that exposes skill
-  resources following the SEP-2640 convention.
-- Building a `SkillsProvider` from an `MCPSkillsSource`, which reads
-  `skill://index.json` (SEP-2640 canonical discovery) and constructs skills from
-  the index entries.
+- Connecting to a remote MCP server (over streamable HTTP) that supports the
+  MCP Skills extension (SEP-2640), with the SDK `Skills()` extension registered
+  on the `mcp.Client`.
+- Building a `SkillsProvider` from an `MCPSkillsSource`, which calls
+  `skills/list` and constructs one skill per listed entry.
 - The progressive disclosure pattern across MCP: advertise → load → read
   resources, exactly as for filesystem-backed skills.
 
-> `MCPSkillsSource` supports both index entry types — `skill-md` (the `SKILL.md`
-> body and sibling resources are fetched on demand) and `archive` (a single ZIP /
-> TAR / gzip-TAR resource, unpacked in memory and served like a file-based skill).
-> Which ones you see depends on what the MCP server advertises; this sample simply
-> consumes whatever the server returns.
+> Each skill's `SKILL.md` body and sibling resources are fetched on demand via
+> `resources/read`. The deprecated `skill://index.json` resource and `archive`
+> skills are not supported. If the server does not advertise the Skills
+> extension, `MCPSkillsSource` logs a warning and returns no skills.
 
 ## Running the Sample
 
@@ -25,8 +24,9 @@ This sample demonstrates how to discover **Agent Skills served over MCP** with a
 - Python 3.11–3.15
 - A [Microsoft Foundry](https://ai.azure.com/) project with a deployed model
 - Azure CLI authentication (`az login`)
-- A running MCP server that hosts SEP-2640 skill resources (see "Providing
+- A running MCP server that advertises the MCP Skills extension (see "Providing
   an MCP server" below)
+- An MCP SDK build containing the Skills extension (`mcp.client.extensions.skills`)
 
 ### Setup
 
@@ -47,9 +47,9 @@ python mcp_based_skill.py
 ## Providing an MCP server
 
 This sample is a **consumer**: it does not host an MCP server itself. To try
-it end-to-end you need an MCP server that exposes the SEP-2640 skill
-resources (`skill://index.json` plus per-skill `SKILL.md` for `skill-md`
-entries and/or a downloadable archive resource for `archive` entries).
+it end-to-end you need an MCP server that advertises the SEP-2640 Skills
+extension, answers `skills/list`, and serves each skill's `SKILL.md` and
+supporting files as `skill://` resources.
 
 - See [`samples/02-agents/mcp/agent_as_mcp_server.py`](../../mcp/agent_as_mcp_server.py)
   for an example of hosting an MCP server via the Agent Framework.

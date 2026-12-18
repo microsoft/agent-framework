@@ -1,2 +1,4 @@
+# TODO: Set the minimum agent-framework-foundry version to the release that adds MCP Skills
+# (extensions=["skills"]). Do this when the mcp git pin in python/pyproject.toml is replaced with a released mcp version.
 agent-framework-foundry
 agent-framework-foundry-hosting-responses>=1.0.0rc1

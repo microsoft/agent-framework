@@ -483,9 +483,10 @@ credential carries request identity or needs request-owned cleanup.
 replaces its MCP session, HTTP client, and discovery state when the effective headers or platform user identity
 change. Operations already using the previous identity drain before replacement. Owned clients reject response
 cookies and close after MCP teardown, including failed connection attempts. Skill caches are identity-scoped;
-retained skills and prefetched resources reject access by another platform user. The integration samples still construct
-it inside the factory because they also own request-scoped clients, credentials
-and providers.
+retained skills and prefetched resources reject access by another platform user. Skills listed through the MCP Skills
+extension stay bound to the session that listed them, so they are valid only for the call ID they were listed under;
+construct the Toolbox inside the factory when requests use its skills concurrently. The integration samples do so
+and also own request-scoped clients, credentials and providers.
 
 Factory agents are entered/exited for each request, including failed entry and
 cancellation. The host enters them after it has validated the turn and directly

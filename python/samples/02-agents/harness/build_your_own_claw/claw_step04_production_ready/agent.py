@@ -52,7 +52,6 @@ from agent_framework import (
     FileSystemAgentFileStore,
     HistoryProvider,
     InMemoryHistoryProvider,
-    MCPSkillsSource,
     SkillsProvider,
     SkillsSource,
     create_harness_agent,
@@ -65,7 +64,6 @@ from agent_framework_tools.shell import LocalShellTool, ShellPolicy
 from azure.core.credentials import TokenCredential
 from azure.identity import AzureCliCredential, InteractiveBrowserCredential
 from dotenv import load_dotenv
-from mcp.client.session import ClientSession
 from pydantic import Field
 
 # Resolve everything the hosted container needs from this folder. Foundry uses code (ZIP)
@@ -168,17 +166,6 @@ def place_trade(
 
 
 # <skills>
-def _require_toolbox_session(toolbox: FoundryToolbox) -> ClientSession:
-    """Return the toolbox's live MCP session, or explain why it is not there yet."""
-    session = toolbox.session
-    if session is None:
-        raise RuntimeError(
-            "The Foundry Toolbox is not connected, so its skills cannot be read. It is connected by "
-            "the agent because it is passed via ``tools=``; make sure that wiring is still in place."
-        )
-    return session
-
-
 def _build_skills_provider(credential: TokenCredential) -> tuple[SkillsProvider, list[Any]]:
     """Build local file-based skills plus optional Foundry Toolbox MCP skills.
 
@@ -200,11 +187,12 @@ def _build_skills_provider(credential: TokenCredential) -> tuple[SkillsProvider,
         toolbox_host = urlsplit(toolbox_url).netloc or "unknown host"
         # ``load_tools=False`` surfaces the toolbox's skills without its tools. The toolbox is still
         # passed to the agent via ``tools=`` because that is what connects the MCP session.
-        toolbox = FoundryToolbox(credential, url=toolbox_url, load_tools=False)
+        # ``extensions=["skills"]`` registers the MCP Skills extension, which skill discovery requires.
+        toolbox = FoundryToolbox(credential, url=toolbox_url, load_tools=False, extensions=["skills"])
         tools.append(toolbox)
-        # ``session_provider`` (rather than ``client``) lets the source resolve the session on every
-        # discovery and every on-demand fetch, so it survives a toolbox reconnect.
-        sources.append(MCPSkillsSource(session_provider=lambda: _require_toolbox_session(toolbox)))
+        # ``skills_source()`` lists skills through the toolbox's current connection on every discovery,
+        # so it keeps working after a toolbox reconnect.
+        sources.append(toolbox.skills_source())
         logger.info("Foundry skills enabled (Toolbox MCP at %s).", toolbox_host)
     elif toolbox_url:
         # A set-but-unusable value is almost always an unsubstituted deployment template placeholder
