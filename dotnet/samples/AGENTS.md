@@ -7,12 +7,12 @@
 
 ```
 dotnet/samples/
-├── 01-get-started/                    # Progressive tutorial (steps 01–05)
-│   ├── 01_hello_agent/                # Create and run your first agent
-│   ├── 02_add_tools/                  # Add function tools
-│   ├── 03_multi_turn/                 # Multi-turn conversations with AgentSession
-│   ├── 04_memory/                     # Agent memory with AIContextProvider
-│   └── 05_first_workflow/             # Build a workflow with executors and edges
+├── 01-get-started/                    # Progressive tutorial (steps 01–05, .NET 11 file-based apps)
+│   ├── 01_hello_agent.cs              # Create and run your first agent
+│   ├── 02_add_tools.cs                # Add function tools
+│   ├── 03_multi_turn.cs               # Multi-turn conversations with AgentSession
+│   ├── 04_memory.cs                   # Agent memory with AIContextProvider
+│   └── 05_first_workflow.cs           # Build a workflow with executors and edges
 ├── 02-agents/                         # Deep-dive concept samples
 │   ├── Agents/                        # Core agent patterns (tools, structured output,
 │   │                                  #   conversations, middleware, plugins, MCP, etc.)
@@ -22,11 +22,13 @@ dotnet/samples/
 │   │   ├── azure/                     # Azure/OpenAI/Foundry model provider samples
 │   │   ├── custom/                    # Custom agent implementation sample
 │   │   ├── foundry/                   # Microsoft Foundry agent samples
-│   │   ├── github-copilot/            # GitHub Copilot provider sample
+│   │   ├── foundry-local/             # Microsoft Foundry Local on-device sample
+│   │   ├── microsoft-copilot/         # Microsoft Copilot provider samples
 │   │   ├── google-gemini/             # Google Gemini provider sample
 │   │   ├── ollama/                    # Ollama provider sample
 │   │   ├── onnx/                      # ONNX Runtime provider sample
-│   │   └── openai/                    # OpenAI provider samples
+│   │   ├── openai/                    # OpenAI provider samples
+│   │   └── systemone/                 # System One (Foundry Microsoft-Decision-1.1) decision API samples
 │   ├── AgentOpenTelemetry/            # OpenTelemetry integration
 │   ├── AgentSkills/                   # Agent skills patterns
 │   ├── AgentWithMemory/               # Memory providers (chat history, Mem0, Valkey, Foundry, AgentMemory)
@@ -63,17 +65,21 @@ dotnet/samples/
 ## Design principles
 
 1. **Progressive complexity**: Sections 01→05 build from "hello world" to
-   production. Within 01-get-started, projects are numbered 01–05 and each step
+   production. Within 01-get-started, files are numbered 01–05 and each step
    adds exactly one concept.
 
-2. **One concept per project** in 01-get-started. Each step is a standalone
-   C# project with a single `Program.cs` file.
+2. **One concept per file** in 01-get-started. Each step is a .NET 11
+   file-based app (`.cs`) using `#:project` for repository source references
+   and versionless `#:package` for external dependencies managed by CPM.
+   `samples/_FileBasedSamples/FileBasedSamples.csproj` automatically discovers
+   and compiles file-based samples as part of `agent-framework-dotnet.slnx`.
 
 3. **Workflows preserved**: 03-workflows/ keeps the upstream folder names
    intact. Do not rename or restructure workflow samples.
 
-4. **Per-project structure**: Each sample is a separate .csproj. Shared build
-   configuration is inherited from `Directory.Build.props`.
+4. **Per-project structure (02–05)**: Samples outside `01-get-started/` use a
+   separate `.csproj`. Shared build configuration is inherited from
+   `Directory.Build.props`.
 
 ## Default provider
 
@@ -117,12 +123,51 @@ code here
 
 ## Building and running
 
-All samples use project references to the framework source. To build and run:
+Most samples use project references to the framework source. To run a file-based sample in `01-get-started/`:
 
 ```bash
-cd dotnet/samples/01-get-started/01_hello_agent
+cd dotnet/samples/01-get-started
+dotnet 01_hello_agent.cs
+```
+
+To build and run a project-based sample:
+
+```bash
+cd dotnet/samples/02-agents/Agents/Agent_Step01_UsingFunctionToolsWithApprovals
 dotnet run
 ```
+
+### Samples that reference published Agent Framework packages
+
+Foundry hosted agent samples under `04-hosting/FoundryHostedAgents/` that set
+`ImportDirectoryPackagesProps` to `false` are deployed from source: `azd` uploads only the sample
+folder as a ZIP, and Foundry runs `dotnet restore` and `dotnet publish` on it remotely. The
+repository's `src/` folder and `Directory.Packages.props` are not part of that upload, so these
+projects reference published Agent Framework packages through an `AgentFrameworkVersion` property
+instead of project references.
+
+- List only Agent Framework packages and packages the framework does not already bring. Do not pin
+  the framework's own dependencies, such as `Azure.AI.Projects`, `Azure.Identity`, `OpenAI`,
+  `Microsoft.Extensions.AI*`, or `ModelContextProtocol`. They flow transitively at the versions
+  the referenced framework release was built against. A pin overrides that pairing and becomes a
+  restore failure (NU1605 package downgrade) once a newer framework release needs a higher version.
+- A dependency bump in `dotnet/Directory.Packages.props` does not change these samples. Move them
+  forward by updating `AgentFrameworkVersion` to the latest published release. Stable and alpha
+  Agent Framework packages, such as `Microsoft.Agents.AI.Workflows` and `Microsoft.Agents.AI.Mcp`,
+  keep a literal version because they have no build matching the preview version.
+- `Hosted-Steering`, `Hosted-Workflow-Resilient`, and `Hosted-Workflow-Resilient-Long-Running`
+  switch to project references when built inside the repository (`UseLocalAgentFramework`), and
+  use the published packages otherwise. Keep them free of dependency pins, because one project file
+  describes both dependency graphs.
+- To deploy a sample against local framework changes, use
+  `04-hosting/FoundryHostedAgents/scripts/Add-LocalFrameworkFeed.ps1`
+  (or `add-local-framework-feed.sh`) on the scaffolded copy.
+- Validate a change the way Foundry builds it: copy the sample folder outside the repository and
+  run `dotnet build` there.
+
+`02-agents/AgentWithMemory/AgentWithMemory_Step06_MemoryUsingAgentMemory` and
+`02-agents/AgentWithRAG/AgentWithRAG_Step05_Neo4jGraphRAG` also reference published Agent Framework
+packages, because the third-party packages they demonstrate target a specific framework release.
 
 ## Current API notes
 

@@ -19,15 +19,18 @@ were local agents. These are supported using various `AIAgent` subclasses.
 | [`04-hosting/`](./04-hosting/) | Deployment: A2A and Foundry hosted agents |
 | [`05-end-to-end/`](./05-end-to-end/) | Full applications, evaluation, demos |
 
+For published integrations maintained outside the Agent Framework team, see
+[Community projects](./community-projects.md).
+
 ## Getting Started
 
-Start with `01-get-started/` and work through the numbered files:
+Start with `01-get-started/` and work through the numbered file-based apps (run any sample with `dotnet <file>.cs`):
 
-1. **[01_hello_agent](./01-get-started/01_hello_agent/Program.cs)** — Create and run your first agent
-2. **[02_add_tools](./01-get-started/02_add_tools/Program.cs)** — Add function tools
-3. **[03_multi_turn](./01-get-started/03_multi_turn/Program.cs)** — Multi-turn conversations with `AgentSession`
-4. **[04_memory](./01-get-started/04_memory/Program.cs)** — Agent memory with `AIContextProvider`
-5. **[05_first_workflow](./01-get-started/05_first_workflow/Program.cs)** — Build a workflow with executors and edges
+1. **[01_hello_agent.cs](./01-get-started/01_hello_agent.cs)** — Create and run your first agent
+2. **[02_add_tools.cs](./01-get-started/02_add_tools.cs)** — Add function tools
+3. **[03_multi_turn.cs](./01-get-started/03_multi_turn.cs)** — Multi-turn conversations with `AgentSession`
+4. **[04_memory.cs](./01-get-started/04_memory.cs)** — Agent memory with `AIContextProvider`
+5. **[05_first_workflow.cs](./01-get-started/05_first_workflow.cs)** — Build a workflow with executors and edges
 
 ## Additional Samples
 

@@ -18,21 +18,31 @@ going. It serves two common patterns through a single configurable class:
    before the loop and restored between iterations so no accumulated history leaks back in).
    ``max_iterations`` bounds the loop as a safety cap.
 2. A chat-client judge (via :meth:`AgentLoopMiddleware.with_judge`) - a second chat client decides
-   whether the user's original request has been answered (via a :class:`JudgeVerdict` structured
-   output); the loop continues while the answer is "no". This is a convenience wrapper that builds an
-   async ``should_continue`` predicate, so it is a special case of (1).
+   whether the user's original request has been answered. By default it uses a :class:`JudgeVerdict`
+   structured output; provider-specific formats can be supplied with a parser that converts the
+   response into ``JudgeVerdict``. The loop continues while the answer is "no". This is a convenience
+   wrapper that builds an async ``should_continue`` predicate, so it is a special case of (1).
+
+The response's ``additional_properties["loop_exit_reason"]`` is ``"iteration_cap_reached"``
+when the cap stops the loop, or ``"completed"`` when the judge from
+:meth:`AgentLoopMiddleware.with_judge` decides the request was answered.
+A custom ``should_continue`` callback may set that key before returning ``False``.
 
 In every case, the input for the next iteration is controlled by the ``next_message`` callable.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any, TypeAlias
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
+from copy import copy
+from functools import partial
+from typing import TYPE_CHECKING, Any, Self, TypeAlias
 
 from pydantic import BaseModel, Field
-from typing_extensions import Self
 
 from .._agents import (
     _LOOP_ITERATION_TOKEN_KEY,  # pyright: ignore[reportPrivateUsage] -- shared loop-turn marker, see _agents.py
@@ -44,11 +54,22 @@ from .._types import (
     AgentResponse,
     AgentResponseUpdate,
     AgentRunInputs,
+    ChatResponse,
     Message,
     ResponseStream,
     UsageDetails,
+    _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
     add_usage_details,
+    merge_additional_properties,
     normalize_messages,
+)
+from ._loop_budget import (
+    AgentBudget,
+    AgentLoopBudgetTimeoutError,
+    LoopBudgetMeter,
+    LoopBudgetSnapshot,
+    StreamDeadlineExpired,
+    await_before_deadline,
 )
 
 if TYPE_CHECKING:
@@ -129,6 +150,11 @@ DEFAULT_MAX_ITERATIONS = 10
 DEFAULT_JUDGE_MAX_ITERATIONS = 5
 
 
+_LOOP_EXIT_REASON_KEY = "loop_exit_reason"
+_LOOP_BUDGET_KEY = "loop_budget"
+logger = logging.getLogger("agent_framework")
+
+
 # A callable invoked between iterations. It always receives the loop keyword arguments
 # (``iteration``, ``last_result``, ``messages``, ``original_messages``, ``session``, ``agent``,
 # ``progress``, ``feedback``). Callers declare only the keywords they need plus ``**kwargs`` to
@@ -152,19 +178,31 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+async def _pull_iteration(
+    stream: ResponseStream[AgentResponseUpdate, AgentResponse],
+) -> AgentResponseUpdate | AgentResponse:
+    try:
+        return await anext(stream)
+    except StopAsyncIteration:
+        return await stream.get_final_response()
+
+
 def _build_judge_condition(
     judge_client: SupportsChatGetResponse,
     instructions: str,
+    response_format: type[BaseModel] | Mapping[str, Any] | None,
+    verdict_parser: Callable[[ChatResponse[Any]], JudgeVerdict | Awaitable[JudgeVerdict]] | None,
 ) -> tuple[ShouldContinueCallable, NextMessageCallable]:
     """Build the ``should_continue`` predicate and ``next_message`` callable for a judge loop.
 
     The judge is called directly (no agent tools, session, or middleware) with fresh messages, so
     the loop's evaluation cannot recurse back through the agent pipeline. The original input messages
-    are forwarded verbatim (rather than collapsed to text) so multi-modal requests are preserved. The
-    judge is asked for a :class:`JudgeVerdict` structured output; if the client does not honor
-    structured output the verdict falls back to the explicit, non-overlapping ``VERDICT: DONE`` /
-    ``VERDICT: MORE`` markers (``MORE`` wins, keeping the loop running, when the marker is ambiguous
-    or absent).
+    are forwarded verbatim (rather than collapsed to text) so multi-modal requests are preserved.
+    By default the judge is asked for a :class:`JudgeVerdict` structured output; if the client does
+    not honor structured output the verdict falls back to the explicit, non-overlapping
+    ``VERDICT: DONE`` / ``VERDICT: MORE`` markers (``MORE`` wins, keeping the loop running, when the
+    marker is ambiguous or absent). A custom ``verdict_parser`` owns interpretation completely:
+    parser errors and invalid return values surface instead of falling back.
 
     The predicate returns a ``(continue, reasoning)`` tuple; the loop surfaces that ``reasoning`` to
     the next-message callable as the ``feedback`` keyword argument, which feeds it back to the agent
@@ -185,21 +223,28 @@ def _build_judge_condition(
             *last_result.messages,
             Message(role="user", contents=["Has the original request been fully addressed?"]),
         ]
-        response = await judge_client.get_response(judge_messages, options={"response_format": JudgeVerdict})
-        verdict = response.value
-        if isinstance(verdict, JudgeVerdict):
+        response = await judge_client.get_response(judge_messages, options={"response_format": response_format})
+        if verdict_parser is not None:
+            verdict = await _maybe_await(verdict_parser(response))
+            if not isinstance(verdict, JudgeVerdict):
+                raise TypeError("AgentLoopMiddleware verdict_parser must return JudgeVerdict.")
             answered = verdict.answered
             reasoning = verdict.reasoning
         else:
-            # Fallback for clients that do not honor structured output: look for the explicit,
-            # non-overlapping verdict markers. ``FAIL`` (more work needed) takes precedence so an
-            # ambiguous or marker-less reply keeps looping rather than stopping on an incomplete
-            # answer.
-            text = response.text.upper()
-            # ``MORE`` (more work needed) takes precedence so an ambiguous reply keeps looping.
-            answered = False if JUDGE_VERDICT_MORE in text else JUDGE_VERDICT_DONE in text
-            reasoning = response.text.strip()
+            verdict = response.value
+            if isinstance(verdict, JudgeVerdict):
+                answered = verdict.answered
+                reasoning = verdict.reasoning
+            else:
+                # Fallback for clients that do not honor structured output: look for the explicit,
+                # non-overlapping verdict markers. ``MORE`` (more work needed) takes precedence so
+                # an ambiguous or marker-less reply keeps looping.
+                text = response.text.upper()
+                answered = False if JUDGE_VERDICT_MORE in text else JUDGE_VERDICT_DONE in text
+                reasoning = response.text.strip()
         # Continue looping while the request is not yet answered, surfacing the reasoning as feedback.
+        if answered:
+            last_result.additional_properties[_LOOP_EXIT_REASON_KEY] = "completed"
         return (not answered), (reasoning or None)
 
     def _next_message(*, feedback: str | None = None, **kwargs: Any) -> AgentRunInputs:
@@ -223,6 +268,16 @@ class AgentLoopMiddleware(AgentMiddleware):
     again based on ``should_continue`` and ``max_iterations``, and uses ``next_message`` to build
     the input for the next iteration. Use :meth:`with_judge` to drive the loop with a chat-client
     judge instead of a hand-written predicate.
+
+    An optional :class:`AgentBudget` limits observed spend by the wrapped agent, excluding the
+    judge and any agents called by tools. ``additional_properties["loop_budget"]`` on the final
+    response reports ``current_tokens`` and ``current_cost`` (the seeds), ``run_tokens`` and
+    ``run_cost`` (the new spend, or ``None`` if incomplete), and ``elapsed_seconds``. If a
+    total is incomplete, ``known_run_tokens`` or ``known_run_cost`` can report its subtotal. The report
+    does not replace ``usage_details``. A clean stop sets ``loop_exit_reason`` to
+    ``"time_budget_exceeded"``, ``"token_budget_exceeded"``, or ``"cost_budget_exceeded"``.
+    A completed approval request takes precedence over these stops. An exhausted seed returns an
+    empty response without dispatching the agent.
 
     By default a non-streaming run returns an aggregated :class:`~agent_framework.AgentResponse`
     containing every iteration's messages plus the injected ``next_message`` "nudge" messages (set
@@ -275,6 +330,7 @@ class AgentLoopMiddleware(AgentMiddleware):
         fresh_context: bool = False,
         return_final_only: bool = False,
         additional_instructions: str | None = None,
+        budget: AgentBudget | None = None,
     ) -> None:
         """Initialize the agent loop middleware.
 
@@ -332,6 +388,10 @@ class AgentLoopMiddleware(AgentMiddleware):
                 messages, so it is preserved across ``fresh_context`` resets and (with a session)
                 persists server-side across iterations. Used by :meth:`with_judge` to tell the agent
                 about the criteria its response must satisfy, but available to any loop.
+            budget: Optional per-invocation budget. A streaming deadline can interrupt agent
+                work and raise :class:`AgentLoopBudgetTimeoutError` instead of returning a final
+                response. The deadline does not cancel judge, feedback, or next-message callbacks
+                between iterations, nor deferred turn-scoped providers after a clean stop.
 
         Raises:
             ValueError: If ``max_iterations`` is not ``None`` and is less than 1.
@@ -347,6 +407,7 @@ class AgentLoopMiddleware(AgentMiddleware):
         self.fresh_context = fresh_context
         self.return_final_only = return_final_only
         self.additional_instructions = additional_instructions
+        self.budget = budget
 
     @classmethod
     def with_judge(
@@ -355,18 +416,23 @@ class AgentLoopMiddleware(AgentMiddleware):
         *,
         criteria: Sequence[str] | None = None,
         instructions: str | None = None,
+        response_format: type[BaseModel] | Mapping[str, Any] | None = JudgeVerdict,
+        verdict_parser: Callable[[ChatResponse[Any]], JudgeVerdict | Awaitable[JudgeVerdict]] | None = None,
         max_iterations: int | None = DEFAULT_JUDGE_MAX_ITERATIONS,
         next_message: NextMessageCallable | None = None,
         fresh_context: bool = False,
+        budget: AgentBudget | None = None,
     ) -> Self:
         """Create a loop that continues until a judge chat client decides the request was answered.
 
         Convenience factory for the judge pattern: ``judge_client`` is queried with a
-        :class:`JudgeVerdict` structured-output response after each iteration and the loop continues
-        while the request is *not* answered. The judge's ``reasoning`` is fed back to the agent as
-        the next iteration's input (unless a custom ``next_message`` is provided), so the agent knows
-        why its previous answer was judged incomplete. See :meth:`__init__` for the full meaning of
-        each argument.
+        :class:`JudgeVerdict` structured-output response after each iteration by default and the loop
+        continues while the request is *not* answered. Clients with provider-specific structured
+        output can use ``response_format`` with ``verdict_parser`` to produce the same verdict without
+        adding framework-specific behavior to the client. The judge's ``reasoning`` is fed back to the
+        agent as the next iteration's input (unless a custom ``next_message`` is provided), so the
+        agent knows why its previous answer was judged incomplete. See :meth:`__init__` for the full
+        meaning of each argument.
 
         Security considerations:
             Using a judge is an explicit opt-in — the caller must supply a ``judge_client`` — and
@@ -393,6 +459,13 @@ class AgentLoopMiddleware(AgentMiddleware):
             instructions: Optional system instructions for the judge. Defaults to
                 ``DEFAULT_JUDGE_INSTRUCTIONS``. May contain the ``{{criteria}}`` placeholder, which
                 is replaced with the rendered ``criteria`` (or removed when no criteria are given).
+            response_format: Structured response format passed to the judge client. Defaults to
+                :class:`JudgeVerdict`. A provider-specific format normally requires
+                ``verdict_parser`` unless the response still contains a ``JudgeVerdict`` value or
+                explicit text verdict markers.
+            verdict_parser: Optional sync or async callable that converts the full judge
+                :class:`ChatResponse` into :class:`JudgeVerdict`. When supplied, parser exceptions
+                and non-``JudgeVerdict`` return values are surfaced without text fallback.
             max_iterations: Maximum number of agent runs. Defaults to
                 ``DEFAULT_JUDGE_MAX_ITERATIONS`` (5); pass ``None`` for unbounded, or a positive
                 integer to set a custom cap.
@@ -403,17 +476,25 @@ class AgentLoopMiddleware(AgentMiddleware):
                 conversation; an attached session is snapshotted before the loop and restored to that
                 baseline between iterations. See :meth:`__init__` for the full semantics. Defaults to
                 ``False``.
+            budget: Optional per-invocation budget for the wrapped agent. The judge's own usage
+                does not count toward token or cost limits.
         """
         judge_instructions = (instructions or DEFAULT_JUDGE_INSTRUCTIONS).replace(
             CRITERIA_PLACEHOLDER, _render_criteria_block(criteria)
         )
-        should_continue, judge_next_message = _build_judge_condition(judge_client, judge_instructions)
+        should_continue, judge_next_message = _build_judge_condition(
+            judge_client,
+            judge_instructions,
+            response_format,
+            verdict_parser,
+        )
         return cls(
             should_continue=should_continue,
             max_iterations=max_iterations,
             next_message=next_message or judge_next_message,
             fresh_context=fresh_context,
             additional_instructions=_criteria_agent_instruction(criteria) if criteria else None,
+            budget=budget,
         )
 
     async def process(
@@ -474,7 +555,14 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         restored = AgentSession.from_dict(snapshot)
         session.service_session_id = restored.service_session_id
+        from .._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+
+        pending_settlement = session.state.get(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
         session.state = restored.state
+        if pending_settlement is None:
+            session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+        else:
+            session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_settlement
 
     async def _fire_turn_scoped_after_providers(
         self,
@@ -518,12 +606,29 @@ class AgentLoopMiddleware(AgentMiddleware):
         # injected "nudge" messages, used to build the combined response when return_final_only=False.
         aggregated: list[Message] = []
         aggregated_usage: UsageDetails | None = None
+        additional_properties: dict[str, Any] = {}
         final_result: AgentResponse | None = None
+        budget = LoopBudgetMeter(self.budget) if self.budget is not None else None
+        if budget is not None and (reason := budget.stop_reason()) is not None:
+            context.result = AgentResponse(
+                additional_properties={_LOOP_EXIT_REASON_KEY: reason, _LOOP_BUDGET_KEY: budget.snapshot()}
+            )
+            return
         stamped_options = dict(context.options) if context.options is not None else {}
         stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
         context.options = stamped_options
         try:
             while True:
+                if budget is not None and final_result is not None:
+                    if budget.duration_expired():
+                        final_result.additional_properties[_LOOP_EXIT_REASON_KEY] = (
+                            AgentLoopBudgetTimeoutError.loop_exit_reason
+                        )
+                        additional_properties[_LOOP_EXIT_REASON_KEY] = AgentLoopBudgetTimeoutError.loop_exit_reason
+                        break
+                    if snapshot is not None and context.session is not None:
+                        self._restore_session(context.session, snapshot)
+                    aggregated.extend(context.messages)
                 await call_next()
                 iteration += 1
 
@@ -534,6 +639,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                         f"got {type(result).__name__}."
                     )
 
+                result.additional_properties.pop(_LOOP_EXIT_REASON_KEY, None)
                 final_result = result
                 aggregated.extend(result.messages)
                 if result.usage_details is not None:
@@ -541,7 +647,13 @@ class AgentLoopMiddleware(AgentMiddleware):
 
                 # Escape hatch: if this iteration is asking for tool approval, stop and return the
                 # response so the caller can approve, instead of continuing or injecting next_message.
-                if self._has_pending_approval_request(result):
+                awaiting_approval = self._has_pending_approval_request(result)
+                if budget is not None:
+                    budget.record_iteration(result, awaiting_approval=awaiting_approval)
+                if awaiting_approval:
+                    additional_properties = merge_additional_properties(
+                        additional_properties, result.additional_properties
+                    )
                     break
 
                 messages_used = context.messages
@@ -557,7 +669,9 @@ class AgentLoopMiddleware(AgentMiddleware):
                 work_iterations += 1
                 # Decide whether to stop and capture any feedback from should_continue first, so the
                 # feedback is available to both the progress and next-message callables this iteration.
-                stop, feedback = await self._evaluate_stop(loop_kwargs, work_iterations)
+                stop, feedback = await self._evaluate_stop(result, loop_kwargs, work_iterations, budget)
+                # Include metadata written by should_continue, not just the provider's metadata.
+                additional_properties = merge_additional_properties(additional_properties, result.additional_properties)
                 loop_kwargs = self._build_loop_kwargs(
                     context=context,
                     iteration=iteration,
@@ -581,18 +695,24 @@ class AgentLoopMiddleware(AgentMiddleware):
                     )
                 if stop:
                     break
-                if snapshot is not None and context.session is not None:
+                if budget is None and snapshot is not None and context.session is not None:
                     # Reset the session to the pre-loop baseline so the next run starts fresh; only the
                     # progress log (injected by _resolve_next_message) carries continuity forward.
                     self._restore_session(context.session, snapshot)
-                next_messages = await self._resolve_next_message(loop_kwargs, messages_used, original_messages)
+                next_messages = await self._resolve_next_message(
+                    loop_kwargs, messages_used, original_messages, budget=budget
+                )
                 context.messages = next_messages
-                aggregated.extend(next_messages)
+                if budget is None:
+                    aggregated.extend(next_messages)
         finally:
             context.options.pop(_LOOP_ITERATION_TOKEN_KEY, None)
 
         if not self.return_final_only:
             context.result = self._aggregate_response(final_result, aggregated, aggregated_usage)
+            context.result.additional_properties = additional_properties
+        if budget is not None and isinstance(context.result, AgentResponse):
+            context.result.additional_properties[_LOOP_BUDGET_KEY] = budget.snapshot()
         await self._fire_turn_scoped_after_providers(
             context,
             context.result if isinstance(context.result, AgentResponse) else final_result,
@@ -606,47 +726,163 @@ class AgentLoopMiddleware(AgentMiddleware):
         original_messages: list[Message],
         snapshot: dict[str, Any] | None,
     ) -> None:
-        # Holds the last iteration's final response so the outer stream's finalizer can return it
-        # rather than an aggregate of every iteration.
-        holder: dict[str, AgentResponse | None] = {"final": None}
+        final_result: AgentResponse | None = None
+        budget_report: LoopBudgetSnapshot | None = None
+        failure: Exception | asyncio.CancelledError | None = None
 
-        async def _generator() -> Any:
+        async def _generator() -> AsyncIterator[AgentResponseUpdate]:
+            nonlocal final_result, budget_report, failure
             iteration = 0
             work_iterations = 0
             progress: list[str] = []
+            pending_nudge: list[Message] = []
+            budget = LoopBudgetMeter(self.budget) if self.budget is not None else None
+            deadline = budget.deadline if budget is not None else None
+            if budget is not None and (reason := budget.stop_reason()) is not None:
+                final_result = AgentResponse(
+                    additional_properties={_LOOP_EXIT_REASON_KEY: reason, _LOOP_BUDGET_KEY: budget.snapshot()}
+                )
+                return
+
+            dispatched = False
+
+            async def _dispatch() -> None:
+                nonlocal dispatched
+                dispatched = True
+                if budget is not None and iteration and snapshot is not None and context.session is not None:
+                    self._restore_session(context.session, snapshot)
+                await call_next()
+
+            # Only a clean loop exit (should_continue stop, max_iterations, approval escape
+            # hatch, or MiddlewareTermination) should fire the turn-scoped after-providers. An
+            # exception unwinding the generator, or an early ``aclose()``, must not - otherwise
+            # they run with a stale prior-iteration final, diverging from the non-streaming path
+            # and the normal (non-loop) run contract (both of which skip after_run on error).
+            completed_cleanly = False
             stamped_options = dict(context.options) if context.options is not None else {}
             stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
             context.options = stamped_options
+            # Each iteration restarts its replace usage snapshots; keep earlier iterations' usage, as non-streaming
+            # runs do.
+            usage_projector = _CumulativeUsageProjector()
             try:
                 while True:
+                    if budget is not None and final_result is not None and budget.duration_expired():
+                        final_result.additional_properties[_LOOP_EXIT_REASON_KEY] = (
+                            AgentLoopBudgetTimeoutError.loop_exit_reason
+                        )
+                        break
+                    previous_result = context.result
+                    dispatched = False
+                    active_stream: ResponseStream[AgentResponseUpdate, AgentResponse] | None = None
                     try:
-                        await call_next()
-                        inner = context.result
-                        if not isinstance(inner, ResponseStream):
-                            raise TypeError(
-                                "AgentLoopMiddleware expected a ResponseStream from a streaming run, "
-                                f"got {type(inner).__name__}."
-                            )
+                        async with AsyncExitStack() as stack:
+                            try:
+                                await await_before_deadline(_dispatch, deadline)
+                                inner = context.result
+                                if not isinstance(inner, ResponseStream):
+                                    raise TypeError(
+                                        "AgentLoopMiddleware expected a ResponseStream from a streaming run, "
+                                        f"got {type(inner).__name__}."
+                                    )
+                                active_stream = inner
+                                await stack.enter_async_context(inner)
+                                while True:
+                                    item = await await_before_deadline(partial(_pull_iteration, inner), deadline)
+                                    if isinstance(item, AgentResponse):
+                                        final = item
+                                        final.additional_properties.pop(_LOOP_EXIT_REASON_KEY, None)
+                                        final_result = final
+                                        break
+                                    update = item
+                                    if budget is not None:
+                                        budget.observe_update(update)
+                                    projected = usage_projector.project(update)
+                                    for message in pending_nudge:
+                                        yield self._message_to_update(message)
+                                    pending_nudge = []
+                                    if deadline is not None:
+                                        # Release approvals only from a completed response. A timeout or a
+                                        # replacement update can invalidate anything seen during the pull.
+                                        contents = [
+                                            content
+                                            for content in projected.contents
+                                            if content.type != "function_approval_request"
+                                        ]
+                                        if len(contents) != len(projected.contents):
+                                            projected = copy(projected)
+                                            projected.contents = contents
+                                    yield projected
 
-                        async for update in inner:
-                            yield update
-
-                        holder["final"] = await inner.get_final_response()
+                            except StreamDeadlineExpired as exc:
+                                if budget is None:
+                                    raise
+                                if not dispatched:
+                                    if final_result is None:
+                                        final_result = AgentResponse(
+                                            additional_properties={
+                                                _LOOP_EXIT_REASON_KEY: AgentLoopBudgetTimeoutError.loop_exit_reason,
+                                                _LOOP_BUDGET_KEY: budget.snapshot(),
+                                            }
+                                        )
+                                        return
+                                    final_result.additional_properties[_LOOP_EXIT_REASON_KEY] = (
+                                        AgentLoopBudgetTimeoutError.loop_exit_reason
+                                    )
+                                    break
+                                timeout_error = AgentLoopBudgetTimeoutError(
+                                    loop_budget=budget.snapshot(interrupted=True)
+                                )
+                                failure = timeout_error
+                                # An ordinary context exit can run cleanup hooks that finalize the stream.
+                                # Report the error even if setup installed the stream before it stalled.
+                                stack.pop_all()
+                                interrupted = active_stream if active_stream is not None else context.result
+                                if interrupted is not previous_result and isinstance(interrupted, ResponseStream):
+                                    try:
+                                        await interrupted.close(timeout_error)
+                                    except Exception:
+                                        logger.warning(
+                                            "Stream cleanup failed after the agent loop deadline.", exc_info=True
+                                        )
+                                raise timeout_error from exc
+                        usage_projector.complete_inner_stream()
                     except MiddlewareTermination:
                         # The pipeline's MiddlewareTermination suppression is no longer active once
                         # process() has returned (the stream is consumed lazily), so a termination
                         # raised by a downstream middleware or during stream consumption surfaces here.
                         # Stop cleanly and keep whatever final response we have from a prior iteration.
-                        return
+                        break
 
                     iteration += 1
 
                     messages_used = context.messages
-                    final = holder["final"]
                     # Escape hatch: if this iteration is asking for tool approval, stop the loop and
                     # let the caller approve, instead of continuing or injecting next_message.
-                    if self._has_pending_approval_request(final):
-                        return
+                    awaiting_approval = self._has_pending_approval_request(final)
+                    if budget is not None:
+                        budget.record_iteration(final, awaiting_approval=awaiting_approval)
+                    for message in pending_nudge:
+                        yield self._message_to_update(message)
+                    pending_nudge = []
+                    if awaiting_approval:
+                        if deadline is not None:
+                            for message in final.messages:
+                                approvals = [
+                                    content
+                                    for content in message.contents
+                                    if content.type == "function_approval_request"
+                                ]
+                                if approvals:
+                                    yield AgentResponseUpdate(
+                                        contents=approvals,
+                                        role=message.role,
+                                        author_name=message.author_name,
+                                        message_id=message.message_id,
+                                        response_id=final.response_id,
+                                        model=final.model,
+                                    )
+                        break
                     loop_kwargs = self._build_loop_kwargs(
                         context=context,
                         iteration=iteration,
@@ -659,7 +895,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                     work_iterations += 1
                     # Decide whether to stop and capture any feedback from should_continue first, so the
                     # feedback is available to both the progress and next-message callables this iteration.
-                    stop, feedback = await self._evaluate_stop(loop_kwargs, work_iterations)
+                    stop, feedback = await self._evaluate_stop(final, loop_kwargs, work_iterations, budget)
                     loop_kwargs = self._build_loop_kwargs(
                         context=context,
                         iteration=iteration,
@@ -680,27 +916,51 @@ class AgentLoopMiddleware(AgentMiddleware):
                             feedback=feedback,
                         )
                     if stop:
-                        return
-                    if snapshot is not None and context.session is not None:
+                        break
+                    if budget is None and snapshot is not None and context.session is not None:
                         # Reset the session to the pre-loop baseline before the next run. The final
                         # response was already awaited above, so the service-side conversation id has
                         # been propagated and is safe to discard here.
                         self._restore_session(context.session, snapshot)
-                    next_messages = await self._resolve_next_message(loop_kwargs, messages_used, original_messages)
+                    next_messages = await self._resolve_next_message(
+                        loop_kwargs, messages_used, original_messages, budget=budget
+                    )
                     context.messages = next_messages
                     # Surface the injected "nudge" messages in the stream so consumers see the user
                     # turns that drive each subsequent iteration (the equivalent of the aggregated
                     # transcript that non-streaming runs return).
-                    for message in next_messages:
-                        yield self._message_to_update(message)
+                    if deadline is not None:
+                        pending_nudge = next_messages
+                    else:
+                        for message in next_messages:
+                            yield self._message_to_update(message)
+                # Reached only by breaking out of the loop on a clean stop; an exception
+                # propagates past this point straight to ``finally`` with the flag unset.
+                if budget is not None:
+                    budget_report = budget.snapshot()
+                    if final_result is not None:
+                        final_result.additional_properties[_LOOP_BUDGET_KEY] = budget_report
+                completed_cleanly = True
+            except (Exception, asyncio.CancelledError) as exc:
+                # Final readback must not turn a failed budgeted stream into a successful response.
+                if budget is not None and failure is None:
+                    failure = exc
+                raise
             finally:
                 context.options.pop(_LOOP_ITERATION_TOKEN_KEY, None)
-                await self._fire_turn_scoped_after_providers(context, holder["final"], original_messages)
+                if completed_cleanly:
+                    await self._fire_turn_scoped_after_providers(context, final_result, original_messages)
 
         def _finalize(updates: Sequence[AgentResponseUpdate]) -> AgentResponse:
-            if holder["final"] is not None:
-                return holder["final"]
-            return AgentResponse.from_updates(updates)
+            if failure is not None:
+                raise failure
+            if final_result is not None:
+                return final_result
+            final = AgentResponse.from_updates(updates)
+            final.additional_properties.pop(_LOOP_EXIT_REASON_KEY, None)
+            if budget_report is not None:
+                final.additional_properties[_LOOP_BUDGET_KEY] = budget_report
+            return final
 
         context.result = ResponseStream(_generator(), finalizer=_finalize)
 
@@ -745,15 +1005,25 @@ class AgentLoopMiddleware(AgentMiddleware):
             return True
         return False
 
-    async def _evaluate_stop(self, loop_kwargs: dict[str, Any], work_iterations: int) -> tuple[bool, str | None]:
+    async def _evaluate_stop(
+        self,
+        last_result: AgentResponse,
+        loop_kwargs: dict[str, Any],
+        work_iterations: int,
+        budget: LoopBudgetMeter | None,
+    ) -> tuple[bool, str | None]:
         """Decide whether the loop should stop, returning ``(stop, feedback)``.
 
-        ``max_iterations`` is a safety cap that short-circuits before ``should_continue`` is
-        evaluated (so an expensive predicate/judge is not called once the cap has fired). Any
+        Budget limits and ``max_iterations`` short-circuit before ``should_continue`` is
+        evaluated (so an expensive predicate/judge is not called once a limit has fired). Any
         feedback returned by ``should_continue`` is propagated so the progress and next-message
         callables can reference it.
         """
+        if budget is not None and (reason := budget.stop_reason()) is not None:
+            last_result.additional_properties[_LOOP_EXIT_REASON_KEY] = reason
+            return True, None
         if self.max_iterations is not None and work_iterations >= self.max_iterations:
+            last_result.additional_properties[_LOOP_EXIT_REASON_KEY] = "iteration_cap_reached"
             return True, None
         keep_going, feedback = await self._should_continue(loop_kwargs)
         return (not keep_going), feedback
@@ -788,6 +1058,7 @@ class AgentLoopMiddleware(AgentMiddleware):
             messages=messages,
             response_id=final.response_id,
             agent_id=final.agent_id,
+            model=final.model,
             created_at=final.created_at,
             finish_reason=final.finish_reason,  # pyright: ignore[reportArgumentType]
             usage_details=usage,
@@ -807,6 +1078,8 @@ class AgentLoopMiddleware(AgentMiddleware):
         loop_kwargs: dict[str, Any],
         messages_used: list[Message],
         original_messages: list[Message],
+        *,
+        budget: LoopBudgetMeter | None = None,
     ) -> list[Message]:
         # Compute the base next input. A ``next_message`` callable returning None requests a verbatim
         # reuse of the previous messages (no progress injection); in fresh-context mode that escape
@@ -821,6 +1094,9 @@ class AgentLoopMiddleware(AgentMiddleware):
                 next_msgs = normalize_messages(DEFAULT_NEXT_MESSAGE)
             else:
                 next_msgs = normalize_messages(next_input)
+
+        if budget is not None and budget.config.inject_status_message:
+            next_msgs.append(Message("user", [budget.format_status()]))
 
         progress: list[str] = loop_kwargs.get("progress") or []
         session = loop_kwargs.get("session")

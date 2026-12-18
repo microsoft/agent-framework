@@ -64,7 +64,7 @@ client = FoundryChatClient(
 )
 
 _sync_project = AIProjectClient(endpoint=_endpoint, credential=_credential)  # type: ignore[arg-type]
-_sync_openai = _sync_project.get_openai_client()  # ty: ignore[unresolved-attribute]  # pyrefly: ignore
+_sync_openai = _sync_project.get_openai_client()  # ty: ignore[missing-attribute]  # pyrefly: ignore
 _vector_store = _sync_openai.vector_stores.create(
     name="devui_cu_file_search",
     expires_after={"anchor": "last_active_at", "days": 1},

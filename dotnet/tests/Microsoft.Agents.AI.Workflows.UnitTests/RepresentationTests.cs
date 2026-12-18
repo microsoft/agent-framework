@@ -16,9 +16,17 @@ namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
 public class RepresentationTests
 {
-    private sealed class TestExecutor() : Executor("TestExecutor")
+    private sealed class TestExecutor(string id = "TestExecutor") : Executor(id)
     {
         protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder) => protocolBuilder;
+    }
+
+    private sealed record CustomBinding(string BindingId, string InstanceId)
+        : ExecutorBinding(BindingId, _ => new ValueTask<Executor>(new TestExecutor(InstanceId)), typeof(TestExecutor))
+    {
+        public override bool IsSharedInstance => false;
+        public override bool SupportsConcurrentSharedExecution => false;
+        public override bool SupportsResetting => false;
     }
 
     private sealed class TestAgent : AIAgent
@@ -41,6 +49,108 @@ public class RepresentationTests
 
     private static RequestPort TestRequestPort =>
         RequestPort.Create<FunctionCallContent, FunctionResultContent>("ExternalFunction");
+
+    /// <summary>The base binding validates identities for custom factory implementations.</summary>
+    [Fact]
+    public async Task CustomExecutorBinding_RejectsFactoryResultWithWrongIdentifierAsync()
+    {
+        // Arrange
+        var binding = new CustomBinding("router", "collector");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await binding.CreateInstanceAsync("run-1"));
+
+        // Assert
+        Assert.Contains("Executor ID mismatch: expected 'router', but got 'collector'.", exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A binding can be looked up by its identifier before or after executor registration.</summary>
+    [Theory]
+    [InlineData("router", true)]
+    [InlineData("collector", false)]
+    [InlineData(null, false)]
+    public void ExecutorBinding_MatchesIdentifierAcrossRepresentations(string? candidateId, bool expectedMatch)
+    {
+        // Arrange
+        ExecutorBinding binding = new TestExecutor("router");
+        IIdentified? candidate = candidateId is null ? null : new TestExecutor(candidateId);
+
+        // Act
+        bool matchesString = binding.Equals(candidateId);
+        bool matchesIdentified = binding.Equals(candidate);
+
+        // Assert
+        Assert.Equal(expectedMatch, matchesString);
+        Assert.Equal(expectedMatch, matchesIdentified);
+    }
+
+    /// <summary>Untyped edge identity comparisons accept numeric indices, but not unrelated values.</summary>
+    [Fact]
+    public void EdgeId_MatchesOnlyTheSameEdgeOrNumericIndex()
+    {
+        // Arrange
+        EdgeId first = new(7);
+        object sameEdge = new EdgeId(7);
+        object otherEdge = new EdgeId(8);
+
+        // Act
+        bool matchesBoxedEdge = first.Equals(sameEdge);
+
+        // Assert
+        Assert.True(matchesBoxedEdge);
+        Assert.False(first.Equals(otherEdge));
+        Assert.False(first.Equals(8));
+        Assert.False(first.Equals("7"));
+    }
+
+    /// <summary>Untyped equality accepts a matching index but rejects null.</summary>
+    [Theory]
+    [InlineData(7, true)]
+    [InlineData(null, false)]
+    public void EdgeId_EqualsMatchingIndexButNotNull(object? other, bool expected)
+    {
+        // Arrange
+        EdgeId first = new(7);
+
+        // Act
+        bool matches = first.Equals(other);
+
+        // Assert
+        Assert.Equal(expected, matches);
+    }
+
+    /// <summary>A factory cannot bind an executor to an ID different from its own.</summary>
+    [Fact]
+    public async Task ExecutorBinding_RejectsFactoryResultWithWrongIdAsync()
+    {
+        // Arrange
+        Func<string, string, ValueTask<TestExecutor>> create = (_, _) => new(new TestExecutor("actual"));
+        var binding = create.BindExecutor("expected");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await binding.CreateInstanceAsync(sessionId: "run-1"));
+
+        // Assert
+        Assert.Contains("Created instance ID 'actual' does not match configured ID 'expected'", exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>An unresolved binding cannot silently instantiate a default executor.</summary>
+    [Fact]
+    public async Task ExecutorBinding_RejectsUnresolvedPlaceholderAsync()
+    {
+        // Arrange
+        ExecutorBinding binding = "missing";
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await binding.CreateInstanceAsync(sessionId: "run-1"));
+
+        // Assert
+        Assert.Contains("Cannot create executor with ID 'missing'", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("placeholder", exception.Message, StringComparison.Ordinal);
+    }
 
     private static async ValueTask RunExecutorBindingInfoMatchTestAsync(ExecutorBinding binding)
     {
@@ -184,5 +294,54 @@ public class RepresentationTests
             WorkflowInfo info = workflow.ToWorkflowInfo();
             Assert.Equal(expect, info.IsMatch(comparator));
         }
+    }
+
+    [Fact]
+    public void Test_WorkflowInfo_EdgeMultiplicityMustMatch()
+    {
+        // Arrange
+        Workflow savedWorkflow = CreateConditionalEdgeWorkflow("First", "Second");
+        Workflow currentWorkflow = CreateConditionalEdgeWorkflow("First", "First");
+        WorkflowInfo info = savedWorkflow.ToWorkflowInfo();
+
+        // Act
+        bool isMatch = info.IsMatch(currentWorkflow);
+
+        // Assert
+        Assert.False(isMatch);
+    }
+
+    [Fact]
+    public void Test_WorkflowInfo_EquivalentDuplicateEdgesMatch()
+    {
+        // Arrange
+        Workflow savedWorkflow = CreateConditionalEdgeWorkflow("First", "First");
+        Workflow currentWorkflow = CreateConditionalEdgeWorkflow("First", "First");
+        WorkflowInfo info = savedWorkflow.ToWorkflowInfo();
+
+        // Act
+        bool isMatch = info.IsMatch(currentWorkflow);
+
+        // Assert
+        Assert.True(isMatch);
+    }
+
+    private static Workflow CreateConditionalEdgeWorkflow(string firstTargetId, string secondTargetId)
+    {
+        TestExecutor source = new("Source");
+        TestExecutor first = new("First");
+        TestExecutor second = new("Second");
+        Dictionary<string, TestExecutor> targets = new()
+        {
+            [first.Id] = first,
+            [second.Id] = second,
+        };
+
+        return new WorkflowBuilder(source)
+            .BindExecutor(first)
+            .BindExecutor(second)
+            .AddEdge(source, targets[firstTargetId], Condition())
+            .AddEdge(source, targets[secondTargetId], Condition())
+            .Build(validateOrphans: false);
     }
 }
