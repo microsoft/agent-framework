@@ -229,6 +229,25 @@ _AZURE_AI_SEARCH_OUTPUT_EVENT_TYPES = {"response.output_item.added", "response.o
 _AZURE_AI_SEARCH_OUTPUT_EVENT_PREFIX = "response.azure_ai_search_call_output."
 
 
+def _set_responses_stream_part_ids(contents: Sequence[Content]) -> None:
+    """Translate Responses wire coordinates into opaque core merge keys."""
+    for content in contents:
+        if content.type not in ("text", "text_reasoning"):
+            continue
+        properties = content.additional_properties
+        item_id = get_namespaced_value(properties, "openai", _OPENAI_ITEM_ID_KEY)
+        if not isinstance(item_id, str) or not item_id:
+            continue
+        for index_key in ("summary_index", "content_index"):
+            part_index = get_namespaced_value(properties, "openai", index_key)
+            if type(part_index) is int:
+                properties["core"] = {
+                    **properties.get("core", {}),
+                    "stream_part_id": json.dumps(("openai", item_id, index_key, part_index), separators=(",", ":")),
+                }
+                break
+
+
 def _provider_status(value: Any) -> str | None:
     """Return a provider status only when the SDK supplied a concrete string."""
     return value if isinstance(value, str) else None
@@ -3910,7 +3929,11 @@ class RawOpenAIChatClient(
                     if item_content := getattr(item, "content", None):
                         for index, reasoning_content in enumerate(item_content):
                             additional_properties = _openai_additional_properties(
-                                {_OPENAI_REASONING_TEXT_KEY: True},
+                                {
+                                    _OPENAI_REASONING_TEXT_KEY: True,
+                                    _OPENAI_ITEM_ID_KEY: item.id,
+                                    "content_index": index,
+                                },
                                 legacy={"reasoning_text": True},
                             )
                             if hasattr(item, "summary") and item.summary and index < len(item.summary):
@@ -3930,7 +3953,7 @@ class RawOpenAIChatClient(
                             )
                             added_reasoning = True
                     if item_summary := getattr(item, "summary", None):
-                        for summary in item_summary:
+                        for index, summary in enumerate(item_summary):
                             contents.append(
                                 Content.from_text_reasoning(
                                     id=item.id,
@@ -3938,6 +3961,10 @@ class RawOpenAIChatClient(
                                     protected_data=encrypted_content if not added_reasoning else None,
                                     status=_provider_status(getattr(item, "status", None)),
                                     raw_representation=summary,
+                                    additional_properties=_openai_additional_properties({
+                                        _OPENAI_ITEM_ID_KEY: item.id,
+                                        "summary_index": index,
+                                    }),
                                 )
                             )
                             added_reasoning = True
@@ -4101,6 +4128,8 @@ class RawOpenAIChatClient(
         if response.status and response.status in ("in_progress", "queued"):
             args["continuation_token"] = OpenAIContinuationToken(response_id=response.id)
         chat_response = ChatResponse(**args)
+        for message in chat_response.messages:
+            _set_responses_stream_part_ids(message.contents)
         self._enrich_mcp_search_citations(all_contents)
         return chat_response
 
@@ -4185,17 +4214,28 @@ class RawOpenAIChatClient(
         operation_state: Literal["in_progress", "terminal"] = "in_progress"
         model = self.model
 
-        def output_text_properties(output: Any) -> dict[str, Any] | None:
+        def part_properties(
+            item_id: str,
+            content_index: int,
+            *,
+            refusal: bool = False,
+            output: Any = None,
+        ) -> dict[str, Any]:
+            properties = (
+                _openai_additional_properties({_OPENAI_ITEM_ID_KEY: item_id, "content_index": content_index})
+                if isinstance(item_id, str) and type(content_index) is int
+                else {}
+            )
+            if refusal:
+                properties.update(_refusal_additional_properties())
             logprobs = getattr(output, "logprobs", None)
             if logprobs is None:
-                return None
+                return properties
             serialized = self._serialize_provider_payload(logprobs)
-            if not isinstance(serialized, list):
-                return None
-            return _openai_additional_properties(
-                {_OPENAI_LOGPROBS_KEY: serialized},
-                legacy={"logprobs": serialized},
-            )
+            if isinstance(serialized, list):
+                properties.setdefault("openai", {})[_OPENAI_LOGPROBS_KEY] = serialized
+                properties["logprobs"] = serialized
+            return properties
 
         def parse_annotations(
             annotations: Sequence[Any],
@@ -4284,7 +4324,9 @@ class RawOpenAIChatClient(
                                 text=event_part.text,
                                 merge_mode="append",
                                 annotations=annotations or None,
-                                additional_properties=output_text_properties(cast(Any, event_part)),
+                                additional_properties=part_properties(
+                                    event.item_id, event.content_index, output=event_part
+                                ),
                                 raw_representation=event,
                             )
                         )
@@ -4294,7 +4336,7 @@ class RawOpenAIChatClient(
                             Content.from_text(
                                 text=event_part.refusal,
                                 merge_mode="append",
-                                additional_properties=_refusal_additional_properties(),
+                                additional_properties=part_properties(event.item_id, event.content_index, refusal=True),
                                 raw_representation=event,
                             )
                         )
@@ -4310,6 +4352,7 @@ class RawOpenAIChatClient(
                                 text="",
                                 merge_mode="append",
                                 annotations=annotations,
+                                additional_properties=part_properties(event.item_id, event.content_index),
                                 raw_representation=event,
                             )
                         )
@@ -4318,7 +4361,7 @@ class RawOpenAIChatClient(
                     Content.from_text(
                         text=event.delta,
                         merge_mode="append",
-                        additional_properties=output_text_properties(cast(Any, event)),
+                        additional_properties=part_properties(event.item_id, event.content_index, output=event),
                         raw_representation=event,
                     )
                 )
@@ -4328,7 +4371,7 @@ class RawOpenAIChatClient(
                     Content.from_text(
                         text=event.text,
                         merge_mode="replace",
-                        additional_properties=output_text_properties(cast(Any, event)),
+                        additional_properties=part_properties(event.item_id, event.content_index, output=event),
                         raw_representation=event,
                     )
                 )
@@ -4338,7 +4381,7 @@ class RawOpenAIChatClient(
                     Content.from_text(
                         text=event.delta,
                         merge_mode="append",
-                        additional_properties=_refusal_additional_properties(),
+                        additional_properties=part_properties(event.item_id, event.content_index, refusal=True),
                         raw_representation=event,
                     )
                 )
@@ -4347,7 +4390,7 @@ class RawOpenAIChatClient(
                     Content.from_text(
                         text=event.refusal,
                         merge_mode="replace",
-                        additional_properties=_refusal_additional_properties(),
+                        additional_properties=part_properties(event.item_id, event.content_index, refusal=True),
                         raw_representation=event,
                     )
                 )
@@ -4359,7 +4402,11 @@ class RawOpenAIChatClient(
                         merge_mode="append",
                         raw_representation=event,
                         additional_properties=_openai_additional_properties(
-                            {_OPENAI_REASONING_TEXT_KEY: True},
+                            {
+                                _OPENAI_REASONING_TEXT_KEY: True,
+                                _OPENAI_ITEM_ID_KEY: event.item_id,
+                                "content_index": event.content_index,
+                            },
                             legacy={"reasoning_text": True},
                         ),
                     )
@@ -4373,7 +4420,11 @@ class RawOpenAIChatClient(
                         merge_mode="replace",
                         raw_representation=event,
                         additional_properties=_openai_additional_properties(
-                            {_OPENAI_REASONING_TEXT_KEY: True},
+                            {
+                                _OPENAI_REASONING_TEXT_KEY: True,
+                                _OPENAI_ITEM_ID_KEY: event.item_id,
+                                "content_index": event.content_index,
+                            },
                             legacy={"reasoning_text": True},
                         ),
                     )
@@ -4386,6 +4437,10 @@ class RawOpenAIChatClient(
                         text=event.delta,
                         merge_mode="append",
                         raw_representation=event,
+                        additional_properties=_openai_additional_properties({
+                            _OPENAI_ITEM_ID_KEY: event.item_id,
+                            "summary_index": event.summary_index,
+                        }),
                     )
                 )
                 metadata.update(self._get_metadata_from_response(event))
@@ -4396,6 +4451,10 @@ class RawOpenAIChatClient(
                         text=event.text,
                         merge_mode="replace",
                         raw_representation=event,
+                        additional_properties=_openai_additional_properties({
+                            _OPENAI_ITEM_ID_KEY: event.item_id,
+                            "summary_index": event.summary_index,
+                        }),
                     )
                 )
                 metadata.update(self._get_metadata_from_response(event))
@@ -4604,7 +4663,11 @@ class RawOpenAIChatClient(
                         if hasattr(event_item, "content") and event_item.content:
                             for index, reasoning_content in enumerate(event_item.content):
                                 additional_properties = _openai_additional_properties(
-                                    {_OPENAI_REASONING_TEXT_KEY: True},
+                                    {
+                                        _OPENAI_REASONING_TEXT_KEY: True,
+                                        _OPENAI_ITEM_ID_KEY: reasoning_id,
+                                        "content_index": index,
+                                    },
                                     legacy={"reasoning_text": True},
                                 )
                                 if (
@@ -4752,6 +4815,7 @@ class RawOpenAIChatClient(
                             text="",
                             merge_mode="append",
                             annotations=annotations,
+                            additional_properties=part_properties(event.item_id, event.content_index),
                             raw_representation=event,
                         )
                     )
@@ -4779,6 +4843,7 @@ class RawOpenAIChatClient(
                                         text="",
                                         merge_mode="append",
                                         annotations=annotations,
+                                        additional_properties=part_properties(done_item.id, content_index),
                                         raw_representation=event,
                                     )
                                 )
@@ -4893,6 +4958,7 @@ class RawOpenAIChatClient(
                     logger.debug("Unparsed event of type: %s: %s", event.type, event)
 
         message_id: str | None = None
+        _set_responses_stream_part_ids(contents)
         if any(content.type == "text" for content in contents):
             item_id = getattr(event, "item_id", None)
             if event.type == "response.output_item.done":
