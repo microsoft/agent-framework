@@ -42,7 +42,13 @@ from agent_framework import (
     SkillsSourceContext,
 )
 from agent_framework._middleware import FunctionInvocationContext
-from agent_framework._skills import InlineSkillResource, _fully_unquote, _ListedMCPSkill, _parse_mcp_skill_index
+from agent_framework._skills import (
+    InlineSkillResource,
+    _fully_unquote,
+    _ListedMCPSkill,
+    _mcp_connection_token,
+    _parse_mcp_skill_index,
+)
 from agent_framework._tools import _finalize_function_result  # pyright: ignore[reportPrivateUsage]
 
 from .conftest import MockAgent
@@ -3557,13 +3563,11 @@ class TestDynamicMCPSkillLoadApproval:
                 return
 
             assert (reads_a, reads_b) == ([], [])
-            if change == "stale":
-                # A cached skill listed on the replaced connection fails closed instead of reading through it.
-                assert self._approval_requests(resumed) == []
-                return
-
             [fresh] = self._approval_requests(resumed)
             assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+            # The fresh request names the connection the next read would use, including for a cached skill
+            # still held from the replaced connection.
+            assert fresh.additional_properties["_approval_binding"]["origin"] == _mcp_connection_token(client_b)
             reapproved = await agent.run(fresh.to_function_approval_response(approved=True), session=session)
             assert reapproved.text == "done"
             assert (reads_a, reads_b) == ([], [self._SKILL_MD_URI])
