@@ -37,7 +37,7 @@ namespace Microsoft.Agents.AI.CosmosNoSql.UnitTests;
 /// - Run specific test category in preserve mode: $env:COSMOSDB_PRESERVE_CONTAINERS="true"; dotnet test tests/Microsoft.Agents.AI.CosmosNoSql.UnitTests/ --filter "Category=CosmosDB"
 /// - Reset to cleanup mode: $env:COSMOSDB_PRESERVE_CONTAINERS=""; dotnet test tests/Microsoft.Agents.AI.CosmosNoSql.UnitTests/
 /// </summary>
-[Collection("CosmosDB")]
+[Collection(nameof(FeatureUsageTestGroup))]
 public sealed class CosmosChatHistoryProviderTests : IAsyncLifetime, IDisposable
 {
     private static readonly AIAgent s_mockAgent = new Moq.Mock<AIAgent>().Object;

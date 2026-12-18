@@ -145,6 +145,10 @@ _LAZY_MODULE_EXPORTS: Final[Mapping[str, tuple[str, ...]]] = {
         "todos_remaining",
         "todos_remaining_message",
     ),
+    "._harness._loop_budget": (
+        "AgentBudget",
+        "AgentLoopBudgetTimeoutError",
+    ),
     "._harness._memory": (
         "DEFAULT_MEMORY_SOURCE_ID",
         "MemoryContextProvider",
@@ -441,6 +445,7 @@ __all__ = [
     "USER_AGENT_KEY",
     "USER_AGENT_TELEMETRY_DISABLED_ENV_VAR",
     "Agent",
+    "AgentBudget",
     "AgentContext",
     "AgentEvalConverter",
     "AgentExecutor",
@@ -449,6 +454,7 @@ __all__ = [
     "AgentExecutorResponse",
     "AgentFileStore",
     "AgentFrameworkException",
+    "AgentLoopBudgetTimeoutError",
     "AgentLoopMiddleware",
     "AgentMiddleware",
     "AgentMiddlewareLayer",

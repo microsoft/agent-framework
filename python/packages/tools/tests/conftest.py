@@ -4,11 +4,34 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
 
 import pytest
+
+from agent_framework_tools.shell import LocalShellTool
+
+
+@pytest.fixture
+def shell_records(caplog: pytest.LogCaptureFixture) -> Iterator[Callable[[str], list[Any]]]:
+    logger = "agent_framework.tools.shell"
+
+    def records(message: str) -> list[Any]:
+        return [record for record in caplog.records if record.name == logger and record.getMessage() == message]
+
+    with caplog.at_level(logging.INFO, logger=logger):
+        yield records
+
+
+@pytest.fixture
+def stateless_tool() -> Callable[..., LocalShellTool]:
+    def create(**kwargs: Any) -> LocalShellTool:
+        return LocalShellTool(mode="stateless", approval_mode="never_require", acknowledge_unsafe=True, **kwargs)
+
+    return create
 
 
 @pytest.fixture

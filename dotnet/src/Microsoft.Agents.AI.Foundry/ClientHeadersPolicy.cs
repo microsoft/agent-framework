@@ -1,13 +1,13 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-using System;
 using System.ClientModel.Primitives;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Shared.DiagnosticIds;
+using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Foundry;
 
@@ -68,92 +68,92 @@ internal sealed class ClientHeadersPolicy : PipelinePolicy
 }
 
 /// <summary>
-/// Best-effort reflection helpers for <see cref="OpenAIRequestPolicies"/>. MEAI 10.9.0 does not
-/// publicly expose its registered-policies list, so we reach into the private <c>_entries</c>
-/// field to detect duplicate registrations of <see cref="ClientHeadersPolicy.Instance"/>.
+/// Tracks <see cref="PipelinePolicy"/> instances registered on an <see cref="OpenAIRequestPolicies"/>
+/// instance using a <see cref="ConditionalWeakTable{TKey, TValue}"/> so duplicate registrations are
+/// skipped in a trim- and AOT-safe manner without private reflection.
 /// </summary>
 /// <remarks>
-/// All access is guarded with try/catch and graceful fallback. If MEAI changes the field name
-/// or shape in a future bump, dedup degrades to "always add" but stamping stays correct because
-/// <see cref="ClientHeadersPolicy"/> uses <c>Headers.Set</c>. A CI test asserts the field shape
-/// to fail loudly on future MEAI bumps.
+/// MEAI 10.9.0's <see cref="OpenAIRequestPolicies"/> does not publicly expose its registered policies.
+/// Because Foundry's internal singleton policies (<see cref="ClientHeadersPolicy"/>,
+/// <see cref="UserIdentityPolicy"/>, <see cref="HostedSessionIdCapturePolicy"/>, and
+/// <see cref="ServedModelPolicy"/>) are registered exclusively through this helper, tracking per-instance
+/// registrations in a <see cref="ConditionalWeakTable{TKey, TValue}"/> deduplicates registrations
+/// without leaking <see cref="OpenAIRequestPolicies"/> instances or depending on internal SDK fields.
 /// </remarks>
 [Experimental(DiagnosticIds.Experiments.AIOpenAIRequestPolicies)]
-internal static class OpenAIRequestPoliciesReflection
+internal static class OpenAIRequestPoliciesRegistry
 {
-    private static readonly Lazy<FieldInfo?> s_entriesField = new(() =>
-    {
-        try
-        {
-            return typeof(OpenAIRequestPolicies).GetField(
-                "_entries",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-        }
-        catch
-        {
-            return null;
-        }
-    });
+    private static readonly ConditionalWeakTable<OpenAIRequestPolicies, RegisteredPolicies> s_registered = new();
 
-    /// <summary>Returns <see langword="true"/> if <paramref name="policies"/> already contains <paramref name="policy"/>.</summary>
-    /// <remarks>Returns <see langword="false"/> on any reflection failure (caller should treat the registration as not yet done).</remarks>
-#if NET
-    [UnconditionalSuppressMessage("Trimming", "IL2075:RequiresUnreferencedCode",
-        Justification = "Reflecting on the private Entry struct shipped by Microsoft.Extensions.AI.OpenAI; falls back gracefully if shape changes. CI test asserts the field shape on every MEAI bump.")]
-#endif
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="policy"/> has been registered on
+    /// <paramref name="policies"/> via this registry.
+    /// </summary>
     public static bool ContainsPolicy(OpenAIRequestPolicies policies, PipelinePolicy policy)
     {
-        try
-        {
-            if (s_entriesField.Value?.GetValue(policies) is not Array entries)
-            {
-                return false;
-            }
-
-            for (int i = 0; i < entries.Length; i++)
-            {
-                var entry = entries.GetValue(i);
-                if (entry is null)
-                {
-                    continue;
-                }
-
-                // Entry is a private struct with a Policy property/field. Try property first, then field.
-                var entryType = entry.GetType();
-                var policyMember = entryType.GetProperty("Policy", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                object? value = policyMember is not null
-                    ? policyMember.GetValue(entry)
-                    : entryType.GetField("Policy", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(entry);
-
-                if (ReferenceEquals(value, policy))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-        catch
+        if (policies is null || policy is null)
         {
             return false;
         }
+
+        return s_registered.TryGetValue(policies, out RegisteredPolicies? registered)
+            && registered.Contains(policy);
     }
 
     /// <summary>
-    /// Registers <paramref name="policy"/> on <paramref name="policies"/> if not already present.
+    /// Registers <paramref name="policy"/> on <paramref name="policies"/> if not already registered
+    /// via this registry.
     /// </summary>
     /// <returns>
     /// <see langword="true"/> if <c>AddPolicy</c> was called on this invocation; <see langword="false"/>
-    /// when the policy was already detected as present and the call was skipped.
+    /// when the policy was already registered and the call was skipped.
     /// </returns>
     public static bool AddPolicyIfMissing(OpenAIRequestPolicies policies, PipelinePolicy policy, PipelinePosition position = PipelinePosition.PerCall)
     {
-        if (ContainsPolicy(policies, policy))
+        _ = Throw.IfNull(policies);
+        _ = Throw.IfNull(policy);
+
+        RegisteredPolicies registered = s_registered.GetOrCreateValue(policies);
+        return registered.TryAdd(policies, policy, position);
+    }
+
+    private sealed class RegisteredPolicies
+    {
+        private readonly List<PipelinePolicy> _policies = [];
+
+        public bool Contains(PipelinePolicy policy)
         {
-            return false;
+            lock (this._policies)
+            {
+                for (int i = 0; i < this._policies.Count; i++)
+                {
+                    if (ReferenceEquals(this._policies[i], policy))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
         }
 
-        policies.AddPolicy(policy, position);
-        return true;
+        public bool TryAdd(OpenAIRequestPolicies target, PipelinePolicy policy, PipelinePosition position)
+        {
+            lock (this._policies)
+            {
+                for (int i = 0; i < this._policies.Count; i++)
+                {
+                    if (ReferenceEquals(this._policies[i], policy))
+                    {
+                        return false;
+                    }
+                }
+
+                // Call AddPolicy before recording so a failure leaves the policy untracked and retryable.
+                target.AddPolicy(policy, position);
+                this._policies.Add(policy);
+                return true;
+            }
+        }
     }
 }

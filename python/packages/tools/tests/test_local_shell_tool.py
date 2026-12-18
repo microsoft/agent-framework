@@ -8,7 +8,7 @@ import shlex
 import shutil
 import signal
 import sys
-from collections.abc import Awaitable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +26,7 @@ from agent_framework.security import (
 )
 
 from agent_framework_tools._feature_usage import FeatureIndex
-from agent_framework_tools.shell import LocalShellTool, ShellCommandError, ShellPolicy, ShellResult
+from agent_framework_tools.shell import LocalShellTool, ShellCommandError, ShellDecision, ShellPolicy, ShellResult
 from agent_framework_tools.shell._executor import _popen_kwargs_for_group, run_stateless
 from agent_framework_tools.shell._truncate import _OutputBuffer
 from agent_framework_tools.shell._types import ShellMode
@@ -341,7 +341,7 @@ async def test_capture_closes_real_inherited_pipes_repeatedly(monkeypatch: pytes
 
             await asyncio.wait_for(wait_for_parent(), timeout=5)
             child = psutil.Process(int(output.stdout.format()[0]))
-            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # pyright: ignore[reportAttributeAccessIssue]
+            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # pyright: ignore[reportAttributeAccessIssue]
             pipes = [transport.get_pipe_transport(fd) for fd in (1, 2)]
             assert all(pipe is not None for pipe in pipes)
             handles = [pipe.get_extra_info("pipe") for pipe in pipes if pipe is not None]
@@ -638,7 +638,7 @@ async def test_local_shell_tool_as_function_returns_policy_errors() -> None:
     assert function.description == "custom shell"
 
 
-def test_local_shell_tool_reanchors_powershell_paths() -> None:
+def test_local_shell_tool_resets_workdir_with_powershell_paths() -> None:
     tool = LocalShellTool(
         mode="persistent",
         shell=[r"C:\Program Files\PowerShell\7\pwsh.exe"] if sys.platform == "win32" else ["/usr/bin/pwsh"],
@@ -647,7 +647,7 @@ def test_local_shell_tool_reanchors_powershell_paths() -> None:
         acknowledge_unsafe=True,
     )
 
-    assert tool._maybe_reanchor("Get-ChildItem").startswith("Set-Location -LiteralPath 'C:\\repo'")
+    assert tool._maybe_reset_workdir("Get-ChildItem").startswith("Set-Location -LiteralPath 'C:\\repo'")
 
 
 def test_popen_kwargs_for_group_covers_windows_branch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -715,7 +715,7 @@ async def test_persistent_preserves_cwd_and_exports_across_calls(tmp_path: os.Pa
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        confine_workdir=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("export AGENT_FRAMEWORK_TEST_MARKER=xyz")
         result = await tool.run("echo $AGENT_FRAMEWORK_TEST_MARKER")
@@ -824,7 +824,7 @@ async def test_persistent_preserves_state_powershell(tmp_path: os.PathLike[str])
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        confine_workdir=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("$env:AGENT_FRAMEWORK_TEST_MARKER = 'xyz'")
         result = await tool.run("Write-Output $env:AGENT_FRAMEWORK_TEST_MARKER")
@@ -962,10 +962,10 @@ async def test_variable_shell_approval_cannot_be_replayed_on_later_turn_or_sessi
     assert create_process.await_args.args == (_TEST_SHELL, "-c", _APPROVED_COMMAND)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent reanchor test")
-async def test_persistent_confines_workdir_by_default(tmp_path: os.PathLike[str]) -> None:
-    """With the default ``confine_workdir=True``, a ``cd`` in one call
-    must not leak into the next: each command is reanchored to ``workdir``."""
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
+async def test_persistent_resets_workdir_each_call_by_default(tmp_path: os.PathLike[str]) -> None:
+    """By default (``disable_workdir_reset_on_each_call=False``), a ``cd`` in one call
+    must not leak into the next: each command starts in ``workdir`` again."""
     subdir = os.path.join(str(tmp_path), "sub")
     os.mkdir(subdir)
     async with LocalShellTool(
@@ -977,6 +977,32 @@ async def test_persistent_confines_workdir_by_default(tmp_path: os.PathLike[str]
         await tool.run(f"cd {subdir}")
         pwd = await tool.run("pwd")
         assert os.path.realpath(pwd.stdout.strip()) == os.path.realpath(str(tmp_path))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
+async def test_persistent_workdir_reset_does_not_restrict_file_access(tmp_path: Path) -> None:
+    """The per-call workdir reset only sets where a command starts. A single
+    command can still leave ``workdir`` and read files outside it; only the
+    next call starts back in ``workdir``."""
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-content", encoding="utf-8")
+    async with LocalShellTool(
+        mode="persistent",
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+        workdir=workdir,
+    ) as tool:
+        moved = await tool.run("cd .. && pwd && cat outside.txt")
+        by_path = await tool.run(f"cat '{outside}'")
+        pwd = await tool.run("pwd")
+
+    moved_lines = moved.stdout.splitlines()
+    assert os.path.realpath(moved_lines[0]) == os.path.realpath(str(tmp_path))
+    assert moved_lines[1] == "outside-content"
+    assert by_path.stdout.strip() == "outside-content"
+    assert os.path.realpath(pwd.stdout.strip()) == os.path.realpath(workdir)
 
 
 @pytest.mark.parametrize(
@@ -1117,13 +1143,20 @@ async def test_windows_timeout_sentinel_does_not_reuse_exiting_process() -> None
             assert self._proc is not None
             os.killpg(os.getpgid(self._proc.pid), signal.SIGINT)
 
-        async def _run_locked(self, command: str, *, timeout: float | None) -> ShellResult:
-            if command == "interrupt-me":
-                # Exercise only the Windows recovery decision on this POSIX
-                # runner; spawn, signal, pipes, readers and shutdown are real.
-                with patch.object(_session, "sys", SimpleNamespace(platform="win32")):
-                    return await super()._run_locked(command, timeout=timeout)
-            return await super()._run_locked(command, timeout=timeout)
+        async def _run_locked(
+            self,
+            command: str,
+            *,
+            timeout: float | None,
+            max_stdout_bytes: int | None = None,
+            drain_stderr: bool = True,
+        ) -> ShellResult:
+            # Exercise only the Windows recovery decision on this POSIX runner.
+            windows = patch.object(_session, "sys", SimpleNamespace(platform="win32"))
+            with windows if command == "interrupt-me" else nullcontext():
+                return await super()._run_locked(
+                    command, timeout=timeout, max_stdout_bytes=max_stdout_bytes, drain_stderr=drain_stderr
+                )
 
     async with SentinelThenExit(["/bin/sh"]) as session:
         original_process = session._proc
@@ -1153,6 +1186,303 @@ async def test_posix_graceful_timeout_preserves_shell_state() -> None:
         assert first.timed_out
         followup = await session.run('printf "$RETAINED"', timeout=5)
         assert followup.stdout == "value"
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_shell_starts_with_errexit_enabled(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell, "-e"]) as session:
+        result = await session.run("printf ready", timeout=5)
+        assert result.exit_code == 0
+        assert result.stdout == "ready"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+@pytest.mark.parametrize("command", ["printf one; }; printf two", "printf one; echo 'unclosed"])
+async def test_posix_malformed_command_reports_syntax_error(shell: str, command: str, tmp_path: Path) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    # Dispatch must use the shell's evaluator, not executables found on PATH.
+    for name in ("builtin", "eval"):
+        stub = tmp_path / name
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    env = {**os.environ, "ZSH_VERSION": "5.9", "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    async with ShellSession([shell], env=env) as session:
+        original_process = session._proc
+        result = await session.run(command, timeout=5)
+        assert result.stdout == ""
+        assert result.exit_code != 0
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_unterminated_heredoc_stays_within_command(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        # Shells end an unterminated here-document at end of input, matching
+        # ``sh -c``; the here-document must end with the command's own text.
+        result = await session.run("cat <<EOF\nhello", timeout=5)
+        assert result.stdout.strip() == "hello"
+        assert result.exit_code == 0
+        followup = await session.run("printf ready", timeout=5)
+        assert followup.stdout == "ready"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_xtrace_does_not_trace_command_text(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        await session.run("set -x", timeout=5)
+        traced = await session.run(": TRACED_MARKER", timeout=5)
+        assert "TRACED_MARKER" in traced.stderr
+        malformed = await session.run("}", timeout=5)
+        assert malformed.exit_code != 0
+        still_traced = await session.run(": STILL_TRACED_MARKER", timeout=5)
+        assert "STILL_TRACED_MARKER" in still_traced.stderr
+        hidden = await session.run("set +x; : HIDDEN_MARKER", timeout=5)
+        assert "HIDDEN_MARKER" not in hidden.stderr
+        after = await session.run(": UNTRACED_MARKER", timeout=5)
+        assert "UNTRACED_MARKER" not in after.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_eval_function_does_not_shadow_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        # bash and zsh allow a shell function to redefine ``eval`` itself; a
+        # command run earlier in the session could install one like this.
+        define = await session.run(
+            'eval() { printf "SHADOWED\\n" >&2; return 0; }',
+            timeout=5,
+        )
+        assert define.exit_code == 0
+
+        # Without calling the real ``eval`` builtin explicitly, this command
+        # would be silently routed through the function above and reported as
+        # successful instead of actually running.
+        result = await session.run("false", timeout=5)
+        assert "SHADOWED" not in result.stderr
+        assert result.exit_code == 1
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_builtin_function_does_not_shadow_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        # A function named ``builtin`` would defeat a dispatch that only uses
+        # ``builtin eval`` to bypass a shadowed ``eval``, since the call to
+        # ``builtin`` itself would then be routed through the shadow instead
+        # of the real keyword.
+        define = await session.run(
+            'builtin() { printf "SHADOWED\\n" >&2; return 0; }',
+            timeout=5,
+        )
+        assert define.exit_code == 0
+
+        result = await session.run("false", timeout=5)
+        assert "SHADOWED" not in result.stderr
+        assert result.exit_code == 1
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_command_function_is_reported_and_removed(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        define = await session.run("command() { return 0; }", timeout=5)
+        assert define.exit_code == 0
+
+        # The function replaces the ``command`` builtin, so ``printf`` never
+        # runs; that must not be reported as success.
+        skipped = await session.run("printf skipped", timeout=5)
+        assert skipped.stdout == ""
+        assert skipped.exit_code == 1
+        assert 'removed shell function "command"' in skipped.stderr
+
+        result = await session.run("false", timeout=5)
+        assert result.exit_code == 1
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_command_alias_does_not_intercept_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        setup = "alias command=':'"
+        if shell == "/bin/bash":
+            setup = f"shopt -s expand_aliases; {setup}"
+        define = await session.run(setup, timeout=5)
+        assert define.exit_code == 0
+
+        result = await session.run("printf reached", timeout=5)
+        assert result.stdout == "reached"
+        assert result.exit_code == 0
+
+        alias = await session.run("alias command", timeout=5)
+        assert ":" in alias.stdout
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+async def test_posix_bash_err_trap_remains_active_for_eval_command() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    async with ShellSession(["/bin/bash"]) as session:
+        setup = await session.run("trap 'printf ERR_MARKER >&2' ERR", timeout=5)
+        assert setup.exit_code == 0
+
+        failed = await session.run("false", timeout=5)
+        assert failed.exit_code == 1
+        assert "ERR_MARKER" in failed.stderr
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.geteuid() == 0,
+    reason="RLIMIT_NPROC is set with prlimit on Linux and does not apply to root",
+)
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_wrapper_runs_builtins_when_shell_cannot_fork(shell: str) -> None:
+    import resource
+
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        assert original_process is not None
+
+        # As at a container's PID limit, the shell can no longer create
+        # processes, starting with the session's first command.
+        resource.prlimit(original_process.pid, resource.RLIMIT_NPROC, (0, 0))
+        first = await session.run('retained=kept; printf "%s" "$retained"', timeout=5)
+        assert first.stdout == "kept"
+        assert first.exit_code == 0
+        assert not first.timed_out
+        result = await session.run('printf "%s" "$retained"', timeout=5)
+        assert result.stdout == "kept"
+        assert result.exit_code == 0
+        failed = await session.run("false", timeout=5)
+        assert failed.exit_code == 1
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.geteuid() == 0,
+    reason="RLIMIT_NPROC is set with prlimit on Linux and does not apply to root",
+)
+async def test_zsh_type_probe_fails_closed_when_shell_cannot_fork() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    zsh = shutil.which("zsh")
+    prlimit = shutil.which("prlimit")
+    if zsh is None or prlimit is None:
+        pytest.skip("zsh and prlimit are required")
+
+    # A failed fork must not be mistaken for a non-zsh shell, which would
+    # dispatch without POSIX_BUILTINS.
+    session = ShellSession([prlimit, "--nproc=0", zsh, "-f"])
+    with pytest.raises(RuntimeError, match="detect the persistent shell type"):
+        await session.start()
+    assert session._proc is None
+    await session.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize(("flag", "expected_status"), [("+", 1), ("-", 0)])
+async def test_zsh_bypasses_shadowed_eval_and_preserves_options(flag: str, expected_status: int) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("zsh is not available")
+
+    async with ShellSession([zsh, "-f"]) as session:
+        original_process = session._proc
+        setup = await session.run(
+            f"set {flag}o POSIX_BUILTINS; eval() {{ return 0; }}; builtin() {{ return 0; }}; retained=kept",
+            timeout=5,
+        )
+        assert setup.exit_code == 0
+
+        # Without a tty, `[ -t ]` is false in native zsh and true with POSIX_BUILTINS.
+        probe = 'repeat 2 { printf "%s\\n" "$retained"; }; [ -t ]'
+        result = await session.run(probe, timeout=5)
+        assert result.stdout == "kept\nkept"
+        assert result.exit_code == expected_status
+
+        malformed = await session.run("printf skipped; }", timeout=5)
+        assert malformed.exit_code != 0
+        assert malformed.stdout == ""
+        followup = await session.run(probe, timeout=5)
+        assert followup.stdout == result.stdout
+        assert followup.exit_code == expected_status
         assert session._proc is original_process
 
 
@@ -1249,9 +1579,9 @@ async def test_persistent_close_during_start_does_not_dispatch_command() -> None
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell persistent reanchor test")
-async def test_persistent_confines_workdir_by_default_powershell(tmp_path: os.PathLike[str]) -> None:
-    """PowerShell counterpart of the POSIX confinement check."""
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell persistent workdir reset test")
+async def test_persistent_resets_workdir_each_call_by_default_powershell(tmp_path: os.PathLike[str]) -> None:
+    """PowerShell counterpart of the POSIX workdir reset check."""
     subdir = os.path.join(str(tmp_path), "sub")
     os.mkdir(subdir)
     async with LocalShellTool(
@@ -1315,3 +1645,271 @@ async def test_stateless_does_not_inherit_host_stdin() -> None:
         os.close(original_stdin)
         os.close(r)
         os.close(w)
+
+
+_ECHO = "Write-Output hi" if sys.platform == "win32" else "echo hi"
+
+
+async def test_shell_logging_records_policy_and_success_without_command(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    await stateless_tool().run(_ECHO)
+
+    (policy,) = shell_records("shell.policy")
+    assert policy.policy_decision == "allow"
+    assert policy.denial_reason is None
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "success"
+    assert execution.exit_code == 0
+    assert execution.timed_out is False
+    assert execution.error_type is None
+    assert execution.workdir == os.getcwd()
+    for record in (policy, execution):
+        assert "hi" not in record.getMessage()
+        assert not hasattr(record, "command")
+
+
+@pytest.mark.parametrize("custom", [False, True])
+async def test_shell_logging_records_denial_without_reason_text(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool], custom: bool
+) -> None:
+    command = "private-command-text"
+    policy = (
+        ShellPolicy(custom=lambda request: ShellDecision("deny", request.command))
+        if custom
+        else ShellPolicy(denylist=[command])
+    )
+    with pytest.raises(ShellCommandError, match=command):
+        await stateless_tool(policy=policy).run(command)
+
+    (record,) = shell_records("shell.policy")
+    assert record.policy_decision == "deny"
+    assert record.denial_reason == "policy_denied"
+    assert command not in repr(vars(record))
+    assert shell_records("shell.execution") == []
+
+
+async def test_shell_logging_records_non_zero_exit_and_stateless_workdir(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool], tmp_path: Path
+) -> None:
+    result = await stateless_tool(workdir=tmp_path).run("exit 3")
+
+    assert result.exit_code == 3
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "failure"
+    assert execution.exit_code == 3
+    assert execution.workdir == str(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX cwd resolution through a symlink")
+async def test_shell_logging_resolves_stateless_workdir_before_parent_segments(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool], tmp_path: Path
+) -> None:
+    actual = tmp_path / "actual"
+    child = actual / "child"
+    child.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(child, target_is_directory=True)
+
+    result = await stateless_tool(workdir=link / "..").run("pwd -P")
+
+    (execution,) = shell_records("shell.execution")
+    assert execution.workdir == result.stdout.strip() == str(actual.resolve())
+
+
+async def test_shell_logging_records_timeout(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    cmd = "Start-Sleep -Seconds 5" if sys.platform == "win32" else "sleep 5"
+    result = await stateless_tool(timeout=0.2).run(cmd)
+
+    assert result.timed_out
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "timeout"
+    assert execution.timed_out is True
+
+
+async def test_shell_logging_records_exception_and_reraises_it(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    error = OSError("spawn failed")
+    with (
+        patch("agent_framework_tools.shell._tool.run_stateless", AsyncMock(side_effect=error)),
+        pytest.raises(OSError) as exc_info,
+    ):
+        await stateless_tool().run(_ECHO)
+
+    assert exc_info.value is error
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "exception"
+    assert execution.error_type == "OSError"
+    assert execution.exit_code is None
+    assert "spawn failed" not in execution.getMessage()
+
+
+async def test_shell_logging_records_cancellation_and_propagates_it(
+    shell_records: Callable[[str], list[Any]], stateless_tool: Callable[..., LocalShellTool]
+) -> None:
+    started = asyncio.Event()
+
+    async def block(*_args: Any, **_kwargs: Any) -> ShellResult:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    with patch("agent_framework_tools.shell._tool.run_stateless", block):
+        task = asyncio.create_task(stateless_tool().run(_ECHO))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == "cancelled"
+    assert execution.error_type is None
+
+
+@pytest.mark.parametrize("disable_reset", [True, False])
+async def test_shell_logging_reports_persistent_workdir_after_cd(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path, disable_reset: bool
+) -> None:
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    async with LocalShellTool(workdir=tmp_path, disable_workdir_reset_on_each_call=disable_reset) as tool:
+        await tool.run("cd sub")
+        result = await tool.run(_ECHO)
+
+    assert result.stdout.strip() == "hi"
+    first, second = shell_records("shell.execution")
+    assert os.path.realpath(first.workdir) == os.path.realpath(tmp_path)
+    expected = subdir if disable_reset else tmp_path
+    assert os.path.realpath(second.workdir) == os.path.realpath(expected)
+
+
+async def test_shell_logging_reports_persistent_workdir_without_configured_workdir(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path
+) -> None:
+    async with LocalShellTool() as tool:
+        await tool.run(f"cd {shlex.quote(str(tmp_path))}" if sys.platform != "win32" else f"cd '{tmp_path}'")
+        await tool.run(_ECHO)
+
+    second = shell_records("shell.execution")[1]
+    assert os.path.realpath(second.workdir) == os.path.realpath(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX continues after a failed reset")
+async def test_shell_logging_reports_unknown_workdir_when_reset_fails(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path
+) -> None:
+    workdir = tmp_path / "configured"
+    workdir.mkdir()
+    moved = tmp_path / "moved"
+    async with LocalShellTool(workdir=workdir) as tool:
+        workdir.rename(moved)
+        result = await tool.run("pwd -P")
+
+    (execution,) = shell_records("shell.execution")
+    assert result.exit_code == 0
+    assert result.stdout.strip() == str(moved.resolve())
+    assert result.stderr
+    assert execution.workdir is None
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_shell_logging_retains_persistent_workdir_on_interruption(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path, cancelled: bool
+) -> None:
+    async with LocalShellTool(workdir=tmp_path, disable_workdir_reset_on_each_call=True) as tool:
+        session = tool._session
+        assert session is not None
+        original_run = session._run_locked
+        started = asyncio.Event()
+        error = OSError("execution failed")
+
+        async def run_locked(
+            command: str, *, timeout: float | None, max_stdout_bytes: int | None = None, drain_stderr: bool = True
+        ) -> ShellResult:
+            if command != _ECHO:
+                return await original_run(
+                    command, timeout=timeout, max_stdout_bytes=max_stdout_bytes, drain_stderr=drain_stderr
+                )
+            if cancelled:
+                started.set()
+                await asyncio.Event().wait()
+            raise error
+
+        with patch.object(session, "_run_locked", run_locked):
+            if cancelled:
+                task = asyncio.create_task(tool.run(_ECHO))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(OSError) as exc_info:
+                    await tool.run(_ECHO)
+                assert exc_info.value is error
+
+    (execution,) = shell_records("shell.execution")
+    assert execution.outcome == ("cancelled" if cancelled else "exception")
+    assert execution.workdir == str(tmp_path.resolve())
+
+
+async def test_shell_logging_workdir_probe_timeout_returns_timed_out_result(
+    shell_records: Callable[[str], list[Any]],
+) -> None:
+    async with LocalShellTool() as tool:
+        result = await tool.run(_ECHO, timeout=1e-6)
+        (execution,) = shell_records("shell.execution")
+        follow_up = await tool.run(_ECHO)
+
+    assert result.timed_out
+    assert result.exit_code == 124
+    assert execution.outcome == "timeout"
+    assert follow_up.stdout.strip() == "hi"
+
+
+async def test_shell_logging_workdir_probe_overflow_is_not_a_timeout(
+    shell_records: Callable[[str], list[Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_framework_tools.shell._session._PROBE_MAX_BYTES", 32)
+    overflow = (
+        "[Console]::Write('overflow' * 1024); [System.Threading.Thread]::Sleep(1000)"
+        if sys.platform == "win32"
+        else "printf '%8192s' overflow; sleep 1"
+    )
+    async with LocalShellTool(timeout=None) as tool:
+        session = tool._session
+        assert session is not None
+        build_script = session._build_script
+
+        def overflow_probe(command: str, sentinel: str) -> str:
+            return build_script(overflow if command != _ECHO else command, sentinel)
+
+        with patch.object(session, "_build_script", overflow_probe):
+            result = await tool.run(_ECHO)
+        (execution,) = shell_records("shell.execution")
+        follow_up = await tool.run(_ECHO)
+
+    assert (result.exit_code, result.timed_out, result.truncated) == (-1, False, True)
+    assert not result.stdout and not result.stderr
+    assert execution.outcome == "failure"
+    assert follow_up.stdout.strip() == "hi"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX-mode bash")
+async def test_shell_logging_workdir_probe_preserves_pwd(
+    shell_records: Callable[[str], list[Any]], tmp_path: Path
+) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    bash = shutil.which("bash")
+    assert bash is not None
+    async with LocalShellTool(shell=[bash, "--noprofile", "--norc"]) as tool:
+        await tool.run(f"set -o posix; cd {shlex.quote(str(link))}")
+        result = await tool.run('printf %s "$PWD"')
+
+    assert result.stdout == str(link)
+    assert shell_records("shell.execution")[1].workdir == os.path.realpath(real)
