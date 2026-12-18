@@ -9,6 +9,7 @@ from agent_framework_purview._cache import (
     InMemoryCacheProvider,
     create_protection_scopes_cache_key,
 )
+from agent_framework_purview._exceptions import PurviewPaymentRequiredError
 from agent_framework_purview._models import PolicyLocation, ProtectionScopesRequest
 
 
@@ -94,6 +95,107 @@ class TestInMemoryCacheProvider:
 
         result1 = await cache.get("key1")
         assert result1 is None
+
+    async def test_cache_oversized_entry_preserves_other_entries(self) -> None:
+        """Skip a value exceeding the total capacity while retaining cached peers."""
+        cache = InMemoryCacheProvider(max_size_bytes=20)
+        await cache.set("existing", "value")
+
+        await cache.set("oversized", "x" * 20)
+
+        assert await cache.get("oversized") is None
+        assert await cache.get("existing") == "value"
+        assert cache._current_size_bytes == 7
+
+    async def test_cache_oversized_replacement_invalidates_previous_value(self) -> None:
+        """Remove the superseded value when its replacement exceeds capacity."""
+        cache = InMemoryCacheProvider(max_size_bytes=20)
+        await cache.set("updated", "old", ttl_seconds=10)
+        await cache.set("other", "peer", ttl_seconds=20)
+
+        await cache.set("updated", "x" * 20)
+
+        assert await cache.get("updated") is None
+        assert await cache.get("other") == "peer"
+        assert cache._current_size_bytes == 6
+
+        await cache.set("next", "n" * 12)
+        assert await cache.get("next") == "n" * 12
+        assert await cache.get("other") == "peer"
+        assert cache._current_size_bytes == 20
+
+    async def test_oversized_writes_compact_stale_expirations(self) -> None:
+        """Keep expiry tracking bounded while a long-lived value stays cached."""
+        cache = InMemoryCacheProvider(max_size_bytes=20)
+        await cache.set("peer", "live")
+
+        for _ in range(100):
+            await cache.set("expired", "old", ttl_seconds=-1)
+            assert await cache.get("expired") is None
+            await cache.set("updated", "old")
+            await cache.set("updated", "x" * 20)
+
+        assert len(cache._expiry_heap) <= 2
+        assert await cache.get("peer") == "live"
+        assert cache._current_size_bytes == 6
+
+        await cache.set("full", "x" * 18)
+        assert await cache.get("peer") is None
+        assert await cache.get("full") == "x" * 18
+        assert cache._current_size_bytes == 20
+
+    async def test_expiry_tracking_after_eviction_and_oversized_writes(self) -> None:
+        """Clean up stale records after bulk eviction and expire unread values on rejected writes."""
+        cache = InMemoryCacheProvider(max_size_bytes=20)
+        await cache.set("peer", "old", ttl_seconds=10)
+        for key in ("a", "b"):
+            await cache.set(key, "old", ttl_seconds=60)
+        for key in ("a", "b"):
+            await cache.set(key, "new", ttl_seconds=10)
+
+        await cache.set("full", "x" * 18, ttl_seconds=-1)
+        assert len(cache._expiry_heap) <= 2
+        await cache.set("oversized", "x" * 20)
+        assert not cache._expiry_heap
+        assert cache._current_size_bytes == 0
+
+    async def test_payment_errors_expire_independently_of_responses(self) -> None:
+        """A tenant error keeps its TTL and leaves the response budget available."""
+        cache = InMemoryCacheProvider(max_size_bytes=6)
+        with patch("agent_framework_purview._cache.time.time", return_value=100) as clock:
+            await cache.set("peer", "live")
+            await cache.set("tenant", PurviewPaymentRequiredError("Payment required"), ttl_seconds=5)
+            error = await cache.get("tenant")
+            assert isinstance(error, PurviewPaymentRequiredError)
+            assert str(error) == "Payment required"
+            assert await cache.get("tenant") is not error
+            clock.return_value = 106
+            assert await cache.get("tenant") is None
+            assert await cache.get("peer") == "live"
+
+    async def test_payment_error_limit_and_removal(self) -> None:
+        """Bound both the tenant count and retained message length."""
+        cache = InMemoryCacheProvider(max_size_bytes=1)
+        for i in range(129):
+            await cache.set(str(i), PurviewPaymentRequiredError("x" * 2048))
+
+        assert await cache.get("0") is None
+        error = await cache.get("128")
+        assert isinstance(error, PurviewPaymentRequiredError)
+        assert len(str(error)) == 1024
+        await cache.remove("128")
+        assert await cache.get("128") is None
+
+    async def test_cache_entry_filling_capacity_is_cached(self) -> None:
+        """Allow a value whose estimated size exactly matches the capacity."""
+        cache = InMemoryCacheProvider(max_size_bytes=20)
+        await cache.set("existing", "value")
+
+        await cache.set("full", "x" * 18)
+
+        assert await cache.get("full") == "x" * 18
+        assert await cache.get("existing") is None
+        assert cache._current_size_bytes == 20
 
     async def test_estimate_size_with_pydantic_model(self) -> None:
         """Test size estimation with Pydantic models."""
