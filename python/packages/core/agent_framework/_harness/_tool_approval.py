@@ -340,9 +340,17 @@ def _arguments_match(rule_arguments: Mapping[str, str], function_call: Content) 
     return all(call_arguments.get(key) == value for key, value in rule_arguments.items())
 
 
+def _requires_fresh_approval(content: Content) -> bool:
+    """Return whether a framework-bound approval must be decided by a fresh, one-time approval."""
+    from .._tools import _APPROVAL_BINDING_KEY, _FRESH_APPROVAL_BINDING_KEY  # pyright: ignore[reportPrivateUsage]
+
+    binding = content.additional_properties.get(_APPROVAL_BINDING_KEY)
+    return isinstance(binding, Mapping) and cast(Mapping[str, Any], binding).get(_FRESH_APPROVAL_BINDING_KEY) is True
+
+
 def _matches_rule(request: Content, rules: Sequence[ToolApprovalRule]) -> bool:
     function_call = _function_call_from_request(request)
-    if function_call is None:
+    if function_call is None or _requires_fresh_approval(request):
         return False
     for rule in rules:
         if rule.tool_name != function_call.name:
@@ -666,6 +674,9 @@ class ToolApprovalMiddleware(AgentMiddleware):
         scope = _get_always_approve_scope(response)
         if scope is None or not _is_approval_granted(response.approved):
             return response
+        if _requires_fresh_approval(response):
+            # The binding came from the stored request, so a standing scope cannot widen this one-time approval.
+            return _clone_without_always_approve_metadata(response)
 
         function_call = response.function_call
         if function_call is not None and function_call.type == "function_call" and function_call.name is not None:
@@ -771,7 +782,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
 
     async def _matches_auto_rule(self, request: Content) -> bool:
         function_call = _function_call_from_request(request)
-        if function_call is None:
+        if function_call is None or _requires_fresh_approval(request):
             return False
         for rule in self.auto_approval_rules:
             result = rule(function_call)

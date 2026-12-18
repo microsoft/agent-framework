@@ -3431,9 +3431,10 @@ class TestDynamicMCPSkillLoadApproval:
         from agent_framework import AgentSession, ToolApprovalRule
         from agent_framework._harness._tool_approval import ToolApprovalState
 
-        async with self._agent(
-            chat_client_base, auto_approval_rules=[SkillsProvider.all_tools_auto_approval_rule]
-        ) as (agent, reads):
+        async with self._agent(chat_client_base, auto_approval_rules=[SkillsProvider.all_tools_auto_approval_rule]) as (
+            agent,
+            reads,
+        ):
             session = AgentSession(session_id="standing-rules")
             session.state["tool_approval"] = ToolApprovalState(
                 rules=[

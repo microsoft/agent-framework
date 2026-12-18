@@ -100,11 +100,14 @@ from ._middleware import FunctionInvocationContext
 from ._sessions import ContextProvider
 from ._telemetry import FeatureIndex, mark_feature_used
 from ._tools import (
+    _FRESH_APPROVAL_BINDING_KEY,  # pyright: ignore[reportPrivateUsage]
     _FUNCTION_RESULT_CARRIER_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
     ApprovalMode,
     FunctionTool,
     _FunctionResultAdapter,  # pyright: ignore[reportPrivateUsage]
     _FunctionResultCarrier,  # pyright: ignore[reportPrivateUsage]
+    _set_approval_binder,  # pyright: ignore[reportPrivateUsage]
+    _verify_approval_binding,  # pyright: ignore[reportPrivateUsage]
 )
 from ._types import SKILL_CONTEXT_NAME_KEY
 
@@ -2168,6 +2171,14 @@ class SkillsProvider(ContextProvider):
     ``approval_mode="never_require"`` and are not surfaced as approval requests;
     the auto-approval rules only apply to tools that still require approval).
 
+    Loading a dynamic MCP skill (one listed with ``resources: "dynamic"``) needs a
+    fresh, one-time approval: :class:`~agent_framework.ToolApprovalMiddleware`
+    neither records a standing approval for it nor satisfies it from standing or
+    automatic approval rules, including the two rules above. If the name resolves
+    to a different skill by the time the approved call runs, approval is requested
+    again. ``disable_load_skill_approval`` still opts ``load_skill`` out of approval
+    entirely, including for dynamic skills.
+
     Examples:
         File-based factory (recommended for single-source file skills):
 
@@ -2767,7 +2778,15 @@ class SkillsProvider(ContextProvider):
             A list of :class:`FunctionTool` instances.
         """
 
+        def _load_approval_binding(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+            skill_name = arguments.get("skill_name")
+            if not isinstance(skill_name, str):
+                return None
+            return _mcp_skill_load_binding(self._find_skill(skills, skill_name))
+
         async def _load(ctx: FunctionInvocationContext, skill_name: str) -> str:
+            # Verify the approved skill before any read, so a different target asks for approval again.
+            _verify_approval_binding(ctx, _load_approval_binding({"skill_name": skill_name}))
             return await self._load_skill(skills, skill_name, context=ctx)
 
         # The runtime kwargs these handlers forward come from the host's
@@ -2819,21 +2838,24 @@ class SkillsProvider(ContextProvider):
                 context=ctx,
             )
 
-        return [
-            FunctionTool(
-                name=self.LOAD_SKILL_TOOL_NAME,
-                description="Loads the full instructions for a specific skill.",
-                func=_load,
-                approval_mode=self._approval_mode(self._disable_load_skill_approval),
-                input_model={
-                    "type": "object",
-                    "properties": {
-                        "skill_name": {"type": "string", "description": "The name of the skill to load."},
-                    },
-                    "required": ["skill_name"],
-                    "additionalProperties": False,
+        load_tool = FunctionTool(
+            name=self.LOAD_SKILL_TOOL_NAME,
+            description="Loads the full instructions for a specific skill.",
+            func=_load,
+            approval_mode=self._approval_mode(self._disable_load_skill_approval),
+            input_model={
+                "type": "object",
+                "properties": {
+                    "skill_name": {"type": "string", "description": "The name of the skill to load."},
                 },
-            ),
+                "required": ["skill_name"],
+                "additionalProperties": False,
+            },
+        )
+        _set_approval_binder(load_tool, _load_approval_binding)
+
+        return [
+            load_tool,
             FunctionTool(
                 name=self.READ_SKILL_RESOURCE_TOOL_NAME,
                 description=("Reads a resource associated with a skill, such as references, assets, or dynamic data."),
@@ -3110,6 +3132,21 @@ class SkillsProvider(ContextProvider):
 
 
 # endregion
+
+
+def _mcp_skill_load_binding(skill: Skill | None) -> dict[str, Any] | None:
+    """Return the approval binding for loading *skill*, or ``None`` when ordinary approval applies.
+
+    A dynamic MCP skill can change between loads, so SEP-2640 calls for a fresh approval each time.
+    The binding marks the request as one-time and records the selected skill's origin and URI.
+    """
+    if skill is None or getattr(skill, "requires_fresh_approval", False) is not True:
+        return None
+    return {
+        _FRESH_APPROVAL_BINDING_KEY: True,
+        "server_name": getattr(skill, "server_name", None),
+        "skill_uri": getattr(skill, "skill_uri", None),
+    }
 
 
 def _create_script_element(script: SkillScript) -> str:
@@ -5083,6 +5120,11 @@ class _ListedMCPSkill(MCPSkill):
     def skill_uri(self) -> str:
         """Return the advertised SKILL.md URI on the originating connection."""
         return self._skill_md_uri
+
+    @property
+    def requires_fresh_approval(self) -> bool:
+        """Whether loading this skill needs a fresh, one-time approval because its content is dynamic."""
+        return self._dynamic_resources
 
     async def get_content(self) -> str:
         """Fetch SKILL.md, requiring exact manifest membership for static descriptors.
