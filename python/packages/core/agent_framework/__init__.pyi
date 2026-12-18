@@ -103,6 +103,12 @@ from ._harness._loop import (
     todos_remaining,
     todos_remaining_message,
 )
+from ._harness._loop_budget import (
+    AgentBudget as AgentBudget,
+)
+from ._harness._loop_budget import (
+    AgentLoopBudgetTimeoutError as AgentLoopBudgetTimeoutError,
+)
 from ._harness._memory import (
     DEFAULT_MEMORY_SOURCE_ID,
     MemoryContextProvider,
@@ -396,6 +402,7 @@ __all__ = [
     "USER_AGENT_KEY",
     "USER_AGENT_TELEMETRY_DISABLED_ENV_VAR",
     "Agent",
+    "AgentBudget",
     "AgentContext",
     "AgentEvalConverter",
     "AgentExecutor",
@@ -404,6 +411,7 @@ __all__ = [
     "AgentExecutorResponse",
     "AgentFileStore",
     "AgentFrameworkException",
+    "AgentLoopBudgetTimeoutError",
     "AgentLoopMiddleware",
     "AgentMiddleware",
     "AgentMiddlewareLayer",
