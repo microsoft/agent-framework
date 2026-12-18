@@ -15,6 +15,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using A2A;
+using A2A.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -459,6 +460,296 @@ public sealed class A2AIsolationTests
         await Assert.ThrowsAsync<A2AException>(() => server.GetTaskAsync(new GetTaskRequest { Id = taskId }, requestContext: null, cts.Token));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task MapA2A_CustomHandler_MissingIsolationKey_FailsBeforeInvokingHandlerAsync(bool jsonRpc, bool streaming)
+    {
+        // Arrange - authenticated caller lacking the configured claim must be rejected before custom handler side effects run.
+        using var cts = new CancellationTokenSource(s_timeout);
+        int handlerInvocations = 0;
+
+        await using WebApplication app = await StartAppAsync(
+            services =>
+            {
+                services
+                    .AddAuthentication(TestAuthenticationScheme)
+                    .AddScheme<AuthenticationSchemeOptions, ClaimlessTestAuthenticationHandler>(TestAuthenticationScheme, _ => { });
+                services.UseClaimsBasedAgentIsolation();
+                services.AddAIAgent(AgentName, (_, name) => new TurnCountingAgent(name));
+                services.AddKeyedSingleton<IAgentHandler>(AgentName, new CountingCustomAgentHandler(() => Interlocked.Increment(ref handlerInvocations)));
+                services.AddA2AServer(AgentName);
+            },
+            webApp => MapA2A(webApp, jsonRpc),
+            cts.Token);
+        using HttpClient client = app.GetTestClient();
+        var request = new SendMessageRequest
+        {
+            Message = new Message { MessageId = "m-no-claim", ContextId = "ctx-no-claim", Role = Role.User, Parts = [Part.FromText("hi")] }
+        };
+
+        // Act
+        using HttpResponseMessage response = await SendMessageRawAsync(client, jsonRpc, streaming, user: "claimless", request, cts.Token);
+
+        // Assert
+        Assert.Equal(0, Volatile.Read(ref handlerInvocations));
+        string body = await response.Content.ReadAsStringAsync(cts.Token);
+        if (jsonRpc)
+        {
+            Assert.Contains("error", body, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.False(response.IsSuccessStatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task DirectA2AServer_CustomHandler_MissingIsolationKey_FailsBeforeInvokingHandlerAsync()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(s_timeout);
+        int handlerInvocations = 0;
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IsolationKeyProvider>(new DelegateIsolationKeyProvider(() => null));
+        services.AddAIAgent(AgentName, (_, name) => new TurnCountingAgent(name));
+        services.AddKeyedSingleton<IAgentHandler>(AgentName, new CountingCustomAgentHandler(() => Interlocked.Increment(ref handlerInvocations)));
+        services.AddA2AServer(AgentName);
+
+        await using ServiceProvider serviceProvider = services.BuildServiceProvider(validateScopes: true);
+        A2AServer server = serviceProvider.GetRequiredKeyedService<A2AServer>(AgentName);
+        var request = new SendMessageRequest
+        {
+            Message = new Message { MessageId = "m-direct-null", ContextId = "ctx-direct-null", Role = Role.User, Parts = [Part.FromText("hi")] }
+        };
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => server.SendMessageAsync(request, requestContext: null, cts.Token));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (StreamResponse _ in server.SendStreamingMessageAsync(request, requestContext: null, cts.Token))
+            {
+            }
+        });
+        Assert.Equal(0, Volatile.Read(ref handlerInvocations));
+    }
+
+    [Fact]
+    public async Task DirectA2AServer_CancelTask_CapturesIsolationKeyOnceAcrossCancellationLifecycleAsync()
+    {
+        // Arrange - provider returns Alice once for CancelTaskAsync, then switches to Bob (simulating caller drift across thread hops).
+        using var cts = new CancellationTokenSource(s_timeout);
+        var executionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? currentCaller = Alice;
+        int cancelResolutions = 0;
+        bool inCancel = false;
+        var provider = new DelegateIsolationKeyProvider(() =>
+        {
+            if (inCancel)
+            {
+                int count = Interlocked.Increment(ref cancelResolutions);
+                return count == 1 ? Alice : Bob;
+            }
+
+            return currentCaller;
+        });
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IsolationKeyProvider>(provider);
+        services.AddAIAgent(AgentName, (_, name) => new TurnCountingAgent(name));
+        services.AddKeyedSingleton<IAgentHandler>(AgentName, new CancellableCustomAgentHandler(executionStarted));
+        services.AddA2AServer(AgentName);
+
+        await using ServiceProvider serviceProvider = services.BuildServiceProvider(validateScopes: true);
+        A2AServer server = serviceProvider.GetRequiredKeyedService<A2AServer>(AgentName);
+
+        SendMessageResponse initial = await server.SendMessageAsync(
+            new SendMessageRequest
+            {
+                Message = new Message { MessageId = "m-cancel", ContextId = "ctx-cancel", Role = Role.User, Parts = [Part.FromText("hi")] },
+                Configuration = new SendMessageConfiguration { ReturnImmediately = true }
+            },
+            requestContext: null,
+            cts.Token);
+        string taskId = initial.Task!.Id;
+        await executionStarted.Task.WaitAsync(cts.Token);
+
+        // Act
+        inCancel = true;
+        AgentTask canceled = await server.CancelTaskAsync(new CancelTaskRequest { Id = taskId }, requestContext: null, cts.Token);
+        inCancel = false;
+
+        // Assert - CancelTaskAsync evaluated the provider once, kept Alice's partition, and never wrote into Bob's partition.
+        Assert.Equal(TaskState.Canceled, canceled.Status.State);
+        Assert.Equal(1, Volatile.Read(ref cancelResolutions));
+
+        currentCaller = Bob;
+        await Assert.ThrowsAsync<A2AException>(() => server.GetTaskAsync(new GetTaskRequest { Id = taskId }, requestContext: null, cts.Token));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectA2AServer_SendStreamingMessage_RespectsEnumeratorCancellationTokenAsync(bool customHandler)
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(s_timeout);
+        var executionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IsolationKeyProvider>(new DelegateIsolationKeyProvider(() => Alice));
+        services.AddAIAgent(AgentName, (_, name) => new GatedAgent(name, executionStarted, allowCompletion))
+            .WithInMemorySessionStore();
+        if (customHandler)
+        {
+            services.AddKeyedSingleton<IAgentHandler>(AgentName, (sp, _) =>
+                new A2AAgentHandler(
+                    sp.GetRequiredKeyedService<AIAgent>(AgentName),
+                    sp.GetRequiredKeyedService<AgentSessionStore>(AgentName),
+                    IsolationKeyScopedAgentSessionStoreFactory.Create(sp, AgentName),
+                    AgentRunMode.ReturnTask));
+        }
+
+        services.AddA2AServer(AgentName);
+
+        await using ServiceProvider serviceProvider = services.BuildServiceProvider(validateScopes: true);
+        A2AServer server = serviceProvider.GetRequiredKeyedService<A2AServer>(AgentName);
+        var request = new SendMessageRequest
+        {
+            Message = new Message { MessageId = "m-enum-cancel", ContextId = "ctx-enum-cancel", Role = Role.User, Parts = [Part.FromText("hi")] }
+        };
+
+        using var enumCts = new CancellationTokenSource();
+        await using IAsyncEnumerator<StreamResponse> enumerator = server
+            .SendStreamingMessageAsync(request, requestContext: null, cancellationToken: CancellationToken.None)
+            .GetAsyncEnumerator(enumCts.Token);
+
+        // Act - cancel only the enumerator token while the gated agent is still blocked.
+        Task<bool> moveNextTask = enumerator.MoveNextAsync().AsTask();
+        await executionStarted.Task.WaitAsync(cts.Token);
+        if (customHandler)
+        {
+            // Custom task handler emits both Submitted and Working events before blocking on the gated agent.
+            Assert.True(await moveNextTask.WaitAsync(cts.Token));
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(cts.Token));
+            moveNextTask = enumerator.MoveNextAsync().AsTask();
+        }
+
+        enumCts.Cancel();
+
+        // Assert - MoveNextAsync must honor enumCts promptly rather than hanging until allowCompletion fires.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => moveNextTask.WaitAsync(TimeSpan.FromSeconds(3)));
+        allowCompletion.TrySetResult();
+    }
+
+    [Fact]
+    public async Task MapA2A_UnisolatedEndpoint_ClearsOuterA2AIsolationKeyScopeAsync()
+    {
+        // Arrange - an in-process dispatch from an outer A2AIsolationKeyScope into an unisolated endpoint must not inherit Alice's key.
+        using var cts = new CancellationTokenSource(s_timeout);
+        var recordedSessionKeys = new ConcurrentQueue<AgentSessionStoreKey>();
+
+        await using WebApplication app = await StartAppAsync(
+            services =>
+            {
+                services.AddAIAgent(AgentName, (_, name) => new TurnCountingAgent(name))
+                    .WithSessionStore(
+                        (_, _) => new RecordingAgentSessionStore(new InMemoryAgentSessionStore(), recordedSessionKeys),
+                        configureIsolation: o => o.AllowMissingIsolationKey = true)
+                    .AddA2AServer();
+            },
+            webApp => webApp.MapA2AHttpJson(AgentName, "/a2a"),
+            cts.Token);
+        TestServer testServer = app.GetTestServer();
+        testServer.PreserveExecutionContext = true;
+        using HttpClient client = testServer.CreateClient();
+
+        // Act
+        using (A2AIsolationKeyScope.Push(Alice))
+        {
+            string reply = await SendMessageAndReadTextAsync(client, jsonRpc: false, user: null, "ctx-inner", cts.Token);
+            Assert.Equal("turn 1", reply);
+        }
+
+        // Assert - the unisolated endpoint must not persist under the outer scope's "alice" partition.
+        Assert.NotEmpty(recordedSessionKeys);
+        Assert.All(recordedSessionKeys, key =>
+            Assert.False(key.Partitions?.ContainsKey(IsolationKeyScopedAgentSessionStore.IsolationPartitionName) == true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WithA2AIsolation_OnSdkDirectMapping_IsolatesAuthenticatedCallersWithAllowMissingKeyAsync(bool jsonRpc)
+    {
+        // Arrange - verifies SDK-direct MapHttpA2A / MapA2A mappings isolate authenticated callers when WithA2AIsolation is attached.
+        using var cts = new CancellationTokenSource(s_timeout);
+        await using WebApplication app = await StartAppAsync(
+            services =>
+            {
+                AddTestClaimsIsolation(services);
+                services.AddAIAgent(AgentName, (_, name) => new TurnCountingAgent(name))
+                    .WithInMemorySessionStore(configureIsolation: o => o.AllowMissingIsolationKey = true)
+                    .AddA2AServer();
+            },
+            webApp =>
+            {
+                A2AServer server = webApp.Services.GetRequiredKeyedService<A2AServer>(AgentName);
+                if (jsonRpc)
+                {
+                    webApp.MapA2A(server, "/a2a").WithA2AIsolation(server);
+                }
+                else
+                {
+                    webApp.MapHttpA2A(server, "/a2a").WithA2AIsolation(server);
+                }
+            },
+            cts.Token);
+        using HttpClient client = app.GetTestClient();
+
+        // Act
+        string aliceTurn1 = await SendMessageAndReadTextAsync(client, jsonRpc, Alice, "shared-ctx", cts.Token);
+        string aliceTurn2 = await SendMessageAndReadTextAsync(client, jsonRpc, Alice, "shared-ctx", cts.Token);
+        string bobTurn1 = await SendMessageAndReadTextAsync(client, jsonRpc, Bob, "shared-ctx", cts.Token);
+
+        // Assert
+        Assert.Equal("turn 1", aliceTurn1);
+        Assert.Equal("turn 2", aliceTurn2);
+        Assert.Equal("turn 1", bobTurn1);
+    }
+
+    [Fact]
+    public async Task WithA2AIsolation_ChainedOnMapA2AHttpJson_IsIdempotentAsync()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(s_timeout);
+        int resolutions = 0;
+
+        await using WebApplication app = await StartAppAsync(
+            services =>
+            {
+                services.AddSingleton<IsolationKeyProvider>(
+                    new CountingHeaderIsolationKeyProvider(() => Interlocked.Increment(ref resolutions)));
+                services.AddAIAgent(AgentName, (_, name) => new TurnCountingAgent(name))
+                    .WithInMemorySessionStore()
+                    .AddA2AServer();
+            },
+            webApp => webApp.MapA2AHttpJson(AgentName, "/a2a").WithA2AIsolation(),
+            cts.Token);
+        using HttpClient client = app.GetTestClient();
+
+        // Act
+        string reply = await SendMessageAndReadTextAsync(client, jsonRpc: false, Alice, "ctx-idem", cts.Token);
+
+        // Assert
+        Assert.Equal("turn 1", reply);
+        Assert.Equal(1, Volatile.Read(ref resolutions));
+    }
+
     private static void AddTestClaimsIsolation(IServiceCollection services)
     {
         services
@@ -750,6 +1041,60 @@ public sealed class A2AIsolationTests
 
             return Task.FromResult(AuthenticateResult.NoResult());
         }
+    }
+
+    [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
+    private sealed class ClaimlessTestAuthenticationHandler(
+        IOptionsMonitor<AuthenticationSchemeOptions> options,
+        ILoggerFactory logger,
+        UrlEncoder encoder)
+        : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+        {
+            var identity = new ClaimsIdentity(authenticationType: this.Scheme.Name);
+            var principal = new ClaimsPrincipal(identity);
+            return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, this.Scheme.Name)));
+        }
+    }
+
+    private sealed class CancellableCustomAgentHandler(TaskCompletionSource executionStarted) : IAgentHandler
+    {
+        public async Task ExecuteAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
+        {
+            var updater = new TaskUpdater(eventQueue, context.TaskId, context.ContextId);
+            await updater.SubmitAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            await updater.StartWorkAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            executionStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Leave terminal Canceled transition to CancelAsync so A2AServer executes its full CancelTaskAsync lifecycle.
+            }
+        }
+
+        public async Task CancelAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
+        {
+            var updater = new TaskUpdater(eventQueue, context.TaskId, context.ContextId);
+            await updater.CancelAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class CountingCustomAgentHandler(Action onExecute) : IAgentHandler
+    {
+        public async Task ExecuteAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
+        {
+            onExecute();
+            var updater = new TaskUpdater(eventQueue, context.TaskId, context.ContextId);
+            await updater.SubmitAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            await updater.CompleteAsync(message: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task CancelAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
+            => Task.CompletedTask;
     }
 
     private sealed class CountingHeaderIsolationKeyProvider(Action onResolve) : IsolationKeyProvider

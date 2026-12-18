@@ -47,6 +47,7 @@ internal sealed class MessageOnlyA2AServer(
         return A2AIsolationKeyScope.ExecuteWithCapturedKeyAsync(
             resolveFallbackKeyAsync,
             () => base.SendMessageAsync(request, requestContext, cancellationToken),
+            requireKey: false,
             cancellationToken);
     }
 
@@ -62,7 +63,8 @@ internal sealed class MessageOnlyA2AServer(
 
         return A2AIsolationKeyScope.ExecuteStreamingWithCapturedKeyAsync(
             resolveFallbackKeyAsync,
-            () => base.SendStreamingMessageAsync(request, requestContext, cancellationToken),
+            ct => base.SendStreamingMessageAsync(request, requestContext, ct),
+            requireKey: false,
             cancellationToken);
     }
 

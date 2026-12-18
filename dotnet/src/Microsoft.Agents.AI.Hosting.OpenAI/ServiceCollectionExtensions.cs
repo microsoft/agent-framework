@@ -80,9 +80,10 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
             var executor = sp.GetRequiredService<IResponseExecutor>();
             var options = sp.GetRequiredService<InMemoryStorageOptions>();
             var conversationStorage = sp.GetService<IConversationStorage>();
-            // Caller isolation is resolved per request from HttpContext.RequestServices inside ResponsesHttpHandler
-            // so scoped providers do not fail root-scope validation or rely on IHttpContextAccessor.
-            return new InMemoryResponsesService(executor, options, conversationStorage, isolationKeyResolver: null);
+            // HTTP requests pass an already-resolved key from ResponsesHttpHandler; keep a scope-safe
+            // deferred fallback so direct DI callers to IResponsesService still enforce isolation.
+            var fallbackResolver = IsolationKeyResolver.CreateDeferred(sp);
+            return new InMemoryResponsesService(executor, options, conversationStorage, fallbackResolver);
         });
         services.TryAddSingleton<IResponseExecutor, HostedAgentResponseExecutor>();
 

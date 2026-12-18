@@ -72,11 +72,11 @@ public sealed class ClaimsIdentityAgentIsolationKeyProvider : IsolationKeyProvid
     /// <exception cref="ArgumentNullException"><paramref name="context"/> is <see langword="null"/>.</exception>
     /// <remarks>
     /// This method only reads claims from authenticated identities: if <see cref="IsolationKeyContext.User"/>
-    /// is <see langword="null"/> or its primary identity is not authenticated, it returns <see langword="null"/>.
-    /// Otherwise, the configured claim is read only from identities in <c>User.Identities</c> whose
-    /// <see cref="ClaimsIdentity.IsAuthenticated"/> is <see langword="true"/>; claims on unauthenticated
-    /// identities attached to the same principal are ignored. If multiple matching claims exist, the first
-    /// match is returned.
+    /// is <see langword="null"/> or contains no identity whose <see cref="ClaimsIdentity.IsAuthenticated"/> is
+    /// <see langword="true"/>, it returns <see langword="null"/>. Claims on unauthenticated identities attached
+    /// to the same principal are always ignored (including when an unauthenticated identity is first in
+    /// <c>User.Identities</c>), matching ASP.NET Core's authorization check. If multiple matching claims exist
+    /// across authenticated identities, the first match is returned.
     /// </remarks>
     public override ValueTask<string?> GetIsolationKeyAsync(
         IsolationKeyContext context,
@@ -85,14 +85,17 @@ public sealed class ClaimsIdentityAgentIsolationKeyProvider : IsolationKeyProvid
         _ = Throw.IfNull(context);
 
         ClaimsPrincipal? user = context.User;
-        if (user?.Identity?.IsAuthenticated != true)
+        if (user is null)
         {
             return new ValueTask<string?>((string?)null);
         }
 
+        // Scan authenticated identities directly instead of gating on User.Identity so principals with an
+        // unauthenticated primary identity and an authenticated secondary identity (for example after
+        // HttpContext.User.AddIdentity) behave consistently with ASP.NET Core RequireAuthorization().
         string? value = user.Identities
-            .Where(identity => identity.IsAuthenticated)
-            .SelectMany(identity => identity.Claims)
+            .Where(static identity => identity is { IsAuthenticated: true })
+            .SelectMany(static identity => identity.Claims)
             .FirstOrDefault(c => string.Equals(c.Type, this._claimType, StringComparison.Ordinal))?.Value;
         return new ValueTask<string?>(string.IsNullOrWhiteSpace(value) ? null : value);
     }

@@ -455,6 +455,46 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
         Assert.Equal(2, resolutionCount);
     }
 
+    [Fact]
+    public async Task PreWrappedConversationStorageAndIndex_UseExplicitHttpRequestIsolationKeyAsync()
+    {
+        // Arrange - pre-wrapped internal decorators must not fall back to IsolationKeyContext.Empty when an HTTP request provides claims.
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication(TestAuthenticationScheme)
+            .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationScheme, _ => { });
+        builder.Services.UseClaimsBasedAgentIsolation();
+        builder.Services.AddSingleton<IConversationStorage>(sp => new IsolationKeyScopedConversationStorage(
+            new InMemoryConversationStorage(),
+            new IsolationKeyResolver(sp.GetRequiredService<IsolationKeyProvider>(), strict: true)));
+        builder.Services.AddSingleton<IAgentConversationIndex>(sp => new IsolationKeyScopedAgentConversationIndex(
+            new InMemoryAgentConversationIndex(),
+            new IsolationKeyResolver(sp.GetRequiredService<IsolationKeyProvider>(), strict: true)));
+
+        this._app = builder.Build();
+        this._app.UseAuthentication();
+        this._app.MapOpenAIConversations();
+        await this._app.StartAsync();
+
+        TestServer testServer = this._app.Services.GetRequiredService<IServer>() as TestServer
+            ?? throw new InvalidOperationException("TestServer not found");
+        this._httpClient = testServer.CreateClient();
+
+        // Act
+        string aliceConversationId = await CreateConversationAsync(this._httpClient, Alice);
+        using HttpResponseMessage aliceGet = await SendAsync(this._httpClient, HttpMethod.Get, Alice, $"/v1/conversations/{aliceConversationId}");
+        using HttpResponseMessage bobGet = await SendAsync(this._httpClient, HttpMethod.Get, Bob, $"/v1/conversations/{aliceConversationId}");
+        using JsonDocument aliceList = await GetJsonAsync(this._httpClient, Alice, $"/v1/conversations?agent_id={AgentName}");
+        using JsonDocument bobList = await GetJsonAsync(this._httpClient, Bob, $"/v1/conversations?agent_id={AgentName}");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, aliceGet.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, bobGet.StatusCode);
+        Assert.Contains(aliceConversationId, aliceList.RootElement.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain(aliceConversationId, bobList.RootElement.GetRawText(), StringComparison.Ordinal);
+    }
+
     private static async Task<string> CreateConversationAsync(HttpClient client, string principal)
     {
         string body = JsonSerializer.Serialize(new { metadata = new { agent_id = AgentName } });

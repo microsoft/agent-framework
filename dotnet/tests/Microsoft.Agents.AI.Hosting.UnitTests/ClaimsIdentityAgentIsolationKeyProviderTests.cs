@@ -387,6 +387,48 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
         Assert.Equal(TestUserId, result);
     }
 
+    /// <summary>
+    /// Verify that an authenticated secondary identity's claim is used even when the primary identity
+    /// is unauthenticated (matching ASP.NET Core's RequireAuthorization behavior), while ignoring any
+    /// claim carried on the unauthenticated primary identity.
+    /// </summary>
+    [Fact]
+    public async Task GetIsolationKeyAsyncExtractsClaimFromAuthenticatedSecondaryWhenPrimaryIsUnauthenticatedAsync()
+    {
+        // Arrange - primary identity is unauthenticated (with a spoofed claim) and secondary identity is authenticated.
+        var unauthenticatedPrimary = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "spoofed-user")]);
+        var authenticatedSecondary = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, TestUserId)], TestAuthenticationType);
+        IsolationKeyContext context = CreateContextWithIdentities(unauthenticatedPrimary, authenticatedSecondary);
+        var provider = new ClaimsIdentityAgentIsolationKeyProvider();
+
+        // Act
+        string? result = await provider.GetIsolationKeyAsync(context);
+
+        // Assert
+        Assert.False(unauthenticatedPrimary.IsAuthenticated);
+        Assert.True(authenticatedSecondary.IsAuthenticated);
+        Assert.Equal(TestUserId, result);
+    }
+
+    /// <summary>
+    /// Verify that adding an authenticated identity to a default HttpContext.User (whose initial primary
+    /// identity is unauthenticated) resolves the authenticated identity's claim.
+    /// </summary>
+    [Fact]
+    public async Task GetIsolationKeyAsyncExtractsClaimWhenAuthenticatedIdentityAddedToDefaultHttpContextUserAsync()
+    {
+        // Arrange
+        var httpContext = new DefaultHttpContext();
+        httpContext.User.AddIdentity(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, TestUserId)], TestAuthenticationType));
+        var provider = new ClaimsIdentityAgentIsolationKeyProvider();
+
+        // Act
+        string? result = await provider.GetIsolationKeyAsync(httpContext.ToIsolationKeyContext());
+
+        // Assert
+        Assert.Equal(TestUserId, result);
+    }
+
     #endregion
 
     #region Helper Methods

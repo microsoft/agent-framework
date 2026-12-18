@@ -44,7 +44,8 @@ public static class A2AServerServiceCollectionExtensions
     /// Multi-user hosts must derive isolation keys from a trusted caller identity, for example by
     /// registering <c>UseClaimsBasedAgentIsolation(...)</c>
     /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> with a claim that uniquely identifies the caller
-    /// and mapping HTTP endpoints through <c>MapA2AHttpJson</c> or <c>MapA2AJsonRpc</c>.
+    /// and mapping HTTP endpoints through <c>MapA2AHttpJson</c> or <c>MapA2AJsonRpc</c> (or attaching
+    /// <c>WithA2AIsolation(...)</c> when mapping directly with <c>A2A.AspNetCore</c>'s <c>MapHttpA2A</c> or <c>MapA2A</c>).
     /// The server uses the <see cref="IsolationKeyProvider"/> to scope the session store for
     /// the default handler or the task store for a custom handler. Custom handlers must isolate
     /// any state they manage themselves.
@@ -234,13 +235,19 @@ public static class A2AServerServiceCollectionExtensions
                 options?.ServerOptions);
         }
 
-        // Capture the caller's isolation key before execution can detach from direct non-HTTP calls.
+        bool taskStoreStrict = taskStore is IsolationKeyScopedTaskStore scopedTaskStore
+            ? scopedTaskStore.IsStrict
+            : hasIsolationKeyProvider;
+
+        // Capture the caller's isolation key before execution can detach from direct non-HTTP calls,
+        // and enforce strict isolation before custom handlers execute.
         return new IsolationKeyCapturingA2AServer(
             agentHandler,
             taskStore,
             new ChannelEventNotifier(),
             logger,
             effectiveTaskFallbackKeyAsync,
+            taskStoreStrict,
             overrideTaskProvider,
             options?.ServerOptions);
     }

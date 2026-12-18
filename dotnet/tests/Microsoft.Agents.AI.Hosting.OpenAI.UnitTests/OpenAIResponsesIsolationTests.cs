@@ -10,6 +10,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Agents.AI.Hosting.OpenAI.Responses;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -464,6 +465,54 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
             Assert.Equal(Alice, key.Partitions![IsolationKeyScopedAgentSessionStore.IsolationPartitionName]));
     }
 
+    [Theory]
+    [InlineData(ServiceLifetime.Singleton)]
+    [InlineData(ServiceLifetime.Scoped)]
+    [InlineData(ServiceLifetime.Transient)]
+    public async Task DirectDIResponsesService_EnforcesRegisteredIsolationKeyProviderAsync(ServiceLifetime providerLifetime)
+    {
+        // Arrange - direct internal DI calls to IResponsesService without passing ResolvedIsolationKey must still isolate and fail closed.
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.Host.UseDefaultServiceProvider(options =>
+        {
+            options.ValidateScopes = true;
+            options.ValidateOnBuild = true;
+        });
+
+        string? currentKey = Alice;
+        builder.Services.AddKeyedSingleton<IChatClient>(
+            "chat-client",
+            new TestHelpers.SimpleMockChatClient("Hello from direct DI"));
+        builder.AddChatClientAgent(AgentName, "You are helpful.", chatClientServiceKey: "chat-client")
+            .WithInMemorySessionStore();
+        builder.Services.Add(new ServiceDescriptor(
+            typeof(IsolationKeyProvider),
+            _ => new DelegateIsolationKeyProvider(() => currentKey),
+            providerLifetime));
+        builder.AddOpenAIResponses();
+
+        await using WebApplication app = builder.Build();
+        IResponsesService service = app.Services.GetRequiredService<IResponsesService>();
+        var request = new Responses.Models.CreateResponse
+        {
+            Metadata = new() { ["entity_id"] = AgentName },
+            Input = Responses.Models.ResponseInput.FromText("hi"),
+            Stream = false
+        };
+
+        // Act - create as Alice, read as Alice and Bob, then verify missing key fails closed.
+        Responses.Models.Response created = await service.CreateResponseAsync(request);
+        Responses.Models.Response? aliceResponse = await service.GetResponseAsync(created.Id);
+        currentKey = Bob;
+        Responses.Models.Response? bobResponse = await service.GetResponseAsync(created.Id);
+        currentKey = null;
+
+        // Assert
+        Assert.NotNull(aliceResponse);
+        Assert.Null(bobResponse);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.CreateResponseAsync(request));
+    }
+
     [Fact]
     public async Task WithoutIsolationKeyProvider_ResponsesRemainSharedAsync()
     {
@@ -752,6 +801,14 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
 
             return Task.FromResult(AuthenticateResult.NoResult());
         }
+    }
+
+    private sealed class DelegateIsolationKeyProvider(Func<string?> keyFactory) : IsolationKeyProvider
+    {
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            IsolationKeyContext context,
+            CancellationToken cancellationToken = default)
+            => new(keyFactory());
     }
 
     private sealed class RecordingAgentSessionStore(AgentSessionStore innerStore, ConcurrentQueue<AgentSessionStoreKey> saveKeys)

@@ -121,13 +121,14 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
         string endpointAgentName)
     {
         // Resolve the response storage settings and optional conversation storage.
-        // Caller isolation is resolved per request from HttpContext.RequestServices inside ResponsesHttpHandler
-        // so scoped providers are supported without relying on IHttpContextAccessor.
+        // HTTP requests pass an already-resolved key from ResponsesHttpHandler; keep a scope-safe
+        // deferred fallback so direct callers still enforce isolation without resolving scoped providers from root.
         var storageOptions = endpoints.ServiceProvider.GetService<InMemoryStorageOptions>() ?? new InMemoryStorageOptions();
         var conversationStorage = endpoints.ServiceProvider.GetService<IConversationStorage>();
+        var fallbackResolver = IsolationKeyResolver.CreateDeferred(endpoints.ServiceProvider);
 
         // Create the response service so response and conversation operations are scoped by the caller's isolation key.
-        var responsesService = new InMemoryResponsesService(executor, storageOptions, conversationStorage, isolationKeyResolver: null);
+        var responsesService = new InMemoryResponsesService(executor, storageOptions, conversationStorage, fallbackResolver);
         var handlers = new ResponsesHttpHandler(responsesService);
         var group = endpoints.MapGroup(responsesPath);
 

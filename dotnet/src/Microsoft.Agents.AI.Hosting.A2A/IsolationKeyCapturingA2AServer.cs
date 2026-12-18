@@ -24,6 +24,7 @@ internal sealed class IsolationKeyCapturingA2AServer : A2AServer, IA2AIsolationP
 {
     private readonly Func<CancellationToken, ValueTask<string?>> _resolveFallbackKeyAsync;
     private readonly IsolationKeyProvider? _overrideKeyProvider;
+    private readonly bool _strict;
 
     public IsolationKeyCapturingA2AServer(
         IAgentHandler handler,
@@ -31,6 +32,7 @@ internal sealed class IsolationKeyCapturingA2AServer : A2AServer, IA2AIsolationP
         ChannelEventNotifier notifier,
         ILogger<A2AServer> logger,
         Func<CancellationToken, ValueTask<string?>> resolveFallbackKeyAsync,
+        bool strict,
         IsolationKeyProvider? overrideKeyProvider = null,
         A2AServerOptions? options = null)
         : base(handler, taskStore, notifier, logger, options)
@@ -38,6 +40,7 @@ internal sealed class IsolationKeyCapturingA2AServer : A2AServer, IA2AIsolationP
         ArgumentNullException.ThrowIfNull(resolveFallbackKeyAsync);
 
         this._resolveFallbackKeyAsync = resolveFallbackKeyAsync;
+        this._strict = strict;
         this._overrideKeyProvider = overrideKeyProvider;
     }
 
@@ -50,32 +53,97 @@ internal sealed class IsolationKeyCapturingA2AServer : A2AServer, IA2AIsolationP
         SendMessageRequest request,
         A2ARequestContext? requestContext,
         CancellationToken cancellationToken = default)
-    {
-        if (A2AIsolationKeyScope.Current.IsResolved)
-        {
-            return base.SendMessageAsync(request, requestContext, cancellationToken);
-        }
-
-        return A2AIsolationKeyScope.ExecuteWithCapturedKeyAsync(
-            this._resolveFallbackKeyAsync,
+        => this.ExecuteAsync(
             () => base.SendMessageAsync(request, requestContext, cancellationToken),
             cancellationToken);
-    }
 
     /// <inheritdoc />
     public override IAsyncEnumerable<StreamResponse> SendStreamingMessageAsync(
         SendMessageRequest request,
         A2ARequestContext? requestContext,
         CancellationToken cancellationToken = default)
+        => this.ExecuteStreamingAsync(
+            ct => base.SendStreamingMessageAsync(request, requestContext, ct),
+            cancellationToken);
+
+    /// <inheritdoc />
+    public override Task<AgentTask> GetTaskAsync(
+        GetTaskRequest request,
+        A2ARequestContext? requestContext,
+        CancellationToken cancellationToken = default)
+        => this.ExecuteAsync(
+            () => base.GetTaskAsync(request, requestContext, cancellationToken),
+            cancellationToken);
+
+    /// <inheritdoc />
+    public override Task<ListTasksResponse> ListTasksAsync(
+        ListTasksRequest request,
+        A2ARequestContext? requestContext,
+        CancellationToken cancellationToken = default)
+        => this.ExecuteAsync(
+            () => base.ListTasksAsync(request, requestContext, cancellationToken),
+            cancellationToken);
+
+    /// <inheritdoc />
+    public override Task<AgentTask> CancelTaskAsync(
+        CancelTaskRequest request,
+        A2ARequestContext? requestContext,
+        CancellationToken cancellationToken = default)
+        => this.ExecuteAsync(
+            () => base.CancelTaskAsync(request, requestContext, cancellationToken),
+            cancellationToken);
+
+    /// <inheritdoc />
+    public override IAsyncEnumerable<StreamResponse> SubscribeToTaskAsync(
+        SubscribeToTaskRequest request,
+        A2ARequestContext? requestContext,
+        CancellationToken cancellationToken = default)
+        => this.ExecuteStreamingAsync(
+            ct => base.SubscribeToTaskAsync(request, requestContext, ct),
+            cancellationToken);
+
+    private Task<TResponse> ExecuteAsync<TResponse>(
+        Func<Task<TResponse>> invokeAsync,
+        CancellationToken cancellationToken)
     {
-        if (A2AIsolationKeyScope.Current.IsResolved)
+        // Enforce strict isolation before A2AServer starts handler execution or touches storage,
+        // and capture the key once for direct calls so multi-step operations like CancelTaskAsync
+        // cannot observe caller drift across thread-pool hops.
+        if (A2AIsolationKeyScope.Current is { IsResolved: true } resolved)
         {
-            return base.SendStreamingMessageAsync(request, requestContext, cancellationToken);
+            if (this._strict && string.IsNullOrWhiteSpace(resolved.Key))
+            {
+                return Task.FromException<TResponse>(A2AIsolationKeyScope.CreateMissingKeyException());
+            }
+
+            return invokeAsync();
+        }
+
+        return A2AIsolationKeyScope.ExecuteWithCapturedKeyAsync(
+            this._resolveFallbackKeyAsync,
+            invokeAsync,
+            requireKey: this._strict,
+            cancellationToken);
+    }
+
+    private IAsyncEnumerable<StreamResponse> ExecuteStreamingAsync(
+        Func<CancellationToken, IAsyncEnumerable<StreamResponse>> invokeAsync,
+        CancellationToken cancellationToken)
+    {
+        if (A2AIsolationKeyScope.Current is { IsResolved: true } resolved)
+        {
+            if (this._strict)
+            {
+                A2AIsolationKeyScope.EnsureRequiredKey(resolved);
+            }
+
+            return invokeAsync(cancellationToken);
         }
 
         return A2AIsolationKeyScope.ExecuteStreamingWithCapturedKeyAsync(
             this._resolveFallbackKeyAsync,
-            () => base.SendStreamingMessageAsync(request, requestContext, cancellationToken),
+            invokeAsync,
+            requireKey: this._strict,
             cancellationToken);
     }
 }

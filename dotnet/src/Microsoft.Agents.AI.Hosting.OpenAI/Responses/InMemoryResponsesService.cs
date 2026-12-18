@@ -176,6 +176,12 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
             };
         }
 
+        if (!isolationKey.IsResolved && this._isolationKeyResolver is not null)
+        {
+            // Enforce strict isolation up front on direct non-HTTP calls before any storage or executor work.
+            isolationKey = await this.ResolveEffectiveKeyAsync(isolationKey, cancellationToken).ConfigureAwait(false);
+        }
+
         // When a conversation store is configured and the request references a conversation,
         // verify it exists up front. This surfaces a missing conversation as a clean not-found
         // error (mapped to HTTP 404, consistent with the Conversations API) instead of failing

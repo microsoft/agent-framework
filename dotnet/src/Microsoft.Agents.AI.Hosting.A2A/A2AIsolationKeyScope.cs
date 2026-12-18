@@ -73,14 +73,40 @@ internal static class A2AIsolationKeyScope
             Key: string.IsNullOrWhiteSpace(isolationKey) ? null : isolationKey));
 
     /// <summary>
-    /// Resolves and captures the isolation key before invoking a message operation that may detach from the caller.
+    /// Clears any ambient resolved isolation key for the current asynchronous flow until the returned scope is disposed,
+    /// preventing an outer A2A scope from bleeding into an unisolated or isolation-disabled in-process endpoint call.
     /// </summary>
-    public static async Task<SendMessageResponse> ExecuteWithCapturedKeyAsync(
+    public static IDisposable Clear() => new Scope(default);
+
+    /// <summary>
+    /// Ensures that a resolved scope carries a non-blank isolation key when strict enforcement is active.
+    /// </summary>
+    public static void EnsureRequiredKey(ResolvedIsolationKey resolved)
+    {
+        if (string.IsNullOrWhiteSpace(resolved.Key))
+        {
+            throw CreateMissingKeyException();
+        }
+    }
+
+    internal static InvalidOperationException CreateMissingKeyException()
+        => new("Agent isolation key is required but was not provided by the configured IsolationKeyProvider.");
+
+    /// <summary>
+    /// Resolves and captures the isolation key before invoking an A2A operation that may access storage or detach from the caller.
+    /// </summary>
+    public static async Task<TResponse> ExecuteWithCapturedKeyAsync<TResponse>(
         Func<CancellationToken, ValueTask<string?>> resolveKeyAsync,
-        Func<Task<SendMessageResponse>> invokeAsync,
+        Func<Task<TResponse>> invokeAsync,
+        bool requireKey,
         CancellationToken cancellationToken)
     {
         string? isolationKey = await resolveKeyAsync(cancellationToken).ConfigureAwait(false);
+        if (requireKey && string.IsNullOrWhiteSpace(isolationKey))
+        {
+            throw CreateMissingKeyException();
+        }
+
         using (Push(isolationKey))
         {
             return await invokeAsync().ConfigureAwait(false);
@@ -88,19 +114,25 @@ internal static class A2AIsolationKeyScope
     }
 
     /// <summary>
-    /// Resolves and captures the isolation key before enumerating a streaming operation that may detach from the caller.
+    /// Resolves and captures the isolation key before enumerating a streaming operation that may detach from the caller,
+    /// forwarding the combined method and enumerator cancellation token to the inner stream.
     /// </summary>
     public static async IAsyncEnumerable<StreamResponse> ExecuteStreamingWithCapturedKeyAsync(
         Func<CancellationToken, ValueTask<string?>> resolveKeyAsync,
-        Func<IAsyncEnumerable<StreamResponse>> invokeAsync,
+        Func<CancellationToken, IAsyncEnumerable<StreamResponse>> invokeAsync,
+        bool requireKey,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         string? isolationKey = await resolveKeyAsync(cancellationToken).ConfigureAwait(false);
+        if (requireKey && string.IsNullOrWhiteSpace(isolationKey))
+        {
+            throw CreateMissingKeyException();
+        }
 
         // The base server starts execution on its first iteration, which runs inside this scope.
         using (Push(isolationKey))
         {
-            await foreach (StreamResponse response in invokeAsync().ConfigureAwait(false))
+            await foreach (StreamResponse response in invokeAsync(cancellationToken).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 yield return response;
             }

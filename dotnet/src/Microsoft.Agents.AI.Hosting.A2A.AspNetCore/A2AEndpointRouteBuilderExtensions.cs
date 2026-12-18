@@ -168,22 +168,61 @@ public static class A2AEndpointRouteBuilderExtensions
         return endpoint;
     }
 
-    private static void ConfigureIsolationKeyCapture(IEndpointConventionBuilder endpoint, A2AServer a2aServer)
+    /// <summary>
+    /// Captures the caller's isolation key from <see cref="HttpContext"/> before dispatching requests into
+    /// an A2A endpoint mapped directly with <c>A2A.AspNetCore</c> (<c>MapHttpA2A</c> or <c>MapA2A</c>).
+    /// </summary>
+    /// <typeparam name="TBuilder">The endpoint convention builder type.</typeparam>
+    /// <param name="endpoint">The endpoint convention builder returned by <c>MapHttpA2A</c> or <c>MapA2A</c>.</param>
+    /// <param name="a2aServer">
+    /// Optional <see cref="A2AServer"/> instance mapped by <paramref name="endpoint"/> so per-agent
+    /// <see cref="AgentSessionIsolationOptions.DisableIsolationKeyProvider"/> and pre-wrapped task-store
+    /// providers are respected.
+    /// </param>
+    /// <returns>The same <paramref name="endpoint"/> for chaining.</returns>
+    /// <remarks>
+    /// Endpoints mapped through <see cref="MapA2AHttpJson(IEndpointRouteBuilder, string, string)"/> and
+    /// <see cref="MapA2AJsonRpc(IEndpointRouteBuilder, string, string)"/> already apply this capture automatically.
+    /// Calling this method on an endpoint that already has isolation capture attached is a no-op.
+    /// </remarks>
+    public static TBuilder WithA2AIsolation<TBuilder>(this TBuilder endpoint, A2AServer? a2aServer = null)
+        where TBuilder : IEndpointConventionBuilder
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        ConfigureIsolationKeyCapture(endpoint, a2aServer);
+        return endpoint;
+    }
+
+    private static void ConfigureIsolationKeyCapture(IEndpointConventionBuilder endpoint, A2AServer? a2aServer)
     {
         endpoint.Finally(endpointBuilder =>
         {
+            // Guard against double-wrapping when WithA2AIsolation is chained on an endpoint that already
+            // configured capture (for example MapA2AHttpJson(...).WithA2AIsolation()).
+            if (endpointBuilder.Metadata.Contains(A2AIsolationCaptureMetadata.Instance))
+            {
+                return;
+            }
+
             RequestDelegate? innerDelegate = endpointBuilder.RequestDelegate;
             if (innerDelegate is null)
             {
                 return;
             }
 
+            endpointBuilder.Metadata.Add(A2AIsolationCaptureMetadata.Instance);
             endpointBuilder.RequestDelegate = async httpContext =>
             {
-                // Skip provider evaluation completely when the agent explicitly disabled session isolation.
+                // Skip provider evaluation completely when the agent explicitly disabled session isolation,
+                // clearing any outer A2A scope so in-process nested calls cannot leak an outer caller's key.
                 if (a2aServer is IA2AIsolationPolicy { IsIsolationDisabled: true })
                 {
-                    await innerDelegate(httpContext).ConfigureAwait(false);
+                    using (A2AIsolationKeyScope.Clear())
+                    {
+                        await innerDelegate(httpContext).ConfigureAwait(false);
+                    }
+
                     return;
                 }
 
@@ -193,7 +232,11 @@ public static class A2AEndpointRouteBuilderExtensions
                     ?? httpContext.RequestServices.GetService<IsolationKeyProvider>();
                 if (provider is null)
                 {
-                    await innerDelegate(httpContext).ConfigureAwait(false);
+                    using (A2AIsolationKeyScope.Clear())
+                    {
+                        await innerDelegate(httpContext).ConfigureAwait(false);
+                    }
+
                     return;
                 }
 
@@ -211,6 +254,11 @@ public static class A2AEndpointRouteBuilderExtensions
                 }
             };
         });
+    }
+
+    private sealed class A2AIsolationCaptureMetadata
+    {
+        public static A2AIsolationCaptureMetadata Instance { get; } = new();
     }
 
     private static void MarkFeatureUsed()

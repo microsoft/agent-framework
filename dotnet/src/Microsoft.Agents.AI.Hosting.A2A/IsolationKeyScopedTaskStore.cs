@@ -29,7 +29,6 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
 {
     private readonly ITaskStore _innerStore;
     private readonly Func<CancellationToken, ValueTask<string?>>? _resolveFallbackKeyAsync;
-    private readonly bool _strict;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="IsolationKeyScopedTaskStore"/> class.
@@ -65,7 +64,7 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
 
         this._innerStore = innerStore;
         this._resolveFallbackKeyAsync = resolveFallbackKeyAsync;
-        this._strict = strict;
+        this.IsStrict = strict;
         this.KeyProvider = keyProvider;
     }
 
@@ -76,6 +75,8 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
         => new(innerStore, resolveFallbackKeyAsync, strict, keyProvider: null);
 
     internal IsolationKeyProvider? KeyProvider { get; }
+
+    internal bool IsStrict { get; }
 
     /// <inheritdoc />
     public async Task<AgentTask?> GetTaskAsync(string taskId, CancellationToken cancellationToken = default)
@@ -163,7 +164,7 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
         // Match session storage: blank keys count as missing.
         key = string.IsNullOrWhiteSpace(key) ? null : key;
 
-        if (this._strict && key == null)
+        if (this.IsStrict && key == null)
         {
             throw new InvalidOperationException("Agent isolation key is required but was not provided by the configured IsolationKeyProvider.");
         }
