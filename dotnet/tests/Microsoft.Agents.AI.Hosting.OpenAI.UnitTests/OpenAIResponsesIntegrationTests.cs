@@ -1043,10 +1043,317 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
             chatClient.FirstRequestOptions!.Tools!,
             tool => tool is AIFunction candidate && candidate.Name == FunctionName);
 
+        using System.Text.Json.JsonDocument document =
+            System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        List<System.Text.Json.JsonElement> outputItems =
+            document.RootElement.GetProperty("output").EnumerateArray().ToList();
+        System.Text.Json.JsonElement messageItem = Assert.Single(outputItems);
+        Assert.Equal("message", messageItem.GetProperty("type").GetString());
+        Assert.Equal("The weather tool completed.", messageItem.GetProperty("content")[0].GetProperty("text").GetString());
+
         string GetWeather(string location)
         {
             invocationCount++;
             return $"Sunny in {location}";
+        }
+    }
+
+    [Fact]
+    public async Task CreateResponseStreaming_WithHostedAIFunction_OmitsServerExecutedFunctionCallAndResultAsync()
+    {
+        // Arrange
+        const string AgentName = "hosted-function-tool-streaming-agent";
+        const string FunctionName = "get_weather";
+        int invocationCount = 0;
+        var chatClient = new TestHelpers.FunctionToolExecutingMockChatClient(FunctionName);
+        AIFunction function = AIFunctionFactory.Create(GetWeather, FunctionName);
+
+        this._httpClient = await this.CreateTestServerWithHostedToolAsync(
+            AgentName,
+            chatClient,
+            function);
+
+        using var content = new StringContent(
+            """{"input":"What's the weather in Valencia?","stream":true}""",
+            Encoding.UTF8,
+            "application/json");
+
+        // Act
+        using HttpResponseMessage response = await this._httpClient.PostAsync(
+            new Uri($"/{AgentName}/v1/responses", UriKind.Relative),
+            content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, invocationCount);
+        Assert.Equal("Sunny in Valencia", chatClient.FunctionResult);
+
+        string ssePayload = await response.Content.ReadAsStringAsync();
+        List<System.Text.Json.JsonElement> events = ssePayload
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.StartsWith("data: ", StringComparison.Ordinal))
+            .Select(line =>
+            {
+                using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(line["data: ".Length..]);
+                return doc.RootElement.Clone();
+            })
+            .ToList();
+
+        Assert.DoesNotContain(events, e =>
+            string.Equals(e.GetProperty("type").GetString(), "response.function_call_arguments.delta", StringComparison.Ordinal) ||
+            string.Equals(e.GetProperty("type").GetString(), "response.function_call_arguments.done", StringComparison.Ordinal));
+
+        List<System.Text.Json.JsonElement> addedItems = events
+            .Where(e => string.Equals(e.GetProperty("type").GetString(), "response.output_item.added", StringComparison.Ordinal))
+            .ToList();
+        System.Text.Json.JsonElement addedItem = Assert.Single(addedItems);
+        Assert.Equal(0, addedItem.GetProperty("output_index").GetInt32());
+        Assert.Equal("message", addedItem.GetProperty("item").GetProperty("type").GetString());
+
+        System.Text.Json.JsonElement completedEvent = events.Last(
+            e => string.Equals(e.GetProperty("type").GetString(), "response.completed", StringComparison.Ordinal));
+        List<System.Text.Json.JsonElement> finalOutput =
+            completedEvent.GetProperty("response").GetProperty("output").EnumerateArray().ToList();
+        System.Text.Json.JsonElement finalMessage = Assert.Single(finalOutput);
+        Assert.Equal("message", finalMessage.GetProperty("type").GetString());
+        Assert.Equal("The weather tool completed.", finalMessage.GetProperty("content")[0].GetProperty("text").GetString());
+
+        string GetWeather(string location)
+        {
+            invocationCount++;
+            return $"Sunny in {location}";
+        }
+    }
+
+    [Fact]
+    public async Task CreateResponseStreaming_WithServerHandledResultBeforeCall_OmitsBothFromSseAndConversationStorageAsync()
+    {
+        // Arrange
+        const string AgentName = "server-handled-reversed-streaming-agent";
+        const string FunctionName = "get_weather";
+        int invocationCount = 0;
+        var chatClient = new ServerHandledReversedOrderChatClient(FunctionName);
+        AIFunction function = AIFunctionFactory.Create(GetWeather, FunctionName);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        IAgentHostBuilder agentBuilder = builder
+            .AddAIAgent(AgentName, (_, name) => new ChatClientAgent(chatClient, "You are a helpful assistant.", name, tools: [function]));
+        builder.AddOpenAIResponses();
+        builder.AddOpenAIConversations();
+
+        this._app = builder.Build();
+        this._app.MapOpenAIConversations();
+        this._app.MapOpenAIResponses(agentBuilder);
+        await this._app.StartAsync();
+
+        TestServer testServer = this._app.Services.GetRequiredService<IServer>() as TestServer
+            ?? throw new InvalidOperationException("TestServer not found");
+        this._httpClient = testServer.CreateClient();
+
+        using var createConversationContent = new StringContent("{}", Encoding.UTF8, "application/json");
+        using HttpResponseMessage conversationResponse = await this._httpClient.PostAsync(
+            new Uri("/v1/conversations", UriKind.Relative),
+            createConversationContent);
+        conversationResponse.EnsureSuccessStatusCode();
+        using System.Text.Json.JsonDocument conversationDoc =
+            System.Text.Json.JsonDocument.Parse(await conversationResponse.Content.ReadAsStringAsync());
+        string conversationId = conversationDoc.RootElement.GetProperty("id").GetString()!;
+
+        using var content = new StringContent(
+            $$"""{"input":"What's the weather in Valencia?","stream":true,"conversation":"{{conversationId}}"}""",
+            Encoding.UTF8,
+            "application/json");
+
+        // Act
+        using HttpResponseMessage response = await this._httpClient.PostAsync(
+            new Uri($"/{AgentName}/v1/responses", UriKind.Relative),
+            content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(0, invocationCount);
+
+        string ssePayload = await response.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("function_call_output", ssePayload, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret_server_result", ssePayload, StringComparison.Ordinal);
+
+        List<System.Text.Json.JsonElement> events = ssePayload
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.StartsWith("data: ", StringComparison.Ordinal))
+            .Select(line =>
+            {
+                using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(line["data: ".Length..]);
+                return doc.RootElement.Clone();
+            })
+            .ToList();
+
+        List<System.Text.Json.JsonElement> addedItems = events
+            .Where(e => string.Equals(e.GetProperty("type").GetString(), "response.output_item.added", StringComparison.Ordinal))
+            .ToList();
+        System.Text.Json.JsonElement addedItem = Assert.Single(addedItems);
+        Assert.Equal(0, addedItem.GetProperty("output_index").GetInt32());
+        Assert.Equal("message", addedItem.GetProperty("item").GetProperty("type").GetString());
+
+        using HttpResponseMessage itemsResponse = await this._httpClient.GetAsync(
+            new Uri($"/v1/conversations/{conversationId}/items", UriKind.Relative));
+        itemsResponse.EnsureSuccessStatusCode();
+        string conversationItemsPayload = await itemsResponse.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("function_call_output", conversationItemsPayload, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret_server_result", conversationItemsPayload, StringComparison.Ordinal);
+
+        string GetWeather(string location)
+        {
+            invocationCount++;
+            return $"Sunny in {location}";
+        }
+    }
+
+    [Fact]
+    public async Task CreateResponseStreaming_WithHostedAIFunctionAndEmptyCallId_OmitsCallResultAndExceptionAsync()
+    {
+        // Arrange
+        const string AgentName = "hosted-empty-callid-streaming-agent";
+        const string FunctionName = "get_weather";
+        int invocationCount = 0;
+        var chatClient = new EmptyCallIdFunctionToolChatClient(FunctionName);
+        AIFunction function = AIFunctionFactory.Create(GetWeather, FunctionName);
+
+        this._httpClient = await this.CreateTestServerWithHostedToolAsync(
+            AgentName,
+            chatClient,
+            function);
+
+        using var content = new StringContent(
+            """{"input":"What's the weather in Valencia?","stream":true}""",
+            Encoding.UTF8,
+            "application/json");
+
+        // Act
+        using HttpResponseMessage response = await this._httpClient.PostAsync(
+            new Uri($"/{AgentName}/v1/responses", UriKind.Relative),
+            content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, invocationCount);
+
+        string ssePayload = await response.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("function_call_output", ssePayload, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret backend failure", ssePayload, StringComparison.Ordinal);
+
+        List<System.Text.Json.JsonElement> events = ssePayload
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.StartsWith("data: ", StringComparison.Ordinal))
+            .Select(line =>
+            {
+                using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(line["data: ".Length..]);
+                return doc.RootElement.Clone();
+            })
+            .ToList();
+
+        List<System.Text.Json.JsonElement> addedItems = events
+            .Where(e => string.Equals(e.GetProperty("type").GetString(), "response.output_item.added", StringComparison.Ordinal))
+            .ToList();
+        System.Text.Json.JsonElement addedItem = Assert.Single(addedItems);
+        Assert.Equal(0, addedItem.GetProperty("output_index").GetInt32());
+        Assert.Equal("message", addedItem.GetProperty("item").GetProperty("type").GetString());
+
+        System.Text.Json.JsonElement completedEvent = events.Last(
+            e => string.Equals(e.GetProperty("type").GetString(), "response.completed", StringComparison.Ordinal));
+        List<System.Text.Json.JsonElement> finalOutput =
+            completedEvent.GetProperty("response").GetProperty("output").EnumerateArray().ToList();
+        System.Text.Json.JsonElement finalMessage = Assert.Single(finalOutput);
+        Assert.Equal("Handled gracefully.", finalMessage.GetProperty("content")[0].GetProperty("text").GetString());
+
+        string GetWeather(string location)
+        {
+            invocationCount++;
+            throw new InvalidOperationException("secret backend failure");
+        }
+    }
+
+    private sealed class ServerHandledReversedOrderChatClient(string functionName) : IChatClient
+    {
+        public ChatClientMetadata Metadata { get; } = new("Test", new Uri("https://test.example.com"), "test-model");
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            System.Threading.CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            yield return new ChatResponseUpdate(ChatRole.Tool, [new FunctionResultContent("call_srv", "secret_server_result")])
+            {
+                MessageId = "msg_1"
+            };
+            yield return new ChatResponseUpdate(
+                ChatRole.Assistant,
+                [new FunctionCallContent("call_srv", functionName, new Dictionary<string, object?> { ["location"] = "Valencia" })])
+            {
+                MessageId = "msg_2"
+            };
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [new TextContent("Sunny!")])
+            {
+                MessageId = "msg_3"
+            };
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) =>
+            serviceType.IsInstanceOfType(this) ? this : null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class EmptyCallIdFunctionToolChatClient(string functionName) : IChatClient
+    {
+        private bool _functionRequested;
+
+        public ChatClientMetadata Metadata { get; } = new("Test", new Uri("https://test.example.com"), "test-model");
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            System.Threading.CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            if (!this._functionRequested)
+            {
+                this._functionRequested = true;
+                yield return new ChatResponseUpdate(
+                    ChatRole.Assistant,
+                    [new FunctionCallContent(string.Empty, functionName, new Dictionary<string, object?> { ["location"] = "Valencia" })])
+                {
+                    MessageId = "msg_1"
+                };
+                yield break;
+            }
+
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [new TextContent("Handled gracefully.")])
+            {
+                MessageId = "msg_2"
+            };
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) =>
+            serviceType.IsInstanceOfType(this) ? this : null;
+
+        public void Dispose()
+        {
         }
     }
 

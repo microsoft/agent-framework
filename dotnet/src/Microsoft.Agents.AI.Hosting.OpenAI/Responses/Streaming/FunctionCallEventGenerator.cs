@@ -17,7 +17,10 @@ internal sealed class FunctionCallEventGenerator(
         int outputIndex,
         JsonSerializerOptions jsonSerializerOptions) : StreamingEventGenerator
 {
-    public override bool IsSupported(AIContent content) => content is FunctionCallContent;
+    private bool _hasEmitted;
+
+    public override bool IsSupported(AIContent content) =>
+        !this._hasEmitted && content is FunctionCallContent { InformationalOnly: false };
 
     public override IEnumerable<StreamingResponseEvent> ProcessContent(AIContent content)
     {
@@ -26,6 +29,12 @@ internal sealed class FunctionCallEventGenerator(
             throw new InvalidOperationException("FunctionCallEventGenerator only supports FunctionCallContent.");
         }
 
+        if (functionCallContent.InformationalOnly)
+        {
+            yield break;
+        }
+
+        this._hasEmitted = true;
         var item = functionCallContent.ToFunctionToolCallItemResource(idGenerator.GenerateFunctionCallId(), jsonSerializerOptions);
         yield return new StreamingOutputItemAdded
         {
