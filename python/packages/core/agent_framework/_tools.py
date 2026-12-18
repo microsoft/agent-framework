@@ -582,6 +582,8 @@ class _FunctionArgumentsChangedAfterApproval(Exception):
     """Signal that middleware changed an approval-bound invocation."""
 
     reason: str = "Function arguments changed after approval."
+    binding: dict[str, Any] | None = None
+    """The binding a replacement request records instead of asking the tool's binder again."""
 
     def __init__(self, arguments: Mapping[str, Any]) -> None:
         super().__init__(self.reason)
@@ -592,6 +594,12 @@ class _ApprovalTargetChanged(_FunctionArgumentsChangedAfterApproval):
     """Signal that an approved call now resolves to a different target than the one approved."""
 
     reason = "The approved target changed after approval."
+
+    def __init__(self, arguments: Mapping[str, Any], *, binding: Mapping[str, Any] | None = None) -> None:
+        super().__init__(arguments)
+        # The target the call resolves to now, which the replacement request must name; a binder
+        # could only see the call arguments, not the connection that verification resolved.
+        self.binding = copy.deepcopy(dict(binding)) if binding is not None else None
 
 
 _ApprovalBinder = Callable[[Mapping[str, Any]], "dict[str, Any] | None"]
@@ -637,7 +645,7 @@ def _verify_approval_binding(  # pyright: ignore[reportUnusedFunction]
         return
     approved = response.additional_properties.get(_APPROVAL_BINDING_KEY)
     if approved != expected:
-        raise _ApprovalTargetChanged(response.function_call.parse_arguments() or {})
+        raise _ApprovalTargetChanged(response.function_call.parse_arguments() or {}, binding=expected)
 
 
 @dataclass(frozen=True)
@@ -2793,8 +2801,13 @@ def _replacement_approval_request(
     arguments: Mapping[str, Any],
     tool: FunctionTool,
     reason: str = "Function arguments changed after approval.",
+    binding: Mapping[str, Any] | None = None,
 ) -> Content:
-    """Create a new approval generation for middleware-repaired arguments or a changed target."""
+    """Create a new approval generation for middleware-repaired arguments or a changed target.
+
+    *binding*, when given, is the target the call resolved to at verification and replaces the
+    binding the tool's binder would record.
+    """
     from ._types import Content
 
     call_id = function_call.call_id
@@ -2815,8 +2828,10 @@ def _replacement_approval_request(
         "_replacement_approval_request": True,
         "reason": reason,
     }
-    if (binding := _approval_binding(tool, repaired_call)) is not None:
-        additional_properties[_APPROVAL_BINDING_KEY] = binding
+    if binding is None:
+        binding = _approval_binding(tool, repaired_call)
+    if binding is not None:
+        additional_properties[_APPROVAL_BINDING_KEY] = copy.deepcopy(dict(binding))
     return Content.from_function_approval_request(
         id=request_id,
         function_call=repaired_call,
@@ -3063,7 +3078,9 @@ async def _auto_invoke_function(
         except _ApprovalTargetChanged as exc:
             raise MiddlewareTermination(
                 exc.reason,
-                result=_replacement_approval_request(function_call_content, exc.arguments, tool, exc.reason),
+                result=_replacement_approval_request(
+                    function_call_content, exc.arguments, tool, exc.reason, exc.binding
+                ),
             ) from exc
         except _FunctionArgumentValidationError as exc:
             return _function_argument_validation_error_result(function_call_content, exc, config)
@@ -3176,7 +3193,9 @@ async def _auto_invoke_function(
             except _FunctionArgumentsChangedAfterApproval as exc:
                 raise MiddlewareTermination(
                     exc.reason,
-                    result=_replacement_approval_request(function_call_content, exc.arguments, tool, exc.reason),
+                    result=_replacement_approval_request(
+                        function_call_content, exc.arguments, tool, exc.reason, exc.binding
+                    ),
                 ) from exc
         if middleware_context.result is not None:
             term_exc.result = _termination_result(function_call_content, middleware_context.result, middleware_context)
@@ -3184,7 +3203,7 @@ async def _auto_invoke_function(
     except _FunctionArgumentsChangedAfterApproval as exc:
         raise MiddlewareTermination(
             exc.reason,
-            result=_replacement_approval_request(function_call_content, exc.arguments, tool, exc.reason),
+            result=_replacement_approval_request(function_call_content, exc.arguments, tool, exc.reason, exc.binding),
         ) from exc
     except _FunctionArgumentValidationError as exc:
         return _function_argument_validation_error_result(function_call_content, exc, config, middleware_context)
