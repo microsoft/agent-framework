@@ -127,7 +127,7 @@ wheels = [
 
 [[package]]
 name = "agent-framework"
-version = "1.28.0"
+version = "1.29.0"
 source = { virtual = "." }
 dependencies = [
     { name = "agent-framework-core", extra = ["all"] },
@@ -209,7 +209,7 @@ test = [{ name = "agent-framework-orchestrations", editable = "packages/orchestr
 
 [[package]]
 name = "agent-framework-ag-ui"
-version = "1.8.3"
+version = "1.9.0"
 source = { editable = "packages/ag-ui" }
 dependencies = [
     { name = "ag-ui-protocol" },
@@ -457,7 +457,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-claude"
-version = "1.0.0b261215"
+version = "1.0.0b261218"
 source = { editable = "packages/claude" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -508,7 +508,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-core"
-version = "1.28.0"
+version = "1.29.0"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "msgspec" },
@@ -880,7 +880,7 @@ test = [
 
 [[package]]
 name = "agent-framework-foundry-hosting-responses"
-version = "1.0.0rc1"
+version = "1.0.0rc2"
 source = { editable = "packages/foundry_hosting_responses" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -996,7 +996,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-hosting-mcp"
-version = "1.0.0a261208"
+version = "1.0.0a261218"
 source = { editable = "packages/hosting-mcp" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1061,7 +1061,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-hyperlight"
-version = "1.0.0b261208"
+version = "1.0.0b261218"
 source = { editable = "packages/hyperlight" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1192,7 +1192,7 @@ test = [{ name = "openai", specifier = ">=2.25.0,<4" }]
 
 [[package]]
 name = "agent-framework-openai"
-version = "1.19.0"
+version = "1.19.1"
 source = { editable = "packages/openai" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1326,7 +1326,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-tools"
-version = "1.0.0b261208"
+version = "1.0.0b261218"
 source = { editable = "packages/tools" }
 dependencies = [
     { name = "agent-framework-core" },

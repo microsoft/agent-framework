@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.29.0] - 2026-12-18
+
+### Added
+- **agent-framework-core**: Set token, cost, and time budgets on `AgentLoopMiddleware`. Use loop signals to direct autonomous runs and communicate when they should stop ([#10823](https://github.com/microsoft/agent-framework/pull/10823), [#10817](https://github.com/microsoft/agent-framework/pull/10817)).
+- **agent-framework-core**: Include MCP server identity on tool and prompt telemetry spans ([#10783](https://github.com/microsoft/agent-framework/pull/10783)).
+- **agent-framework-tools**: Emit structured logs for shell execution ([#10800](https://github.com/microsoft/agent-framework/pull/10800)).
+- **samples**: Demonstrate autonomous loop budgets and signals ([#10823](https://github.com/microsoft/agent-framework/pull/10823), [#10817](https://github.com/microsoft/agent-framework/pull/10817)).
+
+### Changed
+- **agent-framework**: Pin the standard install to Core `1.29.0` and include the updated integration cohort.
+- **agent-framework-ag-ui**: Stop including executor input and completion data in executor `ACTIVITY_SNAPSHOT` events. Use workflow output or intermediate output events for results instead of reading `content.data` from activity events ([#10794](https://github.com/microsoft/agent-framework/pull/10794)).
+- **agent-framework-claude**: Send prompt text verbatim by default and require Claude Agent SDK `0.2.158` or later ([#10797](https://github.com/microsoft/agent-framework/pull/10797)).
+
+### Fixed
+- **agent-framework-core**, **agent-framework-openai**, **agent-framework-foundry-hosting-responses**: Keep streamed text and reasoning summary parts separate so completed parts and late citations apply to the correct part ([#10799](https://github.com/microsoft/agent-framework/pull/10799)).
+- **agent-framework-core**: Keep compaction summaries in their original history buckets and preserve their information-flow labels ([#10784](https://github.com/microsoft/agent-framework/pull/10784)).
+- **agent-framework-core**: Run turn-scoped `after_run` hooks only when a streaming loop exits cleanly ([#9818](https://github.com/microsoft/agent-framework/pull/9818)).
+- **agent-framework-core**: Serialize tuples as JSON-compatible lists, preserve numeric scores in `LocalEvaluator`, and quarantine corrupt session snapshots under bounded filenames ([#10374](https://github.com/microsoft/agent-framework/pull/10374), [#10383](https://github.com/microsoft/agent-framework/pull/10383), [#10372](https://github.com/microsoft/agent-framework/pull/10372)).
+- **agent-framework-ag-ui**: Check interrupt ownership for runs created by `workflow_factory` and preserve server error codes in `RUN_ERROR` events ([#10792](https://github.com/microsoft/agent-framework/pull/10792), [#10198](https://github.com/microsoft/agent-framework/pull/10198)).
+- **agent-framework-hosting-mcp**: Keep `$defs` references resolvable in wrapped workflow tool schemas ([#10367](https://github.com/microsoft/agent-framework/pull/10367)).
+- **agent-framework-hyperlight**: Require guest mount paths relative to `/input`. The optional `/input/` prefix remains valid ([#10821](https://github.com/microsoft/agent-framework/pull/10821)).
+- **agent-framework-tools**: Report syntax errors for malformed shell commands ([#10675](https://github.com/microsoft/agent-framework/pull/10675)).
+- **samples**: Retry HTTP `429` errors in the automatic-retry example ([#10068](https://github.com/microsoft/agent-framework/pull/10068)).
+
 ## [1.28.0] - 2026-12-15
 
 ### Added
@@ -2143,7 +2167,8 @@ Release candidate for **agent-framework-core** and **agent-framework-azure-ai** 
 
 For more information, see the [announcement blog post](https://devblogs.microsoft.com/foundry/introducing-microsoft-agent-framework-the-open-source-engine-for-agentic-ai-apps/).
 
-[Unreleased]: https://github.com/microsoft/agent-framework/compare/python-1.28.0...HEAD
+[Unreleased]: https://github.com/microsoft/agent-framework/compare/python-1.29.0...HEAD
+[1.29.0]: https://github.com/microsoft/agent-framework/compare/python-1.28.0...python-1.29.0
 [1.28.0]: https://github.com/microsoft/agent-framework/compare/python-1.27.0...python-1.28.0
 [1.27.0]: https://github.com/microsoft/agent-framework/compare/python-1.26.0...python-1.27.0
 [1.26.0]: https://github.com/microsoft/agent-framework/compare/python-1.25.0...python-1.26.0
