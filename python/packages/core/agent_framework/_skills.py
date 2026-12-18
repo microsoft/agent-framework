@@ -2863,8 +2863,11 @@ class SkillsProvider(ContextProvider):
             directory_path: str | None = None,
         ) -> str:
             # Verify the approved skill and connection before any directory I/O, so a changed target asks again.
-            await _verify_mcp_skill_approval(ctx, self._find_skill(skills, skill_name), _mcp_skill_directory_binding)
-            return await self._list_skill_directory(skills, skill_name, directory_path, context=ctx)
+            held = self._find_skill(skills, skill_name)
+            skill = await _verify_mcp_skill_approval(ctx, held, _mcp_skill_directory_binding)
+            return await self._list_skill_directory(
+                skills if skill is None or skill is held else [skill], skill_name, directory_path, context=ctx
+            )
 
         def _directory_approval_binding(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
             skill_name = arguments.get("skill_name")
@@ -5544,19 +5547,28 @@ class _ListedMCPSkill(MCPSkill):
         """Whether this dynamic skill's original Client advertises directory reads.
 
         A closed originating Client reports ``False`` so a cached skill does not abort tool
-        registration; :meth:`list_directory` still fails on a closed Client.
+        registration; :meth:`list_directory` still fails on a closed Client. A skill its source can
+        list again reports the capability of the source's current live connection instead, because an
+        approved directory read uses the skill as listed again there.
         """
         if not self._dynamic_resources or self._result_adapter_factory is not None:
             return False
+        client: Client | None = self._listing_client
         try:
             # The SDK has no public liveness check; ``Client.session`` raises RuntimeError once closed.
-            _ = self._listing_client.session
+            _ = client.session
         except RuntimeError:
-            return False
+            client = cast("Client | None", self._current_client()) if self._relist is not None else None
+            if client is None or client is self._listing_client:
+                return False
+            try:
+                _ = client.session
+            except RuntimeError:
+                return False
 
         from mcp.shared.skills import EXTENSION_ID
 
-        extensions = self._listing_client.server_capabilities.extensions
+        extensions = client.server_capabilities.extensions
         extension_settings = (extensions or {}).get(EXTENSION_ID)
         return isinstance(extension_settings, Mapping) and extension_settings.get("directoryRead") is True
 
