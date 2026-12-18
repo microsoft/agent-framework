@@ -1073,6 +1073,14 @@ class _FoundryToolboxSkill(Skill):
         return cast("str | None", getattr(self._skill, "server_name", None))
 
     @property
+    def skill_uri(self) -> str | None:
+        return cast("str | None", getattr(self._skill, "skill_uri", None))
+
+    @property
+    def requires_fresh_approval(self) -> bool:
+        return getattr(self._skill, "requires_fresh_approval", False) is True
+
+    @property
     def _result_adapter(self) -> Any:
         return getattr(self._skill, "_result_adapter", None)
 
