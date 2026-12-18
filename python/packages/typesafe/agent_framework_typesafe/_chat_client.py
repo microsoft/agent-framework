@@ -35,7 +35,9 @@ from agent_framework.exceptions import (
     ChatClientInvalidResponseException,
 )
 from agent_framework.observability import ChatTelemetryLayer
+from pydantic import BaseModel
 from typesafe_sdk import (
+    Asset,
     AsyncTypeSafeClient,
     ChoiceAnswer,
     Image,
@@ -250,7 +252,9 @@ class RawTypeSafeChatClient(BaseChatClient[TypeSafeChatOptions]):
 
             extra_headers = (
                 {_TYPESAFE_IMAGES_HEADER: "true"}
-                if self._state_has_images(state) or self._has_box_questions(questions)
+                if self._state_has_images(state)
+                or self._has_box_questions(questions)
+                or self._contains_asset(questions)
                 else None
             )
 
@@ -461,6 +465,21 @@ class RawTypeSafeChatClient(BaseChatClient[TypeSafeChatOptions]):
         return any(
             item.get("type") == "image" for message in state.get("messages", ()) for item in message.get("contents", ())
         )
+
+    @classmethod
+    def _contains_asset(cls, value: Any) -> bool:
+        """Return whether a question value holds an image asset, at any depth, as the SDK uploads every one."""
+        if isinstance(value, Asset):
+            return True
+        if isinstance(value, (str, bytes)):
+            return False
+        if isinstance(value, Mapping):
+            return any(cls._contains_asset(item) for item in cast(Mapping[Any, Any], value).values())
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return any(cls._contains_asset(item) for item in cast(Any, value))
+        if isinstance(value, BaseModel):
+            return any(cls._contains_asset(getattr(value, name)) for name in type(value).model_fields)
+        return False
 
     @staticmethod
     def _has_box_questions(questions: Questions) -> bool:
