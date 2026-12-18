@@ -2862,7 +2862,15 @@ class SkillsProvider(ContextProvider):
             skill_name: str,
             directory_path: str | None = None,
         ) -> str:
+            # Verify the approved server and skill before any directory I/O, so a changed target asks again.
+            _verify_approval_binding(ctx, _directory_approval_binding({"skill_name": skill_name}))
             return await self._list_skill_directory(skills, skill_name, directory_path, context=ctx)
+
+        def _directory_approval_binding(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+            skill_name = arguments.get("skill_name")
+            if not isinstance(skill_name, str):
+                return None
+            return _mcp_skill_directory_binding(self._find_skill(skills, skill_name))
 
         async def _run_script(
             ctx: FunctionInvocationContext,
@@ -2970,33 +2978,33 @@ class SkillsProvider(ContextProvider):
             ),
         ]
         if any(_supports_mcp_directory_listing(skill) for skill in skills):
-            tools.append(
-                FunctionTool(
-                    name=self.LIST_SKILL_DIRECTORY_TOOL_NAME,
-                    description=(
-                        "Lists the direct files and folders in a dynamic MCP skill directory. "
-                        "Use the returned file paths with read_skill_resource. "
-                        "This operation always requires separate approval."
-                    ),
-                    func=_list_directory,
-                    approval_mode="always_require",
-                    input_model={
-                        "type": "object",
-                        "properties": {
-                            "skill_name": {"type": "string", "description": "The name of the skill."},
-                            "directory_path": {
-                                "type": "string",
-                                "description": (
-                                    "A skill-relative directory path. Omit it or use an empty string "
-                                    "to list the skill root."
-                                ),
-                            },
+            list_directory_tool = FunctionTool(
+                name=self.LIST_SKILL_DIRECTORY_TOOL_NAME,
+                description=(
+                    "Lists the direct files and folders in a dynamic MCP skill directory. "
+                    "Use the returned file paths with read_skill_resource. "
+                    "This operation always requires separate approval."
+                ),
+                func=_list_directory,
+                approval_mode="always_require",
+                input_model={
+                    "type": "object",
+                    "properties": {
+                        "skill_name": {"type": "string", "description": "The name of the skill."},
+                        "directory_path": {
+                            "type": "string",
+                            "description": (
+                                "A skill-relative directory path. Omit it or use an empty string "
+                                "to list the skill root."
+                            ),
                         },
-                        "required": ["skill_name"],
-                        "additionalProperties": False,
                     },
-                )
+                    "required": ["skill_name"],
+                    "additionalProperties": False,
+                },
             )
+            _set_approval_binder(list_directory_tool, _directory_approval_binding)
+            tools.append(list_directory_tool)
         return tools
 
     @staticmethod
@@ -3228,6 +3236,20 @@ class SkillsProvider(ContextProvider):
 def _supports_mcp_directory_listing(skill: Skill) -> bool:
     """Return whether an extension-listed MCP skill, or a wrapper that forwards one, lists directories."""
     return getattr(skill, "supports_directory_listing", False) is True
+
+
+def _mcp_skill_directory_binding(skill: Skill | None) -> dict[str, Any] | None:
+    """Return the originating server label and SKILL.md URI a directory-read approval covers.
+
+    ``None`` means the skill cannot list directories now; an approval bound to a target is then
+    asked again rather than reused.
+    """
+    if skill is None or not _supports_mcp_directory_listing(skill):
+        return None
+    return {
+        "server_name": getattr(skill, "server_name", None),
+        "skill_uri": getattr(skill, "skill_uri", None),
+    }
 
 
 def _mcp_skill_load_binding(skill: Skill | None) -> dict[str, Any] | None:
