@@ -53,11 +53,13 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
+import weakref
 import zipfile
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
@@ -90,22 +92,30 @@ from yaml.nodes import MappingNode, Node, ScalarNode
 
 from ._feature_stage import ExperimentalFeature, experimental
 from ._filesystem import _is_link_or_reparse_point  # pyright: ignore[reportPrivateUsage]
-from ._mcp import _as_mcp_connection, _log_mcp_exception, _MCPConnection  # pyright: ignore[reportPrivateUsage]
+from ._mcp import (
+    _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,  # pyright: ignore[reportPrivateUsage]
+    _as_mcp_connection,  # pyright: ignore[reportPrivateUsage]
+    _log_mcp_exception,  # pyright: ignore[reportPrivateUsage]
+    _MCPConnection,  # pyright: ignore[reportPrivateUsage]
+)
 from ._middleware import FunctionInvocationContext
 from ._sessions import ContextProvider
 from ._telemetry import FeatureIndex, mark_feature_used
 from ._tools import (
+    _FRESH_APPROVAL_BINDING_KEY,  # pyright: ignore[reportPrivateUsage]
     _FUNCTION_RESULT_CARRIER_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
     ApprovalMode,
     FunctionTool,
+    _ApprovalTargetChanged,  # pyright: ignore[reportPrivateUsage]
     _FunctionResultAdapter,  # pyright: ignore[reportPrivateUsage]
     _FunctionResultCarrier,  # pyright: ignore[reportPrivateUsage]
+    _set_approval_binder,  # pyright: ignore[reportPrivateUsage]
+    _verify_approval_binding,  # pyright: ignore[reportPrivateUsage]
 )
 from ._types import SKILL_CONTEXT_NAME_KEY
 
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
-    from mcp.client.extensions.skills import SkillsClient
     from mcp.shared.skills import Skill as MCPListedSkill
     from mcp.types import ReadResourceResult
 
@@ -2164,6 +2174,14 @@ class SkillsProvider(ContextProvider):
     ``approval_mode="never_require"`` and are not surfaced as approval requests;
     the auto-approval rules only apply to tools that still require approval).
 
+    Loading a dynamic MCP skill (one listed with ``resources: "dynamic"``) needs a
+    fresh, one-time approval: :class:`~agent_framework.ToolApprovalMiddleware`
+    neither records a standing approval for it nor satisfies it from standing or
+    automatic approval rules, including the two rules above. If the name resolves
+    to a different skill by the time the approved call runs, approval is requested
+    again. ``disable_load_skill_approval`` still opts ``load_skill`` out of approval
+    entirely, including for dynamic skills.
+
     Examples:
         File-based factory (recommended for single-source file skills):
 
@@ -2763,8 +2781,19 @@ class SkillsProvider(ContextProvider):
             A list of :class:`FunctionTool` instances.
         """
 
+        def _load_approval_binding(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+            skill_name = arguments.get("skill_name")
+            if not isinstance(skill_name, str):
+                return None
+            return _mcp_skill_load_binding(self._find_skill(skills, skill_name))
+
         async def _load(ctx: FunctionInvocationContext, skill_name: str) -> str:
-            return await self._load_skill(skills, skill_name, context=ctx)
+            # Verify the approved skill and connection before any read, so a different target asks for approval again.
+            held = self._find_skill(skills, skill_name)
+            skill = await _verify_mcp_skill_approval(ctx, held, _mcp_skill_load_binding)
+            return await self._load_skill(
+                skills if skill is None or skill is held else [skill], skill_name, context=ctx
+            )
 
         # The runtime kwargs these handlers forward come from the host's
         # ``agent.run(function_invocation_kwargs=...)``, never from the model. Two
@@ -2815,21 +2844,24 @@ class SkillsProvider(ContextProvider):
                 context=ctx,
             )
 
-        return [
-            FunctionTool(
-                name=self.LOAD_SKILL_TOOL_NAME,
-                description="Loads the full instructions for a specific skill.",
-                func=_load,
-                approval_mode=self._approval_mode(self._disable_load_skill_approval),
-                input_model={
-                    "type": "object",
-                    "properties": {
-                        "skill_name": {"type": "string", "description": "The name of the skill to load."},
-                    },
-                    "required": ["skill_name"],
-                    "additionalProperties": False,
+        load_tool = FunctionTool(
+            name=self.LOAD_SKILL_TOOL_NAME,
+            description="Loads the full instructions for a specific skill.",
+            func=_load,
+            approval_mode=self._approval_mode(self._disable_load_skill_approval),
+            input_model={
+                "type": "object",
+                "properties": {
+                    "skill_name": {"type": "string", "description": "The name of the skill to load."},
                 },
-            ),
+                "required": ["skill_name"],
+                "additionalProperties": False,
+            },
+        )
+        _set_approval_binder(load_tool, _load_approval_binding)
+
+        return [
+            load_tool,
             FunctionTool(
                 name=self.READ_SKILL_RESOURCE_TOOL_NAME,
                 description=("Reads a resource associated with a skill, such as references, assets, or dynamic data."),
@@ -3106,6 +3138,96 @@ class SkillsProvider(ContextProvider):
 
 
 # endregion
+
+
+def _mcp_skill_load_binding(skill: Skill | None) -> dict[str, Any] | None:
+    """Return the approval binding for loading *skill*, or ``None`` when ordinary approval applies.
+
+    A dynamic MCP skill can change between loads, so SEP-2640 calls for a fresh approval each time.
+    The binding marks the request as one-time and records the selected skill's URI and the MCP
+    connection it was listed on. The advertised server name is not unique, so the connection is bound
+    through an opaque token rather than by name.
+    """
+    if skill is None or getattr(skill, "requires_fresh_approval", False) is not True:
+        return None
+    return {
+        _FRESH_APPROVAL_BINDING_KEY: True,
+        "origin": getattr(skill, "_approval_origin", None),
+        "server_name": getattr(skill, "server_name", None),
+        "skill_uri": getattr(skill, "skill_uri", None),
+    }
+
+
+_MCP_CONNECTION_TOKENS: dict[int, tuple[weakref.ref[Any], str]] = {}
+
+
+def _mcp_connection_token(client: Any) -> str | None:
+    """Return an opaque random token naming one live MCP Client, or `None` for no Client.
+
+    The token carries no endpoint, header, or credential data. A reconnect, including one caused
+    by a changed caller identity at the same URL, creates a new Client and therefore a new token.
+    """
+    if client is None:
+        return None
+    key = id(client)
+    entry = _MCP_CONNECTION_TOKENS.get(key)
+    if entry is not None and entry[0]() is client:
+        return entry[1]
+
+    def _forget(ref: weakref.ref[Any]) -> None:
+        if _MCP_CONNECTION_TOKENS.get(key, (None, ""))[0] is ref:
+            del _MCP_CONNECTION_TOKENS[key]
+
+    token = f"connection:{secrets.token_hex(16)}"
+    _MCP_CONNECTION_TOKENS[key] = (weakref.ref(client, _forget), token)
+    return token
+
+
+async def _verify_mcp_skill_approval(
+    context: FunctionInvocationContext,
+    skill: Skill | None,
+    binder: Callable[[Skill | None], dict[str, Any] | None],
+) -> Skill | None:
+    """Check an approved call against the skill and connection it resolves to now, before any I/O.
+
+    *binder* returns the approval binding for a skill. The resolved *skill*'s connection token is
+    replaced by the token of the connection an operation would use now, so an approval recorded on
+    one connection is asked again on another, and the new request names the current connection.
+
+    Returns:
+        The skill to operate on: *skill*, or, when *skill* is held from a replaced connection and the
+        approval names the current one, the same skill listed again on the current connection.
+
+    Raises:
+        ValueError: If the source has no connection, or the approved skill is not listed unchanged on
+            the connection the approval names.
+    """
+    binding = binder(skill)
+    current_origin = getattr(skill, "_current_approval_origin", None)
+    if context.metadata.get("approval_response") is None:
+        return skill
+    if binding is None or binding.get("origin") is None or current_origin is None:
+        _verify_approval_binding(context, binding)
+        return skill
+    origin = await current_origin()
+    if origin is None:
+        raise ValueError("The MCP skills source has no connection.")
+    _verify_approval_binding(context, {**binding, "origin": origin})
+    if origin == binding["origin"]:
+        return skill
+
+    # The approval names the current connection, but this skill was listed on a replaced one, and a
+    # listed skill never reads through another connection. Use its listing on the current connection.
+    on_current = getattr(skill, "_on_current_connection", None)
+    current_skill = await on_current() if on_current is not None else None
+    if current_skill is None:
+        raise ValueError("The approved MCP skill is not listed on the current connection; list skills again.")
+    try:
+        _verify_approval_binding(context, binder(current_skill))
+    except _ApprovalTargetChanged as ex:
+        # Asking again would name this held skill's binding once more, so fail instead of looping.
+        raise ValueError("The approved MCP skill changed on the current connection; list skills again.") from ex
+    return current_skill
 
 
 def _create_script_element(script: SkillScript) -> str:
@@ -5022,7 +5144,7 @@ def _drop_current_directory_segments(normalized: str) -> str:
 
 
 class _ListedMCPSkill(MCPSkill):
-    """Retain a static Skills-extension descriptor and borrow its originating Client.
+    """Retain a Skills-extension descriptor and borrow its originating Client.
 
     Construction performs no I/O and does not discover or enable extensions.
     :class:`MCPSkillsSource` supplies a descriptor returned by ``skills/list`` and
@@ -5030,11 +5152,17 @@ class _ListedMCPSkill(MCPSkill):
     a connection provider to a replacement connection. Its content cache and
     manifest belong only to this descriptor on this connection.
 
+    A static manifest restricts supporting reads to its exact URIs. A ``dynamic``
+    manifest has no list, so supporting files within the skill directory are read
+    on demand. The root ``SKILL.md`` is only available through ``get_content``.
+
     Advertised fields other than name and description remain opaque, including
     allowed-tools: server metadata never grants tool permissions.
     """
 
     selection_alias: str | None = None
+    _relist: Callable[[], Awaitable[Sequence[Skill]]] | None = None
+    """Lists the source's skills again on the connection it uses now; set by :class:`MCPSkillsSource`."""
 
     def __init__(
         self,
@@ -5043,14 +5171,18 @@ class _ListedMCPSkill(MCPSkill):
         server_name: str | None,
         client: Client,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+        _current_client: Callable[[], Any] | None = None,
     ) -> None:
         self._advertised_skill = advertised_skill.model_copy(deep=True)
+        self._origin = _mcp_connection_token(client)
+        # The connection a later operation would select; a fixed skill only ever has its listing Client.
+        self._current_client: Callable[[], Any] = _current_client or (lambda: client)
         resources = self._advertised_skill.resources
-        if resources == "dynamic":
-            raise ValueError("Listed MCP skills require a static resource manifest.")
-
+        self._dynamic_resources = resources == "dynamic"
         self._server_name = server_name
-        self._resource_uris = frozenset(resource.uri for resource in resources)
+        self._resource_uris: frozenset[str] | None = (
+            None if resources == "dynamic" else frozenset(resource.uri for resource in resources)
+        )
         super().__init__(
             frontmatter=SkillFrontmatter(
                 name=self._advertised_skill.frontmatter["name"],
@@ -5076,18 +5208,65 @@ class _ListedMCPSkill(MCPSkill):
         """Return the advertised SKILL.md URI on the originating connection."""
         return self._skill_md_uri
 
+    @property
+    def requires_fresh_approval(self) -> bool:
+        """Whether loading this skill needs a fresh, one-time approval because its content is dynamic."""
+        return self._dynamic_resources
+
+    @property
+    def _approval_origin(self) -> str | None:
+        """Return the opaque token of the MCP connection this skill was listed on, for approval bindings."""
+        return self._origin
+
+    async def _current_approval_origin(self) -> str | None:
+        """Return the token of the connection an operation would use now, or ``None`` without one.
+
+        It differs from :attr:`_approval_origin` once the source has moved to another connection.
+        """
+        return _mcp_connection_token(self._current_client())
+
+    async def _on_current_connection(self) -> _ListedMCPSkill | None:
+        """Return this skill as listed on the connection the source uses now, or ``None`` if not listed there.
+
+        A listed skill never reads through another connection, so a skill held from a replaced
+        connection is listed again rather than redirected.
+        """
+        current = await self._current_approval_origin()
+        if current == self._origin:
+            return self
+        if current is None or self._relist is None:
+            return None
+        for skill in await self._relist():
+            if (
+                isinstance(skill, _ListedMCPSkill)
+                and skill._origin == current
+                and skill.skill_uri == self.skill_uri
+                and skill.frontmatter.name == self.frontmatter.name
+            ):
+                # Keep the label the model selected, which the new listing may not have assigned.
+                skill.selection_alias = self.selection_alias
+                return skill
+        return None
+
     async def get_content(self) -> str:
-        """Fetch SKILL.md only when its exact URI is in the static manifest.
+        """Fetch SKILL.md, requiring exact manifest membership for static descriptors.
 
         Raises:
             ValueError: If the advertised SKILL.md URI is absent from the static manifest.
         """
-        if self._skill_md_uri not in self._resource_uris:
+        if not self._dynamic_resources and (
+            self._resource_uris is None or self._skill_md_uri not in self._resource_uris
+        ):
             raise ValueError(f"MCP skill URI '{self._skill_md_uri}' is not present in its static resource manifest.")
         return await super().get_content()
 
     async def get_resource(self, name: str) -> SkillResource | None:
-        """Fetch a relative resource only when its exact URI is in the static manifest."""
+        """Fetch a safe relative resource, requiring exact manifest membership for static descriptors.
+
+        Dynamic descriptors have no manifest, so supporting files are read on demand,
+        with each path segment percent-encoded. The root SKILL.md and its aliases are
+        not supporting resources.
+        """
         if not name or not name.strip():
             return None
 
@@ -5095,6 +5274,18 @@ class _ListedMCPSkill(MCPSkill):
         if normalized is None:
             return None
         normalized = _drop_current_directory_segments(normalized)
+
+        # Classify the decoded path without changing the URI sent to the server.
+        path = _fully_unquote(re.split(r"[?#]", normalized, maxsplit=1)[0])
+        if path is not None:
+            segments = [segment for segment in path.split("/") if segment not in ("", ".")]
+            if segments == [self._SKILL_MD_SUFFIX]:
+                logger.debug("Rejecting a supporting read of MCP skill instructions; use load_skill instead.")
+                return None
+
+        if self._resource_uris is None:
+            path = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", normalized)
+            return await self._read_resource(self._skill_root_uri + quote(path, safe="/%"), name)
 
         escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
         raw = self._skill_root_uri + normalized
@@ -5129,6 +5320,9 @@ _DEFAULT_ARCHIVE_MAX_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 
 _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 """Default maximum total uncompressed size, in bytes, of all files extracted from an archive skill."""
+
+_DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS: Final[int] = 10
+"""Default total time allowed for retrieving the MCP skills catalog."""
 
 _ARCHIVE_READ_BUFFER_SIZE: Final[int] = 81920
 
@@ -5613,9 +5807,15 @@ class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
     When the Client registered the SDK ``Skills()`` extension and the server
-    advertises it, discovery uses ``skills/list``. Listed skills read only the
-    URIs in their static manifest; skills with a ``dynamic`` manifest are skipped.
-    Extension errors propagate without falling back to the legacy index.
+    advertises it, discovery uses ``skills/list``. Listed skills with a static
+    manifest read only its exact URIs. Skills with a ``dynamic`` manifest read
+    any safe relative path within their skill directory on demand, without
+    listing files in advance. Extension errors propagate without falling back
+    to the legacy index.
+
+    Skills catalog discovery publishes at most 1,000 entries per fetch by
+    default; ``None`` disables the limit. The MCP SDK fetches every page before
+    the limit applies, so it bounds what is published, not network traffic.
 
     Otherwise, the source falls back to the deprecated SEP-2640 ``skill://index.json``
     resource and constructs one :class:`Skill` per index entry. This fallback is a
@@ -5695,7 +5895,10 @@ class MCPSkillsSource(SkillsSource):
         ("zip-slip") and decompression bombs, but the skill *content* is still
         untrusted. A matching digest proves consistency with the index, not
         trustworthiness: a server controlling both the index and archive can
-        replace both, or omit the digest.
+        replace both, or omit the digest. The SDK follows every page of the
+        ``skills/list`` catalog; a 10-second total timeout bounds the default
+        discovery time, but does not limit the catalog size or individual page
+        size. Disabling the timeout is appropriate only for trusted servers.
 
     Examples:
         .. code-block:: python
@@ -5720,6 +5923,8 @@ class MCPSkillsSource(SkillsSource):
         *,
         session_provider: Callable[[], Client | ClientSession] | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+        max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
+        mcp_skill_discovery_timeout: int | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS,
         archive_resource_extensions: tuple[str, ...] | None = None,
         archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH,
         archive_max_file_count: int = _DEFAULT_ARCHIVE_MAX_FILE_COUNT,
@@ -5745,6 +5950,16 @@ class MCPSkillsSource(SkillsSource):
                 or closes it.
             _result_adapter_factory: Private factory for adapting successful
                 MCP resource reads at the built-in skill tool boundary.
+            max_discovery_items: Maximum entries published per skills catalog
+                fetch. Defaults to 1,000; ``None`` disables the limit. The MCP SDK
+                fetches every page before the limit applies, so it bounds what
+                is published, not network traffic. Entries beyond the limit are
+                dropped with a warning.
+            mcp_skill_discovery_timeout: Maximum time in whole seconds for the SDK to fetch
+                the complete ``skills/list`` catalog, including all pages. Defaults
+                to 10 seconds; ``None`` disables the timeout and should be used only
+                with trusted servers. This bounds elapsed time, not the size or
+                number of entries fetched.
             archive_resource_extensions: Allowed file extensions for resources discovered
                 in ``archive``-type skills. When ``None`` (the default), the file-source
                 default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
@@ -5764,9 +5979,22 @@ class MCPSkillsSource(SkillsSource):
 
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are provided.
+                Also raised if *max_discovery_items* is non-positive or
+                *mcp_skill_discovery_timeout* is not a positive integer or ``None``.
         """
+        if max_discovery_items is not None and max_discovery_items <= 0:
+            raise ValueError("max_discovery_items must be positive or None.")
+        if mcp_skill_discovery_timeout is not None and (
+            isinstance(mcp_skill_discovery_timeout, bool)
+            or not isinstance(mcp_skill_discovery_timeout, int)
+            or mcp_skill_discovery_timeout <= 0
+        ):
+            raise ValueError("mcp_skill_discovery_timeout must be a positive integer or None.")
+
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
         self._result_adapter_factory = _result_adapter_factory
+        self._max_discovery_items = max_discovery_items
+        self._mcp_skill_discovery_timeout = mcp_skill_discovery_timeout
         self._archive_loader = _ArchiveEntryLoader(
             resource_extensions=archive_resource_extensions,
             resource_search_depth=archive_resource_search_depth,
@@ -5792,12 +6020,16 @@ class MCPSkillsSource(SkillsSource):
 
         Returns:
             A list of discovered :class:`Skill` instances.
+
+        Raises:
+            TimeoutError: If fetching the complete ``skills/list`` catalog exceeds
+                *mcp_skill_discovery_timeout*.
         """
         mark_feature_used(FeatureIndex.CORE_MCP_SKILLS_SOURCE)
         connection = self._connection_provider()
         skills_client = connection.skills_extension()
         if skills_client is not None and connection.client is not None:
-            return await self._get_listed_skills(skills_client, connection.client)
+            return await self._get_listed_skills(connection.client)
 
         # Deprecated compatibility fallback; remove with ClientSession support in vNext.
         # Reuse the connection that was checked for Skills so discovery stays on one server.
@@ -5838,10 +6070,10 @@ class MCPSkillsSource(SkillsSource):
         logger.info("Successfully loaded %d skills from MCP server", len(skills))
         return skills
 
-    async def _get_listed_skills(self, skills_client: SkillsClient, client: Client) -> list[Skill]:
+    async def _get_listed_skills(self, client: Client) -> list[Skill]:
         """List skills through the negotiated extension without falling back to the legacy index."""
         try:
-            advertised_skills = await skills_client.list_skills()
+            advertised_skills = await self._list_skills_pages(client)
         except Exception as ex:
             _log_mcp_exception(
                 logging.WARNING,
@@ -5855,24 +6087,16 @@ class MCPSkillsSource(SkillsSource):
 
         server_info = client.server_info
         server_name = server_info.name if server_info is not None else None
+
         skills: dict[tuple[str, str], _ListedMCPSkill] = {}
         for advertised_skill in advertised_skills:
-            if advertised_skill.resources == "dynamic":
-                from .observability import OBSERVABILITY_SETTINGS
-
-                if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
-                    logger.warning(
-                        "Skipping MCP skill '%s': dynamic resource manifests are not supported.", advertised_skill.uri
-                    )
-                else:
-                    logger.warning("Skipping an MCP skill: dynamic resource manifests are not supported.")
-                continue
             try:
                 skill = _ListedMCPSkill(
                     advertised_skill,
                     server_name=server_name,
                     client=client,
                     _result_adapter_factory=self._result_adapter_factory,
+                    _current_client=lambda: self._connection_provider().client,
                 )
             except Exception as ex:
                 _log_mcp_exception(
@@ -5892,8 +6116,14 @@ class MCPSkillsSource(SkillsSource):
             logger.info("Loaded MCP skill: %s", skill.frontmatter.name)
 
         self._assign_selection_aliases(skills.values())
+        for skill in skills.values():
+            skill._relist = self._relist_skills  # pyright: ignore[reportPrivateUsage]
         logger.info("Successfully listed %d skills from MCP server", len(skills))
         return list(skills.values())
+
+    async def _relist_skills(self) -> list[Skill]:
+        """List skills again on the connection this source uses now."""
+        return await self.get_skills(SkillsSourceContext(agent=cast("SupportsAgentRun", None)))
 
     @staticmethod
     def _assign_selection_aliases(skills: Collection[_ListedMCPSkill]) -> None:
@@ -5919,6 +6149,35 @@ class MCPSkillsSource(SkillsSource):
                     shared = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], pairs))
                     width = max(width, shared + 1)
             skill.selection_alias = "/".join(reversed(parts[:width])) if width <= len(parts) else skill.skill_uri
+
+    async def _list_skills_pages(self, client: Client) -> list[MCPListedSkill]:
+        """Fetch the complete skills catalog through the SDK, then apply the publication cap.
+
+        The SDK follows every page, rejects repeated cursors, and keeps the first copy of a
+        duplicate URI. The overall timeout prevents unbounded pagination, but does not limit
+        the number of items or the size of an individual page. If ``list_skills`` ever supports
+        limits, prefer those SDK controls over a MAF-owned pagination loop.
+        """
+        from mcp.client.extensions.skills import Skills
+
+        timeout_scope = asyncio.timeout(self._mcp_skill_discovery_timeout)
+        try:
+            async with timeout_scope:
+                skills = await client.extension(Skills).list_skills()
+        except TimeoutError as ex:
+            if not timeout_scope.expired():
+                raise
+            timeout = self._mcp_skill_discovery_timeout
+            raise TimeoutError(f"MCP skills discovery exceeded mcp_skill_discovery_timeout={timeout} seconds.") from ex
+
+        if self._max_discovery_items is not None and len(skills) > self._max_discovery_items:
+            logger.warning(
+                "MCP skills discovery returned %d skills; publishing the first %d (max_discovery_items).",
+                len(skills),
+                self._max_discovery_items,
+            )
+            skills = skills[: self._max_discovery_items]
+        return skills
 
     async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
         """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
