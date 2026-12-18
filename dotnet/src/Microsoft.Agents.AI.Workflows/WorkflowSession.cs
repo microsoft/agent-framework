@@ -317,6 +317,18 @@ internal sealed class WorkflowSession : AgentSession
             }
         }
 
+        // On a resume, a host can also send back the conversation it already had, as AG-UI clients do on every
+        // run. Only the messages after the last assistant message are new input: the earlier ones are already in
+        // the workflow, and forwarding them would start another turn while the resumed one continues.
+        if (externalResponses.Count > 0)
+        {
+            int lastAssistantMessage = regularMessages.FindLastIndex(message => message.Role == ChatRole.Assistant);
+            if (lastAssistantMessage >= 0)
+            {
+                regularMessages.RemoveRange(0, lastAssistantMessage + 1);
+            }
+        }
+
         // Send regular messages first so response handlers can merge them with responses.
         bool hasRegularMessages = regularMessages.Count > 0;
         if (hasRegularMessages)

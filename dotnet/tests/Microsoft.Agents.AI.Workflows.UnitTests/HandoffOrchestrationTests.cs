@@ -1159,9 +1159,11 @@ public class HandoffOrchestrationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Handoffs_AsAgent_ApprovalResponse_ResumesTheAgentHoldingTheRequestWithoutANewTurnAsync(bool sendRequestBack)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Handoffs_AsAgent_ApprovalResponse_ResumesTheAgentHoldingTheRequestWithoutANewTurnAsync(bool sendRequestBack, bool sendHistoryBack)
     {
         const string BookTableCallId = "call_book_1";
         const string BookTableName = "BookTable";
@@ -1215,10 +1217,20 @@ public class HandoffOrchestrationTests
         Assert.Equal(BookTableCallId, request.ToolCall.CallId);
         Assert.Equal(0, bookTableCallCount);
 
-        // A host can send the answered request back along with the answer, as the AG-UI hosting does on a resume.
-        List<ChatMessage> resumeMessages = sendRequestBack
-            ? [new ChatMessage(ChatRole.Assistant, [new ToolApprovalRequestContent(request.RequestId, request.ToolCall)])]
-            : [];
+        // A host can send back the conversation so far and the answered request along with the answer, as an
+        // AG-UI client and the AG-UI hosting do on a resume.
+        List<ChatMessage> resumeMessages = [];
+        if (sendHistoryBack)
+        {
+            resumeMessages.Add(new ChatMessage(ChatRole.User, "Book a table."));
+            resumeMessages.Add(new ChatMessage(ChatRole.Assistant, [request.ToolCall]));
+        }
+
+        if (sendRequestBack)
+        {
+            resumeMessages.Add(new ChatMessage(ChatRole.Assistant, [new ToolApprovalRequestContent(request.RequestId, request.ToolCall)]));
+        }
+
         resumeMessages.Add(new ChatMessage(ChatRole.User, [request.CreateResponse(approved: true)]));
 
         AgentResponse resumed = await workflowAgent.RunAsync(resumeMessages, session);
