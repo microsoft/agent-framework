@@ -51,6 +51,7 @@ from agent_framework._compaction import (
     GROUP_ID_KEY,
     GROUP_TOKEN_COUNT_KEY,
 )
+from agent_framework._harness._loop_budget import _tokens  # pyright: ignore[reportPrivateUsage]
 from agent_framework._types import (
     _MODEL_OUTPUT_KIND_KEY,
     _append_instructions,
@@ -5469,6 +5470,42 @@ def test_cumulative_usage_projector_append_only_completion_then_replace() -> Non
         )
     )
     assert replace.contents[0].usage_details == {"input_token_count": 25}
+
+
+def test_cumulative_usage_projector_preserves_unreported_totals() -> None:
+    projector = _CumulativeUsageProjector()
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 10, "output_token_count": 1, "total_token_count": None},
+                    merge_mode="append",
+                ),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    second = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": None},
+                    merge_mode="append",
+                ),
+            ]
+        )
+    )
+    response = ChatResponse.from_updates([first, second])
+
+    assert second.contents[0].merge_mode == "replace"
+    assert response.usage_details is not None
+    assert response.usage_details == {
+        "input_token_count": 30,
+        "output_token_count": 3,
+        "total_token_count": None,
+    }
+    assert _tokens(response.usage_details) == 33
 
 
 def test_response_metadata_merges_namespaces_with_incoming_values_winning() -> None:

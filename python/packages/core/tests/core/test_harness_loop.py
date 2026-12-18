@@ -2012,7 +2012,10 @@ async def test_streaming_loop_budget_aborts_without_releasing_partial_approval(s
                 if self.call_count == 1:
                     return
                 yield ChatResponseUpdate(contents=[Content.from_usage({"total_token_count": 6}, merge_mode="replace")])
-                yield ChatResponseUpdate(contents=[Content.from_usage({"total_token_count": 1})])
+                yield ChatResponseUpdate(
+                    response_id="consumer-stall" if stall == "consumer" else None,
+                    contents=[Content.from_usage({"total_token_count": 1})],
+                )
                 yield ChatResponseUpdate(contents=[_approval_request_content()])
                 if stall == "read":
                     await blocker.wait()
@@ -2052,13 +2055,7 @@ async def test_streaming_loop_budget_aborts_without_releasing_partial_approval(s
     with pytest.raises(AgentLoopBudgetTimeoutError) as raised:
         async for update in response_stream:
             seen_requests.extend(update.user_input_requests)
-            contents = update.contents
-            if (
-                stall == "consumer"
-                and contents
-                and contents[0].type == "usage"
-                and (contents[0].usage_details or {}).get("total_token_count") == 1
-            ):
+            if stall == "consumer" and update.response_id == "consumer-stall":
                 await asyncio.sleep(duration + 0.05)
 
     assert isinstance(raised.value, TimeoutError)
