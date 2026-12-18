@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **agent-framework-hosting-mcp**: Keep `$defs` references resolvable in wrapped workflow tool schemas ([#10367](https://github.com/microsoft/agent-framework/pull/10367)).
 - **agent-framework-hyperlight**: Require guest mount paths relative to `/input`. The optional `/input/` prefix remains valid ([#10821](https://github.com/microsoft/agent-framework/pull/10821)).
 - **agent-framework-tools**: Report syntax errors for malformed shell commands ([#10675](https://github.com/microsoft/agent-framework/pull/10675)).
+- **agent-framework-tools**: Report repeated native-command exit codes correctly in persistent PowerShell sessions ([#9658](https://github.com/microsoft/agent-framework/pull/9658)).
 - **samples**: Retry HTTP `429` errors in the automatic-retry example ([#10068](https://github.com/microsoft/agent-framework/pull/10068)).
 
 ## [1.28.0] - 2026-12-15
