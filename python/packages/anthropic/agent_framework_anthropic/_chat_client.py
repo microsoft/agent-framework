@@ -317,9 +317,12 @@ def _forbid_additional_properties(node: Any) -> None:
 
     Anthropic structured outputs only support ``additionalProperties: false``, including on
     nested models in ``$defs``, so a missing, ``true`` or schema-valued one (a map such as
-    ``dict[str, str]``) is replaced, as the Anthropic SDK's ``transform_schema`` does. Maps of
-    names to schemas (``properties``, ``$defs``) are walked as maps, so a field named
-    ``properties`` or ``type`` is not mistaken for a schema.
+    ``dict[str, str]``) is replaced, as the Anthropic SDK's ``transform_schema`` does. Only
+    schemas whose ``type`` is or includes ``object`` are closed, the same check the SDK uses: a
+    fragment without a type, such as an ``allOf`` part that only constrains one property, is left
+    open, because closing it would forbid the properties declared next to it. Maps of names to
+    schemas (``properties``, ``$defs``) are walked as maps, so a field named ``properties`` or
+    ``type`` is not mistaken for a schema.
     """
     if isinstance(node, list):
         for item in cast(list[Any], node):
@@ -329,8 +332,7 @@ def _forbid_additional_properties(node: Any) -> None:
         return
     schema = cast(dict[str, Any], node)
     schema_type = schema.get("type")
-    is_object = schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type)
-    if is_object or "properties" in schema:
+    if schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type):
         schema["additionalProperties"] = False
     for key, value in schema.items():
         if key in ("properties", "$defs", "definitions", "patternProperties"):

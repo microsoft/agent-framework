@@ -59,7 +59,7 @@ from anthropic.types.beta import (
     BetaWebSearchResultBlock,
     BetaWebSearchToolResultBlock,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from agent_framework_anthropic import AnthropicChatOptions, AnthropicClient, RawAnthropicClient
 from agent_framework_anthropic._chat_client import AnthropicSettings, _AnthropicRequestState
@@ -4841,6 +4841,29 @@ def test_prepare_response_format_nullable_nested_object(
     result = client._prepare_response_format(response_format)
 
     assert result["schema"]["properties"]["meta"]["additionalProperties"] is False
+
+
+def test_prepare_response_format_keeps_constraint_only_fragments_open(mock_anthropic_client: MagicMock) -> None:
+    """An allOf fragment without a type only adds constraints, so it is not closed; its object still is."""
+    client = create_test_anthropic_client(mock_anthropic_client)
+
+    class Contact(BaseModel):
+        model_config = ConfigDict(json_schema_extra={"allOf": [{"properties": {"email": {"pattern": "@"}}}]})
+
+        name: str
+        email: str
+
+    class Person(BaseModel):
+        contact: Contact
+
+    dict_format = {"schema": {"type": "object", "properties": {"contact": Contact.model_json_schema()}}}
+
+    from_model = client._prepare_response_format(Person)["schema"]["$defs"]["Contact"]
+    from_dict = client._prepare_response_format(dict_format)["schema"]["properties"]["contact"]
+
+    for contact in (from_model, from_dict):
+        assert contact["additionalProperties"] is False
+        assert "additionalProperties" not in contact["allOf"][0]
 
 
 async def test_prepare_options_uses_output_config_for_response_format(
