@@ -3,9 +3,32 @@
 [MAAI001]Microsoft.Agents.AI.ChatClientAgentOptions.PersistPartialMessagesOnCancellation.set -> void
 [MAAI001]Microsoft.Agents.AI.ChatClientAgentRunOptions.PersistPartialMessagesOnCancellation.get -> bool?
 [MAAI001]Microsoft.Agents.AI.ChatClientAgentRunOptions.PersistPartialMessagesOnCancellation.set -> void
+[MAAI001]Microsoft.Agents.AI.Compaction.CompactionMessageGroup.IsDerived.get -> bool
+[MAAI001]Microsoft.Agents.AI.Compaction.CompactionMessageIndex.ReplaceGroup(int index, Microsoft.Agents.AI.Compaction.CompactionGroupKind kind, System.Collections.Generic.IReadOnlyList<Microsoft.Extensions.AI.ChatMessage!>! messages, string? excludeReason = null) -> Microsoft.Agents.AI.Compaction.CompactionMessageGroup!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReducer
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.DefaultReducer.get -> Microsoft.Agents.AI.Compaction.ToolResultReducer?
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.MinimumPreservedGroups.get -> int
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.StageId.get -> string!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.ToolResultReducers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, Microsoft.Agents.AI.Compaction.ToolResultReducer!>!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.ToolResultReductionCompactionStrategy(Microsoft.Agents.AI.Compaction.ToolResultReducer! reducer, Microsoft.Agents.AI.Compaction.CompactionTrigger! trigger) -> void
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.ToolResultReductionCompactionStrategy(Microsoft.Agents.AI.Compaction.ToolResultReducer! reducer, Microsoft.Agents.AI.Compaction.CompactionTrigger! trigger, int minimumPreservedGroups, Microsoft.Agents.AI.Compaction.CompactionTrigger? target) -> void
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.ToolResultReductionCompactionStrategy(Microsoft.Agents.AI.Compaction.ToolResultReducer! reducer, Microsoft.Agents.AI.Compaction.CompactionTrigger! trigger, int minimumPreservedGroups, Microsoft.Agents.AI.Compaction.CompactionTrigger? target, string? stageId) -> void
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.ToolResultReductionCompactionStrategy(System.Collections.Generic.IReadOnlyDictionary<string!, Microsoft.Agents.AI.Compaction.ToolResultReducer!>! toolResultReducers, Microsoft.Agents.AI.Compaction.CompactionTrigger! trigger, int minimumPreservedGroups = 0, Microsoft.Agents.AI.Compaction.CompactionTrigger? target = null, Microsoft.Agents.AI.Compaction.ToolResultReducer? defaultReducer = null, string? stageId = null) -> void
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.CallId.get -> string!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.CreateReducedResult(object? reducedResult) -> Microsoft.Extensions.AI.FunctionResultContent!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.FunctionCall.get -> Microsoft.Extensions.AI.FunctionCallContent!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.FunctionResult.get -> Microsoft.Extensions.AI.FunctionResultContent!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.GetResultAsString() -> string?
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.Group.get -> Microsoft.Agents.AI.Compaction.CompactionMessageGroup!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.Index.get -> Microsoft.Agents.AI.Compaction.CompactionMessageIndex!
+[MAAI001]Microsoft.Agents.AI.Compaction.ToolResultReductionContext.ToolName.get -> string!
 [MAAI001]Microsoft.Agents.AI.InMemoryAgentSessionStore
 [MAAI001]Microsoft.Agents.AI.InMemoryAgentSessionStore.InMemoryAgentSessionStore() -> void
 [MAAI001]const Microsoft.Agents.AI.ChatClientAgent.PartialResponseMessageMarkerKey = "agent_framework.partial_response_message" -> string!
+[MAAI001]const Microsoft.Agents.AI.Compaction.ToolResultReductionCompactionStrategy.DefaultMinimumPreserved = 0 -> int
 [MAAI001]override Microsoft.Agents.AI.InMemoryAgentSessionStore.DeleteSessionAsync(Microsoft.Agents.AI.AIAgent! agent, Microsoft.Agents.AI.AgentSessionStoreKey! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 [MAAI001]override Microsoft.Agents.AI.InMemoryAgentSessionStore.GetSessionAsync(Microsoft.Agents.AI.AIAgent! agent, Microsoft.Agents.AI.AgentSessionStoreKey! key, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Microsoft.Agents.AI.AgentSession?>
 [MAAI001]override Microsoft.Agents.AI.InMemoryAgentSessionStore.SaveSessionAsync(Microsoft.Agents.AI.AIAgent! agent, Microsoft.Agents.AI.AgentSessionStoreKey! key, Microsoft.Agents.AI.AgentSession! session, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+[MAAI001]virtual Microsoft.Agents.AI.Compaction.ToolResultReducer.Invoke(Microsoft.Agents.AI.Compaction.ToolResultReductionContext! context, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask<Microsoft.Extensions.AI.FunctionResultContent?>

@@ -11,6 +11,7 @@ Samples demonstrating the [Harness AIContextProviders](../../../src/Microsoft.Ag
 | [Harness_Step03_DataProcessing](./Harness_Step03_DataProcessing/README.md) | Using FileAccessProvider to give an agent access to CSV data files for reading, analysis, and output generation |
 | [Harness_Step05_Loop](./Harness_Step05_Loop/README.md) | Wrapping a HarnessAgent with the LoopAgent decorator to re-invoke it until a configured LoopEvaluator (completion marker, predicate, AI judge, or approval-aware loop) decides to stop |
 | [Harness_Step06_Freehand](./Harness_Step06_Freehand/README.md) | Minimal Freehand-inspired harness (`ChatClientAgent` without `HarnessAgent`): one self-timed Docker `bash` tool, model-editable `transcript.jsonl` via `FileChatHistoryProvider`, and composable `UsageMeterChatClient` middleware on a synthetic .NET 11 ledger repair task |
+| [Harness_Step07_ToolResultReduction](./Harness_Step07_ToolResultReduction/README.md) | Configuring HarnessAgentOptions.CompactionStrategy with ToolResultReductionCompactionStrategy to reduce large structured tool results in-loop while preserving call/result parity and full stored chat history |
 
 ## Choosing a harness style
 
