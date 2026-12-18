@@ -26,7 +26,9 @@ from typesafe_sdk import (
     Choice,
     Image,
     Noul,
+    NoulCriteria,
     Questions,
+    Score,
     SystemOneResponse,
     TypeSafeAPIConnectionError,
     TypeSafeAPIResponseValidationError,
@@ -504,6 +506,54 @@ async def test_box_question_sends_opt_in_header_and_returns_box_answer() -> None
     assert answer.box.right == pytest.approx(0.95)
 
 
+SCORE_ANSWER: dict[str, Any] = {
+    "type": "score",
+    "score": 0.2,
+    "confidence": 0.8,
+    "legend": {0: "blurry", 1: "sharp"},
+    "probabilities": {0: 0.8, 1: 0.2},
+}
+
+
+def _question_with_image_asset(kind: str) -> Any:
+    image = Image(_PNG_1X1)
+    if kind == "noul-instructions":
+        return Noul(instructions=["Does this signature match the form?", image])
+    if kind == "noul-criteria":
+        return Noul(criteria=NoulCriteria(true=image))
+    if kind == "choice-criteria":
+        return Choice(criteria={"signed": image, "unsigned": None})
+    if kind == "choice-mapping":
+        return {"type": "choice", "criteria": {"signed": {"example": image}, "unsigned": None}}
+    return Score(criteria=["blurry", image])
+
+
+@pytest.mark.parametrize(
+    "kind", ["noul-instructions", "noul-criteria", "choice-criteria", "choice-mapping", "score-criteria"]
+)
+async def test_question_image_assets_trigger_opt_in_header_for_text_only_messages(kind: str) -> None:
+    # The SDK uploads every asset found in question instructions or criteria, even when the messages hold only text.
+    answers: dict[str, dict[str, Any]] = {
+        "noul": {"type": "noul", "noul": 0.9},
+        "choice": {
+            "type": "choice",
+            "choice": "signed",
+            "confidence": 0.9,
+            "probabilities": {"signed": 0.9, "unsigned": 0.1},
+        },
+        "score": SCORE_ANSWER,
+    }
+    stub = StubTypeSafeClient(response=make_response({"question": answers[kind.split("-")[0]]}))
+    client = make_client(stub)
+
+    await client.get_response(
+        [Message("user", ["Check the attached form."])],
+        options={"response_format": {"question": _question_with_image_asset(kind)}},
+    )
+
+    assert stub.calls[0]["extra_headers"] == {"TypeSafe-Danger-Zone-Images": "true"}
+
+
 async def test_text_only_requests_do_not_send_images_header() -> None:
     stub = StubTypeSafeClient()
     client = make_client(stub)
@@ -543,6 +593,43 @@ async def test_owned_client_sends_images_header_and_image_part() -> None:
         await client.get_response(
             [Message("user", ["Is the form signed?", Content.from_data(data=_PNG_1X1, media_type="image/png")])],
             options={"response_format": questions()},
+        )
+
+    headers, payload = received[0]
+    assert headers.get("typesafe-danger-zone-images") == "true"
+    assert _PNG_1X1 in payload
+
+
+async def test_owned_client_sends_images_header_for_question_image_asset() -> None:
+    received: list[tuple[dict[str, str], bytes]] = []
+    body = make_response({"signed": {"type": "noul", "noul": 0.9}}).model_dump_json().encode()
+
+    async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        headers: dict[str, str] = {}
+        while (line := await reader.readline()) not in (b"\r\n", b""):
+            name, _, value = line.decode("latin-1").partition(":")
+            headers[name.strip().lower()] = value.strip()
+        payload = await reader.readexactly(int(headers.get("content-length", "0")))
+        received.append((headers, payload))
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-typesafe-request-id: request-123\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_request, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        TypeSafeChatClient(api_key="configured-api-key", base_url=f"http://127.0.0.1:{port}") as client,
+    ):
+        await client.get_response(
+            [Message("user", ["Check the attached form."])],
+            options={"response_format": {"signed": Noul(instructions=["Is this form signed?", Image(_PNG_1X1)])}},
         )
 
     headers, payload = received[0]
