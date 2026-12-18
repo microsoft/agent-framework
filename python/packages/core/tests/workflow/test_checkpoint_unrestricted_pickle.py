@@ -626,6 +626,19 @@ def test_restricted_decode_blocks_zoneinfo_via_framework_alias():
         )
 
 
+def test_restricted_decode_blocks_private_zoneinfo_type_alias():
+    """Private aliases to ZoneInfo must not bypass its explicit allowlist requirement."""
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset())
+
+    with pytest.raises(pickle.UnpicklingError, match="blocked for type"):
+        unpickler.find_class(
+            "agent_framework._workflows._checkpoint_encoding",
+            "_ZONEINFO_TYPE",
+        )
+
+
 def test_restricted_decode_blocks_zoneinfo_without_explicit_opt_in():
     """ZoneInfo remains blocked unless zoneinfo:ZoneInfo is explicitly allowlisted."""
     from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler

@@ -108,6 +108,7 @@ _BLOCKED_FRAMEWORK_GLOBAL_KEYS: frozenset[str] = frozenset({
     "agent_framework._workflows._checkpoint_encoding:decode_checkpoint_value",
     "agent_framework._workflows._checkpoint_encoding:encode_checkpoint_value",
     "agent_framework._workflows._checkpoint_encoding:ZoneInfo",
+    "agent_framework._workflows._checkpoint_encoding:_ZONEINFO_TYPE",
 })
 
 # Built-in globals considered safe for checkpoint deserialization.
