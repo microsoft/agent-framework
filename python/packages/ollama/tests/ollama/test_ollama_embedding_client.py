@@ -1,5 +1,6 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+import asyncio
 import json
 import os
 from typing import Any
@@ -180,3 +181,57 @@ async def test_ollama_embedding_integration() -> None:
         assert isinstance(embedding.vector, list)
         assert len(embedding.vector) > 0
         assert all(isinstance(v, float) for v in embedding.vector)
+
+
+@pytest.mark.parametrize("injected", [False, True])
+async def test_ollama_embedding_client_context_ownership(injected: bool) -> None:
+    """Context exit and close() release only the connector-owned HTTP transport."""
+    sdk_client = AsyncClient(host="http://localhost:11434") if injected else None
+    kwargs: dict[str, Any] = {"client": sdk_client} if injected else {"host": "http://localhost:11434"}
+
+    with patch("agent_framework_ollama._embedding_client.AsyncClient", wraps=AsyncClient) as client_cls:
+        client = OllamaEmbeddingClient(model="nomic-embed-text", **kwargs)
+        if injected:
+            client_cls.assert_not_called()
+        else:
+            client_cls.assert_called_once()
+
+    with patch.object(client.client._client, "aclose", wraps=client.client._client.aclose) as aclose:
+        async with client as entered:
+            assert entered is client
+        await client.close()
+    assert aclose.await_count == (0 if injected else 1)
+    assert client.client._client.is_closed is not injected
+    assert "_owns_client" not in client.to_dict()
+    assert "_close_task" not in client.to_dict()
+    if sdk_client is not None:
+        await sdk_client._client.aclose()
+
+
+async def test_ollama_embedding_client_close_survives_a_cancelled_waiter() -> None:
+    """Cancelling one caller of close() must not cancel the transport teardown."""
+    client = OllamaEmbeddingClient(model="nomic-embed-text", host="http://localhost:11434")
+    teardown_started = asyncio.Event()
+    finish_teardown = asyncio.Event()
+
+    async def slow_aclose() -> None:
+        teardown_started.set()
+        await finish_teardown.wait()
+
+    with patch.object(client.client._client, "aclose", new_callable=AsyncMock, side_effect=slow_aclose) as aclose:
+        cancelled_waiter = asyncio.create_task(client.close())
+        await teardown_started.wait()
+        cancelled_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_waiter
+
+        # A later close() waits on the same teardown instead of starting another one.
+        later_waiter = asyncio.create_task(client.close())
+        await asyncio.sleep(0)
+        assert not later_waiter.done()
+        assert aclose.call_count == 1
+
+        finish_teardown.set()
+        await later_waiter
+        await client.close()
+    assert aclose.call_count == 1

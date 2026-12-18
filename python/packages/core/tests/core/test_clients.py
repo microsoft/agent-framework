@@ -18,6 +18,7 @@ from agent_framework import (
     SUMMARY_OF_MESSAGE_IDS_KEY,
     AgentTriggeredCompactionStrategy,
     BaseChatClient,
+    BaseEmbeddingClient,
     ChatMiddleware,
     ChatOptions,
     ChatResponse,
@@ -36,6 +37,7 @@ from agent_framework import (
     tool,
 )
 from agent_framework._sessions import LOCAL_HISTORY_CONVERSATION_ID
+from agent_framework._types import Embedding, GeneratedEmbeddings
 from agent_framework.exceptions import ChatClientInvalidRequestException
 
 
@@ -1593,3 +1595,80 @@ def test_base_chat_client_to_dict_respects_exclude_and_exclude_none() -> None:
     # exclude={'extra'} excludes only the specified additional property key
     d_exclude_key = client.to_dict(exclude={"extra"})
     assert d_exclude_key == {"type": "dummy_client", "kept": 1}
+
+
+class _MockEmbeddingClient(BaseEmbeddingClient[str, list[float]]):
+    """Minimal embedding client used to exercise the base lifecycle methods."""
+
+    async def get_embeddings(self, values, *, options=None):  # type: ignore[override,no-untyped-def]
+        return GeneratedEmbeddings([Embedding(vector=[0.1, 0.2, 0.3]) for _ in values], options=options)
+
+
+class _SyncCloseEmbeddingClient(_MockEmbeddingClient):
+    """An embedding client whose ``close()`` is a plain synchronous method.
+
+    Both override shapes are part of the base contract. The type checkers run on
+    the tests, so this class and the async one below pin that each stays valid.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _AsyncCloseEmbeddingClient(_MockEmbeddingClient):
+    """The same client with ``close()`` as a coroutine."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_base_embedding_client_default_lifecycle() -> None:
+    client = _MockEmbeddingClient()
+    assert client.close() is None
+    async with client as entered:
+        assert entered is client
+        embeddings = await entered.get_embeddings(["hello"])
+        assert len(embeddings) == 1
+    assert len(await client.get_embeddings(["again"])) == 1
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("body failed")])
+async def test_base_embedding_client_context_calls_close(error: BaseException | None) -> None:
+    client = _MockEmbeddingClient()
+    with patch.object(client, "close", new_callable=AsyncMock) as close:
+        if error is None:
+            async with client:
+                close.assert_not_awaited()
+        else:
+            with pytest.raises(type(error)) as raised:
+                async with client:
+                    raise error
+            assert raised.value is error
+        close.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("client_cls", [_SyncCloseEmbeddingClient, _AsyncCloseEmbeddingClient])
+@pytest.mark.parametrize("error", [None, RuntimeError("body failed")])
+async def test_base_embedding_client_context_releases_either_close_shape(
+    client_cls: type[_SyncCloseEmbeddingClient | _AsyncCloseEmbeddingClient],
+    error: BaseException | None,
+) -> None:
+    """Context exit releases a client whose ``close()`` is sync or async."""
+    client = client_cls()
+    if error is None:
+        async with client:
+            assert not client.closed
+    else:
+        with pytest.raises(type(error)) as raised:
+            async with client:
+                raise error
+        assert raised.value is error
+    assert client.closed
