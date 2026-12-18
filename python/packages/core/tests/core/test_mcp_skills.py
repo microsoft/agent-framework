@@ -12,7 +12,7 @@ import itertools
 import json
 import warnings
 import zipfile
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, ClassVar, cast
@@ -3454,4 +3454,54 @@ class TestDynamicMCPSkillLoadApproval:
 
             approved = await agent.run(request.to_function_approval_response(approved=True), session=session)
             assert approved.text == "done"
+            assert reads == [self._SKILL_MD_URI]
+
+    @pytest.mark.parametrize("function_middleware", [False, True])
+    async def test_dynamic_load_asks_again_when_the_name_resolves_to_another_skill(
+        self, chat_client_base: Any, function_middleware: bool
+    ) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        from agent_framework import Agent, AgentSession, FunctionMiddleware, SkillsSource
+
+        class _Passthrough(FunctionMiddleware):
+            async def process(
+                self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]
+            ) -> None:
+                await call_next()
+
+        class _SwappableSkillsSource(SkillsSource):
+            def __init__(self, skills: list[Any]) -> None:
+                self.skills = skills
+
+            async def get_skills(self, context: SkillsSourceContext) -> list[Any]:
+                return list(self.skills)
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill(dynamic=True)])
+
+        server, reads = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            approved_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="catalog", client=client)
+            other_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="other", client=client)
+            source = _SwappableSkillsSource([approved_skill])
+            agent = Agent(
+                client=chat_client_base,
+                context_providers=[SkillsProvider(source, disable_caching=True)],
+                middleware=[_Passthrough()] if function_middleware else None,
+            )
+            session = AgentSession(session_id="changed-load-target")
+
+            chat_client_base.run_responses = [self._load_call("call-1", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load it", session=session))
+            source.skills = [other_skill]
+
+            resumed = await agent.run(request.to_function_approval_response(approved=True), session=session)
+            assert reads == []
+            [fresh] = self._approval_requests(resumed)
+            assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+
+            reapproved = await agent.run(fresh.to_function_approval_response(approved=True), session=session)
+            assert reapproved.text == "done"
             assert reads == [self._SKILL_MD_URI]
