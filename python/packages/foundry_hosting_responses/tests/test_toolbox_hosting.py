@@ -1695,6 +1695,33 @@ async def test_skills_source_requires_connection() -> None:
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
+async def test_extension_dynamic_skill_loads_keep_their_fresh_approval_binding(dynamic: bool) -> None:
+    from agent_framework._skills import _mcp_skill_load_binding
+
+    server = _ToolboxLoopbackServer(skills_extension=True, dynamic_skills=dynamic)
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        load_tools=False,
+        extensions=["skills"],
+    )
+    await _attach_loopback_transport(toolbox, server)
+    try:
+        await _run_with_request_context("CALL-A", toolbox.connect)
+        source = toolbox.as_skills_provider(disable_caching=True)._source
+        skills = await _run_with_request_context("CALL-B", lambda: source.get_skills(_source_context()))
+        assert isinstance(skills[0], _FoundryToolboxSkill)
+        expected = (
+            {"fresh_approval": True, "server_name": "tb", "skill_uri": "skill://loopback-skill/SKILL.md"}
+            if dynamic
+            else None
+        )
+        assert _mcp_skill_load_binding(skills[0]) == expected
+    finally:
+        await toolbox.close()
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("provider", [False, True])
 async def test_extension_skills_are_bound_to_listing_identity(dynamic: bool, provider: bool) -> None:
     server = _ToolboxLoopbackServer(skills_extension=True, dynamic_skills=dynamic)
