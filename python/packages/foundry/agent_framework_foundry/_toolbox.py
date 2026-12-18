@@ -1081,6 +1081,14 @@ class _FoundryToolboxSkill(Skill):
         return getattr(self._skill, "requires_fresh_approval", False) is True
 
     @property
+    def _approval_origin(self) -> str | None:
+        return cast("str | None", getattr(self._skill, "_approval_origin", None))
+
+    async def _current_approval_origin(self) -> str | None:
+        current_origin = getattr(self._skill, "_current_approval_origin", None)
+        return cast("str | None", await current_origin()) if current_origin is not None else None
+
+    @property
     def _result_adapter(self) -> Any:
         return getattr(self._skill, "_result_adapter", None)
 
