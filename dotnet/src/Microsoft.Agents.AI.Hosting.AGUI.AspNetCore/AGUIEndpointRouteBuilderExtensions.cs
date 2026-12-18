@@ -174,7 +174,7 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// token. Multi-user hosts must register an <see cref="IsolationKeyProvider"/> that
     /// derives a stable, unique caller identity from trusted authentication, not from request
     /// fields such as <c>ThreadId</c>. For ASP.NET Core claims-based isolation, register
-    /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
+    /// <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>.
     /// </para>
     /// <para>
@@ -260,9 +260,13 @@ public static class AGUIEndpointRouteBuilderExtensions
             AgentSessionStore registeredStore =
                 context.RequestServices.GetKeyedService<AgentSessionStore>(agentName) ?? new NoopAgentSessionStore();
 
-            // The caller's isolation key is read once and used for both the load and the save.
+            // The caller's isolation key is read once from the active HttpContext and used for both the load and the save.
+            var isolationContext = new IsolationKeyContext(
+                user: context.User,
+                services: context.RequestServices,
+                rawRepresentation: context);
             AgentSessionStore sessionStore = await isolationFactory
-                .CreateStoreAsync(registeredStore, cancellationToken).ConfigureAwait(false);
+                .CreateStoreAsync(registeredStore, isolationContext, cancellationToken).ConfigureAwait(false);
             var session = await sessionStore.GetOrCreateSessionAsync(agent, sessionKey, cancellationToken).ConfigureAwait(false);
 
             var events = agent

@@ -12,10 +12,14 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.Responses;
 /// <param name="isolationKey">
 /// The trusted caller isolation key captured while the originating request context was available.
 /// </param>
+/// <param name="hasIsolationKeyProvider">
+/// Indicates whether an <see cref="IsolationKeyProvider"/> was registered for the originating request.
+/// </param>
 internal sealed class AgentInvocationContext(
     IdGenerator idGenerator,
     JsonSerializerOptions? jsonSerializerOptions = null,
-    string? isolationKey = null)
+    string? isolationKey = null,
+    bool hasIsolationKeyProvider = false)
 {
     /// <summary>
     /// Gets the ID generator for this context.
@@ -36,6 +40,11 @@ internal sealed class AgentInvocationContext(
     /// Gets the trusted caller isolation key captured before background execution detached from the request.
     /// </summary>
     public string? IsolationKey { get; } = isolationKey;
+
+    /// <summary>
+    /// Gets a value indicating whether an <see cref="IsolationKeyProvider"/> was registered for the originating request.
+    /// </summary>
+    public bool HasIsolationKeyProvider { get; } = hasIsolationKeyProvider;
 
     /// <summary>
     /// Gets the JSON serializer options.

@@ -407,6 +407,94 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
         });
     }
 
+    [Fact]
+    public async Task ScopedIsolationKeyProvider_WorksUnderScopeValidationAndRunsOncePerRequestAsync()
+    {
+        // Arrange
+        int resolutionCount = 0;
+        int constructionCount = 0;
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Host.UseDefaultServiceProvider(options =>
+        {
+            options.ValidateScopes = true;
+            options.ValidateOnBuild = true;
+        });
+        builder.Services.AddScoped<IsolationKeyProvider>(_ =>
+        {
+            Interlocked.Increment(ref constructionCount);
+            return new CountingHeaderIsolationKeyProvider(() => Interlocked.Increment(ref resolutionCount));
+        });
+        builder.AddOpenAIConversations();
+
+        this._app = builder.Build();
+        this._app.MapOpenAIConversations();
+        await this._app.StartAsync();
+
+        TestServer testServer = this._app.Services.GetRequiredService<IServer>() as TestServer
+            ?? throw new InvalidOperationException("TestServer not found");
+        this._httpClient = testServer.CreateClient();
+
+        string body = JsonSerializer.Serialize(new
+        {
+            metadata = new { agent_id = AgentName },
+            items = new[] { new { type = "message", role = "user", content = "hello" } }
+        });
+
+        // Act
+        using HttpResponseMessage createResponse = await SendAsync(this._httpClient, HttpMethod.Post, Alice, "/v1/conversations", body);
+        createResponse.EnsureSuccessStatusCode();
+        using JsonDocument created = JsonDocument.Parse(await createResponse.Content.ReadAsStringAsync());
+        string conversationId = created.RootElement.GetProperty("id").GetString()!;
+
+        using HttpResponseMessage bobGet = await SendAsync(this._httpClient, HttpMethod.Get, Bob, $"/v1/conversations/{conversationId}");
+
+        // Assert - one construction and one provider call for the multi-step CreateConversation request, plus one for Bob's GET.
+        Assert.Equal(HttpStatusCode.NotFound, bobGet.StatusCode);
+        Assert.Equal(2, constructionCount);
+        Assert.Equal(2, resolutionCount);
+    }
+
+    [Fact]
+    public async Task PreWrappedConversationStorageAndIndex_UseExplicitHttpRequestIsolationKeyAsync()
+    {
+        // Arrange - pre-wrapped internal decorators must not fall back to IsolationKeyContext.Empty when an HTTP request provides claims.
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication(TestAuthenticationScheme)
+            .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationScheme, _ => { });
+        builder.Services.UseClaimsBasedAgentIsolation();
+        builder.Services.AddSingleton<IConversationStorage>(sp => new IsolationKeyScopedConversationStorage(
+            new InMemoryConversationStorage(),
+            new IsolationKeyResolver(sp.GetRequiredService<IsolationKeyProvider>(), strict: true)));
+        builder.Services.AddSingleton<IAgentConversationIndex>(sp => new IsolationKeyScopedAgentConversationIndex(
+            new InMemoryAgentConversationIndex(),
+            new IsolationKeyResolver(sp.GetRequiredService<IsolationKeyProvider>(), strict: true)));
+
+        this._app = builder.Build();
+        this._app.UseAuthentication();
+        this._app.MapOpenAIConversations();
+        await this._app.StartAsync();
+
+        TestServer testServer = this._app.Services.GetRequiredService<IServer>() as TestServer
+            ?? throw new InvalidOperationException("TestServer not found");
+        this._httpClient = testServer.CreateClient();
+
+        // Act
+        string aliceConversationId = await CreateConversationAsync(this._httpClient, Alice);
+        using HttpResponseMessage aliceGet = await SendAsync(this._httpClient, HttpMethod.Get, Alice, $"/v1/conversations/{aliceConversationId}");
+        using HttpResponseMessage bobGet = await SendAsync(this._httpClient, HttpMethod.Get, Bob, $"/v1/conversations/{aliceConversationId}");
+        using JsonDocument aliceList = await GetJsonAsync(this._httpClient, Alice, $"/v1/conversations?agent_id={AgentName}");
+        using JsonDocument bobList = await GetJsonAsync(this._httpClient, Bob, $"/v1/conversations?agent_id={AgentName}");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, aliceGet.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, bobGet.StatusCode);
+        Assert.Contains(aliceConversationId, aliceList.RootElement.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain(aliceConversationId, bobList.RootElement.GetRawText(), StringComparison.Ordinal);
+    }
+
     private static async Task<string> CreateConversationAsync(HttpClient client, string principal)
     {
         string body = JsonSerializer.Serialize(new { metadata = new { agent_id = AgentName } });
@@ -460,7 +548,6 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
 
         if (withIsolation)
         {
-            builder.Services.AddHttpContextAccessor();
             builder.Services
                 .AddAuthentication(TestAuthenticationScheme)
                 .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationScheme, _ => { });
@@ -544,7 +631,21 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
             this._key = key;
         }
 
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            IsolationKeyContext context,
+            CancellationToken cancellationToken = default)
             => new(this._key);
+    }
+
+    private sealed class CountingHeaderIsolationKeyProvider(Action onResolve) : IsolationKeyProvider
+    {
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            IsolationKeyContext context,
+            CancellationToken cancellationToken = default)
+        {
+            onResolve();
+            string? key = context.GetHttpContext()?.Request.Headers[UserHeader].ToString();
+            return new(string.IsNullOrEmpty(key) ? null : key);
+        }
     }
 }
