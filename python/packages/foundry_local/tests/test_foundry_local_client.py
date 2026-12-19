@@ -1367,10 +1367,20 @@ async def test_foundry_local_structured_output_without_active_tools(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("named_tool", [False, True])
+@pytest.mark.parametrize(
+    ("tool_choice", "sent_tool_choice"),
+    [
+        ("required", "required"),
+        (
+            {"mode": "required", "required_function_name": "add"},
+            {"type": "function", "function": {"name": "add"}},
+        ),
+        ({"mode": "required", "allowed_tools": ["add"]}, "required"),
+    ],
+)
 @pytest.mark.parametrize("json_object", [False, True])
 async def test_foundry_local_required_tools_with_structured_output(
-    mock_foundry_local_manager: MagicMock, stream: bool, named_tool: bool, json_object: bool
+    mock_foundry_local_manager: MagicMock, stream: bool, tool_choice: Any, sent_tool_choice: Any, json_object: bool
 ) -> None:
     class Answer(BaseModel):
         answer: int
@@ -1389,9 +1399,7 @@ async def test_foundry_local_required_tools_with_structured_output(
         payloads.append(payload)
         if len(payloads) == 1:
             assert "response_format" not in payload
-            assert payload["tool_choice"] == (
-                {"type": "function", "function": {"name": "add"}} if named_tool else "required"
-            )
+            assert payload["tool_choice"] == sent_tool_choice
             return _completion_response(
                 {
                     "content": None,
@@ -1412,7 +1420,7 @@ async def test_foundry_local_required_tools_with_structured_output(
         return _completion_response({"content": '{"answer":5}'}, stream=stream)
 
     options: ChatOptions[Answer] = {
-        "tool_choice": {"mode": "required", "required_function_name": "add"} if named_tool else "required",
+        "tool_choice": tool_choice,
         "response_format": {"type": "json_object"} if json_object else Answer,
     }
     original_options = deepcopy(options)

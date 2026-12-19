@@ -5,13 +5,15 @@ import inspect
 import json
 import os
 import re
-from typing import Any, cast
+from importlib import import_module
+from typing import Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import agent_framework._telemetry as telemetry
 import pytest
 from agent_framework import (
     Agent,
+    ChatOptions,
     ChatResponse,
     Content,
     Message,
@@ -27,7 +29,7 @@ from agent_framework import (
 from agent_framework._telemetry import FeatureIndex as CoreFeatureIndex
 from agent_framework._telemetry import mark_feature_used
 from agent_framework.exceptions import ChatClientException, SettingNotFoundError
-from openai import BadRequestError
+from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
 from openai.types.chat.chat_completion import ChatCompletion, Choice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 from pydantic import BaseModel
@@ -1987,38 +1989,143 @@ def test_tool_choice_required_with_function_name(
     assert prepared_options["tool_choice"]["function"]["name"] == "get_weather"
 
 
-def test_tool_choice_allowed_tools_falls_back_to_mode(
+@pytest.mark.parametrize("mode", ["auto", "required"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("route", "allowed_tools"),
+    [
+        ("openai", ["lookup_order"]),
+        ("openai", ["lookup_order", "issue_refund"]),
+        ("openai", []),
+        ("azure_deployment", ["lookup_order"]),
+        ("azure_v1", ["lookup_order"]),
+    ],
+)
+async def test_tool_choice_allowed_tools(
+    mode: Literal["auto", "required"],
+    streaming: bool,
+    route: str,
+    allowed_tools: list[str],
     openai_unit_test_env: dict[str, str],
 ) -> None:
-    """Test that tool_choice with allowed_tools falls back to plain mode (Chat Completions API unsupported)."""
-    client = OpenAIChatCompletionClient()
+    """Send allowed tool restrictions through the SDK without widening the choice."""
+    httpx = import_module(DefaultAsyncHttpxClient.__mro__[1].__module__.partition(".")[0])
+    requests: list[dict[str, Any]] = []
 
-    messages = [Message(role="user", contents=["test"])]
-    options = {
-        "tools": [get_weather],
-        "tool_choice": {"mode": "auto", "allowed_tools": ["get_weather"]},
-    }
+    @tool
+    def lookup_order(order_id: str) -> str:
+        """Look up an order."""
+        return "delivered"
 
-    prepared_options = client._prepare_options(messages, options)
+    @tool
+    def issue_refund(order_id: str, amount: int) -> str:
+        """Issue a refund."""
+        return "refunded"
 
-    assert prepared_options["tool_choice"] == "auto"
+    def respond(request: Any) -> Any:
+        if route == "azure_deployment":
+            assert request.url.path == "/openai/deployments/test-model/chat/completions"
+        elif route == "azure_v1":
+            assert request.url.path == "/openai/v1/chat/completions"
+        requests.append(json.loads(request.content))
+        calls_tool = bool(allowed_tools) and len(requests) == 1
+        message: dict[str, Any] = {"role": "assistant", "content": None if calls_tool else "delivered"}
+        if calls_tool:
+            message["tool_calls"] = [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": '{"order_id": "ORD-123456"}'},
+                }
+            ]
+        response = {
+            "id": "chatcmpl-test",
+            "created": 0,
+            "model": "test-model",
+            "object": "chat.completion.chunk" if streaming else "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta" if streaming else "message": message,
+                    "finish_reason": "tool_calls" if calls_tool else "stop",
+                }
+            ],
+        }
+        if streaming:
+            return httpx.Response(
+                200,
+                content=f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json=response)
+
+    endpoint = "https://test.openai.azure.com"
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    sdk_client: AsyncOpenAI
+    if route == "azure_deployment":
+        sdk_client = AsyncAzureOpenAI(
+            api_key="test-key", azure_endpoint=endpoint, api_version="2024-12-01-preview", http_client=http_client
+        )
+    else:
+        sdk_client = AsyncOpenAI(
+            api_key="test-key",
+            base_url=f"{endpoint}/openai/v1/" if route == "azure_v1" else None,
+            http_client=http_client,
+        )
+    async with sdk_client:
+        client = OpenAIChatCompletionClient(model="test-model", async_client=sdk_client)
+        messages = [Message(role="user", contents=["Check order ORD-123456"])]
+        options: ChatOptions = {
+            "tools": [lookup_order, issue_refund],
+            "tool_choice": {"mode": mode, "allowed_tools": allowed_tools},
+        }
+        if streaming:
+            response = await client.get_response(messages, stream=True, options=options).get_final_response()
+        else:
+            response = await client.get_response(messages, options=options)
+
+    assert response.text == "delivered"
+    # The follow-up request after a tool call relaxes the mode to auto but keeps the restriction.
+    expected_modes = [mode, "auto"] if allowed_tools else [mode]
+    assert len(requests) == len(expected_modes)
+    for request, expected_mode in zip(requests, expected_modes, strict=True):
+        declared_tools = [declared_tool["function"]["name"] for declared_tool in request["tools"]]
+        if route == "azure_deployment":
+            assert declared_tools == allowed_tools
+            assert request["tool_choice"] == expected_mode
+            continue
+        assert declared_tools == ["lookup_order", "issue_refund"]
+        assert request["tool_choice"] == {
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": expected_mode,
+                "tools": [{"type": "function", "function": {"name": name}} for name in allowed_tools],
+            },
+        }
 
 
-def test_tool_choice_allowed_tools_required_mode_falls_back(
-    openai_unit_test_env: dict[str, str],
+@pytest.mark.parametrize("allowed_tools", [[], ["unknown"]])
+async def test_azure_deployment_rejects_unmatched_allowed_tools(
+    allowed_tools: list[str], openai_unit_test_env: dict[str, str]
 ) -> None:
-    """Test that tool_choice with allowed_tools and required mode falls back to 'required'."""
-    client = OpenAIChatCompletionClient()
+    """Never widen a restriction when no declared function is allowed."""
+    from agent_framework.exceptions import ChatClientInvalidRequestException
 
-    messages = [Message(role="user", contents=["test"])]
-    options = {
-        "tools": [get_weather],
-        "tool_choice": {"mode": "required", "allowed_tools": ["get_weather"]},
-    }
-
-    prepared_options = client._prepare_options(messages, options)
-
-    assert prepared_options["tool_choice"] == "required"
+    client = OpenAIChatCompletionClient(
+        model="test-model", azure_endpoint="https://test.openai.azure.com", api_key="test-key"
+    )
+    try:
+        with pytest.raises(ChatClientInvalidRequestException, match="allowed_tools"):
+            client._prepare_options(
+                [Message(role="user", contents=["Check order"])],
+                {
+                    "tools": [{"type": "function", "function": {"name": "lookup_order"}}],
+                    "tool_choice": {"mode": "required", "allowed_tools": allowed_tools},
+                },
+            )
+    finally:
+        await client.close()
 
 
 def test_tool_choice_auto_dict_without_allowed_tools(
