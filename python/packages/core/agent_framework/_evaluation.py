@@ -524,21 +524,33 @@ class EvalResults:
             msg: Optional custom failure message.
 
         Raises:
-            EvalNotPassedError: When any matching score is below the threshold.
+            EvalNotPassedError: When any matching score is below the threshold,
+                or when ``evaluator`` is specified but matches no scores.
         """
         offenders: list[str] = []
+        matching_scores_count = 0
+        seen_evaluators: set[str] = set()
 
         def _check(results: EvalResults) -> None:
+            nonlocal matching_scores_count
             for item in results.items:
                 for score in item.scores:
+                    seen_evaluators.add(score.name)
                     if evaluator is not None and score.name != evaluator:
                         continue
-                    if score.score < min_score:
+                    matching_scores_count += 1
+                    # ``not >=`` (rather than ``<``) so that NaN scores count as offenders.
+                    if not score.score >= min_score:
                         offenders.append(f"{item.item_id}/{score.name}={score.score:.3f}")
             for sub in results.sub_results.values():
                 _check(sub)
 
         _check(self)
+        if evaluator is not None and matching_scores_count == 0:
+            available = f": {', '.join(sorted(seen_evaluators))}" if seen_evaluators else ": none"
+            detail = msg or f"No scores found for evaluator '{evaluator}'. Available evaluator(s){available}"
+            raise EvalNotPassedError(detail)
+
         if offenders:
             detail = msg or (
                 f"{len(offenders)} score(s) below threshold {min_score}"
@@ -1045,11 +1057,17 @@ class CheckResult:
         passed: Whether the check passed.
         reason: Human-readable explanation.
         check_name: Name of the check that produced this result.
+        score: Optional numeric score produced by the check (for example,
+            from a function evaluator that returns a number).  When ``None``,
+            ``LocalEvaluator`` records ``1.0`` for a pass and ``0.0`` for a
+            failure.  Keyword-only, so subclasses can still add required
+            fields.
     """
 
     passed: bool
     reason: str
     check_name: str
+    score: float | None = field(default=None, kw_only=True)
 
 
 EvalCheck = Callable[[EvalItem], CheckResult | Awaitable[CheckResult]]
@@ -1377,11 +1395,18 @@ def _coerce_result(value: Any, check_name: str) -> CheckResult:
         return CheckResult(passed=value, reason="passed" if value else "failed", check_name=check_name)
 
     if isinstance(value, (int, float)):
-        passed = value >= 0.5
-        return CheckResult(passed=passed, reason=f"score={value:.3f}", check_name=check_name)
+        score = float(value)
+        passed = score >= 0.5
+        return CheckResult(passed=passed, reason=f"score={score:.3f}", check_name=check_name, score=score)
 
     if isinstance(value, dict):
         d = cast(dict[str, Any], value)
+        if "passed" in d:
+            passed_val = d["passed"]
+            if not isinstance(passed_val, (bool, int)):
+                raise TypeError(
+                    f"Function evaluator '{check_name}' returned dict with non-boolean 'passed' value: {passed_val!r}"
+                )
         if "score" in d:
             try:
                 score = float(d["score"])
@@ -1392,13 +1417,9 @@ def _coerce_result(value: Any, check_name: str) -> CheckResult:
             # Honour an explicit 'passed' override; otherwise threshold-based.
             passed = bool(d["passed"]) if "passed" in d else score >= float(d.get("threshold", 0.5))
             reason = str(d.get("reason", f"score={score:.3f}"))
-            return CheckResult(passed=passed, reason=reason, check_name=check_name)
+            return CheckResult(passed=passed, reason=reason, check_name=check_name, score=score)
         if "passed" in d:
             passed_val = d["passed"]
-            if not isinstance(passed_val, (bool, int)):
-                raise TypeError(
-                    f"Function evaluator '{check_name}' returned dict with non-boolean 'passed' value: {passed_val!r}"
-                )
             return CheckResult(
                 passed=bool(passed_val),
                 reason=str(d.get("reason", "passed" if passed_val else "failed")),
@@ -1598,7 +1619,7 @@ class LocalEvaluator:
                 item_scores.append(
                     EvalScoreResult(
                         name=result.check_name,
-                        score=1.0 if result.passed else 0.0,
+                        score=result.score if result.score is not None else (1.0 if result.passed else 0.0),
                         passed=result.passed,
                         sample={"reason": result.reason} if result.reason else None,
                     )

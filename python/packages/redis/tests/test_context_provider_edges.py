@@ -151,6 +151,27 @@ async def test_ensure_index_validates_existing_schema_before_create(
     assert provider._index_initialized is True
 
 
+@pytest.mark.parametrize("borrowed_index", [False, True])
+async def test_existing_index_schema_checks_reuse_active_client(
+    mock_index: AsyncMock,
+    patch_index: MagicMock,
+    borrowed_index: bool,
+) -> None:
+    mock_index.exists.return_value = True
+    provider = RedisContextProvider(user_id="user-1", redis_index=mock_index if borrowed_index else None)
+    existing_index = MagicMock()
+    existing_index.schema.to_dict.return_value = provider.schema_dict
+    patch_index.from_existing = AsyncMock(return_value=existing_index)
+
+    await provider._ensure_index()
+
+    # Both the pre-create and post-create checks must use the index's connection.
+    assert patch_index.from_existing.await_count == 2
+    for lookup in patch_index.from_existing.await_args_list:
+        assert lookup.kwargs["redis_client"] is mock_index.client
+        assert lookup.kwargs.get("redis_url") is None
+
+
 async def test_ensure_index_validates_before_overwriting_compatible_index(
     mock_index: AsyncMock,
     patch_index: MagicMock,  # noqa: ARG001
@@ -350,6 +371,82 @@ async def test_redis_search_combines_explicit_filter_expression(
     assert text_query.call_args.kwargs["filter_expression"] is merged_filter
     assert text_query.call_args.kwargs["return_fields"] == ["content"]
     assert text_query.call_args.kwargs["num_results"] == 3
+    mock_index.query.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("message", "terms"),
+    [
+        ("Why ?", "(why)"),
+        ("ps aux | grep python", "(ps | aux | grep | python)"),
+        ("Is it A | B?", "(is | it | a | b)"),
+        ("Run ` ls ` please", "(run | ls | please)"),
+        ("| name | age |", "(name | age)"),
+        ("see e.g. v1.2", r"(see | e\.g\. | v1\.2)"),
+    ],
+)
+async def test_redis_search_drops_query_syntax_in_user_text(
+    message: str,
+    terms: str,
+    mock_index: AsyncMock,
+    patch_index: MagicMock,  # noqa: ARG001
+) -> None:
+    """User prose reaches RediSearch as plain terms, not as query syntax (#10002).
+
+    A bare `|`, `?` or backtick in a message previously turned the generated query
+    string into malformed grammar (`@content:(ps | aux | | | grep | python)`), and
+    the syntax error failed the whole agent run. redisvl escapes every term itself,
+    so nothing here may add a backslash of its own (it would be escaped again).
+    """
+    provider = RedisContextProvider(source_id="ctx", user_id="user-1")
+
+    with patch.object(provider, "_ensure_index", AsyncMock()):
+        await provider._redis_search(text=message)
+
+    query = mock_index.query.await_args.args[0]
+    query_string = query.query_string()
+    assert f"@content:{terms}" in query_string
+    assert "\\\\" not in query_string
+
+
+async def test_redis_search_only_syntax_chars_returns_no_results(
+    mock_index: AsyncMock,
+    patch_index: MagicMock,  # noqa: ARG001
+) -> None:
+    """A message made only of query syntax has no terms to search for."""
+    provider = RedisContextProvider(source_id="ctx", user_id="user-1")
+
+    with patch.object(provider, "_ensure_index", AsyncMock()):
+        assert await provider._redis_search(text=" ? | ` ") == []
+
+    mock_index.query.assert_not_awaited()
+
+
+async def test_redis_search_drops_syntax_for_hybrid_query(
+    mock_index: AsyncMock,
+    patch_index: MagicMock,  # noqa: ARG001
+) -> None:
+    """The hybrid vector path gets the same cleaned text."""
+    mock_vectorizer = MagicMock(spec=BaseVectorizer)
+    mock_vectorizer.dims = 128
+    mock_vectorizer.dtype = "float32"
+    mock_vectorizer.aembed = AsyncMock(return_value=[0.1] * 128)
+
+    provider = RedisContextProvider(
+        source_id="ctx",
+        user_id="u1",
+        redis_vectorizer=mock_vectorizer,
+        vector_field_name="embedding",
+    )
+
+    with (
+        patch.object(provider, "_ensure_index", AsyncMock()),
+        patch("agent_framework_redis._context_provider.AggregateHybridQuery") as hybrid_query,
+    ):
+        hybrid_query.return_value = MagicMock()
+        await provider._redis_search(text="ps aux | grep python")
+
+    assert hybrid_query.call_args.kwargs["text"] == "ps aux grep python"
     mock_index.query.assert_awaited_once()
 
 

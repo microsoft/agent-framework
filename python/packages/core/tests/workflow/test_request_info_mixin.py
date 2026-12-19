@@ -60,7 +60,7 @@ class TestRequestInfoMixin:
         ) -> None:
             pass
 
-        spec = handler_with_output_types._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[unresolved-attribute]
+        spec = handler_with_output_types._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[missing-attribute]
         assert "output_types" in spec
         assert "workflow_output_types" in spec
 
@@ -621,6 +621,31 @@ class TestRequestInfoMixin:
         # Should return False when _response_handlers attribute doesn't exist
         assert executor.is_request_supported(str, int) is False
         assert executor.is_request_supported(dict[str, Any], bool) is False
+        assert executor.input_types == []
+        assert executor.output_types == []
+        assert executor.workflow_output_types == []
+
+    def test_executor_output_types_before_discovery(self):
+        """Test that output_types and workflow_output_types return empty lists before discovery."""
+
+        class DeferredExecutor(Executor):
+            def __init__(self):
+                super().__init__(id="deferred_executor", defer_discovery=True)
+
+            @handler
+            async def handle_str(self, message: str, ctx: WorkflowContext[int, float]) -> None:
+                pass
+
+        executor = DeferredExecutor()
+        assert executor.input_types == []
+        assert executor.output_types == []
+        assert executor.workflow_output_types == []
+
+        # After discovering handlers, types should be populated
+        executor._discover_handlers()
+        assert executor.input_types == [str]
+        assert executor.output_types == [int]
+        assert executor.workflow_output_types == [float]
 
     def test_is_request_supported_with_compatible_types(self):
         """Test is_request_supported with type-compatible scenarios."""
@@ -797,7 +822,7 @@ class TestResponseHandlerExplicitTypes:
         async def test_handler(self: Any, original_request: Any, response: Any, ctx: WorkflowContext) -> None:
             pass
 
-        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[unresolved-attribute]
+        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[missing-attribute]
         assert spec["name"] == "test_handler"
         assert spec["request_type"] is str
         assert spec["response_type"] is int
@@ -809,7 +834,7 @@ class TestResponseHandlerExplicitTypes:
         async def test_handler(self: Any, original_request: Any, response: Any, ctx: WorkflowContext) -> None:
             pass
 
-        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[unresolved-attribute]
+        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[missing-attribute]
         assert spec["request_type"] is str
         assert spec["response_type"] is int
         assert bool in spec["output_types"]
@@ -822,7 +847,7 @@ class TestResponseHandlerExplicitTypes:
         async def test_handler(self: Any, original_request: Any, response: Any, ctx: WorkflowContext) -> None:
             pass
 
-        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[unresolved-attribute]
+        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[missing-attribute]
         assert spec["request_type"] == str | int
         assert spec["response_type"] == bool | float
 
@@ -833,7 +858,7 @@ class TestResponseHandlerExplicitTypes:
         async def test_handler(self: Any, original_request: Any, response: Any, ctx: WorkflowContext) -> None:
             pass
 
-        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[unresolved-attribute]
+        spec = test_handler._response_handler_spec  # type: ignore[attr-defined, reportAttributeAccessIssue]  # ty: ignore[missing-attribute]
         assert spec["request_type"] is str
         assert spec["response_type"] is int
 

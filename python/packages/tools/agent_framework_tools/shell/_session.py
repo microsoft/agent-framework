@@ -43,10 +43,11 @@ import asyncio
 import base64
 import os
 import secrets
+import shlex
 import signal
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from ._capture import READ_CHUNK
 from ._killtree import kill_process_tree
@@ -58,8 +59,14 @@ from ._truncate import (
 from ._types import ShellResult
 
 _SHUTDOWN_GRACE = 2.0
+# Covers shell startup files, which run before the type probe.
+_DETECT_TIMEOUT = 30.0
+# Stderr tail included in the detection error so unsupported shells are explained.
+_DETECT_STDERR_CHARS = 200
 # Extra grace window after the sentinel arrives to let late stderr drain.
 _STDERR_QUIESCENCE = 0.05
+# Output cap for the working-directory probe; generous for any real path.
+_PROBE_MAX_BYTES = 64 * 1024
 
 
 class _CommandOutput:
@@ -149,6 +156,9 @@ class ShellSession:
         self._close_generation = 0
         self._sentinel_tag = secrets.token_hex(8)
         self._is_pwsh = is_powershell(argv)
+        # Whether the running POSIX shell is zsh. Probed once per shell
+        # process so the per-command wrapper does not need to fork.
+        self._posix_is_zsh: bool | None = None
 
         self._output: _CommandOutput | None = None
         self._reader_error: Exception | None = None
@@ -185,6 +195,7 @@ class ShellSession:
                 **popen_kwargs,  # type: ignore[arg-type]
             )
 
+            self._posix_is_zsh = None
             self._output = None
             self._reader_error = None
             self._stdout_event = asyncio.Event()
@@ -202,6 +213,62 @@ class ShellSession:
                     "[System.Text.UTF8Encoding]::new($false);"
                     "$ErrorActionPreference = 'Stop'\n"
                 )
+            else:
+                await self._detect_posix_shell()
+
+    async def _detect_posix_shell(self) -> None:
+        """Probe the new shell once, before any command; the caller holds ``_lifecycle_lock``."""
+        proc = self._proc
+        if proc is None:
+            raise RuntimeError("ShellSession is not running; call start() first")
+        sentinel = f"__AF_END_{self._sentinel_tag}_{secrets.token_hex(4)}__"
+        output = _CommandOutput(
+            sentinel.encode("utf-8"),
+            max_stdout_bytes=self._max_stdout_bytes,
+            max_stderr_bytes=self._max_stderr_bytes,
+        )
+
+        async def _wait_for_status() -> int:
+            while output.exit_code is None:
+                if self._reader_error is not None:
+                    raise RuntimeError("failed to read persistent shell output") from self._reader_error
+                if self._stdout_closed:
+                    raise RuntimeError("shell exited while detecting its type")
+                self._stdout_event.clear()
+                try:
+                    await asyncio.wait_for(self._stdout_event.wait(), timeout=0.1)
+                except TimeoutError:
+                    pass
+            return output.exit_code
+
+        self._output = output
+        try:
+            try:
+                await self._write_raw(self._build_probe_script(sentinel))
+            except (ConnectionResetError, BrokenPipeError) as exc:
+                raise RuntimeError("shell exited while detecting its type") from exc
+            status = await asyncio.wait_for(_wait_for_status(), timeout=_DETECT_TIMEOUT)
+            if status not in (0, 1):
+                raise RuntimeError(f"shell type probe reported status {status}")
+            self._posix_is_zsh = status == 1
+        except BaseException as exc:
+            # ``_close_process`` needs the lifecycle lock, which the caller holds.
+            self._proc = None
+            await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
+            await asyncio.sleep(_STDERR_QUIESCENCE)
+            await self._cancel_readers()
+            if isinstance(exc, (RuntimeError, TimeoutError)):
+                message = "could not detect the persistent shell type"
+                # Explain unsupported shells, which report a syntax error here.
+                output.stderr.append(b"", final=True)
+                stderr_text, _ = output.stderr.format()
+                detail = " ".join(stderr_text.split())[-_DETECT_STDERR_CHARS:]
+                if detail:
+                    message = f"{message}; shell stderr: {detail}"
+                raise RuntimeError(message) from exc
+            raise
+        finally:
+            self._output = None
 
     async def close(self) -> None:
         """Terminate the shell cleanly, falling back to SIGKILL."""
@@ -230,7 +297,7 @@ class ShellSession:
                         pass
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=_SHUTDOWN_GRACE)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
             except Exception:  # nosec B110 - best-effort shutdown; falls through to forced kill in finally
                 pass
@@ -264,6 +331,34 @@ class ShellSession:
         timeout: float | None,
     ) -> ShellResult:
         """Run ``command`` in the live session and return its result."""
+        return await self._run(command, timeout=timeout)
+
+    async def _run_with_workdir(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        on_workdir: Callable[[str], None],
+        workdir_probe: str | None = None,
+    ) -> ShellResult:
+        """Report a verified starting directory before running ``command`` under the same lock."""
+        if workdir_probe is None:
+            # The POSIX subshell keeps ``pwd -P`` from rewriting ``$PWD``.
+            workdir_probe = (
+                "$ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath"
+                if self._is_pwsh
+                else "(command pwd -P)"
+            )
+        return await self._run(command, timeout=timeout, on_workdir=on_workdir, workdir_probe=workdir_probe)
+
+    async def _run(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        on_workdir: Callable[[str], None] | None = None,
+        workdir_probe: str | None = None,
+    ) -> ShellResult:
         close_generation = self._close_generation
         async with self._run_lock:
             if close_generation != self._close_generation:
@@ -272,17 +367,58 @@ class ShellSession:
             if close_generation != self._close_generation:
                 await self._close_process()
                 raise RuntimeError("ShellSession is not running; call start() first")
-            return await self._run_locked(command, timeout=timeout)
+            if workdir_probe is None or on_workdir is None:
+                return await self._run_locked(command, timeout=timeout)
+            # The probe and the command share one timeout budget, as if the probe were part of the command.
+            started = time.monotonic()
+            probe = await self._run_locked(
+                workdir_probe, timeout=timeout, max_stdout_bytes=_PROBE_MAX_BYTES, drain_stderr=False
+            )
+            workdir = probe.stdout.strip("\r\n")
+            if (
+                probe.exit_code == 0
+                and not probe.timed_out
+                and not probe.truncated
+                and "\n" not in workdir
+                and os.path.isabs(workdir)
+            ):
+                on_workdir(workdir)
+            remaining = None if timeout is None else timeout - (time.monotonic() - started)
+            if not probe.timed_out and self._proc is None:
+                return ShellResult(
+                    stdout="",
+                    stderr="",
+                    exit_code=probe.exit_code,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    truncated=probe.truncated,
+                )
+            if probe.timed_out or (remaining is not None and remaining <= 0):
+                return ShellResult(
+                    stdout="",
+                    stderr="",
+                    exit_code=124,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    timed_out=True,
+                )
+            return await self._run_locked(command, timeout=remaining)
 
-    async def _run_locked(self, command: str, *, timeout: float | None) -> ShellResult:
+    async def _run_locked(
+        self,
+        command: str,
+        *,
+        timeout: float | None,
+        max_stdout_bytes: int | None = None,
+        drain_stderr: bool = True,
+    ) -> ShellResult:
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("ShellSession is not running; call start() first")
 
         sentinel = f"__AF_END_{self._sentinel_tag}_{secrets.token_hex(4)}__"
         script = self._build_script(command, sentinel)
+        stdout_limit = self._max_stdout_bytes if max_stdout_bytes is None else max_stdout_bytes
         output = _CommandOutput(
             sentinel.encode("utf-8"),
-            max_stdout_bytes=self._max_stdout_bytes,
+            max_stdout_bytes=stdout_limit,
             max_stderr_bytes=self._max_stderr_bytes,
         )
         self._output = output
@@ -291,7 +427,7 @@ class ShellSession:
         started = time.monotonic()
         timed_out = False
         overflow = False
-        hard_cap = self._max_stdout_bytes * 4
+        hard_cap = stdout_limit * 4
 
         async def _wait_for_sentinel() -> int:
             while True:
@@ -311,7 +447,7 @@ class ShellSession:
                 self._stdout_event.clear()
                 try:
                     await asyncio.wait_for(self._stdout_event.wait(), timeout=0.1)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
 
         exit_code: int
@@ -323,12 +459,12 @@ class ShellSession:
                 raise RuntimeError("persistent shell session is no longer alive") from exc
             try:
                 exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=timeout)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 timed_out = True
                 await self._interrupt_current_command()
                 try:
                     exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=_SHUTDOWN_GRACE)
-                except (asyncio.TimeoutError, RuntimeError, _SentinelOverflow):
+                except (TimeoutError, RuntimeError, _SentinelOverflow):
                     await self._close_process()
                     exit_code = 124
                 if sys.platform == "win32":
@@ -339,7 +475,8 @@ class ShellSession:
                 await self._close_process()
                 exit_code = -1
 
-            await asyncio.sleep(_STDERR_QUIESCENCE)
+            if drain_stderr:
+                await asyncio.sleep(_STDERR_QUIESCENCE)
             if self._reader_error is not None:
                 raise RuntimeError("failed to read persistent shell output") from self._reader_error
             output.finish_stdout()
@@ -378,7 +515,7 @@ class ShellSession:
                 # earlier command is still there when a cmdlet-only command
                 # runs. Snapshot it instead of clearing it: the variable stays
                 # readable by the user's own commands, which persistent mode is
-                # meant to preserve, and a value that differs afterwards can
+                # meant to preserve, and a different object afterwards can
                 # only have been written by this command.
                 " $__af_last = $LASTEXITCODE;"
                 " try {"
@@ -392,7 +529,12 @@ class ShellSession:
                 # $? has to be read on the very next statement: anything else
                 # in between overwrites it.
                 "   $__af_ok = $?;"
-                "   if ($LASTEXITCODE -ne $__af_last) { $__af_rc = $LASTEXITCODE }"
+                # Compare by reference, not by value: every native exit stores
+                # a newly boxed int, so a command that fails with the same code
+                # as the previous one still counts as a change. A value
+                # comparison would miss it, and $? cannot catch it either,
+                # because it reflects Invoke-Expression, which succeeded.
+                "   if (-not [object]::ReferenceEquals($LASTEXITCODE, $__af_last)) { $__af_rc = $LASTEXITCODE }"
                 "   elseif (-not $__af_ok) { $__af_rc = 1 }"
                 " } catch {"
                 "   [Console]::Error.WriteLine($_.ToString());"
@@ -403,15 +545,71 @@ class ShellSession:
                 " }"
                 " }\n"
             )
-        # POSIX shell. Run the user command in a brace-group so its exit
-        # status is captured even if the user previously enabled ``set -e``
-        # — we save and restore the prior errexit state around the trailer
-        # so ``set -e`` (and other shell options) persist across commands
-        # exactly as the user configured them.
+        # POSIX shell. Pass the command to ``eval`` as one quoted word so it is
+        # parsed separately from the exit-status and completion-marker
+        # trailer. Unbalanced braces or quotes fail without consuming the
+        # trailer, while complete earlier lines and incomplete constructs keep
+        # the selected shell's native behavior. ``command eval`` bypasses
+        # functions and keeps syntax errors from exiting dash and ash.
+        # ``eval`` runs in the current shell, so cd, variables and functions
+        # persist across commands.
+        # Tracing (``set -x``) is switched off around the dispatch so the
+        # ``eval`` line does not trace the command text. A prefix inside
+        # ``eval`` turns it back on before the command runs, so the command's
+        # own ``set +x`` still hides what follows it. If the command fails to
+        # parse before that prefix runs, the trailer restores tracing instead.
+        # Detect zsh by its expansion syntax, not the value of ZSH_VERSION.
+        # The probe forks, so ``start`` runs it once per shell process, before
+        # any command (see ``_build_probe_script``). The per-command wrapper
+        # uses only builtins and keeps working when no process can be created.
+        # Native zsh needs POSIX_BUILTINS for ``command eval`` to reach the
+        # builtin instead of searching PATH. Restore the option before the
+        # payload executes (it has already been parsed), or after a parse error.
+        # Escape ``command`` so an alias with that name cannot intercept either
+        # dispatch. Bash may run ERR traps more than once for a failing command
+        # inside eval; conditional dispatch would also suppress the command's
+        # own trap, so preserve eval's native behavior.
+        # Detect a shell function named ``command`` that skipped the payload.
+        # The payload prefix sets ``__af_xr``, so a zero status without it means
+        # the builtin did not run the command. Report that as a failure and
+        # run ``unset -f command`` so later commands use the builtin again.
+        # This is best effort against accidental shadowing: code already running
+        # in the session can set ``__af_xr`` or forge the trailer itself.
+        payload = f"__af_xr=1; case $__af_e in *x*) set -x;; esac; {command}"
+        if self._posix_is_zsh:
+            quoted = shlex.quote(f'case "$__af_restore_pb" in 1) set +o POSIX_BUILTINS;; esac; {payload}')
+            dispatch = (
+                " __af_restore_pb=;"
+                " if ! [[ -o POSIX_BUILTINS ]]; then set -o POSIX_BUILTINS; __af_restore_pb=1; fi;"
+                f" \\command eval {quoted}; __af_rc=$?;"
+                ' case "${__af_xr:-n}$__af_restore_pb" in n1) set +o POSIX_BUILTINS;; esac;'
+            )
+        else:
+            dispatch = f" \\command eval {shlex.quote(payload)}; __af_rc=$?;"
         return (
-            f"__af_e=$-; set +e; {{ {command}\n}}; __af_rc=$?;"
+            "__af_e=$-; set +ex; __af_xr=;"
+            f"{dispatch}"
+            ' case "${__af_xr:-n}$__af_rc" in n0) unset -f command; __af_rc=1;'
+            "   printf '%s\\n' 'agent-framework: removed shell function \"command\""
+            " because it prevented the builtin command from running' >&2;; esac;"
+            ' case "${__af_xr:-n}$__af_e" in n*x*) set -x;; esac;'
             f' case "$__af_e" in *e*) set -e;; esac;'
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n"
+        )
+
+    @staticmethod
+    def _build_probe_script(sentinel: str) -> str:
+        # Report status 1 for zsh and 0 for other shells. ``${+name}`` is
+        # zsh-only syntax, so other shells fail inside the subshell, whatever
+        # ZSH_VERSION contains. Shells usually exit when a fork fails. If one
+        # survives, a second subshell checks that it can fork, so a failed fork
+        # in zsh reports status 2 instead of being mistaken for another shell.
+        # Test the probe in a conditional so its nonzero status is safe under errexit.
+        return (
+            "if ( __af_zsh=${+ZSH_VERSION}; exit 7 ) 2>/dev/null; then __af_rc=0; else __af_rc=$?; fi;"
+            " case $__af_rc in 7) __af_rc=1;;"
+            " *) if ( exit 0 ) 2>/dev/null; then __af_rc=0; else __af_rc=2; fi;; esac;"
+            f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"; unset __af_rc\n"
         )
 
     async def _write_raw(self, text: str) -> None:

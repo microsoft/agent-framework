@@ -559,6 +559,31 @@ public class ChatClientAgent_ChatHistoryManagementTests
 
     #region ChatHistoryProvider Override Tests
 
+    /// <summary>A per-run local history override conflicts with an explicit service-managed conversation.</summary>
+    [Fact]
+    public async Task RunAsync_RejectsHistoryOverrideForServiceConversationAsync()
+    {
+        // Arrange
+        Mock<IChatClient> client = new();
+        ChatClientAgent agent = new(client.Object);
+        var localHistory = new InMemoryChatHistoryProvider();
+        var properties = new AdditionalPropertiesDictionary();
+        properties.Add<ChatHistoryProvider>(localHistory);
+        var options = new ChatClientAgentRunOptions(new ChatOptions { ConversationId = "service-conversation" })
+        {
+            AdditionalProperties = properties,
+        };
+        AgentSession session = await agent.CreateSessionAsync();
+
+        // Act
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => agent.RunAsync("Hello", session, options));
+
+        // Assert
+        Assert.Contains("override ChatHistoryProvider", error.Message, StringComparison.Ordinal);
+        Assert.Empty(localHistory.GetMessages(session));
+        client.Verify(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     /// <summary>
     /// Tests that RunAsync uses an override ChatHistoryProvider provided via AdditionalProperties instead of the provider from a factory
     /// if one is supplied.
