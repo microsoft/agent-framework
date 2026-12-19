@@ -24,11 +24,13 @@ from ._state import TOOL_RESULT_DISPLAY_KEY
 from ._utils import (
     _AGUI_HOST_PAYLOAD_OMITTED_KEY,
     _AGUI_MCP_TOOL_RESULT_KEY,
+    _AGUI_MEDIA_TYPE_KEY,
     _AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY,
     _AGUI_TOOL_RESULT_MODEL_CONTENT_KEY,
     _MAX_MCP_HOST_PAYLOAD_HISTORY_SIZE_BYTES,
     AGUI_TO_FRAMEWORK_ROLE,
     FRAMEWORK_TO_AGUI_ROLE,
+    _agui_media_type,
     _bound_host_payload_history,
     _extract_mcp_tool_result_host_payload,
     _extract_tool_result_marker_values,
@@ -477,7 +479,7 @@ def _extract_multimodal_source_fields(
         elif source_type in {"base64", "data", "binary"}:
             data = cast(str | None, source_dict.get("value") or source_dict.get("data"))
         elif source_type in {"id", "file"}:
-            binary_id = cast(str | None, source_dict.get("id"))
+            binary_id = cast(str | None, source_dict.get("value") or source_dict.get("id"))
         else:
             url = cast(str | None, source_dict.get("url") or source_dict.get("uri") or url)
             data = cast(str | None, source_dict.get("value") or source_dict.get("data") or data)
@@ -643,9 +645,22 @@ def _normalize_snapshot_content(content: Any) -> Any:
             """Convert draft/legacy multimodal parts to AG-UI snapshot binary shape."""
             normalized: dict[str, Any] = {"type": "binary"}
             url, data, binary_id, mime_type = _extract_multimodal_source_fields(part)
-
+            part_type = str(part.get("type", "")).lower()
+            if mime_type is not None and not isinstance(mime_type, str):
+                raise ValueError("AG-UI multimodal content requires a string MIME type.")
+            if not mime_type:
+                mime_type = {
+                    "image": "image/*",
+                    "audio": "audio/*",
+                    "video": "video/*",
+                }.get(part_type, "application/octet-stream")
             if isinstance(mime_type, str) and mime_type:
                 normalized["mimeType"] = mime_type
+            media_type = part.get(_AGUI_MEDIA_TYPE_KEY)
+            if not isinstance(media_type, str) or media_type not in {"image", "audio", "video", "document"}:
+                media_type = part_type
+            if media_type in {"image", "audio", "video", "document"} and media_type != _agui_media_type(mime_type):
+                normalized[_AGUI_MEDIA_TYPE_KEY] = media_type
             if isinstance(url, str) and url:
                 normalized["url"] = url
             if isinstance(data, str) and data:
@@ -673,8 +688,8 @@ def _normalize_snapshot_content(content: Any) -> Any:
                 part["type"] = "text"
                 part_type = "text"
             elif part_type == "input_image":
-                part["type"] = "binary"
-                part_type = "binary"
+                part["type"] = "image"
+                part_type = "image"
 
             if part_type == "text":
                 text_parts.append(str(part.get("text", "")))
@@ -1604,7 +1619,7 @@ def extract_text_from_contents(contents: list[Any]) -> str:
 
 
 def agui_messages_to_snapshot_format(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Normalize AG-UI messages for MessagesSnapshotEvent.
+    """Normalize AG-UI messages for snapshot persistence.
 
     Converts AG-UI input format (with 'input_text' type) to snapshot format (with 'text' type).
 
@@ -1612,7 +1627,7 @@ def agui_messages_to_snapshot_format(messages: list[dict[str, Any]]) -> list[dic
         messages: List of AG-UI messages in input format
 
     Returns:
-        List of normalized messages suitable for MessagesSnapshotEvent
+        List of normalized messages for snapshot persistence
     """
     from ._utils import generate_event_id
 

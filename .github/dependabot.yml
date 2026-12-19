@@ -3,6 +3,8 @@
 # Please see the documentation for all configuration options:
 # https://docs.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
 
+# Commit message prefixes follow the PR title convention in CONTRIBUTING.md.
+# Dependabot adds the colon after a prefix that ends in a letter or `)`.
 version: 2
 updates:
   # Maintain dependencies for nuget
@@ -54,6 +56,8 @@ updates:
     labels:
       - ".NET"
       - "dependencies"
+    commit-message:
+      prefix: "build(dotnet:tooling)"
     cooldown:
       default-days: 7
 
@@ -100,6 +104,8 @@ updates:
     labels:
       - "python"
       - "dependencies"
+    commit-message:
+      prefix: "build(python:tooling,lab)"
     cooldown:
       default-days: 7
 
@@ -132,6 +138,8 @@ updates:
     labels:
       - "python"
       - "dependencies"
+    commit-message:
+      prefix: "build(python:tooling)"
     cooldown:
       default-days: 7
 
@@ -163,6 +171,8 @@ updates:
       - "python"
       - "lab"
       - "dependencies"
+    commit-message:
+      prefix: "build(python:lab)"
     cooldown:
       default-days: 7
 
@@ -185,6 +195,8 @@ updates:
         group-by: dependency-name
     labels:
       - "dependencies"
+    commit-message:
+      prefix: "build(python:devui,samples)"
     cooldown:
       default-days: 7
 
@@ -224,5 +236,7 @@ updates:
     schedule:
       interval: "weekly"
       day: "sunday"
+    commit-message:
+      prefix: "ci"
     cooldown:
       default-days: 7
