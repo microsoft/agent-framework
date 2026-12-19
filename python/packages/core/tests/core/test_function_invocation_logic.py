@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, 
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
 from decimal import Decimal
+from enum import Enum
 from typing import Any, Literal
 from unittest.mock import Mock
 from uuid import UUID, SafeUUID
@@ -6467,6 +6468,96 @@ async def test_function_middleware_repairs_raw_arguments_before_validation(
 
     assert observed_arguments == [{"count_text": "3"}]
     assert executed_arguments == [3]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("mode", ["unchanged", "repaired", "approved"])
+async def test_function_loop_preserves_inferred_nested_arguments(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    mode: str,
+) -> None:
+    validated_names: list[str] = []
+    received_names: list[str] = []
+
+    class Category(Enum):
+        REGULAR = "regular"
+
+    class Booking(BaseModel):
+        name: str
+        moment: datetime = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        deposit: Decimal = Decimal("1.00")
+        reference: UUID = UUID(int=1)
+        category: Category = Category.REGULAR
+
+        @field_validator("name")
+        @classmethod
+        def normalize_name(cls, value: str) -> str:
+            validated_names.append(value)
+            return value.upper()
+
+    defaults = {
+        "moment": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        "deposit": Decimal("1.00"),
+        "reference": UUID(int=1),
+        "category": Category.REGULAR,
+    }
+
+    class BookingMiddleware(FunctionMiddleware):
+        async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            assert context.arguments == {"booking": {"name": "ADA", **defaults}}
+            context.arguments = (
+                {"booking": {"name": "Grace"}} if mode == "repaired" else copy.deepcopy(context.arguments)
+            )
+            await call_next()
+
+    @tool(approval_mode="always_require" if mode == "approved" else "never_require")
+    def book(booking: Booking, context: FunctionInvocationContext, suffix: str = "!") -> str:
+        assert context.arguments == {"booking": {"name": booking.name, **defaults}}
+        assert booking.moment == defaults["moment"]
+        assert booking.deposit == defaults["deposit"]
+        assert booking.reference == defaults["reference"]
+        assert booking.category is Category.REGULAR
+        received_names.append(booking.name)
+        return booking.name + suffix
+
+    function_call = Content.from_function_call(
+        call_id="nested-booking", name=book.name, arguments={"booking": {"name": "Ada"}}
+    )
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=[function_call])],
+            [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=Message(role="assistant", contents=[function_call])),
+            ChatResponse(messages=Message(role="assistant", contents=[Content.from_text("done")])),
+        ]
+
+    agent = Agent(client=chat_client_base, tools=[book], middleware=[BookingMiddleware()])
+    session = agent.create_session()
+
+    async def run(message: str | Message):
+        if streaming:
+            return await agent.run(message, session=session, stream=True).get_final_response()
+        return await agent.run(message, session=session)
+
+    response = await run("Book a schedule")
+    if mode == "approved":
+        assert received_names == []
+        approval = next(
+            item
+            for message in response.messages
+            for item in message.contents
+            if item.type == "function_approval_request"
+        )
+        session = AgentSession.from_dict(json.loads(json.dumps(session.to_dict())))
+        response = await run(Message(role="user", contents=[approval.to_function_approval_response(approved=True)]))
+
+    assert response.text == "done"
+    assert received_names == ["GRACE" if mode == "repaired" else "ADA"]
+    assert validated_names == (["Ada", "Grace"] if mode == "repaired" else ["Ada"])
 
 
 async def test_function_middleware_keeps_normalized_arguments_for_valid_calls(
