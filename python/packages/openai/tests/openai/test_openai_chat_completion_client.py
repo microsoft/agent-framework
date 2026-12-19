@@ -2062,6 +2062,7 @@ async def test_tool_choice_allowed_tools(
 
     endpoint = "https://test.openai.azure.com"
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    sdk_client: AsyncOpenAI
     if route == "azure_deployment":
         sdk_client = AsyncAzureOpenAI(
             api_key="test-key", azure_endpoint=endpoint, api_version="2024-12-01-preview", http_client=http_client

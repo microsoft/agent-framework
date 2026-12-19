@@ -866,8 +866,8 @@ class RawOpenAIChatCompletionClient(
                             tool
                             for tool in run_options["tools"]
                             if isinstance(tool, Mapping)
-                            and tool.get("type") == "function"
-                            and tool.get("function", {}).get("name") in allowed
+                            and (definition := cast(Mapping[str, Any], tool)).get("type") == "function"
+                            and definition.get("function", {}).get("name") in allowed
                         ]
                         if not run_options["tools"]:
                             raise ChatClientInvalidRequestException(
