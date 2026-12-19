@@ -107,12 +107,17 @@ public class TestRunContext : IRunnerContext
     public IWorkflowContext BindWorkflowContext(string executorId, Dictionary<string, string>? traceContext = null)
         => new BoundContext(executorId, this, traceContext);
 
+    private readonly ConcurrentDictionary<string, ExternalRequest> _pendingExternalRequests = new();
+
     public ConcurrentQueue<ExternalRequest> ExternalRequests { get; } = [];
     public ValueTask PostAsync(ExternalRequest request)
     {
+        this._pendingExternalRequests[request.RequestId] = request;
         this.ExternalRequests.Enqueue(request);
         return default;
     }
+
+    public bool TryCancelRequest(string requestId) => this._pendingExternalRequests.TryRemove(requestId, out _);
 
     internal Dictionary<string, List<MessageEnvelope>> QueuedMessages { get; } = [];
 
