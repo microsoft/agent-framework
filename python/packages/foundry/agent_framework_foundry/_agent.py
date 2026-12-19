@@ -13,7 +13,7 @@ import logging
 import sys
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypedDict, cast
 
 from agent_framework import (
     AgentMiddlewareLayer,
@@ -39,7 +39,7 @@ from azure.ai.projects.aio import AIProjectClient
 from azure.core.credentials import TokenCredential
 from azure.core.credentials_async import AsyncTokenCredential
 
-from agent_framework_foundry._oauth_helpers import try_parse_oauth_consent_event
+from agent_framework_foundry._oauth_helpers import parse_oauth_consent_output_items, try_parse_oauth_consent_event
 
 from ._constants import FOUNDRY_HOSTED_AGENT_SESSION_ID_KEY
 from ._feature_usage import (
@@ -57,10 +57,6 @@ if sys.version_info >= (3, 12):
     from typing import override  # pragma: no cover
 else:
     from typing_extensions import override  # pragma: no cover
-if sys.version_info >= (3, 11):
-    from typing import TypedDict  # pragma: no cover
-else:
-    from typing_extensions import TypedDict  # pragma: no cover
 
 if TYPE_CHECKING:
     from agent_framework import (
@@ -186,6 +182,9 @@ class RawFoundryAgentChatClient(
     OTEL_PROVIDER_NAME: ClassVar[str] = "azure.ai.foundry"
     _FEATURE_USAGE_INDEX: ClassVar[int | None] = FeatureIndex.FOUNDRY_AGENT
 
+    service_session_state_keys: ClassVar[frozenset[str]] = frozenset({FOUNDRY_HOSTED_AGENT_SESSION_ID_KEY})
+    """Service-owned state keys, including when this client is used by a generic Agent."""
+
     def __init__(
         self,
         *,
@@ -289,6 +288,8 @@ class RawFoundryAgentChatClient(
             tokenizer=tokenizer,
             additional_properties=additional_properties,
         )
+        self._owns_client = True
+        self._project_client_closed = False
         self.model = ""  # Foundry agents resolve model server-side; ignore env vars (issue #7272).
 
     @override
@@ -449,6 +450,10 @@ class RawFoundryAgentChatClient(
         options: dict[str, Any],
     ) -> Any:
         parsed_response = super()._parse_response_from_openai(response, options)
+        if parsed_response.messages:
+            parsed_response.messages[0].contents.extend(
+                parse_oauth_consent_output_items(getattr(response, "output", None))
+            )
         if agent_session_id := _extract_foundry_hosted_agent_session_id(response):
             parsed_response.additional_properties["agent_session_id"] = agent_session_id
         return parsed_response
@@ -534,10 +539,15 @@ class RawFoundryAgentChatClient(
 
         return transformed
 
+    @override
     async def close(self) -> None:
-        """Close the project client if we created it."""
-        if self._should_close_client:
-            await self.project_client.close()
+        """Close owned OpenAI and project connections, not the supplied credential."""
+        try:
+            await super().close()
+        finally:
+            if self._should_close_client and not self._project_client_closed:
+                await self.project_client.close()
+                self._project_client_closed = True
 
 
 class _FoundryAgentChatClient(

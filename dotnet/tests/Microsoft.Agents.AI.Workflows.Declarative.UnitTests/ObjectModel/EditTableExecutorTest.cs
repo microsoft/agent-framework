@@ -8,10 +8,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Checkpointing;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
+using Microsoft.Agents.AI.Workflows.Declarative.Interpreter;
+using Microsoft.Agents.AI.Workflows.Declarative.Kit;
 using Microsoft.Agents.AI.Workflows.Declarative.ObjectModel;
 using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 using Microsoft.Agents.ObjectModel;
 using Microsoft.PowerFx.Types;
+using Moq;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 
@@ -20,6 +23,198 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 /// </summary>
 public sealed class EditTableExecutorTest(ITestOutputHelper output) : WorkflowActionExecutorTest(output)
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RemoveWithUnsetResultPreservesSensitivityAfterRestoreAsync(bool snapshot, bool clearScope)
+    {
+        // Arrange
+        EditTable model = this.CreateModel(
+            nameof(RemoveWithUnsetResultPreservesSensitivityAfterRestoreAsync), "MyTable", TableChangeType.Remove,
+            ValueExpression.Expression("If(Env.Setting, Table({id: 1}))"), "Result");
+        WorkflowFormulaState firstState = new(RecalcEngineFactory.Create());
+        firstState.Set("Setting", FormulaValue.New(false), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        CheckpointManager manager = CheckpointManager.CreateJson(new InMemoryJsonStore(), DeclarativeWorkflowJsonOptions.Default);
+        List<CheckpointInfo> checkpoints = [];
+        await using (StreamingRun run = await InProcessExecution.RunStreamingAsync(BuildWorkflow(firstState), firstState, manager))
+        {
+            await foreach (WorkflowEvent evt in run.WatchStreamAsync())
+            {
+                Assert.False(evt is WorkflowErrorEvent, (evt as WorkflowErrorEvent)?.Exception?.ToString());
+                if (evt is SuperStepCompletedEvent { CompletionInfo.Checkpoint: { } checkpoint })
+                {
+                    checkpoints.Add(checkpoint);
+                }
+            }
+        }
+        Assert.True(checkpoints.Count >= 4);
+        SensitivityLevel expectedSensitivity = clearScope ? SensitivityLevel.None : SensitivityLevel.Sensitive;
+        Assert.Equal(expectedSensitivity, firstState.GetSensitivity("Result"));
+        WorkflowFormulaState restoredState = new(RecalcEngineFactory.Create());
+
+        // Act
+        await using StreamingRun resumed = await InProcessExecution.ResumeStreamingAsync(
+            BuildWorkflow(restoredState), checkpoints[^2], manager);
+        await foreach (WorkflowEvent evt in resumed.WatchStreamAsync())
+        {
+            Assert.False(evt is WorkflowErrorEvent, (evt as WorkflowErrorEvent)?.Exception?.ToString());
+        }
+
+        // Assert
+        Assert.Equal(expectedSensitivity, restoredState.GetSensitivity("Result"));
+        Assert.Equal(expectedSensitivity, restoredState.GetScopeSensitivity(VariableScopeNames.Local));
+        Assert.IsType<BlankValue>(restoredState.Get("Result"));
+        Assert.DoesNotContain("Result", restoredState.Keys(VariableScopeNames.Local));
+
+        Workflow BuildWorkflow(WorkflowFormulaState state)
+        {
+            TestWorkflowExecutor root = new();
+            DelegateActionExecutor initialize = new("initialize", state, async (context, _, cancellationToken) =>
+                await context.QueueStateUpdateAsync("MyTable", state.Engine.Eval("Table({id: 1})"),
+                    VariableScopeNames.Local, cancellationToken));
+            EditTableExecutor remove = new(model, state);
+            DelegateActionExecutor inspect = new("inspect", state, async (context, _, cancellationToken) =>
+            {
+                if (snapshot)
+                {
+                    await state.RestoreSnapshotAsync(context, cancellationToken);
+                }
+                Assert.DoesNotContain("Result", await context.ReadStateKeysAsync(VariableScopeNames.Local, cancellationToken));
+            });
+            WorkflowBuilder builder = new WorkflowBuilder(root).AddEdge(root, initialize).AddEdge(initialize, remove);
+            if (clearScope)
+            {
+                ClearAllVariables clearModel = AssignParent<ClearAllVariables>(new ClearAllVariables.Builder
+                {
+                    Id = "clear",
+                    Variables = EnumExpression<VariablesToClearWrapper>.Literal(
+                        VariablesToClearWrapper.Get(VariablesToClear.ConversationScopedVariables)),
+                });
+                ClearAllVariablesExecutor clear = new(clearModel, state);
+                builder.AddEdge(remove, clear).AddEdge(clear, inspect);
+            }
+            else
+            {
+                builder.AddEdge(remove, inspect);
+            }
+            return builder.Build();
+        }
+    }
+
+    [Theory]
+    [InlineData(SensitivityLevel.None)]
+    [InlineData(SensitivityLevel.Sensitive)]
+    public async Task RemoveWithBlankValueDoesNotQueueValueUpdatesAsync(SensitivityLevel sensitivity)
+    {
+        // Arrange
+        FormulaValue table = this.State.Engine.Eval("Table({id: 1})");
+        FormulaValue result = FormulaValue.New("existing-value");
+        this.State.Set("MyTable", table);
+        this.State.Set("Result", result);
+        this.State.Set("Setting", FormulaValue.New(false), VariableScopeNames.Environment, sensitivity);
+        this.State.Bind();
+        EditTable model = this.CreateModel(
+            nameof(RemoveWithBlankValueDoesNotQueueValueUpdatesAsync), "MyTable", TableChangeType.Remove,
+            ValueExpression.Expression("If(Env.Setting, Table({id: 1}))"), "Result");
+        EditTableExecutor action = new(model, this.State);
+        Mock<IWorkflowContext> context = new();
+
+        // Act
+        await action.HandleAsync(new ActionExecutorResult(action.Id), context.Object);
+
+        // Assert
+        context.Verify(c => c.QueueStateUpdateAsync(
+            It.IsAny<string>(), It.IsAny<object>(), VariableScopeNames.Local, It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Same(table, this.State.Get("MyTable"));
+        Assert.Same(result, this.State.Get("Result"));
+        Assert.Equal(sensitivity, this.State.GetSensitivity("MyTable"));
+        Assert.Equal(sensitivity, this.State.GetSensitivity("Result"));
+        if (sensitivity == SensitivityLevel.Sensitive)
+        {
+            foreach (string key in new[] { "MyTable", "Result" })
+            {
+                context.Verify(c => c.QueueStateUpdateAsync(
+                    key, sensitivity, WorkflowFormulaState.GetSensitivityScopeName(VariableScopeNames.Local),
+                    It.IsAny<CancellationToken>()), Times.Once);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("Table({id: 1})")]
+    [InlineData("Blank()")]
+    [InlineData("\"sample\"")]
+    public async Task EditWithLabeledTargetPreservesSensitivityAsync(string expression)
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval(expression), sensitivity: SensitivityLevel.Sensitive);
+        EditTable model = this.CreateModel(
+            nameof(EditWithLabeledTargetPreservesSensitivityAsync), "MyTable", TableChangeType.Clear, (DataValue?)null);
+        EditTableExecutor action = new(model, this.State);
+
+        // Act
+        await this.ExecuteAsync(action);
+
+        // Assert
+        Assert.Empty(Assert.IsAssignableFrom<TableValue>(this.State.Get("MyTable")).Rows);
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("MyTable"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveWithConditionalValuePreservesSensitivityAsync(bool setting)
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval("Table({id: 1})"));
+        this.State.Set("Result", FormulaValue.New("existing-value"));
+        this.State.Set("Setting", FormulaValue.New(setting), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        EditTable model = this.CreateModel(
+            nameof(RemoveWithConditionalValuePreservesSensitivityAsync),
+            "MyTable",
+            TableChangeType.Remove,
+            ValueExpression.Expression("If(Env.Setting, Table({id: 1}))"),
+            "Result");
+
+        // Act
+        await this.ExecuteAsync(new EditTableExecutor(model, this.State));
+
+        // Assert
+        TableValue result = Assert.IsAssignableFrom<TableValue>(this.State.Get("MyTable"));
+        Assert.Equal(setting ? 0 : 1, result.Rows.Count());
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("MyTable"));
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Result"));
+        if (setting)
+        {
+            Assert.Empty(Assert.IsAssignableFrom<RecordValue>(this.State.Get("Result")).Fields);
+        }
+        else
+        {
+            Assert.Equal("existing-value", Assert.IsType<StringValue>(this.State.Get("Result")).Value);
+        }
+    }
+
+    [Fact]
+    public async Task RemoveWithSharedResultVariablePreservesAssignmentOrderAsync()
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval("Table({id: 1})"));
+        EditTable model = this.CreateModel(
+            nameof(RemoveWithSharedResultVariablePreservesAssignmentOrderAsync),
+            "MyTable",
+            TableChangeType.Remove,
+            ValueExpression.Expression("Table({id: 1})"),
+            "MyTable");
+
+        // Act
+        await this.ExecuteAsync(new EditTableExecutor(model, this.State));
+
+        // Assert
+        Assert.Empty(Assert.IsAssignableFrom<RecordValue>(this.State.Get("MyTable")).Fields);
+    }
+
     [Fact]
     public void InvalidModelNullItemsVariable() =>
         // Arrange, Act, Assert

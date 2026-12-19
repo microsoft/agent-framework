@@ -11,6 +11,8 @@ This module is designed for extensibility:
 - New tool types can be added by subclassing BaseToolExecutor
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import uuid
@@ -22,6 +24,7 @@ from typing import Any, cast
 
 from agent_framework import (
     Content,
+    FunctionTool,
     Message,
     WorkflowContext,
     handler,
@@ -243,6 +246,27 @@ class BaseToolExecutor(DeclarativeActionExecutor):
 
         return None
 
+    def _registered_tool_requires_approval(
+        self,
+        function_name: str,
+        ctx: WorkflowContext[Any, Any],
+    ) -> bool:
+        """Check whether the registered tool requires approval on every invocation.
+
+        A tool registered with ``approval_mode="always_require"`` must not run
+        without approval, even when the action omits ``requireApproval`` or sets
+        it to false.
+
+        Args:
+            function_name: Name of the function
+            ctx: Workflow context
+
+        Returns:
+            True if the registered tool requires approval, False otherwise
+        """
+        tool = self._get_tool(function_name, ctx)
+        return getattr(tool, "approval_mode", None) == "always_require"
+
     def _get_output_config(self) -> tuple[str | None, str | None, Any]:
         """Parse output bindings and the unevaluated autoSend setting.
 
@@ -433,7 +457,8 @@ class BaseToolExecutor(DeclarativeActionExecutor):
     ) -> None:
         """Handle the tool invocation with optional approval flow.
 
-        When requireApproval=true:
+        When requireApproval=true, or the registered tool has
+        approval_mode="always_require":
         1. Saves invocation state to State (keyed by executor ID)
         2. Emits ToolApprovalRequest via ctx.request_info()
         3. Workflow yields (returns without ActionComplete)
@@ -477,10 +502,11 @@ class BaseToolExecutor(DeclarativeActionExecutor):
             for key, value in arguments_def.items():  # type: ignore[reportUnknownVariableType]
                 arguments[key] = state.eval_if_expression(value)
 
-        # Check if approval is required
+        # Check if approval is required. The action's requireApproval cannot
+        # override a registered tool's approval_mode="always_require".
         require_approval = self._action_def.get("requireApproval", False)
 
-        if require_approval:
+        if require_approval or self._registered_tool_requires_approval(function_name, ctx):
             # Emit approval request - the request payload is the source of
             # truth for resumed invocation; no side-channel state is written.
             request_id = str(uuid.uuid4())
@@ -587,6 +613,9 @@ class InvokeFunctionToolExecutor(BaseToolExecutor):
     - Async function support
     - Message list output for conversation history
 
+    Registered ``FunctionTool`` instances validate arguments through ``invoke``
+    and return their raw results. Plain Python callables are invoked directly.
+
     YAML Schema:
         kind: InvokeFunctionTool
         id: invoke_function_example
@@ -637,6 +666,7 @@ class InvokeFunctionToolExecutor(BaseToolExecutor):
         """Invoke the function tool.
 
         Supports:
+        - Registered FunctionTool argument validation with raw results
         - Direct callable functions
         - Async functions (via inspect.isawaitable)
 
@@ -654,6 +684,9 @@ class InvokeFunctionToolExecutor(BaseToolExecutor):
         """
         if not callable(tool):
             raise ValueError(f"Function '{function_name}' is not callable")
+
+        if isinstance(tool, FunctionTool):
+            return await tool.invoke(arguments=arguments, skip_parsing=True)
 
         # Invoke the function
         result = tool(**arguments)

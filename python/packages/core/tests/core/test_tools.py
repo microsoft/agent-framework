@@ -1,35 +1,19 @@
 # Copyright (c) Microsoft. All rights reserved.
 import asyncio
 import copy
+import json
 import logging
-import struct
 import threading
-from collections import defaultdict
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone, tzinfo
-from decimal import Decimal
-from enum import Enum, IntEnum
-from io import BytesIO
+from datetime import date, datetime
 from typing import Annotated, Any, Literal, get_args, get_origin
 from unittest.mock import Mock
-from uuid import UUID, SafeUUID
-from zoneinfo import ZoneInfo
 
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from pydantic import (
-    BaseModel,
-    Field,
-    RootModel,
-    TypeAdapter,
-    computed_field,
-    field_serializer,
-    field_validator,
-    model_validator,
-)
-from typing_extensions import Self
+from pydantic import BaseModel, Field, field_serializer, field_validator
 
 import agent_framework._tools as tools_module
 from agent_framework import (
@@ -40,7 +24,6 @@ from agent_framework import (
 )
 from agent_framework._middleware import FunctionInvocationContext, MiddlewareFailure
 from agent_framework._tools import (
-    _argument_authority_token,  # pyright: ignore[reportPrivateUsage]
     _auto_invoke_function,
     _format_tool_parameters,
     _normalize_tool_description_format,
@@ -478,152 +461,31 @@ async def test_invoke_omitted_optional_uses_function_default():
 
 
 @pytest.mark.parametrize("as_model", [False, True])
-async def test_invoke_preserves_nested_model_argument(as_model: bool) -> None:
-    """Nested models reach the tool with their type and defaults intact."""
-
+async def test_invoke_preserves_inferred_nested_models_and_dataclasses(as_model: bool) -> None:
     class Customer(BaseModel):
         name: str
         category: str = "regular"
-
-    @tool
-    def describe_customer(customer: Customer, suffix: str = "!") -> str:
-        return f"{customer.name}:{customer.category}{suffix}"
-
-    assert describe_customer.input_model is not None
-    payload = {"customer": {"name": "Ada"}}
-    arguments = describe_customer.input_model.model_validate(payload) if as_model else payload
-
-    result = await describe_customer.invoke(arguments=arguments)
-
-    assert result[0].text == "Ada:regular!"
-
-
-@pytest.mark.parametrize("as_model", [False, True])
-async def test_invoke_preserves_nested_values_without_serialization_roundtrip(as_model: bool) -> None:
-    """Serialization must not erase excluded fields or reapply validators to invocation values."""
-    validations: list[str] = []
-
-    class Customer(BaseModel):
-        name: str
-        detail: str = Field(exclude=True)
-
-        @field_validator("name")
-        @classmethod
-        def validate_name(cls, value: str) -> str:
-            validations.append(value)
-            return value + "!"
-
-        @field_serializer("name")
-        def serialize_name(self, value: str) -> str:
-            return value.upper()
-
-    @tool
-    def describe_customer(customer: Customer, suffix: str = "?") -> str:
-        return f"{customer.name}:{customer.detail}{suffix}"
-
-    assert describe_customer.input_model is not None
-    payload = {"customer": {"name": "Ada", "detail": "regular"}}
-    arguments = describe_customer.input_model.model_validate(payload) if as_model else payload
-
-    result = await describe_customer.invoke(arguments=arguments)
-
-    assert result[0].text == "Ada!:regular?"
-    assert validations == ["Ada"]
-
-
-@pytest.mark.parametrize("as_model", [False, True])
-async def test_invoke_preserves_nested_model_list_argument(as_model: bool) -> None:
-    """Collections retain their validated nested model instances."""
-
-    class Customer(BaseModel):
-        name: str
-
-    @tool
-    def describe_customers(customers: list[Customer]) -> str:
-        return ",".join(customer.name for customer in customers)
-
-    assert describe_customers.input_model is not None
-    payload = {"customers": [{"name": "Ada"}, {"name": "Grace"}]}
-    arguments = describe_customers.input_model.model_validate(payload) if as_model else payload
-
-    result = await describe_customers.invoke(arguments=arguments)
-
-    assert result[0].text == "Ada,Grace"
-
-
-@pytest.mark.parametrize("as_model", [False, True])
-async def test_invoke_preserves_nested_dataclass_argument(as_model: bool) -> None:
-    """Dataclass parameters retain their native type after validation."""
 
     @dataclass
-    class Item:
-        name: str
-        quantity: int = 1
+    class Address:
+        city: str
 
     @tool
-    def describe_item(item: Item) -> str:
-        return f"{item.name}:{item.quantity}"
+    def describe(customer: Customer, addresses: list[Address], suffix: str = "!") -> str:
+        return f"{customer.name}:{customer.category}:{addresses[0].city}{suffix}"
 
-    assert describe_item.input_model is not None
-    payload = {"item": {"name": "book"}}
-    arguments = describe_item.input_model.model_validate(payload) if as_model else payload
+    payload = {"customer": {"name": "Ada"}, "addresses": [{"city": "Seattle"}]}
+    assert describe.input_model is not None
+    arguments = describe.input_model.model_validate(payload) if as_model else payload
 
-    result = await describe_item.invoke(arguments=arguments)
-
-    assert result[0].text == "book:1"
-
-
-async def test_invoke_rejects_invalid_nested_model_argument() -> None:
-    """Invalid nested data never enters the tool body."""
-
-    class Customer(BaseModel):
-        name: str
-
-    executed = False
-
-    @tool
-    def describe_customer(customer: Customer) -> str:
-        nonlocal executed
-        executed = True
-        return customer.name
-
-    with pytest.raises(TypeError, match="Invalid arguments"):
-        await describe_customer.invoke(arguments={"customer": {}})
-
-    assert not executed
+    assert (await describe.invoke(arguments=arguments))[0].text == "Ada:regular:Seattle!"
+    with pytest.raises(TypeError, match="Invalid arguments for 'describe'"):
+        await describe.invoke(arguments={**payload, "addresses": [{}]})
 
 
-@pytest.mark.parametrize("projection_kind", ["excluded", "transformed"])
-async def test_context_inferred_arguments_reject_lossy_projection(projection_kind: str) -> None:
-    """A context cannot authorize a projection and execute different native fields."""
-    executed: list[BaseModel] = []
-
-    class Customer(BaseModel):
-        name: str
-        detail: str = Field(exclude=projection_kind == "excluded")
-
-        @field_serializer("name")
-        def serialize_name(self, value: str) -> str:
-            return value.upper() if projection_kind == "transformed" else value
-
-    @tool
-    def describe_customer(customer: Customer) -> str:
-        executed.append(customer)
-        return customer.name
-
-    context = FunctionInvocationContext(
-        function=describe_customer, arguments={"customer": {"name": "Ada", "detail": "regular"}}
-    )
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_customer.invoke(context=context)
-    assert executed == []
-
-
-async def test_context_inferred_arguments_include_nested_defaults_only() -> None:
-    """Middleware sees effective nested defaults while omitted function defaults stay omitted."""
+async def test_inferred_nested_arguments_keep_normalized_context_and_defaults() -> None:
     validations: list[str] = []
     serializations: list[str] = []
-    received: list[BaseModel] = []
 
     class Customer(BaseModel):
         name: str
@@ -631,610 +493,171 @@ async def test_context_inferred_arguments_include_nested_defaults_only() -> None
 
         @field_validator("name")
         @classmethod
-        def validate_name(cls, value: str) -> str:
+        def record_validation(cls, value: str) -> str:
             validations.append(value)
             return value
 
         @field_serializer("name")
-        def serialize_name(self, value: str) -> str:
+        def record_serialization(self, value: str) -> str:
             serializations.append(value)
             return value
 
     @tool
-    def describe_customer(customer: Customer, suffix: str = "!") -> str:
-        received.append(customer)
+    def describe(customer: Customer, suffix: str = "!") -> str:
         return f"{customer.name}:{customer.category}{suffix}"
 
-    context = FunctionInvocationContext(function=describe_customer, arguments={"customer": {"name": "Ada"}})
-    result = await describe_customer.invoke(context=context)
-    assert result[0].text == "Ada:regular!"
+    context = FunctionInvocationContext(function=describe, arguments={"customer": {"name": "Ada"}})
+
+    assert (await describe.invoke(context=context))[0].text == "Ada:regular!"
     assert context.arguments == {"customer": {"name": "Ada", "category": "regular"}}
-    assert len(received) == 1
     assert validations == serializations == ["Ada"]
 
 
-@pytest.mark.parametrize("projection_kind", ["excluded", "transformed"])
-async def test_injected_context_rejects_lossy_inferred_projection(projection_kind: str) -> None:
-    """Implicitly injected contexts have the same visible argument contract as explicit ones."""
-    executed: list[BaseModel] = []
-
+@pytest.mark.parametrize("injected_context", [False, True])
+async def test_inferred_nested_arguments_reject_lossy_context_projection(injected_context: bool) -> None:
     class Customer(BaseModel):
         name: str
-        detail: str = Field(exclude=projection_kind == "excluded")
+        internal_label: str = Field(exclude=True)
 
-        @field_serializer("name")
-        def serialize_name(self, value: str) -> str:
-            return value.upper() if projection_kind == "transformed" else value
+    executed = False
 
-    @tool
-    def describe_customer(customer: Customer, ctx: FunctionInvocationContext) -> str:
-        executed.append(customer)
+    def describe(customer: Customer) -> str:
+        nonlocal executed
+        executed = True
         return customer.name
 
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_customer.invoke(arguments={"customer": {"name": "Ada", "detail": "regular"}})
-    assert executed == []
-
-
-async def test_context_inferred_arguments_reject_opaque_fields() -> None:
-    """Object identity cannot prove that a native public field is faithfully represented."""
-    opaque_value = Mock()
-    executed: list[BaseModel] = []
-
-    class Customer(BaseModel):
-        detail: Any
-
-    @tool
-    def describe_customer(customer: Customer) -> str:
-        executed.append(customer)
-        return "described"
-
-    context = FunctionInvocationContext(function=describe_customer, arguments={"customer": {"detail": opaque_value}})
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_customer.invoke(context=context)
-    assert executed == []
-
-
-async def test_context_inferred_arguments_include_factory_and_validator_defaults() -> None:
-    """Derived nested fields are visible without rerunning factories or validators."""
-    factory_calls: list[str] = []
-    validation_calls: list[str] = []
-
-    def default_category() -> str:
-        factory_calls.append("category")
-        return "regular"
-
-    class Customer(BaseModel):
-        name: str
-        category: str = Field(default_factory=default_category)
-        display_name: str = ""
-
-        @model_validator(mode="after")
-        def set_display_name(self) -> Self:
-            validation_calls.append(self.name)
-            self.display_name = self.name.upper()
-            return self
-
-    @tool
-    def describe_customer(customer: Customer) -> str:
-        return customer.display_name
-
-    context = FunctionInvocationContext(function=describe_customer, arguments={"customer": {"name": "Ada"}})
-    result = await describe_customer.invoke(context=context)
-    assert result[0].text == "ADA"
-    assert context.arguments == {"customer": {"name": "Ada", "category": "regular", "display_name": "ADA"}}
-    assert factory_calls == ["category"]
-    assert validation_calls == ["Ada"]
-
-
-async def test_context_inferred_standard_default_factories_are_visible_and_run_once() -> None:
-    """Nested native defaults are visible without rerunning their factories."""
-    factory_calls: list[str] = []
-    appointment = datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=2), "planned"))
-    amount = Decimal("1.00")
-    identifier = UUID("12345678-1234-5678-1234-567812345678", is_safe=SafeUUID.safe)
-
-    class Category(Enum):
-        REGULAR = "regular"
-
-    def make_appointment() -> datetime:
-        factory_calls.append("appointment")
-        return appointment
-
-    def make_amount() -> Decimal:
-        factory_calls.append("amount")
-        return amount
-
-    def make_identifier() -> UUID:
-        factory_calls.append("identifier")
-        return identifier
-
-    def make_category() -> Category:
-        factory_calls.append("category")
-        return Category.REGULAR
-
-    class Booking(BaseModel):
-        appointment: datetime = Field(default_factory=make_appointment)
-        amount: Decimal = Field(default_factory=make_amount)
-        identifier: UUID = Field(default_factory=make_identifier)
-        category: Category = Field(default_factory=make_category)
-
-    received: list[Booking] = []
-
-    @tool
-    def describe_booking(booking: Booking, suffix: str = "!") -> str:
-        received.append(booking)
-        return f"{booking.category.value}:{booking.amount}{suffix}"
-
-    context = FunctionInvocationContext(function=describe_booking, arguments={"booking": {}})
-    result = await describe_booking.invoke(context=context)
-
-    assert result[0].text == "regular:1.00!"
-    assert len(received) == 1 and isinstance(received[0], Booking)
-    assert context.arguments == {
-        "booking": {
-            "appointment": appointment,
-            "amount": amount,
-            "identifier": identifier,
-            "category": Category.REGULAR,
-        }
-    }
-    assert isinstance(context.arguments, dict)
-    assert "suffix" not in context.arguments
-    _argument_authority_token(context.arguments, boundary="test")
-    assert sorted(factory_calls) == ["amount", "appointment", "category", "identifier"]
-
-
-async def test_context_inferred_arguments_preserve_root_model() -> None:
-    """Root models compare their declared root value with the normalized mapping."""
-
-    class Names(RootModel[list[str]]):
-        pass
-
-    @tool
-    def describe_names(names: Names) -> str:
-        return ",".join(names.root)
-
-    context = FunctionInvocationContext(function=describe_names, arguments={"names": ["Ada", "Grace"]})
-    result = await describe_names.invoke(context=context)
-    assert result[0].text == "Ada,Grace"
-    assert context.arguments == {"names": ["Ada", "Grace"]}
-
-
-async def test_context_inferred_arguments_reject_additional_computed_projection() -> None:
-    """A projection with fields outside the native input contract does not silently pass."""
-    executed: list[BaseModel] = []
-
-    class Customer(BaseModel):
-        name: str
-
-        @computed_field  # type: ignore[prop-decorator]
-        @property
-        def display_name(self) -> str:
-            return self.name.upper()
-
-    @tool
-    def describe_customer(customer: Customer) -> str:
-        executed.append(customer)
-        return customer.name
-
-    context = FunctionInvocationContext(function=describe_customer, arguments={"customer": {"name": "Ada"}})
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_customer.invoke(context=context)
-    assert executed == []
-
-
-@pytest.fixture
-def utc_zone_info() -> ZoneInfo:
-    """Use a constant UTC ruleset without requiring a system timezone database."""
-    header = b"TZif\x00" + b"\x00" * 15 + struct.pack("!6l", 0, 0, 0, 0, 1, 4)
-    utc_type = struct.pack("!lBB", 0, 0, 0) + b"UTC\x00"
-    return ZoneInfo.from_file(BytesIO(header + utc_type), key="UTC")
-
-
-@pytest.mark.parametrize("temporal_kind", ["datetime", "time"])
-async def test_context_inferred_arguments_reject_changed_timezone(temporal_kind: str, utc_zone_info: ZoneInfo) -> None:
-    """Equal timestamp text cannot conceal a different native timezone representation."""
-    executed: list[BaseModel] = []
-
-    class Schedule(BaseModel):
-        appointment: datetime | time
-
-        @field_serializer("appointment")
-        def serialize_appointment(self, value: datetime | time) -> datetime | time:
-            return value.replace(tzinfo=timezone.utc)
-
-    appointment = (
-        datetime(2026, 1, 1, tzinfo=utc_zone_info) if temporal_kind == "datetime" else time(12, tzinfo=utc_zone_info)
-    )
-
-    @tool
-    def describe_schedule(schedule: Schedule) -> str:
-        executed.append(schedule)
-        return schedule.appointment.isoformat()
-
-    context = FunctionInvocationContext(
-        function=describe_schedule, arguments={"schedule": {"appointment": appointment}}
-    )
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_schedule.invoke(context=context)
-    assert executed == []
-
-
-async def test_context_inferred_arguments_reject_unknown_timezone() -> None:
-    """A mutable custom timezone is not an immutable timestamp argument representation."""
-    executed: list[BaseModel] = []
-
-    class CustomTimezone(tzinfo):
-        def utcoffset(self, dt: datetime | None) -> timedelta:
-            return timedelta(0)
-
-        def dst(self, dt: datetime | None) -> timedelta:
-            return timedelta(0)
-
-        def tzname(self, dt: datetime | None) -> str:
-            return "UTC"
-
-    class Schedule(BaseModel):
-        appointment: datetime
-
-    @tool
-    def describe_schedule(schedule: Schedule) -> str:
-        executed.append(schedule)
-        return schedule.appointment.isoformat()
-
-    context = FunctionInvocationContext(
-        function=describe_schedule,
-        arguments={"schedule": {"appointment": datetime(2026, 1, 1, tzinfo=CustomTimezone())}},
-    )
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_schedule.invoke(context=context)
-    assert executed == []
-
-
-@pytest.mark.parametrize("projection_kind", ["reordered", "subclass"])
-async def test_context_inferred_arguments_reject_changed_dictionary_semantics(projection_kind: str) -> None:
-    """Projection must retain native dictionary order and cannot erase subclass behavior."""
-    executed: list[BaseModel] = []
-
-    class Record(BaseModel):
-        attributes: Any
-
-        @field_serializer("attributes")
-        def serialize_attributes(self, value: Any) -> dict[str, str]:
-            pairs = list(value.items())
-            return dict(reversed(pairs)) if projection_kind == "reordered" else dict(pairs)
-
-    attributes = {"first": "a", "second": "b"}
-    if projection_kind == "subclass":
-        attributes = defaultdict(str, attributes)
-
-    @tool
-    def describe_record(record: Record) -> str:
-        executed.append(record)
-        return ",".join(record.attributes)
-
-    context = FunctionInvocationContext(function=describe_record, arguments={"record": {"attributes": attributes}})
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_record.invoke(context=context)
-    assert executed == []
-
-
-@pytest.mark.parametrize("temporal_kind", ["datetime", "time"])
-@pytest.mark.parametrize("timezone_kind", ["naive", "offset", "zone", "parsed"])
-async def test_context_inferred_arguments_preserve_supported_timezones(
-    temporal_kind: str, timezone_kind: str, utc_zone_info: ZoneInfo
-) -> None:
-    """Native and normalized arguments retain the same standard timezone semantics."""
-
-    class Schedule(BaseModel):
-        appointment: datetime | time
-
-    zone: tzinfo | None = None
-    if timezone_kind == "offset":
-        zone = timezone(timedelta(hours=2), "planned")
-    elif timezone_kind == "zone":
-        zone = utc_zone_info
-    appointment: datetime | time | str = (
-        datetime(2026, 1, 1, 12, tzinfo=zone) if temporal_kind == "datetime" else time(12, tzinfo=zone)
-    )
-    if timezone_kind == "parsed":
-        appointment = "2026-01-01T12:00:00+02:00" if temporal_kind == "datetime" else "12:00:00+02:00"
-    received: list[datetime | time] = []
-
-    @tool
-    def describe_schedule(schedule: Schedule) -> str:
-        received.append(schedule.appointment)
-        return schedule.appointment.isoformat()
-
-    context = FunctionInvocationContext(
-        function=describe_schedule, arguments={"schedule": {"appointment": appointment}}
-    )
-    result = await describe_schedule.invoke(context=context)
-    assert len(received) == 1
-    assert result[0].text == received[0].isoformat()
-    assert isinstance(context.arguments, dict)
-    assert context.arguments["schedule"]["appointment"] is received[0]
-    if timezone_kind != "parsed":
-        assert received[0].tzinfo is zone
-
-
-async def test_context_inferred_arguments_preserve_enum_fields() -> None:
-    """Standard enum fields retain their native type and exact member in the visible mapping."""
-
-    class Category(Enum):
-        REGULAR = "regular"
-
-    class Customer(BaseModel):
-        category: Category
-
-    @tool
-    def describe_customer(customer: Customer) -> str:
-        assert customer.category is Category.REGULAR
-        return customer.category.value
-
-    context = FunctionInvocationContext(function=describe_customer, arguments={"customer": {"category": "regular"}})
-    result = await describe_customer.invoke(context=context)
-    assert result[0].text == "regular"
-    assert context.arguments == {"customer": {"category": Category.REGULAR}}
-
-
-def test_argument_authority_token_preserves_exact_standard_values() -> None:
-    """Tokens distinguish standard values by every representation field tools can inspect."""
-    first_timezone = timezone(timedelta(hours=2), "planned")
-    renamed_timezone = timezone(timedelta(hours=2), "calendar")
-    safe_uuid = UUID("12345678-1234-5678-1234-567812345678", is_safe=SafeUUID.safe)
-    unknown_safety_uuid = UUID("12345678-1234-5678-1234-567812345678", is_safe=SafeUUID.unknown)
-    pairs: list[tuple[Any, Any, bool]] = [
-        (date(2026, 1, 1), date(2026, 1, 1), True),
-        (date(2026, 1, 1), datetime(2026, 1, 1), False),
-        (
-            datetime(2026, 1, 1, 12, tzinfo=first_timezone, fold=0),
-            datetime(2026, 1, 1, 12, tzinfo=first_timezone, fold=1),
-            False,
-        ),
-        (
-            datetime(2026, 1, 1, 12, tzinfo=first_timezone),
-            datetime(2026, 1, 1, 12, tzinfo=renamed_timezone),
-            False,
-        ),
-        (time(12, tzinfo=first_timezone, fold=0), time(12, tzinfo=first_timezone, fold=1), False),
-        (timedelta(days=1), timedelta(hours=24), True),
-        (timedelta(seconds=1), timedelta(seconds=2), False),
-        (Decimal("1.0"), Decimal("1.00"), False),
-        (safe_uuid, unknown_safety_uuid, False),
-    ]
-
-    for left, right, same_token in pairs:
-        left_token = _argument_authority_token(left, boundary="test")
-        right_token = _argument_authority_token(right, boundary="test")
-        assert (left_token == right_token) is same_token
-
-
-def test_argument_authority_token_preserves_existing_json_comparison_rules() -> None:
-    """Token changes keep mapping order-insensitivity, boolean distinction and float bits."""
-    assert _argument_authority_token({"first": 1, "second": 2}, boundary="test") == _argument_authority_token(
-        {"second": 2, "first": 1}, boundary="test"
-    )
-    assert _argument_authority_token({"value": True}, boundary="test") != _argument_authority_token(
-        {"value": 1}, boundary="test"
-    )
-    assert _argument_authority_token({"value": 0.0}, boundary="test") != _argument_authority_token(
-        {"value": -0.0}, boundary="test"
-    )
-
-
-def test_argument_authority_token_accepts_pydantic_fixed_timezone_without_named_import() -> None:
-    """Pydantic parsed fixed-offset timezones need no optional type-name import."""
-    adapter = TypeAdapter(datetime)
-    first = adapter.validate_python("2026-01-01T12:00:00+02:00")
-    same_offset = adapter.validate_python("2026-01-01T12:00:00+02:00")
-    different_offset = adapter.validate_python("2026-01-01T12:00:00+03:00")
-
-    assert isinstance(first, datetime) and first.tzinfo is not None
-    assert _argument_authority_token({"appointment": first}, boundary="test") == _argument_authority_token(
-        {"appointment": same_offset}, boundary="test"
-    )
-    assert _argument_authority_token({"appointment": first}, boundary="test") != _argument_authority_token(
-        {"appointment": different_offset}, boundary="test"
-    )
-
-
-@pytest.mark.parametrize("container_kind", ["set", "frozenset"])
-@pytest.mark.parametrize("scalar_kind", ["float", "decimal"])
-def test_argument_authority_token_counts_nan_members(container_kind: str, scalar_kind: str) -> None:
-    """Unordered set tokens preserve the count of NaNs that share one token."""
-
-    def new_nan() -> Any:
-        return float("nan") if scalar_kind == "float" else Decimal("NaN")
-
-    if container_kind == "set":
-        values: set[Any] | frozenset[Any] = {new_nan(), new_nan()}
-        same_values: set[Any] | frozenset[Any] = {new_nan(), new_nan()}
-        one_value: set[Any] | frozenset[Any] = {new_nan()}
+    def describe_with_context(customer: Customer, context: FunctionInvocationContext) -> str:
+        return describe(customer)
+
+    arguments = {"customer": {"name": "Ada", "internal_label": "regular"}}
+    if injected_context:
+        with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
+            await tool(describe_with_context).invoke(arguments=arguments)
     else:
-        values = frozenset([new_nan(), new_nan()])
-        same_values = frozenset([new_nan(), new_nan()])
-        one_value = frozenset([new_nan()])
+        wrapped = tool(describe)
+        context = FunctionInvocationContext(function=wrapped, arguments=arguments)
+        with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
+            await wrapped.invoke(context=context)
 
-    assert len(values) == 2
-    assert _argument_authority_token(values, boundary="test") == _argument_authority_token(same_values, boundary="test")
-    assert _argument_authority_token(values, boundary="test") != _argument_authority_token(one_value, boundary="test")
-
-
-def test_argument_authority_token_accepts_only_simple_stateless_enum_members() -> None:
-    """Simple scalar enum values are typed; custom values or member state remain opaque."""
-
-    class Category(Enum):
-        REGULAR = "regular"
-
-    class OtherCategory(Enum):
-        REGULAR = "regular"
-
-    class NumericCategory(IntEnum):
-        REGULAR = 2
-
-    class TextCategory(str, Enum):
-        REGULAR = "regular"
-
-    class CompositeCategory(Enum):
-        REGULAR = ("regular", "member metadata")
-
-    class NonFiniteCategory(Enum):
-        NAN = float("nan")
-
-    class StatefulCategory(Enum):
-        REGULAR = "regular"
-
-        def __init__(self, value: str) -> None:
-            self.policy = {"labels": [value]}
-
-    token = _argument_authority_token(Category.REGULAR, boundary="test")
-    assert token == _argument_authority_token(Category.REGULAR, boundary="test")
-    assert token != _argument_authority_token(OtherCategory.REGULAR, boundary="test")
-    assert token != _argument_authority_token("regular", boundary="test")
-    assert _argument_authority_token(NumericCategory.REGULAR, boundary="test") != _argument_authority_token(
-        2, boundary="test"
-    )
-    assert _argument_authority_token(TextCategory.REGULAR, boundary="test") != _argument_authority_token(
-        "regular", boundary="test"
-    )
-
-    for unsupported in (CompositeCategory.REGULAR, NonFiniteCategory.NAN, StatefulCategory.REGULAR):
-        with pytest.raises(MiddlewareFailure, match="Cannot safely bind test"):
-            _argument_authority_token(unsupported, boundary="test")
+    assert not executed
 
 
-def test_argument_authority_token_rejects_timezone_and_standard_type_subclasses(utc_zone_info: ZoneInfo) -> None:
-    """ZoneInfo, custom tzinfo and subclasses stay outside the authority whitelist."""
-
-    class CustomTimezone(tzinfo):
-        def utcoffset(self, dt: datetime | None) -> timedelta:
-            return timedelta(0)
-
-        def dst(self, dt: datetime | None) -> timedelta:
-            return timedelta(0)
-
-        def tzname(self, dt: datetime | None) -> str:
-            return "custom"
-
-    class CustomDate(date):
-        pass
-
-    class CustomSet(set[str]):
-        pass
-
-    unsupported_values = (
-        datetime(2026, 1, 1, tzinfo=utc_zone_info),
-        datetime(2026, 1, 1, tzinfo=CustomTimezone()),
-        CustomDate(2026, 1, 1),
-        CustomSet({"regular"}),
-    )
-    for value in unsupported_values:
-        with pytest.raises(MiddlewareFailure, match="Cannot safely bind test"):
-            _argument_authority_token({"value": value}, boundary="test")
-
-
-@pytest.mark.parametrize("container_kind", ["set", "frozenset"])
-@pytest.mark.parametrize("scalar_kind", ["float", "decimal"])
-async def test_context_inferred_arguments_reject_changed_set_multiplicity(
-    container_kind: str, scalar_kind: str
-) -> None:
-    """Distinct NaN members must not collapse to one comparison token during projection."""
-    executed: list[BaseModel] = []
-
-    class Measurements(BaseModel):
-        values: set[Any] | frozenset[Any]
-
-        @field_serializer("values")
-        def serialize_values(self, value: set[Any] | frozenset[Any]) -> set[Any] | frozenset[Any]:
-            return type(value)([next(iter(value))])
-
-    first = float("nan") if scalar_kind == "float" else Decimal("NaN")
-    second = float("nan") if scalar_kind == "float" else Decimal("NaN")
-    values = {first, second} if container_kind == "set" else frozenset([first, second])
-    assert len(values) == 2
+async def test_inferred_nested_arguments_are_prepared_again_on_context_reuse() -> None:
+    class Counter(BaseModel):
+        value: int
 
     @tool
-    def describe_measurements(measurements: Measurements) -> str:
-        executed.append(measurements)
-        return str(len(measurements.values))
+    def increment(counter: Counter) -> str:
+        counter.value += 1
+        return str(counter.value)
 
-    context = FunctionInvocationContext(function=describe_measurements, arguments={"measurements": {"values": values}})
-    with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
-        await describe_measurements.invoke(context=context)
-    assert executed == []
-
-
-@pytest.mark.parametrize("container_kind", ["set", "frozenset"])
-@pytest.mark.parametrize("scalar_kind", ["float", "decimal"])
-async def test_context_inferred_arguments_preserve_set_multiplicity(container_kind: str, scalar_kind: str) -> None:
-    """Faithful set projections preserve all distinct NaN members in either supported container."""
-
-    class Measurements(BaseModel):
-        values: set[Any] | frozenset[Any]
-
-    first = float("nan") if scalar_kind == "float" else Decimal("NaN")
-    second = float("nan") if scalar_kind == "float" else Decimal("NaN")
-    values = {first, second} if container_kind == "set" else frozenset([first, second])
-
-    @tool
-    def describe_measurements(measurements: Measurements) -> str:
-        assert type(measurements.values) is type(values)
-        return str(len(measurements.values))
-
-    context = FunctionInvocationContext(function=describe_measurements, arguments={"measurements": {"values": values}})
-    result = await describe_measurements.invoke(context=context)
-    assert result[0].text == "2"
-    assert isinstance(context.arguments, dict)
-    assert len(context.arguments["measurements"]["values"]) == 2
+    context = FunctionInvocationContext(function=increment, arguments={"counter": {"value": 1}})
+    for _ in range(2):
+        assert (await increment.invoke(context=context))[0].text == "2"
+        assert context.arguments == {"counter": {"value": 1}}
 
 
-async def test_invoke_preserves_explicit_input_model_serialization() -> None:
-    """Explicit input models keep their existing serialized argument contract."""
-
-    class NameArgs(BaseModel):
-        name: str
-
-        @field_serializer("name")
-        def serialize_name(self, value: str) -> str:
-            return value.upper()
-
-    @tool(schema=NameArgs)
-    def describe_name(name: str) -> str:
-        return name
-
-    result = await describe_name.invoke(arguments={"name": "Ada"})
-
-    assert result[0].text == "ADA"
-
-
-async def test_invoke_preserves_explicit_nested_input_model_serialization() -> None:
-    """Explicit input models still pass their serialized nested projection to the function."""
-
+async def test_explicit_schema_keeps_serialized_nested_arguments() -> None:
     class Customer(BaseModel):
         name: str
-        category: str = "regular"
 
-        @field_serializer("name")
-        def serialize_name(self, value: str) -> str:
-            return value.upper()
-
-    class CustomerInput(BaseModel):
+    class Input(BaseModel):
         customer: Customer
 
-    received: list[dict[str, Any]] = []
-
-    @tool(schema=CustomerInput)
-    def describe_customer(customer: Any) -> str:
-        assert type(customer) is dict
-        received.append(customer)
+    @tool(schema=Input)
+    def describe(customer: dict[str, str]) -> str:
         return customer["name"]
 
-    result = await describe_customer.invoke(arguments={"customer": {"name": "Ada"}})
+    assert (await describe.invoke(arguments=Input(customer=Customer(name="Ada"))))[0].text == "Ada"
 
-    assert result[0].text == "ADA"
-    assert received == [{"name": "ADA"}]
+
+@pytest.mark.parametrize(
+    ("annotation", "raw_value", "expected"),
+    [
+        (datetime, "2026-01-02T03:04:05", datetime(2026, 1, 2, 3, 4, 5)),
+        (set[str], ["b", "a"], {"a", "b"}),
+        (tuple[int, int], [1, 2], (1, 2)),
+    ],
+    ids=["datetime", "set", "tuple"],
+)
+async def test_invoke_converts_json_values_to_annotated_python_types(annotation: Any, raw_value: Any, expected: Any):
+    """Values pydantic converts from JSON must reach the function instead of failing the schema type check.
+
+    Regression for #8661: the lightweight JSON schema checks ran on the pydantic output, so a
+    ``datetime``/``set``/``tuple`` value was rejected against its ``string``/``array`` schema.
+    """
+    received: list[Any] = []
+
+    def capture(value: Any) -> str:
+        received.append(value)
+        return "ok"
+
+    capture.__annotations__["value"] = annotation
+    capture_tool = tool(capture)
+
+    await capture_tool.invoke(arguments={"value": raw_value})
+
+    assert received == [expected]
+    assert type(received[0]) is type(expected)
+
+
+async def test_invoke_still_rejects_invalid_value_for_pydantic_tool():
+    """Pydantic still rejects values it cannot convert to the annotated type."""
+
+    @tool
+    def when(moment: datetime) -> str:
+        return moment.isoformat()
+
+    with pytest.raises(TypeError, match="Invalid arguments for 'when'"):
+        await when.invoke(arguments={"moment": "not a date"})
+
+
+async def test_invoke_accepts_input_model_instance_with_converted_values():
+    """An input model instance is checked in its JSON form, so converted values pass (#8661)."""
+
+    @tool
+    def when(moment: datetime, tags: set[str]) -> str:
+        return f"{type(moment).__name__}:{type(tags).__name__}"
+
+    assert when.input_model is not None
+    arguments = when.input_model.model_validate({"moment": "2026-01-02T03:04:05", "tags": ["b", "a"]})
+
+    assert (await when.invoke(arguments=arguments))[0].text == "datetime:set"
+
+
+async def test_invoke_still_checks_unvalidated_input_model_instance():
+    """Skipping the checks for model-validated arguments must not let an unvalidated instance through."""
+
+    @tool
+    def count_tool(count: int) -> str:
+        return str(count)
+
+    assert count_tool.input_model is not None
+    arguments = count_tool.input_model.model_construct(count="not a number")
+
+    with pytest.raises(TypeError, match="Invalid arguments for 'count_tool'"):
+        await count_tool.invoke(arguments=arguments)
+
+
+async def test_invoke_revalidates_constructed_input_model_instance():
+    """A constructed instance can hold a wrong Python type whose JSON form still matches the schema.
+
+    Its data is validated through the input model, so the function receives the annotated type.
+    """
+    received: list[Any] = []
+
+    @tool
+    def when(moment: datetime) -> str:
+        received.append(moment)
+        return "ok"
+
+    assert when.input_model is not None
+    arguments = when.input_model.model_construct(moment=date(2026, 9, 30))
+
+    await when.invoke(arguments=arguments)
+
+    assert received == [datetime(2026, 9, 30)]
+    assert type(received[0]) is datetime
 
 
 async def test_auto_invoke_preserves_explicit_null_argument():
@@ -1281,6 +704,79 @@ async def test_tool_decorator_with_json_schema_invoke_invalid_type():
 
     with pytest.raises(TypeError, match="Invalid type for 'max_results'"):
         await search.invoke(arguments={"query": "hello", "max_results": "three"})
+
+
+async def test_tool_json_schema_integer_accepts_whole_number_float():
+    """JSON Schema "integer" accepts whole-number floats like 3.0 (#9843)."""
+
+    json_schema = {
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer"},
+        },
+        "required": ["count"],
+    }
+    received: list[Any] = []
+
+    @tool(name="counter", description="Count tool", schema=json_schema)
+    def counter(count: int) -> str:
+        received.append(count)
+        return str(count)
+
+    # 3.0 is a valid JSON Schema integer; it reaches the callable as the integer
+    # the schema asked for, so range(count) and friends work on it.
+    await counter.invoke(arguments={"count": 3.0})
+    assert received == [3]
+    assert isinstance(received[0], int)
+
+    # 3.5 is not a valid integer.
+    with pytest.raises(TypeError, match="Invalid type for 'count'"):
+        await counter.invoke(arguments={"count": 3.5})
+
+
+async def test_tool_json_schema_nullable_integer_normalizes_whole_number_float():
+    """A nullable integer schema accepts 3.0 and still hands the callable an int."""
+
+    json_schema = {
+        "type": "object",
+        "properties": {
+            "count": {"type": ["integer", "null"]},
+        },
+    }
+    received: list[Any] = []
+
+    @tool(name="counter", description="Count tool", schema=json_schema)
+    def counter(count: int | None) -> str:
+        received.append(count)
+        return str(count)
+
+    await counter.invoke(arguments={"count": 3.0})
+    assert received == [3]
+    assert isinstance(received[0], int)
+
+    await counter.invoke(arguments={"count": None})
+    assert received == [3, None]
+
+
+async def test_tool_json_schema_number_alongside_integer_keeps_the_float():
+    """When the schema also allows "number", the value's own type is the answer."""
+
+    json_schema = {
+        "type": "object",
+        "properties": {
+            "value": {"type": ["integer", "number"]},
+        },
+    }
+    received: list[Any] = []
+
+    @tool(name="measure", description="Measure tool", schema=json_schema)
+    def measure(value: float) -> str:
+        received.append(value)
+        return str(value)
+
+    await measure.invoke(arguments={"value": 3.0})
+    assert received == [3.0]
+    assert isinstance(received[0], float)
 
 
 def test_tool_decorator_with_json_schema_preserves_custom_properties():
@@ -1693,20 +1189,21 @@ async def test_tool_invoke_telemetry_enabled(span_exporter: InMemorySpanExporter
         name="telemetry_test_tool",
         description="A test tool for telemetry",
     )
-    def telemetry_test_tool(x: int, y: int) -> int:
-        """A function that adds two numbers for telemetry testing."""
-        return x + y
+    def telemetry_test_tool(expression: str) -> str:
+        """A function that echoes an expression for telemetry testing."""
+        return expression
 
     # Mock the histogram
     mock_histogram = Mock()
     telemetry_test_tool._invocation_duration_histogram = mock_histogram
     span_exporter.clear()
+    expression = "(12345 + 67890) / 3"
     # Call invoke
-    result = await telemetry_test_tool.invoke(x=1, y=2, tool_call_id="test_call_id")
+    result = await telemetry_test_tool.invoke(expression=expression, tool_call_id="test_call_id")
 
     # Verify result
     assert isinstance(result, list)
-    assert result[0].text == "3"
+    assert result[0].text == expression
 
     # Verify telemetry calls
     spans = span_exporter.get_finished_spans()
@@ -1718,16 +1215,20 @@ async def test_tool_invoke_telemetry_enabled(span_exporter: InMemorySpanExporter
     assert span.attributes[OtelAttr.TOOL_CALL_ID] == "test_call_id"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     assert span.attributes[OtelAttr.TOOL_TYPE] == "function"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     assert span.attributes[OtelAttr.TOOL_DESCRIPTION] == "A test tool for telemetry"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
-    assert span.attributes[OtelAttr.TOOL_ARGUMENTS] == '{"x": 1, "y": 2}'  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
-    assert span.attributes[OtelAttr.TOOL_RESULT] == "3"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
+    assert span.attributes[OtelAttr.TOOL_ARGUMENTS] == '{"expression": "(12345 + 67890) / 3"}'  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
+    assert span.attributes[OtelAttr.TOOL_RESULT] == expression  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
 
     # Verify histogram was called with correct attributes
     mock_histogram.record.assert_called_once()
     call_args = mock_histogram.record.call_args
     assert call_args[0][0] > 0  # duration should be positive
     attributes = call_args[1]["attributes"]
-    assert attributes[OtelAttr.MEASUREMENT_FUNCTION_TAG_NAME] == "telemetry_test_tool"
-    assert attributes[OtelAttr.TOOL_CALL_ID] == "test_call_id"
+    assert attributes == {
+        OtelAttr.OPERATION: OtelAttr.TOOL_EXECUTION_OPERATION,
+        OtelAttr.TOOL_NAME: "telemetry_test_tool",
+        OtelAttr.TOOL_TYPE: "function",
+        OtelAttr.MEASUREMENT_FUNCTION_TAG_NAME: "telemetry_test_tool",
+    }
 
 
 @pytest.mark.parametrize("enable_sensitive_data", [False], indirect=True)
@@ -1771,8 +1272,12 @@ async def test_tool_invoke_telemetry_sensitive_disabled(span_exporter: InMemoryS
     call_args = mock_histogram.record.call_args
     assert call_args[0][0] > 0  # duration should be positive
     attributes = call_args[1]["attributes"]
-    assert attributes[OtelAttr.MEASUREMENT_FUNCTION_TAG_NAME] == "telemetry_test_tool"
-    assert attributes[OtelAttr.TOOL_CALL_ID] == "test_call_id"
+    assert attributes == {
+        OtelAttr.OPERATION: OtelAttr.TOOL_EXECUTION_OPERATION,
+        OtelAttr.TOOL_NAME: "telemetry_test_tool",
+        OtelAttr.TOOL_TYPE: "function",
+        OtelAttr.MEASUREMENT_FUNCTION_TAG_NAME: "telemetry_test_tool",
+    }
 
 
 @pytest.mark.parametrize("enable_sensitive_data", [True], indirect=True)
@@ -1812,7 +1317,7 @@ async def test_tool_invoke_rejects_unexpected_runtime_kwargs() -> None:
         """Echo tool."""
         return message.upper()
 
-    args = simple_tool.input_model(message="hello world")  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    args = simple_tool.input_model(message="hello world")  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
 
     with pytest.raises(TypeError, match="Unexpected keyword argument"):
         await simple_tool.invoke(
@@ -1834,7 +1339,7 @@ async def test_tool_invoke_telemetry_with_pydantic_args(span_exporter: InMemoryS
         return x + y
 
     # Create arguments as Pydantic model instance
-    args_model = pydantic_test_tool.input_model(x=5, y=10)  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    args_model = pydantic_test_tool.input_model(x=5, y=10)  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
 
     mock_histogram = Mock()
     pydantic_test_tool._invocation_duration_histogram = mock_histogram
@@ -1857,10 +1362,14 @@ async def test_tool_invoke_telemetry_with_pydantic_args(span_exporter: InMemoryS
     assert span.attributes[OtelAttr.TOOL_ARGUMENTS] == '{"x": 5, "y": 10}'  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
 
 
+@pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
 async def test_tool_invoke_telemetry_with_exception(
-    span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
-):
+    span_exporter: InMemorySpanExporter,
+    enable_sensitive_data: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Test the tool invoke method with telemetry when an exception occurs."""
+    private_error_detail = "founder-secret-token"
 
     @tool(
         name="exception_test_tool",
@@ -1868,7 +1377,7 @@ async def test_tool_invoke_telemetry_with_exception(
     )
     def exception_test_tool(x: int, y: int) -> int:
         """A function that raises an exception for telemetry testing."""
-        raise ValueError("Test exception for telemetry")
+        raise ValueError(f"Test exception for telemetry: {private_error_detail}")
 
     mock_histogram = Mock()
     exception_test_tool._invocation_duration_histogram = mock_histogram
@@ -1876,26 +1385,47 @@ async def test_tool_invoke_telemetry_with_exception(
     # Call invoke and expect exception
     with pytest.raises(ValueError, match="Test exception for telemetry"):
         await exception_test_tool.invoke(x=1, y=2, tool_call_id="exception_call")
-    assert "Function failed. Error: Test exception for telemetry" in caplog.text
+    if enable_sensitive_data:
+        assert f"Function failed. Error: Test exception for telemetry: {private_error_detail}" in caplog.text
+    else:
+        assert "Function exception_test_tool failed (ValueError)." in caplog.text
+        assert private_error_detail not in caplog.text
     assert "result parser failed" not in caplog.text
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     span = spans[0]
     assert OtelAttr.TOOL_EXECUTION_OPERATION.value in span.name
     assert "exception_test_tool" in span.name
+    assert span.attributes is not None
     assert span.attributes[OtelAttr.TOOL_NAME] == "exception_test_tool"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     assert span.attributes[OtelAttr.TOOL_CALL_ID] == "exception_call"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     assert span.attributes[OtelAttr.TOOL_TYPE] == "function"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     assert span.attributes[OtelAttr.TOOL_DESCRIPTION] == "A test tool that raises an exception"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
-    assert span.attributes[OtelAttr.TOOL_ARGUMENTS] == '{"x": 1, "y": 2}'  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
+    if enable_sensitive_data:
+        assert span.attributes[OtelAttr.TOOL_ARGUMENTS] == '{"x": 1, "y": 2}'  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
+    else:
+        assert OtelAttr.TOOL_ARGUMENTS not in span.attributes
     assert span.attributes[OtelAttr.ERROR_TYPE] == ValueError.__name__  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     assert span.status.status_code == trace.StatusCode.ERROR
+    assert (private_error_detail in (span.status.description or "")) is enable_sensitive_data
+    exception_events = [event for event in span.events if event.name == "exception"]
+    assert bool(exception_events) is enable_sensitive_data
+    if enable_sensitive_data:
+        exception_attributes = exception_events[0].attributes
+        assert exception_attributes is not None
+        assert private_error_detail in str(exception_attributes.get("exception.message"))
 
     # Verify histogram was called with error attributes
     mock_histogram.record.assert_called_once()
     call_args = mock_histogram.record.call_args
     attributes = call_args[1]["attributes"]
-    assert attributes[OtelAttr.ERROR_TYPE] == ValueError.__name__
+    assert attributes == {
+        OtelAttr.OPERATION: OtelAttr.TOOL_EXECUTION_OPERATION,
+        OtelAttr.TOOL_NAME: "exception_test_tool",
+        OtelAttr.TOOL_TYPE: "function",
+        OtelAttr.MEASUREMENT_FUNCTION_TAG_NAME: "exception_test_tool",
+        OtelAttr.ERROR_TYPE: ValueError.__name__,
+    }
 
 
 async def test_tool_invoke_telemetry_async_function(span_exporter: InMemorySpanExporter):
@@ -1933,7 +1463,12 @@ async def test_tool_invoke_telemetry_async_function(span_exporter: InMemorySpanE
     mock_histogram.record.assert_called_once()
     call_args = mock_histogram.record.call_args
     attributes = call_args[1]["attributes"]
-    assert attributes[OtelAttr.MEASUREMENT_FUNCTION_TAG_NAME] == "async_telemetry_test"
+    assert attributes == {
+        OtelAttr.OPERATION: OtelAttr.TOOL_EXECUTION_OPERATION,
+        OtelAttr.TOOL_NAME: "async_telemetry_test",
+        OtelAttr.TOOL_TYPE: "function",
+        OtelAttr.MEASUREMENT_FUNCTION_TAG_NAME: "async_telemetry_test",
+    }
 
 
 async def test_tool_invoke_invalid_pydantic_args():
@@ -1994,6 +1529,29 @@ def test_tool_serialization():
     assert restored_tool_2.description == "A test tool for serialization"
     assert restored_tool_2.parameters() == serialize_test_tool.parameters()
     assert restored_tool_2(10, 4) == 6
+
+
+@pytest.mark.parametrize("with_func", [True, False])
+def test_tool_serialization_with_json_schema_input_model(with_func: bool):
+    """Test that a tool declared with a JSON schema keeps its parameters through serialization."""
+    schema = {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+
+    def get_weather(city: str) -> str:
+        return f"Sunny in {city}"
+
+    func = get_weather if with_func else None
+    weather_tool = FunctionTool(name="get_weather", description="Get the weather", func=func, input_model=schema)
+
+    tool_dict = weather_tool.to_dict()
+    assert tool_dict["input_model"] == schema
+
+    restored_tool = FunctionTool.from_dict(tool_dict, dependencies={"function_tool": {"func": func}})
+    assert restored_tool.parameters() == schema
+    assert restored_tool.func is func
 
 
 # region _parse_inputs tests
@@ -2150,13 +1708,13 @@ async def test_ai_function_with_kwargs_rejects_runtime_invoke_kwargs():
 
     with pytest.raises(TypeError, match="Unexpected keyword argument"):
         await tool_with_kwargs.invoke(
-            arguments=tool_with_kwargs.input_model(x=5),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+            arguments=tool_with_kwargs.input_model(x=5),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
             user_id="user2",
         )
 
     # Verify invoke works without injected args (uses default)
     result_default = await tool_with_kwargs.invoke(
-        arguments=tool_with_kwargs.input_model(x=10),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+        arguments=tool_with_kwargs.input_model(x=10),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
     )
     assert isinstance(result_default, list)
     assert result_default[0].text == "x=10, user=unknown"
@@ -2180,7 +1738,7 @@ async def test_ai_function_with_explicit_invocation_context():
 
     context = FunctionInvocationContext(
         function=tool_with_context,
-        arguments=tool_with_context.input_model(x=7),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+        arguments=tool_with_context.input_model(x=7),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
         kwargs={"user_id": "ctx-user"},
     )
 
@@ -2207,7 +1765,7 @@ async def test_ai_function_with_typed_context_parameter_using_custom_name():
 
     context = FunctionInvocationContext(
         function=tool_with_runtime_context,
-        arguments=tool_with_runtime_context.input_model(x=8),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+        arguments=tool_with_runtime_context.input_model(x=8),  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
         kwargs={"user_id": "runtime-user"},
     )
 
@@ -2807,6 +2365,154 @@ def test_skip_parsing_is_singleton() -> None:
 
     assert _SkipParsingSentinel() is SKIP_PARSING
     assert repr(SKIP_PARSING) == "SKIP_PARSING"
+
+
+def test_to_json_schema_spec_canonicalizes_reordered_top_level_keywords() -> None:
+    """Verify that to_json_schema_spec canonicalizes top-level and nested keyword order for prompt caching."""
+    # Two tools with differently ordered top-level keywords and properties
+    schema_1 = {
+        "title": "SearchTool",
+        "type": "object",
+        "description": "Searches items",
+        "properties": {
+            "z_query": {"description": "Query string", "type": "string"},
+            "a_limit": {"default": 10, "type": "integer"},
+        },
+        "required": ["z_query"],
+    }
+    schema_2 = {
+        "description": "Searches items",
+        "properties": {
+            "a_limit": {"type": "integer", "default": 10},
+            "z_query": {"type": "string", "description": "Query string"},
+        },
+        "type": "object",
+        "required": ["z_query"],
+        "title": "SearchTool",
+    }
+
+    tool_1 = FunctionTool(name="search", description="Search tool", input_model=schema_1)
+    tool_2 = FunctionTool(name="search", description="Search tool", input_model=schema_2)
+
+    spec_1 = tool_1.to_json_schema_spec()
+    spec_2 = tool_2.to_json_schema_spec()
+
+    # Top-level parameters dictionary keys must be sorted deterministically
+    assert list(spec_1["function"]["parameters"].keys()) == ["description", "properties", "required", "title", "type"]
+    assert list(spec_2["function"]["parameters"].keys()) == ["description", "properties", "required", "title", "type"]
+
+    # Properties dictionary keys must be sorted deterministically
+    assert list(spec_1["function"]["parameters"]["properties"].keys()) == ["a_limit", "z_query"]
+    assert list(spec_2["function"]["parameters"]["properties"].keys()) == ["a_limit", "z_query"]
+
+    # Wire-level serialization must be identical
+    wire_1 = json.dumps(spec_1)
+    wire_2 = json.dumps(spec_2)
+    assert wire_1 == wire_2
+
+
+def test_to_json_schema_spec_canonicalizes_root_schema_without_properties() -> None:
+    """Regression: root schemas without 'properties' are canonicalized deterministically."""
+    schema_1 = {
+        "description": "A scalar or empty tool schema",
+        "type": "string",
+        "title": "ScalarInput",
+    }
+    schema_2 = {
+        "title": "ScalarInput",
+        "description": "A scalar or empty tool schema",
+        "type": "string",
+    }
+
+    tool_1 = FunctionTool(name="scalar_tool", description="Scalar tool", input_model=schema_1)
+    tool_2 = FunctionTool(name="scalar_tool", description="Scalar tool", input_model=schema_2)
+
+    spec_1 = tool_1.to_json_schema_spec()
+    spec_2 = tool_2.to_json_schema_spec()
+
+    assert list(spec_1["function"]["parameters"].keys()) == ["description", "title", "type"]
+    assert list(spec_2["function"]["parameters"].keys()) == ["description", "title", "type"]
+    assert json.dumps(spec_1) == json.dumps(spec_2)
+
+
+def test_to_json_schema_spec_canonicalizes_nested_and_defs_deterministically() -> None:
+    """Verify that nested objects, $defs, and arrays are recursively sorted deterministically."""
+    schema = {
+        "type": "object",
+        "$defs": {
+            "ZItem": {"type": "string"},
+            "AItem": {"type": "integer"},
+        },
+        "properties": {
+            "metadata": {
+                "type": "object",
+                "properties": {
+                    "tag_z": {"type": "string"},
+                    "tag_a": {"type": "string"},
+                },
+            },
+        },
+    }
+    tool = FunctionTool(name="complex_tool", description="Complex tool", input_model=schema)
+    spec = tool.to_json_schema_spec()
+    params = spec["function"]["parameters"]
+
+    assert list(params.keys()) == ["$defs", "properties", "type"]
+    assert list(params["$defs"].keys()) == ["AItem", "ZItem"]
+    assert list(params["properties"]["metadata"]["properties"].keys()) == ["tag_a", "tag_z"]
+
+
+def test_parameters_canonicalizes_schema_deterministically() -> None:
+    """Verify that FunctionTool.parameters() directly canonicalizes schemas deterministically.
+
+    This ensures providers that serialize tool.parameters() directly (such as Anthropic,
+    Bedrock, Gemini, and Mistral) obtain deterministic wire-level outputs without cache churn.
+    """
+    schema_1 = {
+        "title": "Config",
+        "description": "Provider tool",
+        "type": "object",
+        "properties": {
+            "z_param": {"type": "string"},
+            "a_param": {"type": "integer"},
+        },
+    }
+    schema_2 = {
+        "properties": {
+            "a_param": {"type": "integer"},
+            "z_param": {"type": "string"},
+        },
+        "type": "object",
+        "description": "Provider tool",
+        "title": "Config",
+    }
+
+    tool_1 = FunctionTool(name="config_tool", description="tool", input_model=schema_1)
+    tool_2 = FunctionTool(name="config_tool", description="tool", input_model=schema_2)
+
+    params_1 = tool_1.parameters()
+    params_2 = tool_2.parameters()
+
+    # Direct parameters() must be sorted deterministically
+    assert list(params_1.keys()) == ["description", "properties", "title", "type"]
+    assert list(params_2.keys()) == ["description", "properties", "title", "type"]
+    assert list(params_1["properties"].keys()) == ["a_param", "z_param"]
+    assert list(params_2["properties"].keys()) == ["a_param", "z_param"]
+
+    # Provider wire simulation: Anthropic tool definition shape
+    anthropic_wire_1 = json.dumps({
+        "type": "custom",
+        "name": tool_1.name,
+        "description": tool_1.description,
+        "input_schema": tool_1.parameters(),
+    })
+    anthropic_wire_2 = json.dumps({
+        "type": "custom",
+        "name": tool_2.name,
+        "description": tool_2.description,
+        "input_schema": tool_2.parameters(),
+    })
+    assert anthropic_wire_1 == anthropic_wire_2
 
 
 # endregion
