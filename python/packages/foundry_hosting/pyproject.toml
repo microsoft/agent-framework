@@ -32,7 +32,7 @@ dependencies = [
 test = [
     "agent-framework-foundry>=2.1.0,<3",
     "agent-framework-foundry-hosting-invocations==1.0.0rc1",
-    "agent-framework-foundry-hosting-responses==1.0.0rc1",
+    "agent-framework-foundry-hosting-responses==1.0.0rc2",
     "httpx>=0.28,<1",
 ]
 

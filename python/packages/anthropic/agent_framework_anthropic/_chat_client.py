@@ -1459,41 +1459,41 @@ class RawAnthropicClient(
             tool_list: list[Any] = []
             mcp_server_list: list[Any] = []
             tool_name_aliases: dict[str, str] = {}
-            for tool in normalize_tools(tools):
-                if isinstance(tool, FunctionTool) and tool.kind == SHELL_TOOL_KIND_VALUE:
-                    api_type = (tool.additional_properties or {}).get("type", "bash_20250124")
-                    tool_name_aliases["bash"] = tool.name
+            for tool_item in normalize_tools(tools):
+                if isinstance(tool_item, FunctionTool) and tool_item.kind == SHELL_TOOL_KIND_VALUE:
+                    api_type = (tool_item.additional_properties or {}).get("type", "bash_20250124")
+                    tool_name_aliases["bash"] = tool_item.name
                     tool_list.append({
                         "type": api_type,
                         "name": "bash",
                     })
-                elif isinstance(tool, FunctionTool):
+                elif isinstance(tool_item, FunctionTool):
                     tool_list.append({
                         "type": "custom",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.parameters(),
+                        "name": tool_item.name,
+                        "description": tool_item.description,
+                        "input_schema": tool_item.parameters(),
                     })
-                elif isinstance(tool, Mapping) and tool.get("type") == "mcp":  # type: ignore[reportUnknownMemberType]
+                elif isinstance(tool_item, Mapping) and tool_item.get("type") == "mcp":  # type: ignore[reportUnknownMemberType]
                     # MCP servers must be routed to separate mcp_servers parameter
                     server_def: dict[str, Any] = {
                         "type": "url",
-                        "name": tool.get("server_label", ""),  # type: ignore[reportUnknownMemberType]
-                        "url": tool.get("server_url", ""),  # type: ignore[reportUnknownMemberType]
+                        "name": tool_item.get("server_label", ""),  # type: ignore[reportUnknownMemberType]
+                        "url": tool_item.get("server_url", ""),  # type: ignore[reportUnknownMemberType]
                     }
-                    allowed_tools = tool.get("allowed_tools")  # type: ignore[reportUnknownMemberType]
+                    allowed_tools = tool_item.get("allowed_tools")  # type: ignore[reportUnknownMemberType]
                     if isinstance(allowed_tools, Sequence) and not isinstance(allowed_tools, str):
                         server_def["tool_configuration"] = {
                             "allowed_tools": [str(item) for item in allowed_tools]  # pyright: ignore[reportUnknownArgumentType,reportUnknownVariableType]
                         }
-                    headers = tool.get("headers")  # type: ignore[reportUnknownMemberType]
+                    headers = tool_item.get("headers")  # type: ignore[reportUnknownMemberType]
                     authorization = headers.get("authorization") if isinstance(headers, Mapping) else None  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
                     if isinstance(authorization, str):
                         server_def["authorization_token"] = authorization
                     mcp_server_list.append(server_def)
                 else:
                     # Pass through all other tools (dicts, SDK types) unchanged
-                    tool_list.append(tool)
+                    tool_list.append(tool_item)
 
             if tool_list:
                 result["tools"] = tool_list
