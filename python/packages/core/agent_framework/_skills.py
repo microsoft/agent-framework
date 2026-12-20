@@ -116,7 +116,7 @@ from ._types import SKILL_CONTEXT_NAME_KEY
 
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
-    from mcp.shared.skills import Skill as MCPListedSkill
+    from mcp.extensions.skills.types import Skill as MCPListedSkill
     from mcp.types import ReadResourceResult
 
     from ._agents import SupportsAgentRun
@@ -5834,7 +5834,7 @@ async def _list_mcp_skills(client: Client) -> list[MCPListedSkill]:
 class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
-    When the Client registered the SDK ``Skills()`` extension and the server
+    When the Client registered the SDK ``SkillsClientExtension()`` extension and the server
     advertises it, discovery uses ``skills/list``. Listed skills with a static
     manifest read only its exact URIs. Skills with a ``dynamic`` manifest read
     any safe relative path within their skill directory on demand, without
@@ -6179,19 +6179,16 @@ class MCPSkillsSource(SkillsSource):
             skill.selection_alias = "/".join(reversed(parts[:width])) if width <= len(parts) else skill.skill_uri
 
     async def _list_skills_pages(self, client: Client) -> list[MCPListedSkill]:
-        """Fetch the complete skills catalog through the SDK, then apply the publication cap.
+        """Fetch the complete skills catalog, then apply the publication cap.
 
-        The SDK follows every page, rejects repeated cursors, and keeps the first copy of a
-        duplicate URI. The overall timeout prevents unbounded pagination, but does not limit
-        the number of items or the size of an individual page. If ``list_skills`` ever supports
-        limits, prefer those SDK controls over a MAF-owned pagination loop.
+        :func:`_list_mcp_skills` follows every page, rejects repeated cursors, keeps the first copy
+        of a duplicate URI, and fails on a non-conformant page. The overall timeout bounds the whole
+        fetch, but neither limits the number of items or the size of an individual page.
         """
-        from mcp.client.extensions.skills import Skills
-
         timeout_scope = asyncio.timeout(self._mcp_skill_discovery_timeout)
         try:
             async with timeout_scope:
-                skills = await client.extension(Skills).list_skills()
+                skills = await _list_mcp_skills(client)
         except TimeoutError as ex:
             if not timeout_scope.expired():
                 raise
