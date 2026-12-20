@@ -132,8 +132,8 @@ from ._types import SKILL_CONTEXT_NAME_KEY
 
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
-    from mcp.shared.skills import Skill as MCPListedSkill
-    from mcp.shared.skills import SkillResource as MCPListedSkillResource
+    from mcp.extensions.skills.types import Skill as MCPListedSkill
+    from mcp.extensions.skills.types import SkillResource as MCPListedSkillResource
     from mcp.types import ReadResourceResult
 
     from ._agents import SupportsAgentRun

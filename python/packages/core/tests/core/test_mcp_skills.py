@@ -2220,10 +2220,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert reads == ["skill://unit-converter/SKILL.md", self._CHECKLIST_URI]
 
     async def test_server_label_overrides_server_info_name(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, _ = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             skills = await MCPSkillsSource(client=client, server_label="docs").get_skills(_SOURCE_CTX)
             assert len(skills) == 1
             skill = skills[0]
@@ -2231,8 +2231,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
             assert skill.server_name == "docs"
 
     async def test_resource_limits_abort_the_catalog_before_any_skill_is_published(self) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import ListSkillsResult
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
 
         oversized = make_listed_skill("another-skill")
         assert isinstance(oversized.resources, list)
@@ -2248,14 +2248,14 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return ListSkillsResult(skills=[make_listed_skill(), oversized])
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             source = MCPSkillsSource(client=client, max_skill_resources=2)
             with pytest.raises(ValueError, match="max_skill_resources=2"):
                 await source.get_skills(_SOURCE_CTX)
         assert reads == []
 
     async def test_listed_skill_results_preserve_operation_specific_ifc(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, _ = make_skills_server(self._RESOURCES)
         skill_uri = "skill://unit-converter/SKILL.md"
@@ -2263,7 +2263,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             skill_uri: _make_text_result(make_skill_md(), uri=skill_uri, meta=_PRIVATE_IFC_META),
             self._CHECKLIST_URI: _make_text_result("Checklist", uri=self._CHECKLIST_URI),
         }
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             with patch.object(client, "read_resource", AsyncMock(side_effect=lambda uri, **_: responses[uri])):
                 tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy="authoritative"))
                 first = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
@@ -2678,8 +2678,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert reads == [skill_md_uri, nested_resource_uri]
 
     async def test_outdated_listing_recovers_on_the_next_listing(self) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import ListSkillsResult
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
 
         listings = [make_listed_skill(), make_listed_skill(checklist="Checklist v2")]
         listed: list[int] = []
@@ -2691,7 +2691,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         server, _ = make_skills_server(
             {**self._RESOURCES, self._CHECKLIST_URI: "Checklist v2"}, list_skills=list_skills
         )
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             source = MCPSkillsSource(client=client)
             [outdated] = await source.get_skills(_SOURCE_CTX)
             assert isinstance(outdated, _ListedMCPSkill)
