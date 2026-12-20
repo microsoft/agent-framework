@@ -2235,7 +2235,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return ListSkillsResult(skills=[make_listed_skill(), oversized])
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             source = MCPSkillsSource(client=client, options=MCPSkillsSourceOptions(max_skill_resources=2))
             with pytest.raises(ValueError, match="max_skill_resources=2"):
                 await source.get_skills(_SOURCE_CTX)
@@ -2428,7 +2428,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return ListSkillsResult(skills=[make_listed_skill()])
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             source = MCPSkillsSource(client=client, options=MCPSkillsSourceOptions(mcp_skill_discovery_timeout=1))
             with pytest.raises(TimeoutError, match="mcp_skill_discovery_timeout=1 seconds"):
                 await source.get_skills(_SOURCE_CTX)
@@ -2439,7 +2439,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         from mcp.extensions.skills.client import SkillsClientExtension
 
         server, reads = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             options = MCPSkillsSourceOptions(mcp_skill_discovery_timeout=None)
             skills = await MCPSkillsSource(client=client, options=options).get_skills(_SOURCE_CTX)
 
@@ -2488,12 +2488,12 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
     @pytest.mark.parametrize("client_opts_in", [True, False])
     async def test_tool_skills_source_selects_discovery_from_tool_connection(self, client_opts_in: bool) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         from agent_framework._mcp import MCPTool
 
         server, reads = make_skills_server(self._RESOURCES)
-        extensions = [Skills()] if client_opts_in else []
+        extensions = [SkillsClientExtension()] if client_opts_in else []
         async with Client(server, extensions=extensions) as client:
             tool = MCPTool(name="host-skills", mcp_client=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             skills = await tool.skills_source(MCPSkillsSourceOptions(max_skill_resources=4)).get_skills(_SOURCE_CTX)
@@ -2509,12 +2509,12 @@ class TestMCPSkillsSourceExtensionDiscovery:
             assert skills[0]._connection_provider() is tool._connection  # pyright: ignore[reportPrivateUsage]
 
     async def test_tool_skills_source_keeps_caller_owned_session_legacy_only(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         from agent_framework._mcp import MCPTool
 
         server, reads = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             tool = MCPTool(name="host-skills", session=client.session)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             skills = await tool.skills_source().get_skills(_SOURCE_CTX)
 
@@ -2523,8 +2523,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
     @pytest.mark.parametrize("secure", [False, True])
     async def test_tool_skills_source_applies_options(self, secure: bool) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import ListSkillsResult
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
 
         from agent_framework._mcp import MCPTool
 
@@ -2533,7 +2533,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, _ = make_skills_server(self._RESOURCES, list_skills=list_skills)
         options = MCPSkillsSourceOptions(max_discovery_items=1)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             source = (
                 make_secure_skills_source(client, options=options)
                 if secure

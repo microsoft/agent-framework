@@ -1729,7 +1729,7 @@ class MCPTool:
         Client they were listed on.
 
         Discovery uses ``skills/list`` only when the Client registered the SDK
-        ``Skills()`` extension and the server advertises it. Framework-created
+        ``SkillsClientExtension()`` extension and the server advertises it. Framework-created
         Clients register it when the tool is created with
         ``extensions=["skills"]``; a caller-supplied ``mcp_client`` must
         already include it. A deprecated caller-owned ``ClientSession`` uses only the

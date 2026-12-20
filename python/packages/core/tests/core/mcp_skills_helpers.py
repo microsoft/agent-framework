@@ -7,6 +7,10 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from mcp import Client
+from mcp.extensions.skills.server import Skills as ServerSkills
+from mcp.extensions.skills.types import GetSkillResult, ListSkillsResult
+from mcp.extensions.skills.types import Skill as MCPListedSkill
+from mcp.extensions.skills.types import SkillResource as MCPListedSkillResource
 from mcp.server.mcpserver import MCPServer
 
 from agent_framework import MCPSkillsSource, MCPSkillsSourceOptions
