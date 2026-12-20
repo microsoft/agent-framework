@@ -68,7 +68,7 @@ Toolbox, the last user of the index, now discovers skills through the Skills ext
 - **Connections.** Each listed skill stays tied to the client that listed it. The Skills extension is opt-in.
   Framework-created clients register it only when the tool is created with `extensions=["skills"]`.
   Without it, `skills_source()` raises an error right away, so the mistake shows up early. Clients created by the
-  caller must register the SDK `Skills()` extension themselves. A caller-supplied `ClientSession` is rejected with a
+  caller must register the SDK `SkillsClientExtension()` extension themselves. A caller-supplied `ClientSession` is rejected with a
   `TypeError`, because it can't use extensions (see [ADR 0050](0050-python-mcp-v2-client-lifecycle.md)).
 - **From an MCP tool.** `MCPTool.skills_source()` and `SecureMCPToolProxy.skills_source()` create a source that
   uses the tool's connection. On HTTP tools, each skill request uses the same request headers and connection

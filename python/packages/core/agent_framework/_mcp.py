@@ -1726,7 +1726,7 @@ class MCPTool:
         Client they were listed on.
 
         Discovery uses only ``skills/list``: the Client must register the SDK
-        ``Skills()`` extension and the server must advertise it; otherwise the
+        ``SkillsClientExtension()`` extension and the server must advertise it; otherwise the
         source logs a warning and returns no skills. A tool that creates its own
         Client must be created with ``extensions=["skills"]``; a caller-supplied
         ``mcp_client`` must already include it. A deprecated caller-owned

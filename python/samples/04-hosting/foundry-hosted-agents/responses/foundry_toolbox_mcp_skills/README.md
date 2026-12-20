@@ -67,7 +67,7 @@ Each file includes a unique `*-CANARY-*` token that the model is asked to echo, 
 ## Prerequisites
 
 - Python 3.12+
-- The `agent-framework-foundry` release that adds MCP Skills (`FoundryToolbox(..., extensions=["skills"])`). That release depends on the upcoming `mcp` SDK release with the Skills extension (`mcp.client.extensions.skills`), which hasn't been published yet; until then, install Agent Framework and the MCP SDK from this repository, which pins a development SDK build. Older `agent-framework-foundry` releases don't accept `extensions=["skills"]`, so this sample fails at startup with them.
+- The `agent-framework-foundry` release that adds MCP Skills (`FoundryToolbox(..., extensions=["skills"])`). That release requires `mcp` 2.4.0 or later, the first SDK release with the Skills extension (`mcp.extensions.skills`). Older `agent-framework-foundry` releases don't accept `extensions=["skills"]`, so this sample fails at startup with them.
 - A Microsoft Foundry project with a deployed model (e.g., `gpt-5`)
 - **Azure Developer CLI (`azd`)** 1.36.0+ with the unified Foundry extension bundle:
   ```bash

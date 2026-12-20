@@ -6892,7 +6892,7 @@ class SecureMCPToolProxy:
         Skills are discovered only through the MCP Skills extension. A wrapped tool
         that creates its own Client must be created with ``extensions=["skills"]``;
         ``url`` mode does not enable the extension. A caller-supplied Client must
-        register the SDK ``Skills()`` extension itself.
+        register the SDK ``SkillsClientExtension()`` extension itself.
 
         Args:
             options: Discovery and resource limits for the source. Defaults

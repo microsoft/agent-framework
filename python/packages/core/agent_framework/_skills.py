@@ -4742,16 +4742,16 @@ def _require_mcp_client(client: object) -> None:
 def _mcp_skills_unavailable_reason(client: Client) -> str:
     """Explain why ``skills/list`` cannot be used on a Client."""
     try:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import EXTENSION_ID
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import EXTENSION_ID
     except ImportError:
         return "MCP skills are unavailable: the installed MCP SDK does not include the Skills extension."
     try:
-        client.extension(Skills)
+        client.extension(SkillsClientExtension)
     except ValueError:
         return (
             "MCP skills are unavailable: the Client did not register the Skills extension. "
-            'Create the MCP tool with `extensions=["skills"]`, or pass `Skills()` to your `mcp.Client`.'
+            'Create the MCP tool with `extensions=["skills"]`, or pass `SkillsClientExtension()` to your `mcp.Client`.'
         )
     server_extensions = client.server_capabilities.extensions
     if not isinstance(server_extensions, Mapping) or server_extensions.get(EXTENSION_ID) is None:
@@ -5736,7 +5736,7 @@ class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
     Discovery uses the MCP Skills extension's ``skills/list`` request. It runs only
-    when both are true: the Client registered the SDK ``Skills()`` extension, and the
+    when both are true: the Client registered the SDK ``SkillsClientExtension()`` extension, and the
     server advertises the extension. When either is missing, this source logs a
     warning and returns no skills. The deprecated SEP-2640 ``skill://index.json``
     resource and ``archive`` skills are not supported. Listed skills with a static

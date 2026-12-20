@@ -1901,8 +1901,8 @@ class TestMCPSkillsSource:
         new_skill = (await source.get_skills(_SOURCE_CTX))[0]
 
         assert "new body" in await new_skill.get_content()
-        old_client.extension.return_value.list_skills.assert_awaited_once()
-        new_client.extension.return_value.list_skills.assert_awaited_once()
+        old_client.request.assert_awaited_once()
+        new_client.request.assert_awaited_once()
         assert old_skill is not new_skill
 
     def test_requires_exactly_one_of_client_or_session_provider(self) -> None:
@@ -1934,7 +1934,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
     }
 
     async def test_negotiated_extension_lists_skills(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, reads = make_skills_server(self._RESOURCES)
         async with Client(server, extensions=[SkillsClientExtension()]) as client:
@@ -1967,11 +1967,14 @@ class TestMCPSkillsSourceExtensionDiscovery:
             assert skill.server_name == "docs"
 
     async def test_operation_scope_reconciles_connection_before_discovery_and_reads(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         old_server, _ = make_skills_server(self._RESOURCES, advertise=False)
         new_server, reads = make_skills_server(self._RESOURCES)
-        async with Client(old_server) as old_client, Client(new_server, extensions=[Skills()]) as new_client:
+        async with (
+            Client(old_server) as old_client,
+            Client(new_server, extensions=[SkillsClientExtension()]) as new_client,
+        ):
             current = [old_client]
             scopes: list[str] = []
 
@@ -2260,22 +2263,22 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert reads == []
 
     async def test_caller_owned_session_is_rejected(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, reads = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             with pytest.raises(TypeError, match="ClientSession"):
                 MCPSkillsSource(client=client.session)  # type: ignore[arg-type]
 
         assert reads == []
 
     async def test_tool_skills_source_lists_from_tool_connection(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         from agent_framework._mcp import MCPTool
 
         server, reads = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             tool = MCPTool(name="host-skills", mcp_client=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             skills = await tool.skills_source(MCPSkillsSourceOptions(max_skill_resources=4)).get_skills(_SOURCE_CTX)
 
@@ -2300,7 +2303,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert "did not register the Skills extension" in caplog.text
 
     async def test_tool_skills_source_rejects_caller_owned_session(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         from agent_framework._mcp import MCPTool
 
@@ -2500,7 +2503,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_sdk_without_skills_extension_returns_no_skills(self, caplog: pytest.LogCaptureFixture) -> None:
         server, reads = make_skills_server(self._RESOURCES)
         async with Client(server) as client:
-            with patch.dict("sys.modules", {"mcp.client.extensions.skills": None}), caplog.at_level("WARNING"):
+            with patch.dict("sys.modules", {"mcp.extensions.skills.client": None}), caplog.at_level("WARNING"):
                 skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         assert skills == []

@@ -115,13 +115,14 @@ def make_listed_client(
 ) -> Any:
     """Build a mock high-level ``mcp.Client`` that registered and negotiated the Skills extension.
 
-    ``list_skills`` returns ``skills`` or one dynamic ``unit-converter`` skill matching ``make_skill_md()``.
+    Each `skills/list` request returns `skills` or one dynamic `unit-converter` skill matching
+    `make_skill_md()`.
     ``read_resource`` serves ``responses``; unknown URIs raise a resource-not-found error.
     """
     from unittest.mock import AsyncMock, Mock
 
     from mcp import MCPError
-    from mcp.shared.skills import EXTENSION_ID
+    from mcp.extensions.skills.types import EXTENSION_ID
 
     listed = list(skills) if skills is not None else [make_listed_skill(dynamic=True)]
 
@@ -139,7 +140,6 @@ def make_listed_client(
     client.read_resource = AsyncMock(side_effect=read)
     client.server_capabilities.extensions = {EXTENSION_ID: {}}
     client.server_info.name = "catalog"
-    skills_client = Mock()
-    skills_client.list_skills = AsyncMock(return_value=listed)
-    client.extension = Mock(return_value=skills_client)
+    client.request = AsyncMock(return_value=ListSkillsResult(skills=listed))
+    client.extension = Mock(return_value=Mock())
     return client

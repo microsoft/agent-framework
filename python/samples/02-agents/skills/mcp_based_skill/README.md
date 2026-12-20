@@ -5,7 +5,7 @@ This sample demonstrates how to discover **Agent Skills served over MCP** with a
 ## What it demonstrates
 
 - Connecting to a remote MCP server (over streamable HTTP) that supports the
-  MCP Skills extension (SEP-2640), with the SDK `Skills()` extension registered
+  MCP Skills extension (SEP-2640), with the SDK `SkillsClientExtension()` extension registered
   on the `mcp.Client`.
 - Building a `SkillsProvider` from an `MCPSkillsSource`, which calls
   `skills/list` and constructs one skill per listed entry.
@@ -26,7 +26,7 @@ This sample demonstrates how to discover **Agent Skills served over MCP** with a
 - Azure CLI authentication (`az login`)
 - A running MCP server that advertises the MCP Skills extension (see "Providing
   an MCP server" below)
-- An MCP SDK build containing the Skills extension (`mcp.client.extensions.skills`)
+- An MCP SDK build containing the Skills extension (`mcp.extensions.skills.client`)
 
 ### Setup
 

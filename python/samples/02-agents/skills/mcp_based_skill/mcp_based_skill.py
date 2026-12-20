@@ -12,7 +12,7 @@ from agent_framework.foundry import FoundryChatClient
 from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
 from mcp import Client
-from mcp.client.extensions.skills import Skills
+from mcp.extensions.skills.client import SkillsClientExtension
 
 """
 MCP-Based Agent Skills
@@ -27,8 +27,8 @@ extension (SEP-2640):
 * ``skill://<skill-name>/SKILL.md`` — the skill instructions, read on demand
 
 To run, set ``MCP_SKILLS_SERVER_URL`` to the streamable HTTP endpoint of an
-MCP server that advertises the Skills extension. The installed MCP SDK must
-include ``mcp.client.extensions.skills``.
+MCP server that advertises the Skills extension. The Skills extension needs
+``mcp`` 2.4.0 or later.
 """
 
 
@@ -45,7 +45,7 @@ async def main() -> None:
 
     # 1. Connect to the MCP server with the high-level MCP Client and
     #    register the Skills extension, which skill discovery requires.
-    async with Client(mcp_url, extensions=[Skills()]) as mcp_client:
+    async with Client(mcp_url, extensions=[SkillsClientExtension()]) as mcp_client:
         # 2. Build a SkillsProvider that discovers skills over MCP.
         #    MCPSkillsSource calls skills/list and creates one skill per
         #    listed entry; SKILL.md bodies are fetched on demand via
