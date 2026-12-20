@@ -566,6 +566,7 @@ class Workflow(DictConvertible):
             attributes[OtelAttr.WORKFLOW_DESCRIPTION] = self.description
 
         span = start_workflow_span(OtelAttr.WORKFLOW_RUN_SPAN, attributes)
+        unbound_from: tuple[State, object] | None = None
         try:
             emitted_in_progress_pending = False
             try:
@@ -592,7 +593,7 @@ class Workflow(DictConvertible):
 
                 # Pending writes here come from a superstep or checkpoint save that never committed; do not
                 # commit them, and ignore later writes from that superstep's executors if it is still finalizing.
-                self._runner.state.begin_run()
+                unbound_from = self._runner.state.begin_run()
                 self._runner.state.discard()
 
                 # Store run kwargs in State so executors can access them.
@@ -713,6 +714,7 @@ class Workflow(DictConvertible):
                 capture_exception(span, exception=exc)
                 raise
         finally:
+            self._runner.state.end_run(unbound_from)
             span.end()
 
     async def _execute_with_message_or_checkpoint(

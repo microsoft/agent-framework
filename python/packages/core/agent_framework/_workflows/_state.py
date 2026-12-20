@@ -57,17 +57,25 @@ class State:
                 self._epoch = object()
             return self._epoch
 
-    def begin_run(self) -> object:
+    def begin_run(self) -> tuple["State", object] | None:
         """Start a new write epoch for a run the workflow has accepted, owned by the calling context.
 
         The calling context drives the run. A task created by an executor of an earlier run is bound to
         that run's epoch; it is unbound here so the new run's setup and superstep commits are accepted,
-        while executor tasks of the earlier run stay stale.
+        while executor tasks of the earlier run stay stale. Returns the binding removed, for :meth:`end_run`.
         """
         bound = _bound_epoch.get()
         if bound is not None and bound[0] is self:
             _bound_epoch.set(None)
-        return self.begin_epoch()
+        else:
+            bound = None
+        self.begin_epoch()
+        return bound
+
+    def end_run(self, bound: tuple["State", object] | None) -> None:
+        """Rebind the calling context to the epoch :meth:`begin_run` unbound it from."""
+        if bound is not None:
+            _bound_epoch.set(bound)
 
     def bound_context(self) -> Context:
         """Return a copy of the current context whose writes, and its tasks' writes, belong to the current epoch."""

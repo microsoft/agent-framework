@@ -1909,6 +1909,48 @@ async def test_workflow_sequential_run_started_from_executor_task_commits_state(
     assert committed[WORKFLOW_RUN_KWARGS_KEY]["function_invocation_kwargs"] == {"__global__": {"marker": "second"}}
 
 
+async def test_workflow_executor_task_stays_stale_after_running_the_workflow_again() -> None:
+    """A task created by an executor stays bound to that executor's epoch after it runs the workflow again.
+
+    The task waits for run A, runs the workflow again (run C), and then, while a later run D is active,
+    writes state through A's old context. Run D must not commit that write.
+    """
+    a_done = asyncio.Event()
+    c_done = asyncio.Event()
+    d_running = asyncio.Event()
+    leaked = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    async def rerun_then_write(old_ctx: WorkflowContext[str, str]) -> None:
+        await a_done.wait()
+        await workflow.run("C")
+        c_done.set()
+        await d_running.wait()
+        old_ctx.set_state("leak", "from-task")
+        leaked.set()
+
+    class _Writer(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            if message == "A":
+                tasks.append(asyncio.create_task(rerun_then_write(ctx)))
+            elif message == "D":
+                d_running.set()
+                await leaked.wait()
+            await ctx.yield_output(f"{message}-done")
+
+    workflow = WorkflowBuilder(start_executor=_Writer(id="writer")).build()
+
+    await workflow.run("A")
+    a_done.set()
+    await asyncio.wait_for(c_done.wait(), 5)
+    result_d = await asyncio.wait_for(workflow.run("D"), 5)
+    await asyncio.wait_for(tasks[0], 5)
+
+    assert result_d.get_outputs() == ["D-done"]
+    assert "leak" not in workflow._runner.state.export_state()  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_workflow_stale_runtime_checkpoint_storage_not_inherited() -> None:
     """A new run must not inherit a prior run's leftover runtime checkpoint storage.
 
