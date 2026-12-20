@@ -5,12 +5,17 @@
 import copy
 import json
 import logging
+import pickle
 from datetime import date, datetime, time
 from typing import Any, Self
 
 import pytest
 
 from agent_framework._serialization import SerializationMixin
+
+
+class _SlotAndDictItem(SerializationMixin):
+    __slots__ = ("label",)
 
 
 class TestSerializationMixin:
@@ -915,3 +920,14 @@ class TestSerializationMixin:
         BaseSlot.__dict__["secret"].__set__(obj, "hidden")
         assert obj.to_dict() == {"type": "derived_with_property", "name": "ok"}
         assert DerivedWithProperty.getter_called is False
+
+    def test_slot_value_takes_precedence_over_stale_dict_entry(self):
+        """Test that initialized slot values override same-named entries in __dict__."""
+        item = _SlotAndDictItem()
+        item.label = "live"
+        vars(item)["label"] = "stale"
+
+        assert item.to_dict()["label"] == "live"
+        assert copy.copy(item).label == "live"
+        assert copy.deepcopy(item).label == "live"
+        assert pickle.loads(pickle.dumps(item)).label == "live"

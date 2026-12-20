@@ -233,6 +233,7 @@ def _serialize_value(
 def _iter_instance_fields(instance: Any) -> dict[str, Any]:
     """Return attributes stored in ``__dict__`` or slot descriptors."""
     fields = dict(getattr(instance, "__dict__", {}))
+    slot_fields: dict[str, Any] = {}
     instance_type = type(instance)
     for cls in instance_type.__mro__:
         slots = cls.__dict__.get("__slots__", ())
@@ -253,7 +254,8 @@ def _iter_instance_fields(instance: Any) -> dict[str, Any]:
                 value = descriptor.__get__(instance, instance_type)
             except AttributeError:
                 continue
-            fields.setdefault(attr_name, value)
+            slot_fields.setdefault(attr_name, value)
+    fields.update(slot_fields)
     return fields
 
 
