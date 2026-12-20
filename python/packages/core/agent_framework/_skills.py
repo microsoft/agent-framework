@@ -94,6 +94,7 @@ from ._feature_stage import ExperimentalFeature, experimental
 from ._filesystem import _is_link_or_reparse_point  # pyright: ignore[reportPrivateUsage]
 from ._mcp import (
     _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,  # pyright: ignore[reportPrivateUsage]
+    _DEFAULT_MCP_DISCOVERY_MAX_PAGES,  # pyright: ignore[reportPrivateUsage]
     _as_mcp_connection,  # pyright: ignore[reportPrivateUsage]
     _log_mcp_exception,  # pyright: ignore[reportPrivateUsage]
     _MCPConnection,  # pyright: ignore[reportPrivateUsage]
@@ -5802,13 +5803,18 @@ class _ArchiveEntryLoader:
         return resources
 
 
-async def _list_mcp_skills(client: Client) -> list[MCPListedSkill]:
-    """Fetch every ``skills/list`` page through the SDK's single-page request.
+async def _list_mcp_skills(
+    client: Client, *, max_pages: int | None = None, max_items: int | None = None
+) -> list[MCPListedSkill]:
+    """Fetch ``skills/list`` pages through the SDK's single-page request.
 
     The SDK's ``SkillsClient.list_skills`` stops after 100 pages and leaves out entries that fail
-    validation. Discovery keeps its earlier behavior instead: it follows every page, rejects a
-    repeated cursor, keeps the first copy of a URI listed on more than one page, and fails the
-    whole listing on a non-conformant page.
+    validation. Discovery instead rejects a repeated cursor, keeps the first copy of a URI listed
+    on more than one page, and fails the whole listing on a non-conformant page.
+
+    Like MCP tool and prompt discovery, *max_pages* is checked before requesting another page and
+    *max_items* counts every received entry, including repeated URIs. Exceeding either raises, and
+    nothing is returned until the whole catalog has been fetched. ``None`` disables a budget.
     """
     from mcp.extensions.skills.types import LIST_SKILLS, ListSkillsRequestParams
 
@@ -5816,8 +5822,22 @@ async def _list_mcp_skills(client: Client) -> list[MCPListedSkill]:
     skills: list[MCPListedSkill] = []
     seen_cursors: set[str] = set()
     seen_uris: set[str] = set()
+    pages_loaded = 0
+    items_loaded = 0
     while True:
+        if max_pages is not None and pages_loaded >= max_pages:
+            raise ValueError(
+                f"skills/list has more than {max_pages} pages; the server returned a continuation cursor "
+                f"after page {pages_loaded}."
+            )
         page = await client.request(LIST_SKILLS, ListSkillsRequestParams(cursor=cursor))
+        pages_loaded += 1
+        items_loaded += len(page.skills)
+        if max_items is not None and items_loaded > max_items:
+            raise ValueError(
+                f"MCP skills discovery exceeded max_discovery_items={max_items}; the server returned "
+                f"{items_loaded} skills. Increase max_discovery_items, or set it to None only for a trusted MCP server."
+            )
         if page.next_cursor is not None and page.next_cursor in seen_cursors:
             raise ValueError(f"server repeated skills/list pagination cursor {page.next_cursor!r}")
         for skill in page.skills:
@@ -5923,10 +5943,11 @@ class MCPSkillsSource(SkillsSource):
         ("zip-slip") and decompression bombs, but the skill *content* is still
         untrusted. A matching digest proves consistency with the index, not
         trustworthiness: a server controlling both the index and archive can
-        replace both, or omit the digest. The SDK follows every page of the
-        ``skills/list`` catalog; a 10-second total timeout bounds the default
-        discovery time, but does not limit the catalog size or individual page
-        size. Disabling the timeout is appropriate only for trusted servers.
+        replace both, or omit the digest. Discovery stops after 100
+        ``skills/list`` pages or ``max_discovery_items`` received entries, and a
+        10-second total timeout bounds the default discovery time; none of these
+        limit the size of one page. Disabling the timeout is appropriate only
+        for trusted servers.
 
     Examples:
         .. code-block:: python
@@ -5978,11 +5999,12 @@ class MCPSkillsSource(SkillsSource):
                 or closes it.
             _result_adapter_factory: Private factory for adapting successful
                 MCP resource reads at the built-in skill tool boundary.
-            max_discovery_items: Maximum entries published per skills catalog
-                fetch. Defaults to 1,000; ``None`` disables the limit. The MCP SDK
-                fetches every page before the limit applies, so it bounds what
-                is published, not network traffic. Entries beyond the limit are
-                dropped with a warning.
+            max_discovery_items: Maximum entries received per skills catalog
+                fetch, counted across pages as they arrive (repeated URIs
+                included). Defaults to 1,000; ``None`` disables the limit. Like
+                MCP tool discovery, the fetch also stops after 100 pages.
+                Exceeding either limit fails discovery without publishing a
+                partial catalog. Neither limits the size of one server response.
             mcp_skill_discovery_timeout: Maximum time in whole seconds for the SDK to fetch
                 the complete ``skills/list`` catalog, including all pages. Defaults
                 to 10 seconds; ``None`` disables the timeout and should be used only
@@ -6179,30 +6201,24 @@ class MCPSkillsSource(SkillsSource):
             skill.selection_alias = "/".join(reversed(parts[:width])) if width <= len(parts) else skill.skill_uri
 
     async def _list_skills_pages(self, client: Client) -> list[MCPListedSkill]:
-        """Fetch the complete skills catalog, then apply the publication cap.
+        """Fetch the complete skills catalog within the discovery budgets.
 
-        :func:`_list_mcp_skills` follows every page, rejects repeated cursors, keeps the first copy
-        of a duplicate URI, and fails on a non-conformant page. The overall timeout bounds the whole
-        fetch, but neither limits the number of items or the size of an individual page.
+        Like MCP tool and prompt discovery, the fetch stops and raises once the server needs more
+        than 100 pages or returns more than ``max_discovery_items`` entries, without publishing a
+        partial catalog. The overall timeout bounds the whole fetch; none of these limit the size
+        of one server response.
         """
         timeout_scope = asyncio.timeout(self._mcp_skill_discovery_timeout)
         try:
             async with timeout_scope:
-                skills = await _list_mcp_skills(client)
+                return await _list_mcp_skills(
+                    client, max_pages=_DEFAULT_MCP_DISCOVERY_MAX_PAGES, max_items=self._max_discovery_items
+                )
         except TimeoutError as ex:
             if not timeout_scope.expired():
                 raise
             timeout = self._mcp_skill_discovery_timeout
             raise TimeoutError(f"MCP skills discovery exceeded mcp_skill_discovery_timeout={timeout} seconds.") from ex
-
-        if self._max_discovery_items is not None and len(skills) > self._max_discovery_items:
-            logger.warning(
-                "MCP skills discovery returned %d skills; publishing the first %d (max_discovery_items).",
-                len(skills),
-                self._max_discovery_items,
-            )
-            skills = skills[: self._max_discovery_items]
-        return skills
 
     async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
         """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
