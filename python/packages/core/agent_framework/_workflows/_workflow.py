@@ -592,7 +592,7 @@ class Workflow(DictConvertible):
 
                 # Pending writes here come from a superstep or checkpoint save that never committed; do not
                 # commit them, and ignore later writes from that superstep's executors if it is still finalizing.
-                self._runner.state.begin_epoch()
+                self._runner.state.begin_run()
                 self._runner.state.discard()
 
                 # Store run kwargs in State so executors can access them.

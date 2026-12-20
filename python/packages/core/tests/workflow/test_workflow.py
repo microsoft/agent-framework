@@ -43,7 +43,7 @@ from agent_framework import (
     handler,
     response_handler,
 )
-from agent_framework._workflows._const import EXECUTOR_STATE_KEY
+from agent_framework._workflows._const import EXECUTOR_STATE_KEY, WORKFLOW_RUN_KWARGS_KEY
 
 
 @dataclass
@@ -1872,6 +1872,41 @@ async def test_workflow_partial_stream_sync_handler_late_write_does_not_overwrit
 
     assert result_b.get_outputs() == ["b-done"]
     assert state.export_state()["key"] == "from-run-B"
+
+
+async def test_workflow_sequential_run_started_from_executor_task_commits_state() -> None:
+    """A run started by a task that an executor created must commit its own state writes.
+
+    The task inherits the first run's superstep context. It waits for the first run to finish and then
+    starts a valid sequential run on the same workflow; that run's setup and superstep commits belong to it.
+    """
+    first_done = asyncio.Event()
+    second_runs: list[asyncio.Task[WorkflowRunResult]] = []
+
+    async def run_second() -> WorkflowRunResult:
+        await first_done.wait()
+        return await workflow.run("second", function_invocation_kwargs={"marker": "second"})
+
+    class _Writer(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            if message == "first":
+                second_runs.append(asyncio.create_task(run_second()))
+            else:
+                ctx.set_state("second_key", "from-second-run")
+            await ctx.yield_output(f"{message}-done")
+
+    workflow = WorkflowBuilder(start_executor=_Writer(id="writer")).build()
+
+    first = await workflow.run("first")
+    assert first.get_outputs() == ["first-done"]
+    first_done.set()
+    second = await asyncio.wait_for(second_runs[0], 5)
+
+    assert second.get_outputs() == ["second-done"]
+    committed = workflow._runner.state.export_state()  # pyright: ignore[reportPrivateUsage]
+    assert committed["second_key"] == "from-second-run"
+    assert committed[WORKFLOW_RUN_KWARGS_KEY]["function_invocation_kwargs"] == {"__global__": {"marker": "second"}}
 
 
 async def test_workflow_stale_runtime_checkpoint_storage_not_inherited() -> None:
