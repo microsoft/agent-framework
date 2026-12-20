@@ -5,6 +5,7 @@ import contextlib
 import gc
 import logging
 import tempfile
+import threading
 from collections.abc import AsyncIterable, Awaitable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, overload
@@ -24,6 +25,7 @@ from agent_framework import (
     Default,
     Executor,
     FileCheckpointStorage,
+    FunctionExecutor,
     InMemoryCheckpointStorage,
     InProcRunnerContext,
     Message,
@@ -1797,6 +1799,79 @@ async def test_workflow_partial_stream_cancellation_state_operation_ignored_for_
     assert committed["b_key"] == "from-run-B"
     assert committed["b_late"] == "from-run-B"
     assert "a_import" not in committed
+
+
+async def test_workflow_partial_stream_sync_handler_late_write_does_not_overwrite_successor() -> None:
+    """A dropped run's sync handler must not overwrite a successor's pending write after its deep copy.
+
+    Cancelling the ``asyncio.to_thread`` await does not stop the worker thread. Stream A's sync
+    handler passes the ownership check and is held inside the deep copy of its value while A is
+    dropped and stream B stages the same key. When A's copy finishes, B's pending value must stay.
+    """
+    copy_started = threading.Event()
+    release_copy = threading.Event()
+    a_returned = threading.Event()
+    b_staged = asyncio.Event()
+    release_b = asyncio.Event()
+
+    class _HeldCopy:
+        def __deepcopy__(self, memo: dict[int, Any]) -> str:
+            copy_started.set()
+            release_copy.wait(5)
+            return "from-run-A"
+
+    class _Router(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str]) -> None:
+            await ctx.send_message(message, target_id=f"worker_{message.lower()}")
+
+    def worker_a(message: str, ctx: WorkflowContext) -> None:
+        try:
+            ctx.set_state("key", _HeldCopy())
+        finally:
+            a_returned.set()
+
+    class _WorkerB(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            ctx.set_state("key", "from-run-B")
+            b_staged.set()
+            await release_b.wait()
+            await ctx.yield_output("b-done")
+
+    router = _Router(id="router")
+    workflow = (
+        WorkflowBuilder(start_executor=router)
+        .add_edge(router, FunctionExecutor(worker_a, id="worker_a"))
+        .add_edge(router, _WorkerB(id="worker_b"))
+        .build()
+    )
+
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (event := await aiter_a.__anext__()).type != "executor_invoked" or event.executor_id != "worker_a":
+        pass
+    assert await asyncio.to_thread(copy_started.wait, 5)
+    generator_a = cast(Any, stream_a)._iterator
+    del stream_a
+    del aiter_a
+    gc.collect()
+    # Finalize A while its worker thread is still inside the deep copy.
+    await generator_a.aclose()
+
+    task_b = asyncio.create_task(workflow.run("B", stream=True).get_final_response())
+    await asyncio.wait_for(b_staged.wait(), 5)
+
+    release_copy.set()
+    assert await asyncio.to_thread(a_returned.wait, 5)
+    state = workflow._runner.state  # pyright: ignore[reportPrivateUsage]
+    assert state.get("key") == "from-run-B"
+
+    release_b.set()
+    result_b = await asyncio.wait_for(task_b, 5)
+
+    assert result_b.get_outputs() == ["b-done"]
+    assert state.export_state()["key"] == "from-run-B"
 
 
 async def test_workflow_stale_runtime_checkpoint_storage_not_inherited() -> None:

@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import threading
 from collections.abc import Callable
 from contextvars import Context, ContextVar, copy_context
 from typing import Any
@@ -28,7 +29,9 @@ class State:
         - `discard()` clears pending changes without committing
         - `begin_epoch()` starts a new owner of the state; `set()`, `delete()`, `clear()`, `commit()`,
           `discard()`, `import_state()` and `begin_epoch()` from tasks bound to an earlier epoch (for
-          example a dropped run's cancelled executor) are ignored
+          example a dropped run's cancelled executor) are ignored; the ownership check and the update happen
+          under one lock, so a dropped run's sync handler still running in a worker thread cannot publish a
+          write after a newer epoch has started
 
     Reserved Keys:
         Keys starting with underscore (_) are reserved for internal framework use.
@@ -40,6 +43,7 @@ class State:
         self._committed: dict[str, Any] = {}
         self._pending: dict[str, Any] = {}
         self._epoch = object()
+        self._lock = threading.Lock()
 
     @property
     def epoch(self) -> object:
@@ -48,10 +52,10 @@ class State:
 
     def begin_epoch(self) -> object:
         """Start a new write epoch and return it."""
-        if self._is_stale_write():
+        with self._lock:
+            if not self._is_stale_write():
+                self._epoch = object()
             return self._epoch
-        self._epoch = object()
-        return self._epoch
 
     def bound_context(self) -> Context:
         """Return a copy of the current context whose writes, and its tasks' writes, belong to the current epoch."""
@@ -80,9 +84,11 @@ class State:
             the .NET behavior and the superstep execution model where all executors
             in a superstep see the same committed state at the start.
         """
-        if self._is_stale_write():
-            return
-        self._pending[key] = copy.deepcopy(value)
+        value = copy.deepcopy(value)
+        with self._lock:
+            if self._is_stale_write():
+                return
+            self._pending[key] = value
 
     def get(self, key: str, default: Any = None) -> Any:
         """Get a value from state, checking pending first then committed.
@@ -127,44 +133,48 @@ class State:
         to indicate deletion at commit time. If it only exists in pending,
         it is removed from pending.
         """
-        if self._is_stale_write():
-            return
-        if key not in self._pending and key not in self._committed:
-            raise KeyError(f"Key '{key}' not found in state.")
+        with self._lock:
+            if self._is_stale_write():
+                return
+            if key not in self._pending and key not in self._committed:
+                raise KeyError(f"Key '{key}' not found in state.")
 
-        if key in self._committed:
-            # Mark for deletion from committed state at commit time
-            self._pending[key] = _DeleteSentinel
-        elif key in self._pending:
-            # Only exists in pending, safe to just remove
-            del self._pending[key]
+            if key in self._committed:
+                # Mark for deletion from committed state at commit time
+                self._pending[key] = _DeleteSentinel
+            elif key in self._pending:
+                # Only exists in pending, safe to just remove
+                del self._pending[key]
 
     def clear(self) -> None:
         """Clear both committed and pending state."""
-        if self._is_stale_write():
-            return
-        self._committed.clear()
-        self._pending.clear()
+        with self._lock:
+            if self._is_stale_write():
+                return
+            self._committed.clear()
+            self._pending.clear()
 
     def commit(self) -> None:
         """Commit pending changes to the committed state.
 
         Called by the Runner at superstep boundaries after successful execution.
         """
-        if self._is_stale_write():
-            return
-        for key, value in self._pending.items():
-            if value is _DeleteSentinel:
-                self._committed.pop(key, None)
-            else:
-                self._committed[key] = value
-        self._pending.clear()
+        with self._lock:
+            if self._is_stale_write():
+                return
+            for key, value in self._pending.items():
+                if value is _DeleteSentinel:
+                    self._committed.pop(key, None)
+                else:
+                    self._committed[key] = value
+            self._pending.clear()
 
     def discard(self) -> None:
         """Discard all pending changes without committing."""
-        if self._is_stale_write():
-            return
-        self._pending.clear()
+        with self._lock:
+            if self._is_stale_write():
+                return
+            self._pending.clear()
 
     def export_state(self) -> dict[str, Any]:
         """Export a deepcopy of the committed state.
@@ -180,9 +190,11 @@ class State:
         Merges a deepcopy into committed state. Does not affect pending changes.
         Values must support :func:`copy.deepcopy`.
         """
-        if self._is_stale_write():
-            return
-        self._committed.update(copy.deepcopy(state))
+        state = copy.deepcopy(state)
+        with self._lock:
+            if self._is_stale_write():
+                return
+            self._committed.update(state)
 
 
 class _DeleteSentinelType:
