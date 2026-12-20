@@ -131,7 +131,7 @@ if TYPE_CHECKING:
     from mcp import Client, ClientSession
     from mcp.extensions.skills.types import Skill as MCPListedSkill
     from mcp.extensions.skills.types import SkillResource as MCPListedSkillResource
-    from mcp.types import ReadResourceResult
+    from mcp.types import ReadResourceResult, Resource
 
     from ._agents import SupportsAgentRun
     from ._sessions import AgentSession, SessionContext
@@ -5567,7 +5567,7 @@ class _ListedMCPSkill(MCPSkill):
             except RuntimeError:
                 return False
 
-        from mcp.shared.skills import EXTENSION_ID
+        from mcp.extensions.skills.types import EXTENSION_ID
 
         extensions = client.server_capabilities.extensions
         extension_settings = (extensions or {}).get(EXTENSION_ID)
@@ -5624,14 +5624,12 @@ class _ListedMCPSkill(MCPSkill):
         ):
             raise ValueError("MCP skill directory URI is outside the skill root.")
 
-        from mcp.client.extensions.skills import Skills
-
         timeout_scope = asyncio.timeout(self._directory_read_timeout)
         try:
             async with timeout_scope, self._operation_scope():
                 if not self._supports_live_directory_listing():
                     raise ValueError("The originating MCP server no longer supports directory reads for this skill.")
-                resources = await self._listing_client.extension(Skills).read_directory(uri)
+                resources = await _read_mcp_skill_directory(self._listing_client, uri)
         except TimeoutError as ex:
             if not timeout_scope.expired():
                 raise
@@ -5968,6 +5966,39 @@ async def _list_mcp_skills(
                 skills.append(skill)
         if page.next_cursor is None:
             return skills
+        seen_cursors.add(page.next_cursor)
+        cursor = page.next_cursor
+
+
+async def _read_mcp_skill_directory(client: Client, uri: str) -> list[Resource]:
+    """Fetch every ``resources/directory/read`` page for *uri* through the SDK's single-page request.
+
+    The SDK's ``SkillsClient.read_directory`` stops after 100 pages. Directory reads keep their
+    earlier behavior instead: they follow every page, reject a repeated cursor, check each page
+    lists only direct children of *uri*, and keep the first copy of a child listed on more than
+    one page.
+    """
+    from mcp.extensions.skills.types import (
+        READ_RESOURCE_DIRECTORY,
+        ReadResourceDirectoryRequestParams,
+        validate_directory_result,
+    )
+
+    cursor: str | None = None
+    resources: list[Resource] = []
+    seen_cursors: set[str] = set()
+    seen_uris: set[str] = set()
+    while True:
+        page = await client.request(READ_RESOURCE_DIRECTORY, ReadResourceDirectoryRequestParams(uri=uri, cursor=cursor))
+        if page.next_cursor is not None and page.next_cursor in seen_cursors:
+            raise ValueError(f"server repeated resources/directory/read pagination cursor {page.next_cursor!r}")
+        validate_directory_result(uri, page)
+        for resource in page.resources:
+            if resource.uri not in seen_uris:
+                seen_uris.add(resource.uri)
+                resources.append(resource)
+        if page.next_cursor is None:
+            return resources
         seen_cursors.add(page.next_cursor)
         cursor = page.next_cursor
 
