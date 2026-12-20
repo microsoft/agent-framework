@@ -2938,9 +2938,9 @@ class MCPTool:
 
                     sdk_extensions: list[Any] = []
                     if "skills" in self._extensions:
-                        from mcp.client.extensions.skills import Skills
+                        from mcp.extensions.skills.client import SkillsClientExtension
 
-                        sdk_extensions.append(Skills())
+                        sdk_extensions.append(SkillsClientExtension())
                 except ModuleNotFoundError as ex:
                     await self._safe_close_exit_stack()
                     raise _mcp_tool_exception(

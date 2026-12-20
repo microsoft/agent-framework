@@ -37,7 +37,7 @@ Use `skills/list`, with the `skill://index.json` fallback.
 ### How it works
 
 - **Discovery.** `MCPSkillsSource` calls `skills/list` only when both are true: the client registered the SDK
-  `Skills()` extension, and the server advertises the Skills extension. The server advertising it is not enough,
+  `SkillsClientExtension()` extension, and the server advertises the Skills extension. The server advertising it is not enough,
   because the Python SDK can send `skills/list` only through a registered extension. Errors from that call are
   raised; they don't trigger the fallback. Otherwise it reads `skill://index.json`.
   The fallback is deprecated and will be removed in a future release.
@@ -50,8 +50,10 @@ Use `skills/list`, with the `skill://index.json` fallback.
   (`max_discovery_items`), and the number and total size of files per skill (`max_skill_resources`,
   `max_skill_size_bytes`). Directory listings returned to the model are also capped at 64 KiB.
   These limits control what the agent accepts and shows to the model. They don't limit what is downloaded:
-  the MCP SDK's `list_skills()` and `read_directory()` fetch every page before returning. During paging, only time
-  limits apply: `mcp_skill_discovery_timeout` for the whole call, and the client's request timeout for each page.
+  listing skills and reading a directory fetch every page before returning. The framework requests one page at a
+  time through the MCP SDK and follows every page, because the SDK's own `list_skills()` and `read_directory()` stop
+  after 100 pages. During paging, only time limits apply: `mcp_skill_discovery_timeout` for the whole call, and the
+  client's request timeout for each page.
   Memory use and download size while paging are not bounded. We will apply page and item limits during
   paging once the SDK supports them. Archive skills from the fallback are unpacked in memory, and their scripts
   are never run. A server's `allowed-tools` value never grants permissions.
@@ -64,7 +66,7 @@ Use `skills/list`, with the `skill://index.json` fallback.
 - **Connections.** Each listed skill stays tied to the client that listed it. The Skills extension is opt-in.
   Framework-created clients register it only when the tool is created with `extensions=["skills"]`.
   Without it, `skills_source()` uses the older `skill://index.json` method, even if the server supports
-  `skills/list`. Clients created by the caller must register the SDK `Skills()` extension themselves. A caller-supplied
+  `skills/list`. Clients created by the caller must register the SDK `SkillsClientExtension()` extension themselves. A caller-supplied
   `ClientSession` supports only the fallback (see [ADR 0050](0050-python-mcp-v2-client-lifecycle.md)).
 - **From an MCP tool.** `MCPTool.skills_source()` and `SecureMCPToolProxy.skills_source()` create a source that
   uses the tool's connection. On HTTP tools, each skill request uses the same request headers and connection

@@ -5501,7 +5501,7 @@ class MCPSkillsSource(SkillsSource):
     is separate from :class:`CachingSkillsSource`, which caches the parsed skill list.
 
     Connection ownership:
-        Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
+        Caller-created Clients must register ``mcp.extensions.skills.client.SkillsClientExtension()``
         at construction to opt into the Skills extension; this source never modifies
         their extension registration. MCP tools register it when created with
         ``extensions=["skills"]``.
@@ -5546,9 +5546,9 @@ class MCPSkillsSource(SkillsSource):
         .. code-block:: python
 
             from mcp import Client
-            from mcp.client.extensions.skills import Skills
+            from mcp.extensions.skills.client import SkillsClientExtension
 
-            async with Client("https://example.com/mcp", extensions=[Skills()]) as client:
+            async with Client("https://example.com/mcp", extensions=[SkillsClientExtension()]) as client:
                 source = MCPSkillsSource(client=client)
                 # `context` is normally supplied by SkillsProvider at runtime.
                 context = SkillsSourceContext(agent=agent)

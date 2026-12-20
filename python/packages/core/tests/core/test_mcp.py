@@ -22,8 +22,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from httpx2 import AsyncClient, MockTransport, Request, Response
 from mcp import MCPError, types
-from mcp.client.extensions.skills import Skills, SkillsClient
 from mcp.client.session import ClientSession
+from mcp.extensions.skills.client import SkillsClient, SkillsClientExtension
 from pydantic import BaseModel
 
 from agent_framework import (
@@ -7884,7 +7884,7 @@ async def test_connect_enables_no_extensions_by_default(transport: str) -> None:
 
     # Default connections must not require an `mcp` release that ships the Skills extension.
     with (
-        patch.dict(sys.modules, {"mcp.client.extensions.skills": None}),
+        patch.dict(sys.modules, {"mcp.extensions.skills.client": None}),
         patch("mcp.Client", side_effect=lambda **_: _mock_sdk_client()) as client_class,
     ):
         async with tool:
@@ -7915,12 +7915,12 @@ async def test_connect_maps_skills_extension_on_framework_created_client(transpo
         async with tool:
             first_extensions = client_class.call_args.kwargs["extensions"]
             assert len(first_extensions) == 1
-            assert isinstance(first_extensions[0], Skills)
+            assert isinstance(first_extensions[0], SkillsClientExtension)
 
             await tool.connect(reset=True)
             replacement_extensions = client_class.call_args.kwargs["extensions"]
             assert len(replacement_extensions) == 1
-            assert isinstance(replacement_extensions[0], Skills)
+            assert isinstance(replacement_extensions[0], SkillsClientExtension)
             assert replacement_extensions[0] is not first_extensions[0]
 
 
@@ -11053,7 +11053,7 @@ async def test_mcp_tool_reuses_supplied_client(mode: str, expected_version: str,
         on_call_tool=call_tool,
     )
 
-    async with Client(server, mode=mode, extensions=[Skills()] if register_skills else []) as client:
+    async with Client(server, mode=mode, extensions=[SkillsClientExtension()] if register_skills else []) as client:
         session = client.session
         assert client.protocol_version == expected_version
 
@@ -11076,10 +11076,10 @@ async def test_mcp_tool_reuses_supplied_client(mode: str, expected_version: str,
                     assert wrapper._connection.client is client
                     assert wrapper._connection.is_framework_owned is False
                     if register_skills:
-                        assert isinstance(client.extension(Skills), SkillsClient)
+                        assert isinstance(client.extension(SkillsClientExtension), SkillsClient)
                     else:
                         with pytest.raises(ValueError, match="is not registered"):
-                            client.extension(Skills)
+                            client.extension(SkillsClientExtension)
                     assert wrapper.session is None
                     assert wrapper._server_capabilities == client.server_capabilities
                     assert [function.name for function in wrapper.functions] == ["greet"]
@@ -11098,10 +11098,10 @@ async def test_mcp_tool_reuses_supplied_client(mode: str, expected_version: str,
         assert result.content[0].text == "Hello!"
         assert client.session is session
         if register_skills:
-            assert isinstance(client.extension(Skills), SkillsClient)
+            assert isinstance(client.extension(SkillsClientExtension), SkillsClient)
         else:
             with pytest.raises(ValueError, match="is not registered"):
-                client.extension(Skills)
+                client.extension(SkillsClientExtension)
 
 
 def test_mcp_transport_tools_preserve_supplied_client_ownership() -> None:
