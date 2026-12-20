@@ -246,6 +246,8 @@ class RunnerImpl:
         state payload without necessarily writing to a checkpoint storage backend.
         """
         self._state.begin_epoch()
+        # Pending is empty on every owning path here; anything left is a dropped run's late thread write.
+        self._state.discard()
         await self._save_executor_states()
         self._save_edge_runner_states()
         self._state.commit()

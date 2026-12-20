@@ -1951,6 +1951,52 @@ async def test_workflow_executor_task_stays_stale_after_running_the_workflow_aga
     assert "leak" not in workflow._runner.state.export_state()  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_workflow_build_checkpoint_does_not_commit_dropped_run_thread_write() -> None:
+    """A dropped run's sync handler write that lands after the run's finalizer must not reach a checkpoint.
+
+    Stream A's sync handler is held inside the deep copy of its value while A is dropped and finalized, then
+    released, so its write lands between runs. Building a checkpoint of the idle workflow must neither commit
+    that write nor include it.
+    """
+    copy_started = threading.Event()
+    release_copy = threading.Event()
+    a_returned = threading.Event()
+
+    class _HeldCopy:
+        def __deepcopy__(self, memo: dict[int, Any]) -> str:
+            copy_started.set()
+            release_copy.wait(5)
+            return "from-run-A"
+
+    def writer(message: str, ctx: WorkflowContext) -> None:
+        try:
+            ctx.set_state("key", _HeldCopy())
+        finally:
+            a_returned.set()
+
+    workflow = WorkflowBuilder(start_executor=FunctionExecutor(writer, id="writer")).build()
+
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (await aiter_a.__anext__()).type != "executor_invoked":
+        pass
+    assert await asyncio.to_thread(copy_started.wait, 5)
+    generator_a = cast(Any, stream_a)._iterator
+    del stream_a
+    del aiter_a
+    gc.collect()
+    await generator_a.aclose()
+
+    release_copy.set()
+    assert await asyncio.to_thread(a_returned.wait, 5)
+
+    runner = workflow._runner  # pyright: ignore[reportPrivateUsage]
+    checkpoint = await runner.build_checkpoint()
+
+    assert "key" not in runner.state.export_state()
+    assert "key" not in checkpoint.state
+
+
 async def test_workflow_stale_runtime_checkpoint_storage_not_inherited() -> None:
     """A new run must not inherit a prior run's leftover runtime checkpoint storage.
 
