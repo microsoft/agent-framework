@@ -58,6 +58,18 @@ _SERIALIZED_EXCEPTION_MARKER: Final[str] = "FunctionInvocationError"
 _OperationState: TypeAlias = Literal["in_progress", "terminal"]
 _OPERATION_STATE_SERIALIZATION_KEY: Final[str] = "_operation_state"
 _EVALUATION_TOOLS_METADATA_KEY: Final[str] = "agent_framework.evaluation"
+_LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
+
+
+def _escape_lone_surrogates(value: str) -> str:
+    r"""Replace lone UTF-16 surrogate code points with ``\uXXXX`` escapes while keeping valid UTF-8 literal."""
+    return _LONE_SURROGATE_RE.sub(lambda match: f"\\u{ord(match.group(0)):04x}", value)
+
+
+def _json_dumps_utf8(value: Any) -> str:
+    """Serialize *value* to JSON with literal UTF-8 while escaping lone surrogate code points."""
+    return _escape_lone_surrogates(json.dumps(value, default=str, ensure_ascii=False))
+
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -1290,12 +1302,12 @@ class Content:
             else:
                 items_list = [Content.from_text(str(result))]  # type: ignore[reportUnknownArgumentType]
         elif isinstance(result, str):
-            items_list = [Content.from_text(result)]
+            items_list = [Content.from_text(_escape_lone_surrogates(result))]
         elif result is not None:
             try:
-                text = json.dumps(result, default=str, ensure_ascii=False)
+                text = _json_dumps_utf8(result)
             except (TypeError, ValueError):
-                text = str(result)
+                text = _escape_lone_surrogates(str(result))
             items_list = [Content.from_text(text)]
         else:
             items_list = [Content.from_text("")]

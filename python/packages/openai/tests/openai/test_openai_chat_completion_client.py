@@ -3561,4 +3561,24 @@ def test_response_parser_can_expand_chunked_content(openai_unit_test_env: dict[s
     assert contents[1].text == "answer"
 
 
+def test_prepare_messages_function_result_escapes_lone_surrogates_in_utf8_request() -> None:
+    """Tool results with filesystem lone surrogates serialize cleanly as strict UTF-8 in Chat Completions requests."""
+    import json
+
+    from agent_framework import FunctionTool
+
+    client = OpenAIChatCompletionClient(api_key="test-api-key", model="test-model")
+    parsed = FunctionTool.parse_result({"path": "bad\udc80file.txt", "label": "Año"})
+    tool_msg = Message(
+        role="tool",
+        contents=[Content.from_function_result(call_id="call_surrogate", result=parsed)],
+    )
+
+    prepared = client._prepare_messages_for_openai([tool_msg])
+    encoded = json.dumps(prepared, ensure_ascii=False).encode("utf-8").decode("utf-8")
+
+    assert "Año" in encoded
+    assert "\\udc80" in encoded
+
+
 # endregion

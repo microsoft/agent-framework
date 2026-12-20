@@ -1498,6 +1498,36 @@ def test_parse_prompt_result_from_mcp_unicode_unescaped():
     assert "\\u00ed" not in result
 
 
+def test_parse_mcp_results_escape_lone_surrogates():
+    """Test that MCP prompt and structured tool results escape lone surrogates while keeping valid UTF-8."""
+    tool = _HELPER_MCP_TOOL
+    prompt_result = types.GetPromptResult(
+        description="Surrogate prompt",
+        messages=[
+            types.PromptMessage(role="user", content=types.TextContent(type="text", text="Año")),
+            types.PromptMessage(
+                role="user",
+                content=types.ResourceLink(type="resource_link", name="bad\udc80name.csv", uri="file:///data/c.csv"),
+            ),
+        ],
+    )
+    prompt_text = tool._parse_prompt_result_from_mcp(prompt_result)
+    assert "Año" in prompt_text
+    assert "\\udc80" in prompt_text
+    prompt_text.encode("utf-8")
+
+    call_result = types.CallToolResult(
+        content=[],
+        structuredContent={"path": "dir\ud800file", "label": "Género"},
+    )
+    parsed = tool._parse_tool_result_from_mcp(call_result)
+    assert len(parsed) == 1
+    assert parsed[0].text is not None
+    assert "Género" in parsed[0].text
+    assert "\\ud800" in parsed[0].text
+    parsed[0].text.encode("utf-8")
+
+
 def test_parse_tool_result_from_mcp():
     """Test conversion from MCP tool result with images preserves original order."""
     mcp_result = types.CallToolResult(

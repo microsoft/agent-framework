@@ -1818,10 +1818,12 @@ class FunctionTool(SerializationMixin):
         # gen_ai.tool.call.arguments/result were introduced above v1.36.0; only emit them
         # as span attributes when that semconv version is active.
         emit_tool_call_attrs = OBSERVABILITY_SETTINGS.emit_tool_call_attributes
+        from ._types import _json_dumps_utf8
+
         if emit_tool_call_attrs:
             span_attributes.update({
                 OtelAttr.TOOL_ARGUMENTS: (
-                    json.dumps(serializable_kwargs, default=str, ensure_ascii=False) if serializable_kwargs else "None"
+                    _json_dumps_utf8(serializable_kwargs) if serializable_kwargs else "None"
                 )
             })
         with get_function_span(attributes=span_attributes) as span:
@@ -2009,12 +2011,12 @@ class FunctionTool(SerializationMixin):
         Returns:
             A list of Content items representing the tool output.
         """
-        from ._types import Content
+        from ._types import Content, _escape_lone_surrogates, _json_dumps_utf8
 
         if result is None:
             return [Content.from_text("")]
         if isinstance(result, str):
-            return [Content.from_text(result)]
+            return [Content.from_text(_escape_lone_surrogates(result))]
         if isinstance(result, Content):
             return [result]
         if isinstance(result, (list, tuple)) and any(isinstance(item, Content) for item in result):  # type: ignore[reportUnknownVariableType]
@@ -2025,14 +2027,16 @@ class FunctionTool(SerializationMixin):
                 else:
                     dumpable = FunctionTool._make_dumpable(item)
                     text = (
-                        dumpable if isinstance(dumpable, str) else json.dumps(dumpable, default=str, ensure_ascii=False)
+                        _escape_lone_surrogates(dumpable)
+                        if isinstance(dumpable, str)
+                        else _json_dumps_utf8(dumpable)
                     )
                     parsed_items.append(Content.from_text(text))
             return parsed_items
         dumpable = FunctionTool._make_dumpable(result)
         if isinstance(dumpable, str):
-            return [Content.from_text(dumpable)]
-        return [Content.from_text(json.dumps(dumpable, default=str, ensure_ascii=False))]
+            return [Content.from_text(_escape_lone_surrogates(dumpable))]
+        return [Content.from_text(_json_dumps_utf8(dumpable))]
 
     def to_json_schema_spec(self) -> dict[str, Any]:
         """Convert a FunctionTool to the JSON Schema function specification format.
