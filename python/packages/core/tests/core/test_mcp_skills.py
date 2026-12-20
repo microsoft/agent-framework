@@ -1475,37 +1475,50 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert calls == 2
         assert reads == []
 
-    async def test_skills_catalog_item_limit_publishes_first_entries_with_warning(
-        self, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize(
+        ("max_discovery_items", "expected_requests"),
+        [(3, 3), (2, 2)],
+        ids=["exact-limit", "accumulated-overflow"],
+    )
+    async def test_skills_catalog_item_limit_counts_received_entries_across_pages(
+        self, max_discovery_items: int, expected_requests: int
     ) -> None:
         from mcp.extensions.skills.client import SkillsClientExtension
         from mcp.extensions.skills.types import ListSkillsResult
 
+        duplicate = make_listed_skill("skill-0")
+        requests = 0
+
         async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
-            if params.cursor is None:
-                return ListSkillsResult(skills=[make_listed_skill("skill-0")], next_cursor="next")
-            return ListSkillsResult(skills=[make_listed_skill("skill-1"), make_listed_skill("skill-2")])
+            nonlocal requests
+            requests += 1
+            if params is None or params.cursor is None:
+                return ListSkillsResult(skills=[duplicate], next_cursor="second")
+            if params.cursor == "second":
+                # A repeated URI still counts as a received entry.
+                return ListSkillsResult(skills=[duplicate, make_listed_skill("skill-1")], next_cursor="third")
+            return ListSkillsResult(skills=[])
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[SkillsClientExtension()]) as client:
-            with caplog.at_level("WARNING"):
-                skills = await MCPSkillsSource(client=client, max_discovery_items=2).get_skills(_SOURCE_CTX)
+            source = MCPSkillsSource(client=client, max_discovery_items=max_discovery_items)
+            if max_discovery_items == 3:
+                skills = await source.get_skills(_SOURCE_CTX)
+                assert [skill.frontmatter.name for skill in skills] == ["skill-0", "skill-1"]
+            else:
+                with pytest.raises(ValueError, match="max_discovery_items=2"):
+                    await source.get_skills(_SOURCE_CTX)
 
-        assert [skill.frontmatter.name for skill in skills] == ["skill-0", "skill-1"]
-        assert "max_discovery_items" in caplog.text
+        assert requests == expected_requests
         assert reads == []
 
     @pytest.mark.parametrize(
-        ("source_options", "expected_count", "expect_warning"),
-        [({}, 1000, True), ({"max_discovery_items": None}, 1001, False)],
-        ids=["default-cap", "cap-disabled"],
+        ("source_options", "expected_count"),
+        [({"max_discovery_items": 1001}, 1001), ({}, None), ({"max_discovery_items": None}, 1001)],
+        ids=["exact-limit", "default-limit-overflows-one-page", "limit-disabled"],
     )
     async def test_skills_catalog_default_item_limit_and_opt_out(
-        self,
-        caplog: pytest.LogCaptureFixture,
-        source_options: dict[str, Any],
-        expected_count: int,
-        expect_warning: bool,
+        self, source_options: dict[str, Any], expected_count: int | None
     ) -> None:
         from mcp.extensions.skills.client import SkillsClientExtension
         from mcp.extensions.skills.types import ListSkillsResult
@@ -1517,12 +1530,13 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[SkillsClientExtension()]) as client:
-            with caplog.at_level("WARNING"):
-                skills = await MCPSkillsSource(client=client, **source_options).get_skills(_SOURCE_CTX)
-
-        assert len(skills) == expected_count
-        assert [skill.frontmatter.name for skill in skills] == [f"skill-{index}" for index in range(expected_count)]
-        assert ("max_discovery_items" in caplog.text) is expect_warning
+            source = MCPSkillsSource(client=client, **source_options)
+            if expected_count is None:
+                with pytest.raises(ValueError, match="max_discovery_items=1000"):
+                    await source.get_skills(_SOURCE_CTX)
+            else:
+                skills = await source.get_skills(_SOURCE_CTX)
+                assert [skill.frontmatter.name for skill in skills] == [f"skill-{i}" for i in range(expected_count)]
         assert reads == []
 
     async def test_repeated_skills_cursor_fails(self) -> None:
@@ -1743,23 +1757,32 @@ class TestMCPSkillsSourceExtensionDiscovery:
         if not enable_sensitive_data:
             assert "skills/list returned a non-conformant skill (ValueError)." in caplog.text
 
-    async def test_discovery_follows_every_page(self) -> None:
+    @pytest.mark.parametrize("page_count", [100, 101], ids=["exact-limit", "overflow"])
+    async def test_discovery_page_budget_follows_mcp_tool_default(self, page_count: int) -> None:
         from mcp.extensions.skills.client import SkillsClientExtension
         from mcp.extensions.skills.types import ListSkillsResult
 
-        # More pages than the SDK's own list_skills follows; the discovery timeout bounds the fetch instead.
-        page_count = 101
+        requests = 0
 
         async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            nonlocal requests
+            requests += 1
             index = int(params.cursor) if params is not None and params.cursor else 0
             next_cursor = str(index + 1) if index + 1 < page_count else None
             return ListSkillsResult(skills=[make_listed_skill(f"skill-{index}")], next_cursor=next_cursor)
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[SkillsClientExtension()]) as client:
-            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            source = MCPSkillsSource(client=client)
+            if page_count == 100:
+                skills = await source.get_skills(_SOURCE_CTX)
+                assert [skill.frontmatter.name for skill in skills] == [f"skill-{i}" for i in range(page_count)]
+            else:
+                with pytest.raises(ValueError, match="more than 100 pages"):
+                    await source.get_skills(_SOURCE_CTX)
 
-        assert [skill.frontmatter.name for skill in skills] == [f"skill-{index}" for index in range(page_count)]
+        # The budget is checked before requesting another page.
+        assert requests == 100
         assert reads == []
 
     async def test_sdk_without_skills_extension_uses_index(self) -> None:
