@@ -20,8 +20,8 @@ from urllib.parse import unquote
 
 import pytest
 from mcp import Client, MCPError
-from mcp.shared.skills import Skill as MCPListedSkill
-from mcp.shared.skills import SkillResource as MCPListedSkillResource
+from mcp.extensions.skills.types import Skill as MCPListedSkill
+from mcp.extensions.skills.types import SkillResource as MCPListedSkillResource
 from mcp.types import (
     INVALID_PARAMS,
     BlobResourceContents,
@@ -1327,10 +1327,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
     }
 
     async def test_negotiated_extension_lists_skills_without_reading_index(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, reads = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
             assert reads == []
 
@@ -1355,10 +1355,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_falls_back_to_index_without_negotiated_extension(
         self, client_opts_in: bool, server_advertises: bool
     ) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, reads = make_skills_server(self._RESOURCES, advertise=server_advertises)
-        extensions = [Skills()] if client_opts_in else []
+        extensions = [SkillsClientExtension()] if client_opts_in else []
         async with Client(server, extensions=extensions) as client:
             skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
@@ -1367,11 +1367,11 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
     @pytest.mark.parametrize("registered", [True, False], ids=["registered-then-cleared", "added-after-construction"])
     async def test_extension_selection_uses_construction_time_registration(self, registered: bool) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, reads = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()] if registered else []) as client:
-            client.extensions = [] if registered else [Skills()]
+        async with Client(server, extensions=[SkillsClientExtension()] if registered else []) as client:
+            client.extensions = [] if registered else [SkillsClientExtension()]
             skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         expected_type: type[MCPSkill] = _ListedMCPSkill if registered else MCPSkill
@@ -1379,10 +1379,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert reads == ([] if registered else ["skill://index.json"])
 
     async def test_caller_owned_session_stays_legacy_only(self) -> None:
-        from mcp.client.extensions.skills import Skills
+        from mcp.extensions.skills.client import SkillsClientExtension
 
         server, reads = make_skills_server(self._RESOURCES)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             skills = await MCPSkillsSource(client=client.session).get_skills(_SOURCE_CTX)
 
         assert [type(skill) for skill in skills] == [MCPSkill]
@@ -1393,8 +1393,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_failed_extension_never_falls_back_to_index(
         self, failure: str, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import ListSkillsResult
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
 
         async def failing_list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
             if failure == "error":
@@ -1404,7 +1404,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return result
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=failing_list_skills)
-        async with Client(server, extensions=[Skills()]) as client:
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             with caplog.at_level("WARNING"), pytest.raises(MCPError) as exc_info:
                 await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
@@ -1412,7 +1412,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert (str(exc_info.value) in caplog.text) is enable_sensitive_data
         if not enable_sensitive_data:
             assert "skills/list failed on an MCP server that advertises the Skills extension (MCPError)." in caplog.text
-            assert not any(record.exc_info for record in caplog.records)
+            # The in-memory server logs its own rejection of the invalid result; only the framework's logs are checked.
+            assert not any(record.exc_info for record in caplog.records if record.name.startswith("agent_framework"))
 
     @pytest.mark.parametrize(
         ("roots", "labels"),
@@ -1430,7 +1431,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_duplicate_listed_skill_names_have_distinct_selection_labels(
         self, roots: tuple[str, str], labels: tuple[str, str]
     ) -> None:
-        from mcp.client.extensions.skills import Skills, SkillsClient
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
 
         catalog = [make_listed_skill("other")]
         resources: dict[str, str] = {}
@@ -1455,8 +1457,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
                 )
             )
         server, reads = make_skills_server(resources)
-        async with Client(server, extensions=[Skills()]) as client:
-            with patch.object(SkillsClient, "list_skills", AsyncMock(return_value=catalog)):
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            with patch.object(client, "request", AsyncMock(return_value=ListSkillsResult(skills=catalog))):
                 provider = SkillsProvider(MCPSkillsSource(client=client))
                 skills, instructions, skill_tools = await provider._create_context(_SOURCE_CTX)
             assert instructions is not None
@@ -1478,7 +1480,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_non_conformant_listed_skill_propagates_without_partial_catalog(
         self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
-        from mcp.client.extensions.skills import Skills, SkillsClient
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
 
         malformed = MCPListedSkill.model_construct(
             uri="skill://Bad_Name/SKILL.md",
@@ -1486,11 +1489,12 @@ class TestMCPSkillsSourceExtensionDiscovery:
             resources=[MCPListedSkillResource(uri="skill://Bad_Name/SKILL.md", digest="sha256:" + "0" * 64, size=1)],
         )
         server, reads = make_skills_server(self._RESOURCES)
-        list_skills = AsyncMock(return_value=[make_listed_skill(), malformed])
-        async with Client(server, extensions=[Skills()]) as client:
+        # Bypass the SDK's page validation to reach the framework's own check.
+        list_skills = AsyncMock(return_value=ListSkillsResult.model_construct(skills=[make_listed_skill(), malformed]))
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
             source = MCPSkillsSource(client=client)
             with (
-                patch.object(SkillsClient, "list_skills", list_skills),
+                patch.object(client, "request", list_skills),
                 caplog.at_level("WARNING"),
                 pytest.raises(ValueError, match="Bad_Name"),
             ):
@@ -1502,10 +1506,29 @@ class TestMCPSkillsSourceExtensionDiscovery:
         if not enable_sensitive_data:
             assert "skills/list returned a non-conformant skill (ValueError)." in caplog.text
 
+    async def test_discovery_follows_every_page(self) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        # More pages than the SDK's own list_skills follows; the discovery timeout bounds the fetch instead.
+        page_count = 101
+
+        async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            index = int(params.cursor) if params is not None and params.cursor else 0
+            next_cursor = str(index + 1) if index + 1 < page_count else None
+            return ListSkillsResult(skills=[make_listed_skill(f"skill-{index}")], next_cursor=next_cursor)
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == [f"skill-{index}" for index in range(page_count)]
+        assert reads == []
+
     async def test_sdk_without_skills_extension_uses_index(self) -> None:
         server, reads = make_skills_server(self._RESOURCES)
         async with Client(server) as client:
-            with patch.dict("sys.modules", {"mcp.client.extensions.skills": None}):
+            with patch.dict("sys.modules", {"mcp.extensions.skills.client": None}):
                 skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         assert [type(skill) for skill in skills] == [MCPSkill]
@@ -1515,15 +1538,15 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_dynamic_manifest_is_skipped(
         self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import ListSkillsResult
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
 
         async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
             return ListSkillsResult(skills=[make_listed_skill(), make_listed_skill("dynamic-skill", dynamic=True)])
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         with caplog.at_level("WARNING"):
-            async with Client(server, extensions=[Skills()]) as client:
+            async with Client(server, extensions=[SkillsClientExtension()]) as client:
                 skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]

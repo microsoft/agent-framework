@@ -105,8 +105,8 @@ from ._types import SKILL_CONTEXT_NAME_KEY
 
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
-    from mcp.client.extensions.skills import SkillsClient
-    from mcp.shared.skills import Skill as MCPListedSkill
+    from mcp.extensions.skills.client import SkillsClient
+    from mcp.extensions.skills.types import Skill as MCPListedSkill
     from mcp.types import ReadResourceResult
 
     from ._agents import SupportsAgentRun
@@ -5608,11 +5608,39 @@ class _ArchiveEntryLoader:
         return resources
 
 
+async def _list_mcp_skills(client: Client) -> list[MCPListedSkill]:
+    """Fetch every ``skills/list`` page through the SDK's single-page request.
+
+    The SDK's ``SkillsClient.list_skills`` stops after 100 pages and leaves out entries that fail
+    validation. Discovery keeps its earlier behavior instead: it follows every page, rejects a
+    repeated cursor, keeps the first copy of a URI listed on more than one page, and fails the
+    whole listing on a non-conformant page.
+    """
+    from mcp.extensions.skills.types import LIST_SKILLS, ListSkillsRequestParams
+
+    cursor: str | None = None
+    skills: list[MCPListedSkill] = []
+    seen_cursors: set[str] = set()
+    seen_uris: set[str] = set()
+    while True:
+        page = await client.request(LIST_SKILLS, ListSkillsRequestParams(cursor=cursor))
+        if page.next_cursor is not None and page.next_cursor in seen_cursors:
+            raise ValueError(f"server repeated skills/list pagination cursor {page.next_cursor!r}")
+        for skill in page.skills:
+            if skill.uri not in seen_uris:
+                seen_uris.add(skill.uri)
+                skills.append(skill)
+        if page.next_cursor is None:
+            return skills
+        seen_cursors.add(page.next_cursor)
+        cursor = page.next_cursor
+
+
 @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
 class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
-    When the Client registered the SDK ``Skills()`` extension and the server
+    When the Client registered the SDK ``SkillsClientExtension()`` extension and the server
     advertises it, discovery uses ``skills/list``. Listed skills read only the
     URIs in their static manifest; skills with a ``dynamic`` manifest are skipped.
     Extension errors propagate without falling back to the legacy index.
@@ -5841,7 +5869,7 @@ class MCPSkillsSource(SkillsSource):
     async def _get_listed_skills(self, skills_client: SkillsClient, client: Client) -> list[Skill]:
         """List skills through the negotiated extension without falling back to the legacy index."""
         try:
-            advertised_skills = await skills_client.list_skills()
+            advertised_skills = await _list_mcp_skills(client)
         except Exception as ex:
             _log_mcp_exception(
                 logging.WARNING,

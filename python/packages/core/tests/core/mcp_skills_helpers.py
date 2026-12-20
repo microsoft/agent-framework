@@ -5,11 +5,11 @@
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from mcp.extensions.skills.server import Skills as ServerSkills
+from mcp.extensions.skills.types import GetSkillResult, ListSkillsResult
+from mcp.extensions.skills.types import Skill as MCPListedSkill
+from mcp.extensions.skills.types import SkillResource as MCPListedSkillResource
 from mcp.server.mcpserver import MCPServer
-from mcp.server.skills import Skills as ServerSkills
-from mcp.shared.skills import GetSkillResult, ListSkillsResult
-from mcp.shared.skills import Skill as MCPListedSkill
-from mcp.shared.skills import SkillResource as MCPListedSkillResource
 
 
 def make_listed_skill(name: str = "unit-converter", *, dynamic: bool = False) -> MCPListedSkill:
