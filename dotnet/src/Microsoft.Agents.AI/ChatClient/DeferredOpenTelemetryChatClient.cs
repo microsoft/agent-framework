@@ -96,13 +96,19 @@ internal sealed class DeferredOpenTelemetryChatClient : DelegatingChatClient
 
     /// <inheritdoc/>
     public override Task<ChatResponse> GetResponseAsync(
-        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
-        this._target.GetResponseAsync(messages, options, cancellationToken);
+        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+        return this._target.GetResponseAsync(messages, options, cancellationToken);
+    }
 
     /// <inheritdoc/>
     public override IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
-        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
-        this._target.GetStreamingResponseAsync(messages, options, cancellationToken);
+        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+        return this._target.GetStreamingResponseAsync(messages, options, cancellationToken);
+    }
 
     /// <inheritdoc/>
     public override object? GetService(Type serviceType, object? serviceKey = null)

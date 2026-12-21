@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -55,6 +56,14 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
     /// </summary>
     internal const string StateBagKey = "_autoApprovedFunctionCalls";
 
+    // Captures the effective ChatOptions passed by FunctionInvokingChatClient on its latest iteration
+    // (after any internal UpdateOptionsForNextIteration / PrepareOptionsForLastIteration clone or
+    // intermediate options-cloning middleware). Scoped per async flow and keyed to the exact inner
+    // observer instance in this pipeline so nested or concurrent agent runs cannot overwrite each other.
+    private static readonly AsyncLocal<EffectiveOptionsScope?> s_effectiveOptionsScope = new();
+
+    private static readonly ConditionalWeakTable<FunctionInvokingChatClient, FunctionInvokerObserverHolder> s_invokerObservers = new();
+
     private readonly ILogger _logger;
 
     private bool _warnedNoSession;
@@ -81,20 +90,51 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
             return await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
         }
 
-        var autoApprovableNames = ApprovalRequirement.GetApprovalNotRequiredToolNames(this, options);
+        var inboundAutoApprovableNames = ApprovalRequirement.GetApprovalNotRequiredToolNames(this, options);
 
-        var (messagesToSend, injectedAutoApprovals) = this.PrepareStoredAutoApprovals(messages, session, autoApprovableNames);
+        var (messagesToSend, injectedAutoApprovals) = this.PrepareStoredAutoApprovals(messages, session, inboundAutoApprovableNames);
 
-        var response = await base.GetResponseAsync(messagesToSend, options, cancellationToken).ConfigureAwait(false);
+        var observer = this.FindEffectiveOptionsObserver();
+        EffectiveOptionsScope? previousScope = null;
+        EffectiveOptionsScope? currentScope = null;
+        if (observer is not null)
+        {
+            previousScope = s_effectiveOptionsScope.Value;
+            currentScope = new EffectiveOptionsScope(observer, AIAgent.CurrentRunContext, options);
+            s_effectiveOptionsScope.Value = currentScope;
+        }
 
-        // The injected responses are cleared only now that the run has succeeded, so a failed run leaves them in
-        // the session and the next run injects them again instead of leaving the tool calls unanswered.
-        if (injectedAutoApprovals)
+        ChatResponse response;
+        try
+        {
+            response = await base.GetResponseAsync(messagesToSend, options, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (currentScope is not null)
+            {
+                s_effectiveOptionsScope.Value = previousScope;
+            }
+        }
+
+        // Filter outbound requests against the effective options observed below FICC (falling back to the
+        // inbound options when no inner observer exists) before modifying stored state, so that if
+        // recomputing the current tool set throws (for example when a duplicate tool name was introduced
+        // mid-run), any previously injected auto-approvals remain intact in the session for retry.
+        var effectiveOptions = currentScope is not null ? currentScope.Options : options;
+        var autoApproved = this.RemoveAutoApprovedFromMessages(response.Messages, effectiveOptions);
+
+        // The injected responses are cleared or replaced only now that the run and outbound filtering
+        // have succeeded, so a failed run leaves them in the session and the next run injects them
+        // again instead of leaving the tool calls unanswered.
+        if (autoApproved is { Count: > 0 })
+        {
+            session.StateBag.SetValue(StateBagKey, autoApproved, AgentJsonUtilities.DefaultOptions);
+        }
+        else if (injectedAutoApprovals)
         {
             session.StateBag.TryRemoveValue(StateBagKey);
         }
-
-        RemoveAutoApprovedFromMessages(response.Messages, autoApprovableNames, session);
 
         return response;
     }
@@ -115,9 +155,9 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
             yield break;
         }
 
-        var autoApprovableNames = ApprovalRequirement.GetApprovalNotRequiredToolNames(this, options);
+        var inboundAutoApprovableNames = ApprovalRequirement.GetApprovalNotRequiredToolNames(this, options);
 
-        var (messagesToSend, injectedAutoApprovals) = this.PrepareStoredAutoApprovals(messages, session, autoApprovableNames);
+        var (messagesToSend, injectedAutoApprovals) = this.PrepareStoredAutoApprovals(messages, session, inboundAutoApprovableNames);
 
         List<ToolApprovalRequestContent>? autoApproved = null;
 
@@ -127,11 +167,65 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
         // without throwing, and the run then persists nothing either.
         bool completedNormally = false;
 
+        var observer = this.FindEffectiveOptionsObserver();
+        var currentScope = observer is not null ? new EffectiveOptionsScope(observer, AIAgent.CurrentRunContext, options) : null;
+
+        IAsyncEnumerator<ChatResponseUpdate> enumerator;
+        if (currentScope is not null)
+        {
+            var previousScope = s_effectiveOptionsScope.Value;
+            s_effectiveOptionsScope.Value = currentScope;
+            try
+            {
+                enumerator = base.GetStreamingResponseAsync(messagesToSend, options, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            }
+            finally
+            {
+                s_effectiveOptionsScope.Value = previousScope;
+            }
+        }
+        else
+        {
+            enumerator = base.GetStreamingResponseAsync(messagesToSend, options, cancellationToken).GetAsyncEnumerator(cancellationToken);
+        }
+
         try
         {
-            await foreach (var update in base.GetStreamingResponseAsync(messagesToSend, options, cancellationToken).ConfigureAwait(false))
+            while (true)
             {
-                if (FilterUpdateContents(update, autoApprovableNames, ref autoApproved))
+                bool hasNext;
+                if (currentScope is not null)
+                {
+                    // Re-establish the AsyncLocal scope and refresh RunContext around every MoveNextAsync:
+                    // in C# async iterators, ExecutionContext mutations do not persist across yield return
+                    // boundaries, ChatClientAgent.EnsureRunContextHasSession can replace CurrentRunContext
+                    // after each yield when the caller passed a null session, and restoring previousScope
+                    // before yielding keeps the caller isolated while suspended.
+                    currentScope.RunContext = AIAgent.CurrentRunContext;
+                    var previousScope = s_effectiveOptionsScope.Value;
+                    s_effectiveOptionsScope.Value = currentScope;
+                    try
+                    {
+                        hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        s_effectiveOptionsScope.Value = previousScope;
+                    }
+                }
+                else
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                var update = enumerator.Current;
+                var effectiveOptions = currentScope is not null ? currentScope.Options : options;
+                if (this.FilterUpdateContents(update, effectiveOptions, ref autoApproved))
                 {
                     yield return update;
                 }
@@ -141,22 +235,124 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
         }
         finally
         {
+            await enumerator.DisposeAsync().ConfigureAwait(false);
+
             // Both writes are gated, mirroring the non-streaming path: the requests collected here were filtered out
             // of the stream and so never reached the caller, and storing them on an abnormal end would overwrite the
             // batch that was injected this run and still needs re-injecting.
             if (completedNormally)
             {
-                if (injectedAutoApprovals)
-                {
-                    session.StateBag.TryRemoveValue(StateBagKey);
-                }
-
                 if (autoApproved is { Count: > 0 })
                 {
                     session.StateBag.SetValue(StateBagKey, autoApproved, AgentJsonUtilities.DefaultOptions);
                 }
+                else if (injectedAutoApprovals)
+                {
+                    session.StateBag.TryRemoveValue(StateBagKey);
+                }
             }
         }
+    }
+
+    /// <summary>
+    /// Records the <see cref="ChatOptions"/> instance observed by an inner decorator directly below
+    /// <see cref="FunctionInvokingChatClient"/> so outbound classification sees mutations made to cloned
+    /// per-iteration options.
+    /// </summary>
+    internal static void RecordEffectiveOptions(IChatClient observer, ChatOptions? options)
+    {
+        // Match both the pipeline observer and the owning AgentRunContext so a nested child agent run
+        // sharing the same preconfigured FunctionInvokingChatClient (with bypassing disabled) cannot
+        // overwrite the parent run's recorded options.
+        if (s_effectiveOptionsScope.Value is { } scope
+            && ReferenceEquals(scope.Observer, observer)
+            && ReferenceEquals(scope.RunContext, AIAgent.CurrentRunContext))
+        {
+            scope.Options = options;
+        }
+    }
+
+    private IChatClient? FindEffectiveOptionsObserver()
+    {
+        var ficc = this.GetService<FunctionInvokingChatClient>();
+        if (ficc is null)
+        {
+            return null;
+        }
+
+        // Query through ficc rather than 'this' so only decorators positioned below
+        // FunctionInvokingChatClient qualify, and pick the one closest to ficc so any
+        // intervening options-cloning decorator (such as AIContextProviderChatClient) records
+        // the options FICC actually used before cloning or adding tools FICC cannot resolve.
+        IChatClient? closest = null;
+        PickHigherObserver(ref closest, ficc.GetService<MessageInjectingChatClient>());
+        PickHigherObserver(ref closest, ficc.GetService<PerServiceCallChatHistoryPersistingChatClient>());
+        PickHigherObserver(ref closest, ficc.GetService<AIContextProviderChatClient>());
+        PickHigherObserver(ref closest, ficc.GetService<DeferredOpenTelemetryChatClient>());
+
+        if (closest is not null)
+        {
+            return closest;
+        }
+
+        // No decorator below FICC is present (such as a preconfigured FunctionInvokingChatClient
+        // or a custom UseProvidedChatClientAsIs pipeline). Observe context.Options via FunctionInvoker
+        // so mutations to cloned per-iteration options remain visible on outbound classification.
+        EnsureFunctionInvokerObserverInstalled(ficc);
+        return ficc;
+    }
+
+    private static void PickHigherObserver(ref IChatClient? closest, IChatClient? candidate)
+    {
+        if (candidate is null)
+        {
+            return;
+        }
+
+        if (closest is null || ReferenceEquals(candidate.GetService(closest.GetType()), closest))
+        {
+            closest = candidate;
+        }
+    }
+
+    private static void EnsureFunctionInvokerObserverInstalled(FunctionInvokingChatClient ficc)
+    {
+        var holder = s_invokerObservers.GetOrCreateValue(ficc);
+        lock (holder)
+        {
+            if (holder.Wrapper is not null && ReferenceEquals(ficc.FunctionInvoker, holder.Wrapper))
+            {
+                return;
+            }
+
+            var innerInvoker = ficc.FunctionInvoker;
+            holder.Wrapper = InvokeAndRecordOptionsAsync;
+            ficc.FunctionInvoker = holder.Wrapper;
+
+            ValueTask<object?> InvokeAndRecordOptionsAsync(FunctionInvocationContext context, CancellationToken cancellationToken)
+            {
+                // Record before invoking so even a tool that mutates Options.Tools and throws
+                // exposes the active cloned ChatOptions instance for outbound classification.
+                RecordEffectiveOptions(ficc, context.Options);
+                return innerInvoker is not null
+                    ? innerInvoker(context, cancellationToken)
+                    : context.Function.InvokeAsync(context.Arguments, cancellationToken);
+            }
+        }
+    }
+
+    private sealed class FunctionInvokerObserverHolder
+    {
+        public Func<FunctionInvocationContext, CancellationToken, ValueTask<object?>>? Wrapper { get; set; }
+    }
+
+    private sealed class EffectiveOptionsScope(IChatClient observer, AgentRunContext? runContext, ChatOptions? options)
+    {
+        public IChatClient Observer { get; } = observer;
+
+        public AgentRunContext? RunContext { get; set; } = runContext;
+
+        public ChatOptions? Options { get; set; } = options;
     }
 
     /// <summary>
@@ -282,13 +478,13 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
 
     /// <summary>
     /// Scans response messages for auto-approvable <see cref="ToolApprovalRequestContent"/> items,
-    /// removes them from the messages, and stores them in the session for the next request.
+    /// removes them from the messages, and returns them for storage in the session.
     /// </summary>
-    private static void RemoveAutoApprovedFromMessages(
+    private List<ToolApprovalRequestContent>? RemoveAutoApprovedFromMessages(
         IList<ChatMessage> messages,
-        HashSet<string> autoApprovableNames,
-        AgentSession session)
+        ChatOptions? options)
     {
+        HashSet<string>? outboundAutoApprovableNames = null;
         List<ToolApprovalRequestContent>? autoApproved = null;
 
         for (int i = messages.Count - 1; i >= 0; i--)
@@ -298,12 +494,23 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
 
             for (int j = message.Contents.Count - 1; j >= 0; j--)
             {
-                if (message.Contents[j] is ToolApprovalRequestContent approval
-                    && ApprovalRequirement.IsApprovalNotRequired(approval.ToolCall, autoApprovableNames))
+                if (message.Contents[j] is ToolApprovalRequestContent { ToolCall: FunctionCallContent { InformationalOnly: false } } approval)
                 {
-                    (autoApproved ??= []).Add(approval);
-                    message.Contents.RemoveAt(j);
-                    removedFromMessage = true;
+                    // Recompute lazily against the effective post-call tools so tools added, removed,
+                    // re-gated, or duplicated during the inner run are validated accurately without extra
+                    // work when no actionable function approval requests are returned.
+                    outboundAutoApprovableNames ??= ApprovalRequirement.GetApprovalNotRequiredToolNames(this, options);
+
+                    // Fail closed on RequiresConfirmation == true so a request that FICC or an inner
+                    // client marked as requiring confirmation is never stripped, even if the tool set
+                    // drifted across an options clone or concurrent AdditionalTools write.
+                    if (!approval.RequiresConfirmation
+                        && ApprovalRequirement.IsApprovalNotRequired(approval.ToolCall, outboundAutoApprovableNames))
+                    {
+                        (autoApproved ??= []).Add(approval);
+                        message.Contents.RemoveAt(j);
+                        removedFromMessage = true;
+                    }
                 }
             }
 
@@ -316,10 +523,7 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
             }
         }
 
-        if (autoApproved is { Count: > 0 })
-        {
-            session.StateBag.SetValue(StateBagKey, autoApproved, AgentJsonUtilities.DefaultOptions);
-        }
+        return autoApproved;
     }
 
     /// <summary>
@@ -331,11 +535,15 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
     /// approval content to begin with); <see langword="false"/> if the update is now empty and
     /// should be skipped.
     /// </returns>
-    private static bool FilterUpdateContents(
+    private bool FilterUpdateContents(
         ChatResponseUpdate update,
-        HashSet<string> autoApprovableNames,
+        ChatOptions? options,
         ref List<ToolApprovalRequestContent>? autoApproved)
     {
+        // Resolve per update rather than caching across the stream: an earlier iteration can yield a
+        // non-function approval request (such as a hosted MCP approval) before local tools run and
+        // mutate options.Tools or AdditionalTools for a subsequent iteration.
+        HashSet<string>? outboundAutoApprovableNames = null;
         bool hasApprovalContent = false;
         List<AIContent> filteredContents = [];
         bool removedAny = false;
@@ -348,15 +556,20 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
             {
                 hasApprovalContent = true;
 
-                if (ApprovalRequirement.IsApprovalNotRequired(approval.ToolCall, autoApprovableNames))
+                if (approval.ToolCall is FunctionCallContent { InformationalOnly: false })
                 {
-                    (autoApproved ??= []).Add(approval);
-                    removedAny = true;
+                    outboundAutoApprovableNames ??= ApprovalRequirement.GetApprovalNotRequiredToolNames(this, options);
+
+                    if (!approval.RequiresConfirmation
+                        && ApprovalRequirement.IsApprovalNotRequired(approval.ToolCall, outboundAutoApprovableNames))
+                    {
+                        (autoApproved ??= []).Add(approval);
+                        removedAny = true;
+                        continue;
+                    }
                 }
-                else
-                {
-                    filteredContents.Add(content);
-                }
+
+                filteredContents.Add(content);
             }
             else
             {
