@@ -34,10 +34,11 @@ Choose a managed service or run Redis locally:
   to create an instance.
 - **Redis Cloud**: Use [Redis Cloud](https://redis.io/cloud/) for a fully managed
   Redis database.
-- **Local Docker**: Start Redis on your machine with:
+- **Local Docker**: Start Redis on your machine using the same digest-pinned
+  [Docker Official Image](https://hub.docker.com/_/redis) as the integration tests:
 
   ```bash
-  docker run --rm --name agent-framework-redis -p 127.0.0.1:6379:6379 redis:8.0.3
+  docker run --rm --name agent-framework-redis -p 127.0.0.1:6379:6379 docker.io/library/redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0
   ```
 
 For managed services, choose a configuration with the Search/JSON capabilities
