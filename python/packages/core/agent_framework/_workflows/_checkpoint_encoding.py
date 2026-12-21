@@ -114,6 +114,8 @@ _BLOCKED_RUNTIME_BASE_KEYS: frozenset[str] = frozenset({
     "agent_framework._workflows._checkpoint:FileCheckpointStorage",
     "agent_framework._agents:BaseAgent",
     "agent_framework._tools:FunctionTool",
+    "agent_framework._mcp:MCPTool",
+    "agent_framework._workflows._functional:FunctionalWorkflow",
 })
 
 # Module-level helpers remain blocked even when their package prefix is otherwise auto-allowed.

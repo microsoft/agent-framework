@@ -458,6 +458,9 @@ def test_restricted_decode_blocks_non_framework_class_reexported_under_framework
         ("agent_framework._workflows._checkpoint", "InMemoryCheckpointStorage"),
         ("agent_framework._agents", "BaseAgent"),
         ("agent_framework._tools", "FunctionTool"),
+        ("agent_framework._mcp", "MCPTool"),
+        ("agent_framework._mcp", "MCPStdioTool"),
+        ("agent_framework._workflows._functional", "FunctionalWorkflow"),
     ],
 )
 def test_restricted_decode_blocks_runtime_classes_under_framework_prefix(module: str, name: str):
