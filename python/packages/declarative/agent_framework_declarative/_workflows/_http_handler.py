@@ -213,10 +213,7 @@ class DefaultHttpRequestHandler:
         explicit_pairs = [(key, value) for key, value in info.query_parameters.items() if key]
         if explicit_pairs:
             query += ("&" if query else "") + urlencode(explicit_pairs, quote_via=quote)
-        raw_path = url.raw_path.split(b"?", 1)[0]
-        if query:
-            raw_path += b"?" + _encode_query(query)
-        url = url.copy_with(raw_path=raw_path)
+        url = _with_raw_query(url, query)
 
         method = info.method
         allowed_requests = self._allowed_requests
@@ -353,11 +350,18 @@ def _encode_query(query: str) -> bytes:
     return quote(query, safe=_QUERY_SAFE).encode("ascii")
 
 
+def _with_raw_query(url: httpx.URL, query: str) -> httpx.URL:
+    raw_path = url.raw_path.split(b"?", 1)[0]
+    if query:
+        raw_path += b"?" + _encode_query(query)
+    return url.copy_with(raw_path=raw_path)
+
+
 def _parse_allowed_url(value: str) -> str:
     url = httpx.URL(value)
     if not url.is_absolute_url or url.scheme not in {"http", "https"} or url.userinfo or url.fragment:
         raise ValueError("An allowlisted URL must be an absolute HTTP or HTTPS URL without credentials or a fragment.")
-    return str(url.copy_with(raw_path=url.raw_path))
+    return str(_with_raw_query(url, urlsplit(value).query))
 
 
 def _has_header(headers: Mapping[str, str], name: str) -> bool:

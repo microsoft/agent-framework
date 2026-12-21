@@ -766,6 +766,56 @@ class TestRequestAllowlist:
 
         provider.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        ("query", "expected_query"),
+        [("?q={item}", b"q=%7Bitem%7D"), ("?", b"")],
+        ids=["encode-query", "drop-empty-query"],
+    )
+    async def test_allowlist_and_dispatch_compose_queries_identically(self, query: str, expected_query: bytes) -> None:
+        url = f"https://api.example.test/catalog/list{query}"
+        respond = AsyncMock(return_value=httpx.Response(200))
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
+            DefaultHttpRequestHandler(client=client, allowed_requests=[("GET", url)]) as handler,
+        ):
+            result = await handler.send(HttpRequestInfo(method="GET", url=url))
+
+        assert result.status_code == 200
+        respond.assert_awaited_once()
+        assert respond.await_args is not None
+        expected_target = b"/catalog/list" + (b"?" + expected_query if expected_query else b"")
+        assert respond.await_args.args[0].url.raw_path == expected_target
+
+    @pytest.mark.parametrize("use_provider", [False, True], ids=["configured-client", "provided-client"])
+    async def test_rejects_client_host_override_without_dispatching(self, use_provider: bool) -> None:
+        url = "https://api.example.test/catalog/list"
+        respond = AsyncMock(return_value=httpx.Response(200))
+        async with httpx.AsyncClient(headers={"Host": "other.test"}, transport=httpx.MockTransport(respond)) as client:
+            provider = AsyncMock(return_value=client) if use_provider else None
+            async with DefaultHttpRequestHandler(
+                client=None if use_provider else client, client_provider=provider, allowed_requests=[("GET", url)]
+            ) as handler:
+                with pytest.raises(ValueError, match="must not override the Host header"):
+                    await handler.send(HttpRequestInfo(method="GET", url=url))
+
+        respond.assert_not_awaited()
+        if provider is not None:
+            provider.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "/catalog/list",
+            "ftp://api.example.test/catalog/list",
+            "https://example-user@api.example.test/catalog/list",
+            "https://api.example.test/catalog/list#details",
+        ],
+        ids=["relative", "unsupported-scheme", "credentials", "fragment"],
+    )
+    def test_rejects_invalid_allowlist_urls(self, url: str) -> None:
+        with pytest.raises(ValueError, match="An allowlisted URL must be an absolute HTTP or HTTPS URL"):
+            DefaultHttpRequestHandler(allowed_requests=[("GET", url)])
+
     @pytest.mark.parametrize("client_params", [None, {"region": "west"}], ids=["matches", "client-changes-url"])
     async def test_allowlist_controls_dispatch(self, client_params: dict[str, str] | None) -> None:
         url = "https://api.example.test/catalog/list?limit=10"
