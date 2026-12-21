@@ -12511,4 +12511,24 @@ async def test_prepare_options_prompt_cache_options_guarded_on_old_openai(monkey
         )
 
 
+def test_prepare_messages_function_result_escapes_lone_surrogates_in_utf8_request() -> None:
+    """Tool results with filesystem lone surrogates serialize cleanly as strict UTF-8 in Responses API requests."""
+    import json
+
+    from agent_framework import FunctionTool
+
+    client = OpenAIChatClient(api_key="test-api-key", model="test-model")
+    parsed = FunctionTool.parse_result({"path": "bad\udc80file.txt", "label": "Año"})
+    tool_msg = Message(
+        role="tool",
+        contents=[Content.from_function_result(call_id="call_surrogate", result=parsed)],
+    )
+
+    prepared = client._prepare_messages_for_openai([tool_msg], request_uses_service_side_storage=False)
+    encoded = json.dumps(prepared, ensure_ascii=False).encode("utf-8").decode("utf-8")
+
+    assert "Año" in encoded
+    assert "\\udc80" in encoded
+
+
 # endregion

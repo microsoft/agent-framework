@@ -1467,6 +1467,67 @@ def test_mcp_tool_str_and_parse_prompt_result_rich_content() -> None:
     }
 
 
+def test_parse_prompt_result_from_mcp_unicode_unescaped():
+    """Test that non-ASCII unicode characters in multi-message prompt results are not escaped to \\uXXXX."""
+    tool = _HELPER_MCP_TOOL
+    prompt_result = types.GetPromptResult(
+        description="Unicode prompt",
+        messages=[
+            types.PromptMessage(
+                role="user",
+                content=types.TextContent(type="text", text="Año"),
+            ),
+            types.PromptMessage(
+                role="assistant",
+                content=types.TextContent(type="text", text="Género"),
+            ),
+            types.PromptMessage(
+                role="user",
+                content=types.ResourceLink(type="resource_link", name="Categoría.csv", uri="file:///data/c.csv"),
+            ),
+        ],
+    )
+
+    result = tool._parse_prompt_result_from_mcp(prompt_result)
+
+    assert "Año" in result
+    assert "Género" in result
+    assert "Categoría.csv" in result
+    assert "\\u00f1" not in result
+    assert "\\u00e9" not in result
+    assert "\\u00ed" not in result
+
+
+def test_parse_mcp_results_escape_lone_surrogates():
+    """Test that MCP prompt and structured tool results escape lone surrogates while keeping valid UTF-8."""
+    tool = _HELPER_MCP_TOOL
+    prompt_result = types.GetPromptResult(
+        description="Surrogate prompt",
+        messages=[
+            types.PromptMessage(role="user", content=types.TextContent(type="text", text="Año")),
+            types.PromptMessage(
+                role="user",
+                content=types.ResourceLink(type="resource_link", name="bad\udc80name.csv", uri="file:///data/c.csv"),
+            ),
+        ],
+    )
+    prompt_text = tool._parse_prompt_result_from_mcp(prompt_result)
+    assert "Año" in prompt_text
+    assert "\\udc80" in prompt_text
+    prompt_text.encode("utf-8")
+
+    call_result = types.CallToolResult(
+        content=[],
+        structuredContent={"path": "dir\ud800file", "label": "Género"},
+    )
+    parsed = tool._parse_tool_result_from_mcp(call_result)
+    assert len(parsed) == 1
+    assert parsed[0].text is not None
+    assert "Género" in parsed[0].text
+    assert "\\ud800" in parsed[0].text
+    parsed[0].text.encode("utf-8")
+
+
 def test_parse_tool_result_from_mcp():
     """Test conversion from MCP tool result with images preserves original order."""
     mcp_result = types.CallToolResult(
@@ -1615,6 +1676,25 @@ def test_parse_tool_result_from_mcp_structured_content_only():
     assert result[0].text is not None
     parsed = json.loads(result[0].text)
     assert parsed == {"Tables": [{"Name": "Sales", "Columns": ["Amount", "Date"]}]}
+
+
+def test_parse_tool_result_from_mcp_structured_content_unicode_unescaped():
+    """Test that non-ASCII unicode characters in structured_content are not escaped to \\uXXXX."""
+    mcp_result = types.CallToolResult(
+        content=[],
+        structured_content={"columns": ["Año", "Género", "Categoría"]},
+    )
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert isinstance(result, list)
+    assert len(result) == 1
+    assert result[0].text is not None
+    assert "Año" in result[0].text
+    assert "Género" in result[0].text
+    assert "Categoría" in result[0].text
+    assert "\\u00f1" not in result[0].text
+    assert "\\u00e9" not in result[0].text
+    assert "\\u00ed" not in result[0].text
 
 
 def test_parse_tool_result_from_mcp_structured_content_with_text():

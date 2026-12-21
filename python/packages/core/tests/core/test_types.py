@@ -5124,6 +5124,80 @@ def test_parse_result_mixed_content_list():
     assert result[1].type == "data"
 
 
+def test_parse_result_non_ascii_unicode():
+    """Test that non-ASCII unicode characters in dict results are not escaped to \\uXXXX."""
+    data = {"columns": ["Año", "Género", "Categoría"]}
+    parsed = FunctionTool.parse_result(data)
+    assert len(parsed) == 1
+    assert parsed[0].text is not None
+    assert "Año" in parsed[0].text
+    assert "Género" in parsed[0].text
+    assert "\\u00f1" not in parsed[0].text
+    assert "\\u00e9" not in parsed[0].text
+
+
+def test_parse_result_list_non_ascii_unicode():
+    """Test that non-ASCII unicode in list-of-items results are not escaped to \\uXXXX."""
+    data = [{"name": "Año"}, {"name": "Género"}]
+    parsed = FunctionTool.parse_result(data)
+    assert len(parsed) == 1
+    assert parsed[0].text is not None
+    assert "Año" in parsed[0].text
+    assert "Género" in parsed[0].text
+    assert "\\u00f1" not in parsed[0].text
+
+
+def test_from_function_result_non_ascii_unicode():
+    """Test that Content.from_function_result preserves UTF-8 unicode in dict results."""
+    data = {"city": "München", "country": "España"}
+    content = Content.from_function_result(call_id="call-1", result=data)
+    assert content.result is not None
+    assert "München" in content.result
+    assert "España" in content.result
+    assert "\\u00fc" not in content.result
+    assert "\\u00f1" not in content.result
+
+
+def test_parse_result_escapes_lone_surrogates_while_preserving_valid_unicode():
+    """Test that lone surrogates are escaped to \\uXXXX while valid UTF-8 stays literal."""
+    dict_parsed = FunctionTool.parse_result({"path": "bad\udc80file.txt", "label": "Año", "emoji": "🚀"})
+    assert len(dict_parsed) == 1
+    assert dict_parsed[0].text is not None
+    assert "Año" in dict_parsed[0].text
+    assert "🚀" in dict_parsed[0].text
+    assert "\\udc80" in dict_parsed[0].text
+    assert json.loads(dict_parsed[0].text)["path"] == "bad\udc80file.txt"
+    dict_parsed[0].text.encode("utf-8")
+
+    list_parsed = FunctionTool.parse_result([Content.from_text("ok"), {"path": "x\ud800y", "name": "日本語"}])
+    assert len(list_parsed) == 2
+    assert list_parsed[1].text is not None
+    assert "日本語" in list_parsed[1].text
+    assert "\\ud800" in list_parsed[1].text
+    list_parsed[1].text.encode("utf-8")
+
+    str_parsed = FunctionTool.parse_result("raw\udc80path/Año")
+    assert len(str_parsed) == 1
+    assert str_parsed[0].text == "raw\\udc80path/Año"
+    str_parsed[0].text.encode("utf-8")
+
+
+def test_from_function_result_escapes_lone_surrogates_while_preserving_valid_unicode():
+    """Test that Content.from_function_result escapes lone surrogates for strict UTF-8 encoding."""
+    dict_content = Content.from_function_result(
+        call_id="call-surrogate-1",
+        result={"file": "f\udc80.txt", "city": "Año"},
+    )
+    assert dict_content.result is not None
+    assert "Año" in dict_content.result
+    assert "\\udc80" in dict_content.result
+    dict_content.result.encode("utf-8")
+
+    str_content = Content.from_function_result(call_id="call-surrogate-2", result="f\ud800.txt/España")
+    assert str_content.result == "f\\ud800.txt/España"
+    str_content.result.encode("utf-8")
+
+
 def test_parse_result_tuple_of_content_preserves_order_and_uri():
     """Test that tuples of Content preserve their original items and metadata."""
     text_content = Content.from_text("Analysis complete")
