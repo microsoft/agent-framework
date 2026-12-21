@@ -241,7 +241,7 @@ class A2AExecutor(AgentExecutor):
                 state=TaskState.TASK_STATE_FAILED,
                 # Do not use str(e) here: it can expose sensitive internal details to remote callers.
                 # The exception is already logged server-side.
-                message=updater.new_agent_message([Part(text="The agent failed to complete the request.")]),
+                message=updater.new_agent_message([Part(text="Agent execution failed")]),
             )
 
     def _build_run_kwargs(self, context: RequestContext) -> dict[str, Any]:
