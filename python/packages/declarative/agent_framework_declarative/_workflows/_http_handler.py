@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import zlib
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Protocol, runtime_checkable
@@ -137,8 +137,15 @@ class DefaultHttpRequestHandler:
     The provider receives a new :class:`HttpRequestInfo` with an absolute HTTP(S) URL
     normalized by ``httpx`` and ``query_parameters`` already appended to ``url``.
     The snapshot's ``query_parameters`` is empty; the original request is not modified.
-    Client-level query defaults are applied after selection, and supplied clients retain
-    their redirect behavior. The provider is not called again for automatic redirects.
+    By default, client-level query defaults are applied after selection, and supplied
+    clients retain their redirect behavior. The provider is not called again for
+    automatic redirects.
+
+    Set ``allowed_requests`` in trusted application code to allow only exact
+    ``(method, URL)`` pairs after composing and normalizing the URL, including its
+    query. Nonmatching requests are rejected before client selection. When this
+    allowlist is configured, ``Host`` overrides and client defaults that add query
+    parameters are rejected, and automatic redirects are disabled.
 
     Applications requiring persistent cookies must supply a client through ``client``
     or ``client_provider`` scoped to one authenticated principal and manage its lifetime.
@@ -154,11 +161,14 @@ class DefaultHttpRequestHandler:
         client: Optional caller-owned HTTP client.
         client_provider: Optional per-request client provider.
         max_response_body_bytes: Positive wire and decoded response-body limit in bytes.
+        allowed_requests: Optional exact request allowlist. ``None`` leaves existing
+            behavior unchanged; an empty iterable denies all requests.
 
     .. warning::
 
-       This handler performs **no** URL filtering or SSRF protection. Wrap or
-       replace it with a custom handler in production.
+       The allowlist does not verify how a proxy or receiver interprets a URL or
+       provide network-level SSRF protection. Configure only trusted endpoints
+       and use clients, hooks, and transports that preserve the approved destination.
     """
 
     def __init__(
@@ -167,12 +177,18 @@ class DefaultHttpRequestHandler:
         client: httpx.AsyncClient | None = None,
         client_provider: ClientProvider | None = None,
         max_response_body_bytes: int = 10 * 1024 * 1024,
+        allowed_requests: Iterable[tuple[str, str]] | None = None,
     ) -> None:
         if isinstance(max_response_body_bytes, bool) or not isinstance(max_response_body_bytes, int):
             raise ValueError("max_response_body_bytes must be a positive integer.")
         if max_response_body_bytes <= 0:
             raise ValueError("max_response_body_bytes must be a positive integer.")
         self._max_response_body_bytes = max_response_body_bytes
+        self._allowed_requests = (
+            frozenset((method.upper(), _parse_allowed_url(url)) for method, url in allowed_requests)
+            if allowed_requests is not None
+            else None
+        )
         self._owned_client: httpx.AsyncClient | None = None
         self._caller_client = client
         self._client_provider = client_provider
@@ -202,6 +218,14 @@ class DefaultHttpRequestHandler:
             raw_path += b"?" + _encode_query(query)
         url = url.copy_with(raw_path=raw_path)
 
+        method = info.method
+        allowed_requests = self._allowed_requests
+        if allowed_requests is not None:
+            if (method.upper(), str(url)) not in allowed_requests:
+                raise ValueError("The HTTP method and URL are not in the request allowlist.")
+            if _has_header(info.headers, "host"):
+                raise ValueError("Requests using the allowlist must not override the Host header.")
+
         info = replace(info, url=str(url), headers=dict(info.headers), query_parameters={})
         client = await self._resolve_client(info)
 
@@ -212,6 +236,8 @@ class DefaultHttpRequestHandler:
             timeout = httpx.USE_CLIENT_DEFAULT
 
         headers = dict(info.headers)
+        if allowed_requests is not None and (_has_header(headers, "host") or "host" in client.headers):
+            raise ValueError("Requests using the allowlist must not override the Host header.")
         if not _has_header(headers, "accept-encoding") and client.headers.get("accept-encoding") == ACCEPT_ENCODING:
             headers["Accept-Encoding"] = "gzip, deflate"
         content: bytes | str | None = None
@@ -229,6 +255,8 @@ class DefaultHttpRequestHandler:
         request_keys = {key for key, _ in parse_qsl(url.query.decode("ascii"), keep_blank_values=True)}
         client_defaults = [(key, value) for key, value in client.params.multi_items() if key not in request_keys]
         if client_defaults:
+            if allowed_requests is not None:
+                raise ValueError("Client query defaults must not change a request approved by the allowlist.")
             encoded_query = url.query + (b"&" if url.query else b"")
             encoded_query += urlencode(client_defaults, quote_via=quote).encode("ascii")
             url = url.copy_with(query=encoded_query)
@@ -237,7 +265,7 @@ class DefaultHttpRequestHandler:
         # it drops the URL's query outright -- then overwrite the query httpx composed
         # with ours. The fragment stays on the built URL; httpx does not send it.
         request = client.build_request(
-            method=info.method,
+            method=method if allowed_requests is not None else info.method,
             url=url.copy_with(query=None),
             headers=headers or None,
             content=content,
@@ -255,7 +283,7 @@ class DefaultHttpRequestHandler:
             auth=_ResponseLimitAuth(
                 auth,
                 limit=self._max_response_body_bytes,
-                follow_redirects=client.follow_redirects,
+                follow_redirects=allowed_requests is None and client.follow_redirects,
             ),
         )
 
@@ -323,6 +351,13 @@ def _encode_query(query: str) -> bytes:
     an already-valid query byte-identical, which is the point of composing it by hand.
     """
     return quote(query, safe=_QUERY_SAFE).encode("ascii")
+
+
+def _parse_allowed_url(value: str) -> str:
+    url = httpx.URL(value)
+    if not url.is_absolute_url or url.scheme not in {"http", "https"} or url.userinfo or url.fragment:
+        raise ValueError("An allowlisted URL must be an absolute HTTP or HTTPS URL without credentials or a fragment.")
+    return str(url.copy_with(raw_path=url.raw_path))
 
 
 def _has_header(headers: Mapping[str, str], name: str) -> bool:

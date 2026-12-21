@@ -734,6 +734,70 @@ class TestClientProvider:
             await primary_client.aclose()
 
 
+class TestRequestAllowlist:
+    @pytest.mark.parametrize(
+        "info",
+        [
+            HttpRequestInfo(method="POST", url="https://api.example.test/catalog/list"),
+            HttpRequestInfo(method="GET", url="https://api.example.test/catalog/recent"),
+            HttpRequestInfo(method="GET", url="https://other.example.test/catalog/list"),
+            HttpRequestInfo(
+                method="GET", url="https://api.example.test/catalog/list", query_parameters={"limit": "10"}
+            ),
+            HttpRequestInfo(method="GET", url="https://api.example.test/catalog/list", headers={"Host": "other.test"}),
+        ],
+        ids=["method", "path", "origin", "query", "host-header"],
+    )
+    async def test_denies_unlisted_requests_before_client_selection(self, info: HttpRequestInfo) -> None:
+        provider = AsyncMock(return_value=None)
+        async with DefaultHttpRequestHandler(
+            client_provider=provider, allowed_requests=[("GET", "https://api.example.test/catalog/list")]
+        ) as handler:
+            with pytest.raises(ValueError):
+                await handler.send(info)
+
+        provider.assert_not_awaited()
+
+    async def test_empty_allowlist_denies_all_requests(self) -> None:
+        provider = AsyncMock(return_value=None)
+        async with DefaultHttpRequestHandler(client_provider=provider, allowed_requests=[]) as handler:
+            with pytest.raises(ValueError, match="not in the request allowlist"):
+                await handler.send(HttpRequestInfo(method="GET", url="https://api.example.test/catalog/list"))
+
+        provider.assert_not_awaited()
+
+    @pytest.mark.parametrize("client_params", [None, {"region": "west"}], ids=["matches", "client-changes-url"])
+    async def test_allowlist_controls_dispatch(self, client_params: dict[str, str] | None) -> None:
+        url = "https://api.example.test/catalog/list?limit=10"
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(307, headers={"Location": "/catalog/recent"})
+
+        async with httpx.AsyncClient(
+            params=client_params, follow_redirects=True, transport=httpx.MockTransport(respond)
+        ) as client:
+            provider = AsyncMock(return_value=client)
+            async with DefaultHttpRequestHandler(client_provider=provider, allowed_requests=[("GET", url)]) as handler:
+                info = HttpRequestInfo(
+                    method="GET", url="https://api.example.test/catalog/list", query_parameters={"limit": "10"}
+                )
+                if client_params is None:
+                    result = await handler.send(info)
+                    assert result.status_code == 307
+                    assert [str(request.url) for request in requests] == [url]
+                else:
+                    with pytest.raises(ValueError):
+                        await handler.send(info)
+                    assert not requests
+
+            provider.assert_awaited_once()
+            assert provider.await_args is not None
+            assert provider.await_args.args[0].url == url
+            assert client.follow_redirects
+
+
 class TestValidation:
     @pytest.mark.parametrize(
         ("url", "error_type"),
