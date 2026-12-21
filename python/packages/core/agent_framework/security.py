@@ -2146,7 +2146,8 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
     Examples:
         .. code-block:: python
 
-            from agent_framework import Agent, LabelTrackingFunctionMiddleware, tool
+            from agent_framework import Agent, tool
+            from agent_framework.security import LabelTrackingFunctionMiddleware
 
 
             @tool(additional_properties={"source_integrity": "trusted"})
@@ -2161,7 +2162,7 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
             agent = Agent(client=client, name="assistant", tools=[get_weather], middleware=[middleware])
 
             # Run agent - untrusted tool results are automatically hidden
-            response = await agent.run(messages=[{"role": "user", "content": "What's the weather?"}])
+            response = await agent.run("What's the weather?")
     """
 
     _requires_session_state = True
@@ -5716,7 +5717,7 @@ def get_security_tools() -> list[FunctionTool]:
             from agent_framework.security import get_security_tools
 
             agent = Agent(
-                chat_client=client,
+                client=client,
                 instructions="You are a helpful assistant.",
                 tools=[my_tool, *get_security_tools()],
             )
@@ -5907,12 +5908,16 @@ async def apply_mcp_security_labels(  # ruff: ignore[unused-async]
     Examples:
         .. code-block:: python
 
+            from agent_framework import Agent, MCPStdioTool
+            from agent_framework.security import SecureAgentConfig, apply_mcp_security_labels
+
+            # Assumes a configured chat client `client`
             async with MCPStdioTool(name="github", command="gh-mcp", args=["stdio"]) as mcp:
                 await apply_mcp_security_labels(mcp)
-                agent = ChatCompletionAgent(
-                    chat_client=client,
+                agent = Agent(
+                    client=client,
                     tools=[mcp],
-                    context_providers=[SecureAgentConfig(chat_client=client)],
+                    context_providers=[SecureAgentConfig(quarantine_chat_client=client)],
                 )
     """
     effective_server_ifc_policy = _normalize_mcp_server_ifc_policy(
