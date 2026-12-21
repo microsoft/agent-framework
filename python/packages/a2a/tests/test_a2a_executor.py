@@ -364,7 +364,7 @@ class TestA2AExecutorExecute:
             await executor.execute(mock_request_context, mock_event_queue)
 
         mock_task_updater.new_agent_message.assert_called_once_with([
-            Part(text="Agent execution failed")
+            Part(text="Agent execution failed.")
         ])
         mock_task_updater.update_status.assert_awaited_once_with(
             state=TaskState.TASK_STATE_FAILED,
