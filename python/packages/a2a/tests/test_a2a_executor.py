@@ -344,51 +344,32 @@ class TestA2AExecutorExecute:
             call_args_list = mock_updater.update_status.call_args_list
             assert any(call[1].get("state") == TaskState.TASK_STATE_CANCELED for call in call_args_list)
 
-    async def test_execute_handles_generic_exception(
+    @mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    async def test_execute_reports_generic_message_on_failure(
         self,
-        executor: A2AExecutor,
+        stream: bool,
+        mock_agent: MagicMock,
         mock_request_context: MagicMock,
         mock_event_queue: MagicMock,
         mock_task: Task,
+        mock_task_updater: MagicMock,
     ) -> None:
-        """Arrange: Create executor that raises generic exception
-        Act: Call execute method
-        Assert: Error is caught and task is marked as failed
-        """
-        # Arrange
-        mock_request_context.get_user_input = MagicMock(return_value="Hello")
+        executor = A2AExecutor(agent=mock_agent, stream=stream)
         mock_request_context.current_task = mock_task
-        mock_request_context.context_id = "ctx-123"
         mock_request_context.message = MagicMock()
+        run_mock = MagicMock if stream else AsyncMock
+        mock_agent.run = run_mock(side_effect=RuntimeError("Test execution error"))
 
-        error_message = "Test error"
-        cast(Any, executor._agent).run = AsyncMock(side_effect=ValueError(error_message))
-        cast(Any, executor._agent).create_session = MagicMock()
-
-        with patch("agent_framework_a2a._a2a_executor.TaskUpdater") as mock_updater_class:
-            mock_updater = MagicMock()
-            mock_updater.submit = AsyncMock()
-            mock_updater.start_work = AsyncMock()
-            mock_updater.update_status = AsyncMock()
-            mock_updater.new_agent_message = MagicMock(return_value="error_message_obj")
-            mock_updater_class.return_value = mock_updater
-
-            # Act
+        with patch("agent_framework_a2a._a2a_executor.TaskUpdater", return_value=mock_task_updater):
             await executor.execute(mock_request_context, mock_event_queue)
 
-            # Assert
-            mock_updater.new_agent_message.assert_called_once()
-            args, _ = mock_updater.new_agent_message.call_args
-            parts = args[0]
-            assert len(parts) == 1
-            assert isinstance(parts[0], Part)
-            assert parts[0].text == error_message
-
-            call_args_list = mock_updater.update_status.call_args_list
-            assert any(
-                call[1].get("state") == TaskState.TASK_STATE_FAILED and call[1].get("message") == "error_message_obj"
-                for call in call_args_list
-            )
+        mock_task_updater.new_agent_message.assert_called_once_with([
+            Part(text="The agent failed to complete the request.")
+        ])
+        mock_task_updater.update_status.assert_awaited_once_with(
+            state=TaskState.TASK_STATE_FAILED,
+            message=mock_task_updater.new_agent_message.return_value,
+        )
 
     async def test_execute_processes_multiple_response_messages(
         self,
