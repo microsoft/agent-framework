@@ -58,4 +58,8 @@ These samples demonstrate different approaches to managing conversation history 
 - `OPENAI_API_KEY`: Your OpenAI API key
 - A running Redis server — default URL is `redis://localhost:6379`
   - Override via the `REDIS_URL` environment variable for remote or authenticated instances
-  - Quickstart with Docker: `docker run -d --name redis-stack -p 6379:6379 redis/redis-stack-server:latest`
+  - Quickstart with Docker (Redis Stack is not required):
+
+    ```bash
+    docker run -d --name af-redis-history -p 127.0.0.1:6379:6379 docker.io/library/redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0
+    ```
