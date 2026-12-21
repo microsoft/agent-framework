@@ -131,6 +131,24 @@ jobs:
         with:
           global-json-file: ${{ github.workspace }}/dotnet/global.json
 
+      - name: Prepare Aspire CLI bundle
+        if: runner.os == 'Windows'
+        working-directory: dotnet
+        shell: pwsh
+        run: |
+          # Aspire AppHost builds prepare their CLI bundle through `aspire` or `dnx.cmd` on PATH. When the
+          # runner image already contains the global.json SDK, setup-dotnet skips extraction, so the build
+          # depends on the image's dnx.cmd and fails with ASPIRE009 when Aspire cannot use it. Preparing the
+          # bundle with the pinned Aspire version and passing AspireCliBundlePath removes that dependency.
+          $packages = [xml](Get-Content Directory.Packages.props -Raw)
+          $version = $packages.SelectSingleNode('/Project/PropertyGroup/AspireVersion').InnerText
+          $bundlePath = Join-Path $env:RUNNER_TEMP 'aspire-cli-bundle'
+          # `aspire setup` validates a non-default install path only when ASPIRE_HOME points to it.
+          $env:ASPIRE_HOME = $bundlePath
+          dotnet tool exec --yes "aspire.cli@$version" -- setup --install-path $bundlePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "AspireCliBundlePath=$bundlePath" >> $env:GITHUB_ENV
+
       - name: Restore dotnet solutions
         shell: bash
         run: |
@@ -488,7 +506,7 @@ jobs:
       # Generate test reports and check coverage
       - name: Generate test reports
         if: ${{ !matrix.integration-tests && matrix.targetFramework == env.COVERAGE_FRAMEWORK }}
-        uses: danielpalme/ReportGenerator-GitHub-Action@70c37c4d588cff5bf9cf190830c6f01dfcfb884b # 5.6.1
+        uses: danielpalme/ReportGenerator-GitHub-Action@fd404d06b34ea07a99ad9bf691bfc0b2cb9fcdb4 # 5.6.3
         with:
           reports: "./TestResults/Coverage/**/*.cobertura.xml"
           targetdir: "./TestResults/Reports"
@@ -545,7 +563,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Match the merge checkout used by dotnet-test. Its parents include the PR base.
+          # Match the merge checkout used by dotnet-test and include its first parent.
           fetch-depth: 2
           persist-credentials: false
       - name: Download merged unit-test coverage
@@ -555,9 +573,8 @@ jobs:
           path: ./TestResults/Reports
       - name: Compare changed lines with global .NET coverage
         shell: pwsh
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: ./dotnet/eng/scripts/Measure-DotnetChangeCoverage.ps1 -ReportPath ./TestResults/Reports/Cobertura.xml -BaseRef $env:PR_BASE_SHA
+        # In a stack, the first parent is the tested merge of the preceding layer.
+        run: ./dotnet/eng/scripts/Measure-DotnetChangeCoverage.ps1 -ReportPath ./TestResults/Reports/Cobertura.xml -BaseRef 'HEAD^1'
 
   dotnet-upload-coverage:
     needs: [paths-filter, dotnet-test]

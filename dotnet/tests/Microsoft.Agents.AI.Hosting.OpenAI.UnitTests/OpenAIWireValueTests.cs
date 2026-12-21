@@ -108,6 +108,40 @@ public sealed class OpenAIWireValueTests
         }
     }
 
+    /// <summary>A hosted file reference takes precedence over inline file bytes.</summary>
+    [Fact]
+    public void ResponseAttachments_PreferHostedFileIdentifierToInlineData()
+    {
+        // Arrange
+        var wire = new ItemContentInputFile { FileId = "file_report", FileData = "data:;base64,AQI=", Filename = "report.bin" };
+
+        // Act
+        var content = ItemContentConverter.ToAIContent(wire);
+
+        // Assert
+        var file = Assert.IsType<HostedFileContent>(content);
+        Assert.Equal("file_report", file.FileId);
+        Assert.Same(wire, ItemContentConverter.ToItemContent(file));
+    }
+
+    /// <summary>Attachments with no usable source cannot be represented as agent content.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ResponseAttachments_WithoutSource_CannotConvert(bool image)
+    {
+        // Arrange
+        ItemContent wire = image
+            ? new ItemContentInputImage { ImageUrl = string.Empty, FileId = string.Empty }
+            : new ItemContentInputFile { FileData = string.Empty, FileId = string.Empty };
+
+        // Act
+        var content = ItemContentConverter.ToAIContent(wire);
+
+        // Assert
+        Assert.Null(content);
+    }
+
     /// <summary>Reasoning text can be represented as output text without exposing protected data.</summary>
     [Fact]
     public void ResponseReasoningText_ExportsOnlyDisplayText()
@@ -323,10 +357,25 @@ public sealed class OpenAIWireValueTests
             sequence => Assert.Equal("PAUSE", sequence),
             sequence => Assert.Equal("DONE", sequence));
         Assert.NotEqual(shorthand, StopSequences.FromSequences(["END"]));
+        Assert.NotEqual(StopSequences.FromSequences(["END"]), shorthand);
         Assert.NotEqual(ordered, StopSequences.FromSequences(["STOP", "END", "PAUSE", "DONE"]));
         Assert.False(ordered.Equals(null));
         Assert.True(ordered.Equals(ordered));
         Assert.Throws<ArgumentException>("sequences", () => StopSequences.FromSequences(["1", "2", "3", "4", "5"]));
+    }
+
+    /// <summary>Callers cannot construct a stop rule without supplying a sequence.</summary>
+    [Fact]
+    public void StopSequences_RejectsMissingSequences()
+    {
+        // Arrange
+        const string? MissingSequence = null;
+        IList<string>? missingSequences = null;
+
+        // Act and assert
+        Assert.Throws<ArgumentNullException>("singleSequence", () => StopSequences.FromString(MissingSequence!));
+        Assert.Throws<ArgumentException>("sequences", () => StopSequences.FromSequences(missingSequences!));
+        Assert.Throws<ArgumentException>("sequences", () => StopSequences.FromSequences([]));
     }
 
     /// <summary>Equivalent selectors deduplicate, but different tools and selector kinds remain distinct.</summary>

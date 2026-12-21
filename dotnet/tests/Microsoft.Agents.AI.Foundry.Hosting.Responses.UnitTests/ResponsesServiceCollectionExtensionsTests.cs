@@ -107,7 +107,7 @@ public class ResponsesServiceCollectionExtensionsTests
 
         // Act and assert
         Assert.Throws<InvalidOperationException>(
-            () => services.AddFoundryResponses(_ => Mock.Of<AIAgent>(), ServiceLifetime.Scoped));
+            () => services.AddFoundryResponses(_ => Mock.Of<AIAgent>(), lifetime: ServiceLifetime.Scoped));
     }
 
     [Fact]
@@ -195,7 +195,7 @@ public class ResponsesServiceCollectionExtensionsTests
         services.AddLogging();
 
         // Act
-        services.AddFoundryResponses(_ => Mock.Of<AIAgent>(), ServiceLifetime.Scoped);
+        services.AddFoundryResponses(_ => Mock.Of<AIAgent>(), lifetime: ServiceLifetime.Scoped);
         using ServiceProvider provider = services.BuildServiceProvider();
 
         // Assert
@@ -213,8 +213,8 @@ public class ResponsesServiceCollectionExtensionsTests
         // Act
         services.AddFoundryResponses(
             _ => Mock.Of<AIAgent>(),
-            ServiceLifetime.Scoped,
-            new FoundryResponsesServerOptions { InferenceStoredOutputAllowed = true });
+            new FoundryResponsesServerOptions { InferenceStoredOutputAllowed = true },
+            ServiceLifetime.Scoped);
         using ServiceProvider provider = services.BuildServiceProvider();
 
         // Assert
@@ -273,7 +273,7 @@ public class ResponsesServiceCollectionExtensionsTests
     {
         var services = new ServiceCollection();
         Assert.Throws<ArgumentOutOfRangeException>(
-            () => services.AddFoundryResponses(_ => Mock.Of<AIAgent>(), (ServiceLifetime)42));
+            () => services.AddFoundryResponses(_ => Mock.Of<AIAgent>(), lifetime: (ServiceLifetime)42));
         Assert.Empty(services);
     }
 

@@ -460,6 +460,7 @@ public sealed class MicrosoftCopilotAgent : AIAgent, IAsyncDisposable
             Permissions = cloned.Permissions,
             Plugins = cloned.Plugins,
             Policy = cloned.Policy,
+            SessionLifecycleMode = cloned.SessionLifecycleMode,
             Skills = cloned.Skills,
             State = cloned.State,
             SystemMessage = cloned.SystemMessage,

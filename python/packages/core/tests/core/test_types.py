@@ -51,9 +51,11 @@ from agent_framework._compaction import (
     GROUP_ID_KEY,
     GROUP_TOKEN_COUNT_KEY,
 )
+from agent_framework._harness._loop_budget import _tokens  # pyright: ignore[reportPrivateUsage]
 from agent_framework._types import (
     _MODEL_OUTPUT_KIND_KEY,
     _append_instructions,
+    _CumulativeUsageProjector,
     _get_annotation_text_span_regions,
     _get_data_bytes,
     _get_data_bytes_as_str,
@@ -1545,7 +1547,7 @@ def test_agent_response_value_parses_final_message_with_response_format() -> Non
         response_format=OutputModel,
     )
 
-    assert response.text == '{"skill_name": "building-permit-compliance"}{"response": "Hello"}'
+    assert response.text == '{"skill_name": "building-permit-compliance"}\n{"response": "Hello"}'
     assert response.value is not None
     assert response.value.response == "Hello"
 
@@ -2254,7 +2256,19 @@ def test_agent_run_response_init_none_messages() -> None:
 
 def test_agent_run_response_text_property(chat_message: Message) -> None:
     response = AgentResponse(messages=[chat_message, chat_message])
-    assert response.text == "HelloHello"
+    assert response.text == "Hello\nHello"
+
+
+def test_agent_run_response_text_separates_messages_around_tool_calls() -> None:
+    # A preamble before a tool call and the final answer are separate messages and must not run together
+    response = AgentResponse(
+        messages=[
+            Message("assistant", [Content.from_text("Let me check."), Content.from_function_call("c1", "get_weather")]),
+            Message("tool", [Content.from_function_result("c1", result="sunny")]),
+            Message("assistant", ["It is sunny."]),
+        ]
+    )
+    assert response.text == "Let me check.\nIt is sunny."
 
 
 def test_agent_run_response_text_property_empty() -> None:
@@ -2798,6 +2812,22 @@ def test_response_update_propagates_fields_and_metadata():
     assert resp.messages[0].role == "assistant"
     assert resp.messages[0].author_name == "bot"
     assert resp.messages[0].message_id == "mid"
+
+
+def test_text_coalescing_routes_late_updates_by_opaque_part_id() -> None:
+    parts: list[tuple[str, str, Literal["append", "replace"]]] = [
+        ("a", "Fir", "append"),
+        ("b", "Second", "append"),
+        ("a", "First", "replace"),
+    ]
+    response = ChatResponse.from_updates([
+        ChatResponseUpdate(
+            contents=[Content.from_text(text, merge_mode=mode, additional_properties={"core": {"stream_part_id": key}})]
+        )
+        for key, text, mode in parts
+    ])
+
+    assert [content.text for content in response.messages[0].contents] == ["First", "Second"]
 
 
 def test_text_coalescing_preserves_first_serializable_properties():
@@ -4096,6 +4126,43 @@ def test_content_shallow_copy_preserves_raw_representation() -> None:
     assert cloned.raw_representation is raw
 
 
+def test_message_shallow_copy_preserves_runtime_references_and_extra_attributes() -> None:
+    raw = _NonCopyableRaw()
+    message = Message("assistant", ["hello"], raw_representation=raw)
+    vars(message)["extra"] = object()
+
+    cloned = copy(message)
+
+    assert cloned.contents is message.contents
+    assert cloned.additional_properties is message.additional_properties
+    assert cloned.raw_representation is raw
+    assert vars(cloned)["extra"] is vars(message)["extra"]
+    cloned.author_name = "copy"
+    assert message.author_name is None
+
+
+def test_message_shallow_copy_preserves_subclass_slots_and_copy_override() -> None:
+    class ProviderMessage(Message):
+        __slots__ = ("provider_data",)
+        provider_data: object
+
+        def __copy__(self) -> Message:
+            cloned = super().__copy__()
+            cloned.author_name = "provider"
+            return cloned
+
+    message = ProviderMessage("assistant", ["hello"])
+    message.provider_data = object()
+
+    cloned = copy(message)
+
+    assert isinstance(cloned, ProviderMessage)
+    assert cloned.provider_data is message.provider_data
+    assert cloned.text == "hello"
+    assert cloned.author_name == "provider"
+    assert message.author_name is None
+
+
 def test_message_deepcopy_preserves_raw_representation():
     """Test that deepcopy of Message keeps raw_representation by reference."""
     import copy
@@ -5303,6 +5370,205 @@ def test_response_usage_replace_snapshot() -> None:
     ])
 
     assert response.usage_details == {"input_token_count": 20}
+
+
+def test_cumulative_usage_projector_replace_and_append_mixed_stream() -> None:
+    projector = _CumulativeUsageProjector()
+
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 10}, merge_mode="replace"),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 3}, merge_mode="append"),
+            ]
+        )
+    )
+
+    assert first.contents[0].usage_details == {"input_token_count": 10}
+    assert replace.contents[0].usage_details == {"input_token_count": 30}
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {"input_token_count": 33}
+
+    projector.complete_inner_stream()
+
+    next_replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 7}, merge_mode="replace"),
+            ]
+        )
+    )
+    assert next_replace.contents[0].usage_details == {"input_token_count": 40}
+
+
+def test_cumulative_usage_projector_append_then_replace_preserves_replace_snapshot() -> None:
+    projector = _CumulativeUsageProjector()
+
+    projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 10}, merge_mode="replace"),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 5}, merge_mode="append"),
+            ]
+        )
+    )
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {"input_token_count": 15}
+    assert replace.contents[0].usage_details == {"input_token_count": 30}
+
+
+def test_cumulative_usage_projector_append_only_completion_then_replace() -> None:
+    projector = _CumulativeUsageProjector()
+
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 5}, merge_mode="append"),
+            ]
+        )
+    )
+    assert append.contents[0].merge_mode == "append"
+    assert append.contents[0].usage_details == {"input_token_count": 5}
+    projector.complete_inner_stream()
+
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+    assert replace.contents[0].usage_details == {"input_token_count": 25}
+
+
+@pytest.mark.parametrize(
+    ("first_total", "second_total", "second_merge_mode"),
+    [(None, None, "append"), (None, 22, "append"), (11, None, "append"), (11, None, "replace")],
+)
+def test_cumulative_usage_projector_preserves_unreported_totals(
+    first_total: int | None, second_total: int | None, second_merge_mode: Literal["append", "replace"]
+) -> None:
+    projector = _CumulativeUsageProjector()
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 10, "output_token_count": 1, "total_token_count": first_total},
+                    merge_mode="append",
+                ),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    second = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": second_total},
+                    merge_mode=second_merge_mode,
+                ),
+            ]
+        )
+    )
+    response = ChatResponse.from_updates([first, second])
+
+    assert second.contents[0].merge_mode == "replace"
+    assert response.usage_details is not None
+    assert response.usage_details == {
+        "input_token_count": 30,
+        "output_token_count": 3,
+        "total_token_count": None,
+    }
+    usage = {
+        "input_token_count": response.usage_details.get("input_token_count"),
+        "output_token_count": response.usage_details.get("output_token_count"),
+        "total_token_count": response.usage_details.get("total_token_count"),
+    }
+    assert _tokens(usage) == 33
+
+
+def test_cumulative_usage_projector_preserves_unknown_total_after_replace_append() -> None:
+    projector = _CumulativeUsageProjector()
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[Content.from_usage({"input_token_count": 10, "output_token_count": 1, "total_token_count": 11})]
+        )
+    )
+    projector.complete_inner_stream()
+
+    replacement = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": 22},
+                    merge_mode="replace",
+                ),
+            ]
+        )
+    )
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 1, "output_token_count": 1, "total_token_count": None},
+                    merge_mode="append",
+                ),
+            ]
+        )
+    )
+    response = ChatResponse.from_updates([first, replacement, append])
+
+    assert replacement.contents[0].usage_details == {
+        "input_token_count": 30,
+        "output_token_count": 3,
+        "total_token_count": 33,
+    }
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {
+        "input_token_count": 31,
+        "output_token_count": 4,
+        "total_token_count": None,
+    }
+    assert response.usage_details == append.contents[0].usage_details
+    assert response.usage_details is not None
+    usage = {
+        "input_token_count": response.usage_details.get("input_token_count"),
+        "output_token_count": response.usage_details.get("output_token_count"),
+        "total_token_count": response.usage_details.get("total_token_count"),
+    }
+    assert _tokens(usage) == 35
 
 
 def test_response_metadata_merges_namespaces_with_incoming_values_winning() -> None:
@@ -7755,6 +8021,20 @@ def test_agent_response_update_serialization_includes_finish_reason() -> None:
     data = update.to_dict()
     assert "finish_reason" in data
     assert data["finish_reason"] == "tool_calls"
+
+
+def test_agent_response_model_survives_updates_and_serialization() -> None:
+    updates = [
+        AgentResponseUpdate(model="first-model", contents=[Content.from_text("first")]),
+        AgentResponseUpdate(model="final-model", contents=[Content.from_text("final")]),
+        AgentResponseUpdate(),
+    ]
+    response = AgentResponse.from_updates([AgentResponseUpdate.from_json(update.to_json()) for update in updates])
+    restored = AgentResponse.from_json(response.to_json())
+
+    assert restored.model == "final-model"
+    assert AgentResponse.from_updates(restored.to_updates()).model == "final-model"
+    assert "model" not in AgentResponse().to_dict()
 
 
 def test_chat_response_preserves_continuation_token_for_explicitly_in_progress_updates() -> None:

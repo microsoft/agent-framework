@@ -60,7 +60,7 @@ request so the decision can be matched to the exact function call shown in DevUI
 rather than trusting function details supplied by the caller.
 
 Configure a session store on every agent that exposes an
-`ApprovalRequiredAIFunction`:
+`ApprovalRequiredAIFunction` or a `HostedMcpServerTool` that requires approval:
 
 ```csharp
 builder.AddChatClientAgent("assistant", "You are a helpful assistant.")

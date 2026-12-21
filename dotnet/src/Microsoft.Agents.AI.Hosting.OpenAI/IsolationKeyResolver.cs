@@ -36,13 +36,16 @@ internal sealed class IsolationKeyResolver
     /// Resolves the isolation key for the current caller.
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The isolation key, or <see langword="null"/> when isolation is not configured.</returns>
+    /// <returns>The isolation key, or <see langword="null"/> when no key is available and strict mode is off.</returns>
     /// <exception cref="InvalidOperationException">Isolation is configured but no key could be resolved.</exception>
     public async ValueTask<string?> GetKeyAsync(CancellationToken cancellationToken)
     {
         string? key = this._keyProvider is null
             ? null
             : await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
+
+        // Match session storage: blank keys count as missing.
+        key = string.IsNullOrWhiteSpace(key) ? null : key;
 
         if (this._strict && key is null)
         {

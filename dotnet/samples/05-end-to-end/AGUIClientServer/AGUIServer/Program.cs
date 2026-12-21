@@ -33,6 +33,8 @@ IChatClient chatClient = new OpenAIClient(
     .GetResponsesClient()
     .AsIChatClientWithStoredOutputDisabled(model: deploymentName);
 
+builder.Services.AddChatClient(chatClient);
+
 // WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
 // make sure to also register an IsolationKeyProvider to scope sessions by principal in multi-user
 // deployments, e.g.:
@@ -65,9 +67,8 @@ static ServerWeatherForecastResponse GetServerWeatherForecast(ServerWeatherForec
 // Register the agent with the host and configure it to use an in-memory session store
 // so that conversation state is maintained across requests. In production, you may want to use a persistent session store.
 builder
-    .AddAIAgent(AgentName, (services, name) => chatClient.AsAIAgent(new ChatClientAgentOptions
+    .AddChatClientAgent(AgentName, new ChatClientAgentOptions
     {
-        Name = name,
         // Client tools are declarations on the server. If the model requests client and server tools
         // in the same response, the function-invocation loop returns both calls without executing them.
         // Bypassing keeps the non-approval-required server calls in the server session and initially
@@ -89,7 +90,7 @@ builder
                 AIFunctionFactory.Create(GetServerWeatherForecast, name: "get_server_weather_forecast", serializerOptions: AGUIServerSerializerContext.Default.Options),
             ],
         },
-    }, services: services))
+    })
     // By default, the session store requires an isolation key and rejects every request without one. This sample is a
     // single-user local demo with no IsolationKeyProvider, so it allows requests without a key. Once a provider is
     // registered (see the warning above), its keys still keep each caller's sessions separate. For multi-user hosting,

@@ -1222,6 +1222,11 @@ public sealed class MicrosoftCopilotAgentTests
             return $"value-{index}";
         }
 
+        if (type == typeof(SessionLifecycleMode))
+        {
+            return SessionLifecycleMode.PerTurn;
+        }
+
         if (type.IsEnum)
         {
             return Enum.GetValues(type).GetValue(0)!;

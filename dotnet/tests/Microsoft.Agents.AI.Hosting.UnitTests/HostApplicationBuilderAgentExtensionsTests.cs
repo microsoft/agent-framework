@@ -45,7 +45,7 @@ public class HostApplicationBuilderAgentExtensionsTests
     public void AddChatClientAgent_NullInstructions_AllowsNull()
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddChatClientAgent("agentName", null!);
+        var result = builder.AddChatClientAgent("agentName", instructions: null);
         Assert.NotNull(result);
     }
 
@@ -60,7 +60,7 @@ public class HostApplicationBuilderAgentExtensionsTests
 
         // Act & Assert
         var exception = Assert.Throws<ArgumentNullException>(() =>
-            builder.AddChatClientAgent(null!, "instructions", "key"));
+            builder.AddChatClientAgent(null!, "instructions", chatClientServiceKey: "key"));
         Assert.Equal("name", exception.ParamName);
     }
 
@@ -71,7 +71,7 @@ public class HostApplicationBuilderAgentExtensionsTests
     public void AddChatClientAgentWithKey_NullInstructions_AllowsNull()
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddChatClientAgent("agentName", null, "key");
+        var result = builder.AddChatClientAgent("agentName", instructions: null, chatClientServiceKey: "key");
         Assert.NotNull(result);
     }
 
@@ -299,7 +299,7 @@ public class HostApplicationBuilderAgentExtensionsTests
         var builder = new HostApplicationBuilder();
 
         // Act
-        builder.AddChatClientAgent("agent", "instructions", lifetime);
+        builder.AddChatClientAgent("agent", "instructions", lifetime: lifetime);
 
         // Assert
         var descriptor = builder.Services.FirstOrDefault(
@@ -311,12 +311,12 @@ public class HostApplicationBuilderAgentExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that scoped agents use the explicit or keyed chat client rather than the unkeyed default.
+    /// Verifies that both registration overloads use the keyed client rather than the default for a scoped agent.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AddChatClientAgent_WithExplicitOrKeyedClient_ResolvesScopedAgentAsync(bool useKeyedClient)
+    public async Task AddChatClientAgent_WithKeyedClient_ResolvesScopedAgentAsync(bool useOptions)
     {
         // Arrange
         const string AgentName = "assistant";
@@ -329,14 +329,18 @@ public class HostApplicationBuilderAgentExtensionsTests
             .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, Reply)));
         var builder = Host.CreateEmptyApplicationBuilder(settings: null);
         builder.Services.AddSingleton(Mock.Of<IChatClient>());
-        if (useKeyedClient)
+        builder.Services.AddKeyedSingleton(ClientKey, client.Object);
+        if (useOptions)
         {
-            builder.Services.AddKeyedSingleton(ClientKey, client.Object);
-            builder.AddChatClientAgent(AgentName, Instructions, Description, ClientKey, ServiceLifetime.Scoped);
+            builder.AddChatClientAgent(AgentName, new ChatClientAgentOptions
+            {
+                Description = Description,
+                ChatOptions = new ChatOptions { Instructions = Instructions },
+            }, chatClientServiceKey: ClientKey, lifetime: ServiceLifetime.Scoped);
         }
         else
         {
-            builder.AddChatClientAgent(AgentName, Instructions, client.Object, ServiceLifetime.Scoped);
+            builder.AddChatClientAgent(AgentName, Instructions, Description, chatClientServiceKey: ClientKey, lifetime: ServiceLifetime.Scoped);
         }
 
         using IHost host = builder.Build();
@@ -350,7 +354,7 @@ public class HostApplicationBuilderAgentExtensionsTests
         // Assert
         Assert.Equal(Reply, response.Text);
         Assert.Equal(AgentName, agent.Name);
-        Assert.Equal(useKeyedClient ? Description : null, agent.Description);
+        Assert.Equal(Description, agent.Description);
         Assert.Same(agent, firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName));
         Assert.NotSame(agent, secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName));
     }

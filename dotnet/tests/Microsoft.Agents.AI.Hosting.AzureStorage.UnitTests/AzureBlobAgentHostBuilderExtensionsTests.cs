@@ -112,8 +112,8 @@ public sealed class AzureBlobAgentHostBuilderExtensionsTests
                 receivedAgentName = agentName;
                 return containerClient;
             },
-            lifetime: ServiceLifetime.Scoped,
-            configureIsolation: o => o.DisableIsolationKeyProvider = true);
+            configureIsolation: o => o.DisableIsolationKeyProvider = true,
+            lifetime: ServiceLifetime.Scoped);
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
         AgentSessionStore store = serviceProvider.GetRequiredKeyedService<AgentSessionStore>("assistant");
 

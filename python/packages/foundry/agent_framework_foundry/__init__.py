@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     )
     from ._memory_provider import FoundryMemoryProvider
     from ._to_prompt_agent import to_prompt_agent
+    from ._toolbox import FoundryToolbox
 
 try:
     __version__ = importlib.metadata.version(__name__)
@@ -43,6 +44,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
     "FoundryEmbeddingSettings": "._embedding_client",
     "FoundryEvals": "._foundry_evals",
     "FoundryMemoryProvider": "._memory_provider",
+    "FoundryToolbox": "._toolbox",
     "GeneratedEvaluatorRef": "._foundry_evals",
     "RawFoundryAgent": "._agent",
     "RawFoundryAgentChatClient": "._agent",
@@ -64,6 +66,7 @@ __all__ = [
     "FoundryEmbeddingSettings",
     "FoundryEvals",
     "FoundryMemoryProvider",
+    "FoundryToolbox",
     "GeneratedEvaluatorRef",
     "RawFoundryAgent",
     "RawFoundryAgentChatClient",

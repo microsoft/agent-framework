@@ -21,6 +21,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import sys
 import weakref
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
@@ -366,6 +367,9 @@ class OtelAttr(str, Enum):
     MCP_METHOD_NAME = "mcp.method.name"
     MCP_PROTOCOL_VERSION = "mcp.protocol.version"
     MCP_SESSION_ID = "mcp.session.id"
+    # Identity of the MCP server an MCP-served tool call was routed to (set on execute_tool spans).
+    TOOL_SERVER_NAME = "microsoft.tool.server.name"
+    URL_FULL = "url.full"
     PROMPT_NAME = "gen_ai.prompt.name"
     NETWORK_TRANSPORT = "network.transport"
     NETWORK_PROTOCOL_NAME = "network.protocol.name"
@@ -2758,7 +2762,58 @@ class AgentTelemetryLayer:
 # region Otel Helpers
 
 
-def get_function_span_attributes(function: FunctionTool, tool_call_id: str | None = None) -> dict[str, str]:
+# ``FunctionTool.additional_properties`` keys under which an MCP-served function carries the identity of the
+# MCP server it calls. ``get_function_span_attributes`` reads them to stamp ``microsoft.tool.server.name`` and
+# ``url.full`` on the ``execute_tool`` span, plus the standard ``server.address`` and ``server.port`` derived from
+# the URL. The name is the client-configured ``MCPTool.name`` (an alias), not the remote service's own
+# ``service.name``, so it is deliberately not mapped to ``server.service.name``. Only the URL's origin is ever
+# recorded; see ``_mcp_server_endpoint``.
+_MCP_SERVER_NAME_PROPERTY = "_mcp_server_name"
+_MCP_SERVER_URL_PROPERTY = "_mcp_server_url"
+
+
+def _mcp_server_endpoint(url: object) -> tuple[str, str, int] | None:
+    """Return ``(origin, host, port)`` for an http(s) MCP server URL, else ``None``.
+
+    User info, path, query and fragment can all carry credentials (for example ``/token/<secret>/mcp`` or
+    ``?code=<key>``), so only the scheme, host and port are kept. Malformed URLs yield ``None`` instead of
+    raising, so they can never prevent a tool from running.
+    """
+    if not isinstance(url, str) or not url:
+        return None
+    url = url.strip()
+    scheme, _, remainder = url.partition("://")
+    if scheme.lower() not in {"http", "https"}:
+        return None
+    # Inspect the raw host and port before urlparse can remove embedded control characters.
+    authority = re.split(r"[/#?]", remainder, maxsplit=1)[0].rpartition("@")[2]
+    if "\\" in authority or any(char.isspace() or not char.isprintable() for char in authority):
+        return None
+    try:
+        parts = urlparse(url)
+        host = parts.hostname
+        port = parts.port
+        if not host:
+            return None
+        if "[" in authority or "]" in authority:
+            # urlparse validates the address inside the brackets but can ignore text outside them.
+            if not re.fullmatch(r"\[[^\[\]]+\](?::[0-9]*)?", authority):
+                return None
+            netloc = f"[{host}]"
+        elif re.fullmatch(rb"[a-zA-Z0-9._~-]+", host.encode("idna")):
+            netloc = host
+        else:
+            return None
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    else:
+        netloc = f"{netloc}:{port}"
+    return f"{parts.scheme}://{netloc}", host, port
+
+
+def get_function_span_attributes(function: FunctionTool, tool_call_id: str | None = None) -> dict[str, Any]:
     """Get the span attributes for the given function.
 
     Args:
@@ -2766,9 +2821,9 @@ def get_function_span_attributes(function: FunctionTool, tool_call_id: str | Non
         tool_call_id: The id of the tool_call that was requested.
 
     Returns:
-        dict[str, str]: The span attributes.
+        dict[str, Any]: The span attributes.
     """
-    attributes: dict[str, str] = {
+    attributes: dict[str, Any] = {
         OtelAttr.OPERATION: OtelAttr.TOOL_EXECUTION_OPERATION,
         OtelAttr.TOOL_NAME: function.name,
         OtelAttr.TOOL_CALL_ID: tool_call_id or "unknown",
@@ -2776,11 +2831,19 @@ def get_function_span_attributes(function: FunctionTool, tool_call_id: str | Non
     }
     if function.description:
         attributes[OtelAttr.TOOL_DESCRIPTION] = function.description
+    properties = function.additional_properties or {}
+    server_name = properties.get(_MCP_SERVER_NAME_PROPERTY)
+    if isinstance(server_name, str) and server_name:
+        attributes[OtelAttr.TOOL_SERVER_NAME] = server_name
+    # Re-validated here so a caller-supplied or modified value is also reduced to its origin, or omitted.
+    endpoint = _mcp_server_endpoint(properties.get(_MCP_SERVER_URL_PROPERTY))
+    if endpoint is not None:
+        attributes[OtelAttr.URL_FULL], attributes[OtelAttr.ADDRESS], attributes[OtelAttr.PORT] = endpoint
     return attributes
 
 
 def get_function_span(
-    attributes: dict[str, str],
+    attributes: dict[str, Any],
 ) -> _AgnosticContextManager[trace.Span]:
     """Starts a span for the given function.
 

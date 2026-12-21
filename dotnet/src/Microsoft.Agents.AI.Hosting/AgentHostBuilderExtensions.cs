@@ -19,19 +19,24 @@ public static class AgentHostBuilderExtensions
     /// <param name="builder">The agent host builder to configure with the in-memory session store.</param>
     /// <param name="configureIsolation">An optional callback that changes the isolation settings of this agent's session store.
     /// By default, the caller's isolation key is added to every session key and is required.</param>
+    /// <param name="lifetime">The dependency injection lifetime of the session store. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
     /// <returns>The same <paramref name="builder"/> instance, configured to use an in-memory session store.</returns>
     /// <remarks>
     /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
     /// reject requests without a key. See <see cref="AgentSessionIsolationOptions"/>.
     /// This does not configure authentication or endpoint authorization.
+    /// <para>
+    /// Sessions are stored in each store instance. Use <see cref="ServiceLifetime.Singleton"/> to share sessions
+    /// across requests. A scoped store does not share sessions across dependency injection scopes, and a transient
+    /// store does not share sessions across resolutions.
+    /// </para>
     /// </remarks>
     [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
-    public static IAgentHostBuilder WithInMemorySessionStore(this IAgentHostBuilder builder, Action<AgentSessionIsolationOptions>? configureIsolation = null)
-        => builder.WithSessionStore(new InMemoryAgentSessionStore(), configureIsolation);
+    public static IAgentHostBuilder WithInMemorySessionStore(this IAgentHostBuilder builder, Action<AgentSessionIsolationOptions>? configureIsolation = null, ServiceLifetime lifetime = ServiceLifetime.Singleton)
+        => builder.WithSessionStore(static (_, _) => new InMemoryAgentSessionStore(), configureIsolation, lifetime);
 
     /// <summary>
-    /// Registers the specified agent session store with the agent host builder, enabling session-specific storage for
-    /// agent operations.
+    /// Registers the specified agent session store instance as a singleton.
     /// </summary>
     /// <param name="builder">The agent host builder to configure with the session store. Cannot be null.</param>
     /// <param name="store">The agent session store instance to register. Cannot be null.</param>
@@ -39,13 +44,15 @@ public static class AgentHostBuilderExtensions
     /// By default, the caller's isolation key is added to every session key and is required.</param>
     /// <returns>The same agent host builder instance, allowing for method chaining.</returns>
     /// <remarks>
+    /// To use a different lifetime, use the <see cref="WithSessionStore(IAgentHostBuilder, Func{IServiceProvider, string, AgentSessionStore}, Action{AgentSessionIsolationOptions}, ServiceLifetime)"/>
+    /// overload to create store instances as needed.
     /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
     /// reject requests without a key. See <see cref="AgentSessionIsolationOptions"/>.
     /// This does not configure authentication or endpoint authorization.
     /// </remarks>
     [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
     public static IAgentHostBuilder WithSessionStore(this IAgentHostBuilder builder, AgentSessionStore store, Action<AgentSessionIsolationOptions>? configureIsolation = null)
-        => builder.WithSessionStore((sp, key) => store, ServiceLifetime.Singleton, configureIsolation);
+        => builder.WithSessionStore((sp, key) => store, configureIsolation);
 
     /// <summary>
     /// Configures the agent host builder to use a custom session store implementation for agent sessions.
@@ -53,10 +60,10 @@ public static class AgentHostBuilderExtensions
     /// <param name="builder">The agent host builder to configure.</param>
     /// <param name="createAgentSessionStore">A factory function that creates an agent session store instance using the provided service provider and agent
     /// name.</param>
-    /// <param name="lifetime">The DI service lifetime for the session store registration. Defaults to <see cref="ServiceLifetime.Singleton"/>
-    /// because session stores persist conversation state across requests and are consumed independently of the agent's lifetime.</param>
     /// <param name="configureIsolation">An optional callback that changes the isolation settings of this agent's session store.
     /// By default, the caller's isolation key is added to every session key and is required.</param>
+    /// <param name="lifetime">The DI service lifetime for the session store registration. Defaults to <see cref="ServiceLifetime.Singleton"/>
+    /// because session stores persist conversation state across requests and are consumed independently of the agent's lifetime.</param>
     /// <returns>The same agent host builder instance, enabling further configuration.</returns>
     /// <remarks>
     /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
@@ -65,7 +72,7 @@ public static class AgentHostBuilderExtensions
     /// source and separately enforce authentication and authorization at their entry points.
     /// </remarks>
     [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
-    public static IAgentHostBuilder WithSessionStore(this IAgentHostBuilder builder, Func<IServiceProvider, string, AgentSessionStore> createAgentSessionStore, ServiceLifetime lifetime = ServiceLifetime.Singleton, Action<AgentSessionIsolationOptions>? configureIsolation = null)
+    public static IAgentHostBuilder WithSessionStore(this IAgentHostBuilder builder, Func<IServiceProvider, string, AgentSessionStore> createAgentSessionStore, Action<AgentSessionIsolationOptions>? configureIsolation = null, ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         builder.Services.AddKeyedService(builder.Name, (sp, key) =>
         {

@@ -10,6 +10,23 @@ Samples demonstrating the [Harness AIContextProviders](../../../src/Microsoft.Ag
 | [Harness_Step02_Research_WithBackgroundAgents](./Harness_Step02_Research_WithBackgroundAgents/README.md) | Using BackgroundAgentsProvider to delegate stock price lookups to a web-search background agent concurrently |
 | [Harness_Step03_DataProcessing](./Harness_Step03_DataProcessing/README.md) | Using FileAccessProvider to give an agent access to CSV data files for reading, analysis, and output generation |
 | [Harness_Step05_Loop](./Harness_Step05_Loop/README.md) | Wrapping a HarnessAgent with the LoopAgent decorator to re-invoke it until a configured LoopEvaluator (completion marker, predicate, AI judge, or approval-aware loop) decides to stop |
+| [Harness_Step06_Freehand](./Harness_Step06_Freehand/README.md) | Minimal Freehand-inspired harness (`ChatClientAgent` without `HarnessAgent`): one self-timed Docker `bash` tool, model-editable `transcript.jsonl` via `FileChatHistoryProvider`, and composable `UsageMeterChatClient` middleware on a synthetic .NET 11 ledger repair task |
+
+## Choosing a harness style
+
+The [Freehand paper](https://arxiv.org/abs/2612.02442) reports that preset harness workflows and
+tool suites help lower-tier models while adding overhead on frontier models. Model capability,
+pricing, and workload complexity vary widely, so treat this as a starting hypothesis and run
+evaluations on your own tasks rather than picking a pattern from a single benchmark table.
+
+| Pattern | When to consider it in Agent Framework | Practical trade-off |
+| --- | --- | --- |
+| Default `HarnessAgent` (`AsHarnessAgent`) | Interactive sessions needing human-in-the-loop planning (`plan` and `execute` modes), approval-gated `FileAccessProvider`, todos, skills, and session file memory | Higher Turn-1 prompt and tool-schema overhead; avoid combining `FileAccessProvider` with an unrestricted shell when a shell alone is enough, and size shell timeouts for long commands |
+| Lean `HarnessAgent` (disable unused providers via `HarnessAgentOptions`, size `MaxContextWindowTokens` to the model's actual window) | Autonomous coding and data agents when you want MAF's built-in pipeline without giving the model write access to its own chat transcript | Avoids prompt-cache invalidation from premature compaction while keeping most of the token savings of a minimal prompt |
+| Freehand-style `ChatClientAgent` (minimal prompt, self-timed Docker `bash`, editable `transcript.jsonl`, and usage meter middleware) | Isolated sandbox tasks with strong models where per-command timeouts, live cost metering, and model-curated long-horizon context matter | Lowest static prompt overhead; requires container isolation and carries extra risk if history mutability is exposed outside a single-user sandbox |
+
+See [`Harness_Step06_Freehand`](./Harness_Step06_Freehand/README.md) for the runnable C# sample and
+notes from our exploratory tests across model tiers.
 
 ## Choosing a chat client
 

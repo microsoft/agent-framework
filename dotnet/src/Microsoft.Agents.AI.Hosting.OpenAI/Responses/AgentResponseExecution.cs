@@ -150,13 +150,21 @@ internal static class AgentResponseExecution
         // continue the response before the approval checkpoint is available.
         StreamingResponseCompleted? completedEvent = null;
         List<string>? emittedApprovalRequestIds = null;
+        List<string>? emittedApprovalResponseIds = null;
         await foreach (StreamingResponseEvent streamingEvent in agent.RunStreamingAsync(messages, session, options, cancellationToken)
             .ToStreamingResponseAsync(request, context, cancellationToken)
             .ConfigureAwait(false))
         {
-            if (session is not null && streamingEvent is StreamingFunctionApprovalRequested approvalRequested)
+            if (session is not null)
             {
-                (emittedApprovalRequestIds ??= []).Add(approvalRequested.RequestId);
+                if (streamingEvent is StreamingFunctionApprovalRequested approvalRequested)
+                {
+                    (emittedApprovalRequestIds ??= []).Add(approvalRequested.RequestId);
+                }
+                else if (streamingEvent is StreamingFunctionApprovalResponded approvalResponded)
+                {
+                    (emittedApprovalResponseIds ??= []).Add(approvalResponded.RequestId);
+                }
             }
 
             if (sessionStorage is not null && streamingEvent is StreamingResponseCompleted completed)
@@ -170,7 +178,7 @@ internal static class AgentResponseExecution
 
         if (sessionStorage is not null && session is not null)
         {
-            UpdatePendingApprovalRequests(session, request, emittedApprovalRequestIds);
+            UpdatePendingApprovalRequests(session, request, emittedApprovalRequestIds, emittedApprovalResponseIds);
 
             // Response IDs are immutable snapshots and honor store=false. A conversation ID is a mutable
             // head and always advances after a successful turn.
@@ -217,16 +225,27 @@ internal static class AgentResponseExecution
     private static void UpdatePendingApprovalRequests(
         AgentSession session,
         CreateResponse request,
-        List<string>? emittedRequestIds)
+        List<string>? emittedRequestIds,
+        List<string>? emittedResponseIds)
     {
         session.StateBag.TryGetValue<List<string>>(PendingApprovalRequestIdsStateKey, out var pendingRequestIds);
         pendingRequestIds ??= [];
 
-        // A successfully processed response consumes its matching request ID. New approval events are then
-        // added so the saved session represents exactly the approvals the client can answer next.
+        // A successfully processed response consumes its matching request ID, including requests
+        // settled automatically (for example, auto-rejected when the caller sends a new message).
+        // New approval events are then added so the saved session represents exactly the approvals
+        // the client can answer next.
         foreach (ItemContentFunctionApprovalResponse approvalResponse in GetFunctionApprovalResponses(request))
         {
             pendingRequestIds.RemoveAll(id => string.Equals(id, approvalResponse.RequestId, StringComparison.Ordinal));
+        }
+
+        if (emittedResponseIds is not null)
+        {
+            foreach (string requestId in emittedResponseIds)
+            {
+                pendingRequestIds.RemoveAll(id => string.Equals(id, requestId, StringComparison.Ordinal));
+            }
         }
 
         if (emittedRequestIds is not null)

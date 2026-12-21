@@ -190,9 +190,9 @@ from agent_framework_hyperlight import HyperlightCodeActProvider, FileMount
 codeact = HyperlightCodeActProvider(
     tools=[compute],
     file_mounts=[
-        "/host/data",                                 # shorthand — same path in sandbox
-        ("/host/models", "/sandbox/models"),           # explicit host → sandbox mapping
-        FileMount("/host/config", "/sandbox/config"),  # named tuple
+        "data",                                  # shorthand — same relative path in sandbox
+        ("./models", "models"),                  # explicit host → sandbox mapping
+        FileMount("./config", "/input/config"),  # named tuple
     ],
     allowed_domains=[
         "api.github.com",                             # all methods
@@ -294,8 +294,10 @@ network requests; enforce any required destination policy in the host tool.
   lazy-loading namespace `agent_framework.hyperlight`.
 - `file_mounts` accepts a single string shorthand, an explicit `(host_path,
   mount_path)` pair, or a `FileMount` named tuple. The host-side path in the
-  explicit forms may be a `str` or `Path`. Use the explicit two-value form when
-  the host path differs from the sandbox path.
+  explicit forms may be a `str` or `Path`. Mount paths are relative to `/input`;
+  an optional `/input/` prefix is accepted. Use the explicit two-value form
+  when the host path differs from the sandbox path. A string shorthand uses its
+  relative host path as its mount path.
 - `allowed_domains` accepts a single string target such as `"github.com"` to
   allow all backend-supported methods, an explicit `(target, method_or_methods)`
   tuple such as `("github.com", "GET")`, or an `AllowedDomain` named tuple.

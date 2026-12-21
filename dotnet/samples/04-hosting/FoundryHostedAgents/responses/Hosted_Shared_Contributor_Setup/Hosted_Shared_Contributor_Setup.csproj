@@ -4,10 +4,8 @@
     <TargetFrameworks>net10.0</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
     <RootNamespace>Hosted_Shared_Contributor_Setup</RootNamespace>
     <AssemblyName>Hosted_Shared_Contributor_Setup</AssemblyName>
-    <NoWarn>$(NoWarn);</NoWarn>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 

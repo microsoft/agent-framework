@@ -90,6 +90,55 @@ internal static class AgentsSamples
             ],
         },
 
+        new SampleDefinition
+        {
+            Name = "Agent_SystemOne_Step01_LoopJudge",
+            ProjectPath = "samples/02-agents/AgentProviders/systemone/Agent_SystemOne_Step01_LoopJudge",
+            RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_SYSTEMONE_MODEL"],
+            OptionalEnvironmentVariables = ["FOUNDRY_MODEL"],
+            MustContain = ["Answer 1:", "Judge:", "red_sunsets:", "Final answer:"],
+            ExpectedOutputDescription =
+            [
+                "The first answer should explain only why the sky is blue, and the judge should mark red_sunsets as missing with a low probability.",
+                "A later answer should also explain why sunsets are red, and the judge should mark red_sunsets as met for it.",
+                "Every numbered answer (Answer 1, Answer 2, and so on) should be followed by a Judge block with probabilities. The Final answer section repeats the last judged answer and has no Judge block of its own.",
+                "The final answer should explain both why the sky is blue and why sunsets are red.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
+        new SampleDefinition
+        {
+            Name = "Agent_SystemOne_Step02_DecisionTool",
+            ProjectPath = "samples/02-agents/AgentProviders/systemone/Agent_SystemOne_Step02_DecisionTool",
+            RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_SYSTEMONE_MODEL"],
+            OptionalEnvironmentVariables = ["FOUNDRY_MODEL"],
+            MustContain = ["Ticket:", "Tool result:", "department", "The same tool, answered by a local keyword decision client:"],
+            ExpectedOutputDescription =
+            [
+                "Each ticket should show a tool result with department, urgentProbability, and frustration values, followed by a one-line agent reply.",
+                "The failing Stripe integration ticket should be routed to Technical with a high urgent probability, and the invoice request should be routed to Billing with a low urgent probability.",
+                "The last part should show a tool result from the local keyword decision client for the invoice ticket, routed to Billing, followed by an agent reply.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
+        new SampleDefinition
+        {
+            Name = "Agent_SystemOne_Step03_DecisionRouting",
+            ProjectPath = "samples/02-agents/AgentProviders/systemone/Agent_SystemOne_Step03_DecisionRouting",
+            RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_SYSTEMONE_MODEL"],
+            OptionalEnvironmentVariables = ["FOUNDRY_MODEL", "FOUNDRY_REASONING_MODEL"],
+            MustContain = ["User:", "Route: Fast", "Route: Reasoning", "Agent:"],
+            ExpectedOutputDescription =
+            [
+                "The question about the capital of France should be routed to Fast and answered with Paris.",
+                "The demand forecasting request should be routed to Reasoning and answered with a comparison of three methods and a recommendation.",
+                "Each route line should show the probabilities of both routes and the model that answered.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
         // ── Agents ──────────────────────────────────────────────────────────
 
         new SampleDefinition
@@ -844,6 +893,21 @@ internal static class AgentsSamples
             ],
         },
 
+        new SampleDefinition
+        {
+            Name = "FoundryAgent_Step27_DecisionRouting",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry/Agent_Step27_DecisionRouting",
+            RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_DECISION_MODEL"],
+            OptionalEnvironmentVariables = ["FOUNDRY_MODEL", "FOUNDRY_REASONING_MODEL"],
+            MustContain = ["User:", "Route:", "Agent:"],
+            ExpectedOutputDescription =
+            [
+                "The question about the capital of France should be routed to Fast and answered with Paris.",
+                "The demand forecasting request should be routed to Reasoning and answered with a comparison of three methods and a recommendation.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
         // ── Skipped samples ─────────────────────────────────────────────────
 
         new SampleDefinition
@@ -920,6 +984,14 @@ internal static class AgentsSamples
                 "The output should contain two labeled sections, each with a joke about a pirate from a different Gemini client.",
                 "The output should not contain error messages or stack traces.",
             ],
+        },
+
+        new SampleDefinition
+        {
+            Name = "Agent_With_FoundryLocal",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry-local/Agent_With_FoundryLocal",
+            OptionalEnvironmentVariables = ["FOUNDRY_LOCAL_MODEL"],
+            SkipReason = "Requires local Foundry Local runtime and model download.",
         },
 
         new SampleDefinition
@@ -1152,6 +1224,20 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
+            Name = "Agent_OpenAI_Step07_DecisionTool",
+            ProjectPath = "samples/02-agents/AgentProviders/openai/Agent_OpenAI_Step07_DecisionTool",
+            RequiredEnvironmentVariables = ["OPENAI_API_KEY", "OPENAI_DECISION_MODEL_NAME"],
+            OptionalEnvironmentVariables = ["OPENAI_CHAT_MODEL_NAME"],
+            MustContain = ["Ticket:", "Tool result:", "Agent:"],
+            ExpectedOutputDescription =
+            [
+                "Each ticket should show a tool result with department, urgentProbability, and frustration values, followed by a one-line agent reply.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
+        new SampleDefinition
+        {
             Name = "AgentWithRAG_Step02_CustomVectorStoreRAG",
             ProjectPath = "samples/02-agents/AgentWithRAG/AgentWithRAG_Step02_CustomVectorStoreRAG",
             RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
@@ -1172,6 +1258,15 @@ internal static class AgentsSamples
         {
             Name = "DevUI_Step01_BasicUsage",
             ProjectPath = "samples/02-agents/DevUI/DevUI_Step01_BasicUsage",
+            RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
+            OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
+            SkipReason = "ASP.NET Core web server that does not exit on its own.",
+        },
+
+        new SampleDefinition
+        {
+            Name = "DevUI_Step02_McpApprovals",
+            ProjectPath = "samples/02-agents/DevUI/DevUI_Step02_McpApprovals",
             RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
             OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
             SkipReason = "ASP.NET Core web server that does not exit on its own.",

@@ -76,7 +76,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      # A push after this recheck can still race a write. This job only changes PR labels/title
+      # A push after this recheck can still race a write. This job only changes PR labels
       # and never runs PR code.
       - name: Verify PR revision is unchanged
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -101,15 +101,3 @@ jobs:
         with:
           repo-token: ${{ github.token }}
           pr-number: ${{ matrix.pr_number }}
-
-      # Add the breaking change label from the title, then sync title prefixes from labels.
-      # GITHUB_TOKEN label events do not start label-pr-trigger.yml again.
-      - name: "PR: sync breaking change label and title prefixes"
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          PR_NUMBER: ${{ matrix.pr_number }}
-        with:
-          github-token: ${{ github.token }}
-          script: |
-            const { syncPullRequestTitle } = require('./.github/scripts/pr_label_writer.js');
-            await syncPullRequestTitle({ github, context, core, pullNumber: Number(process.env.PR_NUMBER) });

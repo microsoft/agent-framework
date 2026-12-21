@@ -72,31 +72,19 @@ internal static class Program
             => DateTime.Now.ToString("HH:mm:ss");
 
         // Register sample agents with tools
-        builder.AddAIAgent("assistant", (sp, name) =>
-        {
-            return new ChatClientAgent(
-                name: name,
-                instructions: "You are a helpful assistant. Answer questions concisely and accurately.",
-                tools:
-                [
-                    AIFunctionFactory.Create(GetWeather, name: "get_weather"),
-                    AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time"),
-                ],
-                chatClient: sp.GetRequiredService<IChatClient>(),
-                services: sp);
-        });
+        builder.AddChatClientAgent("assistant",
+            instructions: "You are a helpful assistant. Answer questions concisely and accurately.",
+            tools:
+            [
+                AIFunctionFactory.Create(GetWeather, name: "get_weather"),
+                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time"),
+            ]);
 
         builder.AddChatClientAgent("poet", "You are a creative poet. Respond to all requests with beautiful poetry.");
 
-        builder.AddAIAgent("coder", (sp, name) =>
-        {
-            return new ChatClientAgent(
-                name: name,
-                instructions: "You are an expert programmer. Help users with coding questions and provide code examples.",
-                tools: [AIFunctionFactory.Create(Add, name: "add")],
-                chatClient: sp.GetRequiredService<IChatClient>(),
-                services: sp);
-        });
+        builder.AddChatClientAgent("coder",
+            instructions: "You are an expert programmer. Help users with coding questions and provide code examples.",
+            tools: [AIFunctionFactory.Create(Add, name: "add")]);
 
         // Register sample workflows
         var assistantBuilder = builder.AddChatClientAgent("workflow-assistant", "You are a helpful assistant in a workflow.");

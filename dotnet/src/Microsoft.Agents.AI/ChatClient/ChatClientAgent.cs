@@ -278,7 +278,9 @@ public sealed partial class ChatClientAgent : AIAgent
         var forceEndOfRunPersistence = chatOptions?.ContinuationToken is not null || chatOptions?.AllowBackgroundResponses is true;
         this.UpdateSessionConversationIdAtEndOfRun(safeSession, chatResponse.ConversationId, cancellationToken, forceUpdate: forceEndOfRunPersistence);
 
-        // Ensure that the author name is set for each message in the response.
+        // Ensure that the author name is set for each message in the response. Service responses are normally normalized
+        // as they arrive by PromptCachePreservingChatClient; keeping this end-of-run pass covers messages synthesized by
+        // FunctionInvokingChatClient (such as tool-result messages) and custom UseProvidedChatClientAsIs pipelines.
         foreach (ChatMessage chatResponseMessage in chatResponse.Messages)
         {
             chatResponseMessage.AuthorName ??= this.Name;

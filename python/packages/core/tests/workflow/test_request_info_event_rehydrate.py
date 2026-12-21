@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from agent_framework import (
+    Content,
     FileCheckpointStorage,
     InMemoryCheckpointStorage,
     InProcRunnerContext,
@@ -76,6 +77,41 @@ def test_workflow_event_from_dict_roundtrips_none_type(request_data: Any, respon
     assert restored.data == request_data
     assert restored.request_type is type(request_data)
     assert restored.response_type is response_type
+
+
+def test_workflow_event_from_dict_preserves_generic_response_type() -> None:
+    event = WorkflowEvent.request_info(
+        request_id="request-123",
+        source_executor_id="review_gateway",
+        request_data="Attach the file.",
+        response_type=list[Content],
+    )
+
+    restored = WorkflowEvent.from_dict(event.to_dict())
+
+    assert restored.response_type == list[Content]
+
+
+@pytest.mark.parametrize(
+    ("response_type", "previous_type"),
+    [
+        (list[int], list),
+        (list[str | None], list),
+        (list[dict[str, tuple[int, ...]]], list),
+        (tuple[()], tuple),
+    ],
+)
+def test_workflow_event_preserves_other_generic_serialization(response_type: Any, previous_type: type[Any]) -> None:
+    event = WorkflowEvent.request_info(
+        request_id="request-123",
+        source_executor_id="review_gateway",
+        request_data="Question",
+        response_type=response_type,
+    )
+
+    restored = WorkflowEvent.from_dict(event.to_dict())
+
+    assert restored.response_type is previous_type
 
 
 def test_workflow_event_from_dict_accepts_explicit_allowed_types() -> None:

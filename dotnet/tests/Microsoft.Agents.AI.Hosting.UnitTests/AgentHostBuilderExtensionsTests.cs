@@ -41,15 +41,17 @@ public sealed class AgentHostBuilderExtensionsTests
     /// <summary>
     /// Verifies that the WithSessionStore factory method accepts an explicit lifetime override.
     /// </summary>
-    [Fact]
-    public void WithSessionStoreFactory_ExplicitLifetimeOverridesDefault()
+    [Theory]
+    [InlineData(ServiceLifetime.Scoped)]
+    [InlineData(ServiceLifetime.Transient)]
+    public void WithSessionStoreFactory_ExplicitLifetimeOverridesDefault(ServiceLifetime storeLifetime)
     {
         // Arrange
         var services = new ServiceCollection();
         var builder = services.AddAIAgent("test-agent", (sp, key) => new Mock<AIAgent>().Object, ServiceLifetime.Transient);
 
         // Act
-        builder.WithSessionStore((sp, name) => new InMemoryAgentSessionStore(), ServiceLifetime.Singleton);
+        builder.WithSessionStore((sp, name) => new InMemoryAgentSessionStore(), lifetime: storeLifetime);
 
         // Assert
         var storeDescriptor = services.FirstOrDefault(
@@ -57,7 +59,35 @@ public sealed class AgentHostBuilderExtensionsTests
                  d.ServiceType == typeof(AgentSessionStore));
 
         Assert.NotNull(storeDescriptor);
-        Assert.Equal(ServiceLifetime.Singleton, storeDescriptor.Lifetime);
+        Assert.Equal(storeLifetime, storeDescriptor.Lifetime);
+    }
+
+    [Theory]
+    [InlineData(ServiceLifetime.Singleton)]
+    [InlineData(ServiceLifetime.Scoped)]
+    [InlineData(ServiceLifetime.Transient)]
+    public void WithInMemorySessionStore_UsesConfiguredLifetime(ServiceLifetime lifetime)
+    {
+        // Arrange
+        const string AgentName = "test-agent";
+        var services = new ServiceCollection();
+        services.AddAIAgent(AgentName, (_, name) => new TestEchoAgent(name: name))
+            .WithInMemorySessionStore(options => options.AllowMissingIsolationKey = true, lifetime);
+        using var provider = services.BuildServiceProvider(validateScopes: true);
+        using var firstScope = provider.CreateScope();
+        using var secondScope = provider.CreateScope();
+
+        // Act
+        var firstStore = firstScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+        var sameScopeStore = firstScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+        var otherScopeStore = secondScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+        var isolationOptions = firstScope.ServiceProvider.GetRequiredKeyedService<AgentSessionIsolationOptions>(AgentName);
+
+        // Assert
+        Assert.IsType<InMemoryAgentSessionStore>(firstStore);
+        Assert.Equal(lifetime != ServiceLifetime.Transient, ReferenceEquals(firstStore, sameScopeStore));
+        Assert.Equal(lifetime == ServiceLifetime.Singleton, ReferenceEquals(firstStore, otherScopeStore));
+        Assert.True(isolationOptions.AllowMissingIsolationKey);
     }
 
     [Theory]
