@@ -14,12 +14,14 @@ unpickler by default:
 import asyncio
 import base64
 import enum
+import functools
 import importlib
 import json
 import os
 import pickle
 import tempfile
 import threading
+import types
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +29,7 @@ from typing import Any
 
 import pytest
 
-from agent_framework import Content, WorkflowCheckpointException, register_checkpoint_type
+from agent_framework import Content, Executor, WorkflowCheckpointException, register_checkpoint_type
 from agent_framework._workflows._checkpoint import FileCheckpointStorage
 from agent_framework._workflows._checkpoint_encoding import (
     _PICKLE_MARKER,
@@ -428,6 +430,57 @@ def test_restricted_decode_rejects_non_type_global_under_prefix():
             "agent_framework._workflows._checkpoint_encoding",
             "_value_type_to_key",
         )
+
+
+@pytest.mark.parametrize("reexported", [functools.partial, types.ModuleType, types.CodeType, Path])
+def test_restricted_decode_blocks_non_framework_class_reexported_under_framework_prefix(
+    reexported: type, monkeypatch: pytest.MonkeyPatch
+):
+    """A class defined outside the framework must not be reachable just because a framework module imports it."""
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    module = importlib.import_module("agent_framework._serialization")
+    monkeypatch.setattr(module, "_reexported_class", reexported, raising=False)
+
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset())
+    with pytest.raises(pickle.UnpicklingError, match="defined outside"):
+        unpickler.find_class("agent_framework._serialization", "_reexported_class")
+
+
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [
+        ("agent_framework._workflows._executor", "Executor"),
+        ("agent_framework._workflows._function_executor", "FunctionExecutor"),
+        ("agent_framework._workflows._agent_executor", "AgentExecutor"),
+        ("agent_framework._workflows._workflow", "Workflow"),
+        ("agent_framework._workflows._checkpoint", "FileCheckpointStorage"),
+        ("agent_framework._workflows._checkpoint", "InMemoryCheckpointStorage"),
+        ("agent_framework._agents", "BaseAgent"),
+        ("agent_framework._tools", "FunctionTool"),
+    ],
+)
+def test_restricted_decode_blocks_runtime_classes_under_framework_prefix(module: str, name: str):
+    """Executors, workflows, agents, tools and checkpoint storage are runtime objects, not checkpoint data."""
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset())
+    with pytest.raises(pickle.UnpicklingError, match="runtime"):
+        unpickler.find_class(module, name)
+    assert not unpickler._is_allowed_type(getattr(importlib.import_module(module), name))  # pyright: ignore[reportPrivateUsage]
+
+
+class _ListedExecutor(Executor):
+    pass
+
+
+def test_restricted_decode_still_allows_explicitly_listed_runtime_subclass():
+    """The runtime-class block applies to the automatic framework prefix, not to caller-listed types."""
+    from agent_framework._workflows._checkpoint_encoding import _RestrictedUnpickler
+
+    key = f"{_ListedExecutor.__module__}:{_ListedExecutor.__qualname__}"
+    unpickler = _RestrictedUnpickler(pickle.dumps(object), frozenset({key}))
+    assert unpickler.find_class(_ListedExecutor.__module__, _ListedExecutor.__qualname__) is _ListedExecutor
 
 
 def test_restricted_decode_blocks_builtins_type_class_construction():
