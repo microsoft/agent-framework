@@ -274,6 +274,63 @@ public class ChatHistoryMemoryProviderTests
     }
 
     [Fact]
+    public async Task InvokedAsync_UpsertsOnlyMessagesWithTextAsync()
+    {
+        // Arrange
+        var stored = new List<Dictionary<string, object?>>();
+        this._vectorStoreCollectionMock
+            .Setup(c => c.UpsertAsync(It.IsAny<IEnumerable<Dictionary<string, object?>>>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<Dictionary<string, object?>>, CancellationToken>((items, _) => stored.AddRange(items))
+            .Returns(Task.CompletedTask);
+
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "UID" }),
+            new ChatHistoryMemoryProviderOptions { StorageInputRequestMessageFilter = m => m });
+        var invokedContext = new AIContextProvider.InvokedContext(
+            s_mockAgent,
+            new TestAgentSession(),
+            [new ChatMessage(ChatRole.User, "request text"), new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call1", "result")])],
+            [new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call1", "lookup")]), new ChatMessage(ChatRole.Assistant, "response text")]);
+
+        // Act
+        await provider.InvokedAsync(invokedContext, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(2, stored.Count);
+        Assert.Equal("request text", stored[0]["Content"]);
+        Assert.Equal("request text", stored[0]["ContentEmbedding"]);
+        Assert.Equal("response text", stored[1]["Content"]);
+        Assert.Equal("response text", stored[1]["ContentEmbedding"]);
+    }
+
+    [Fact]
+    public async Task InvokedAsync_DoesNotUpsertMessages_WhenAllMessagesAreBlankAsync()
+    {
+        // Arrange
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "UID" }));
+        var invokedContext = new AIContextProvider.InvokedContext(
+            s_mockAgent,
+            new TestAgentSession(),
+            [new ChatMessage(ChatRole.User, " \t")],
+            [new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call1", "lookup")])]);
+
+        // Act
+        await provider.InvokedAsync(invokedContext, CancellationToken.None);
+
+        // Assert
+        this._vectorStoreCollectionMock.Verify(
+            c => c.UpsertAsync(It.IsAny<IEnumerable<Dictionary<string, object?>>>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
     public async Task InvokedAsync_DoesNotUpsertMessages_WhenInvokeFailedAsync()
     {
         // Arrange
