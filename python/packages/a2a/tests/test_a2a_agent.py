@@ -39,6 +39,10 @@ from pytest import fixture, mark, raises, warns
 
 from agent_framework_a2a import A2AAgentSession, A2AContinuationToken, A2AServiceSessionId
 from agent_framework_a2a._utils import get_uri_data
+from a2a_agent_test_helpers import (  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[import-not-found]
+    _card,
+    _jsonrpc_reply,
+)
 
 
 class MockA2AClient:
@@ -1023,20 +1027,6 @@ def test_a2a_agent_fallback_uses_custom_bindings() -> None:
 # region Agent card URL validation
 
 
-def _card(*urls: str, binding: str = "JSONRPC") -> AgentCard:
-    return AgentCard(
-        name="Remote Agent",
-        supported_interfaces=[AgentInterface(url=url, protocol_binding=binding) for url in urls],
-    )
-
-
-def _jsonrpc_reply(request: httpx.Request) -> httpx.Response:
-    payload = json.loads(request.content)
-    message = A2AMessage(message_id=str(uuid4()), role=A2ARole.ROLE_AGENT, parts=[Part(text="pong")])
-    result = {"message": MessageToDict(message)}
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
-
-
 async def test_agent_card_requests_only_reach_allowed_interface() -> None:
     """A card-listed interface on another host must not receive the prompt or caller credentials."""
     requests: list[httpx.Request] = []
@@ -1144,6 +1134,22 @@ def test_agent_card_interfaces_are_filtered(
     for call in mock_factory.return_value.create.call_args_list:
         assert [interface.url for interface in call.args[0].supported_interfaces] == expected_urls
     assert len(agent_card.supported_interfaces) == 5
+
+
+@mark.parametrize("port", [0, 65536])
+def test_agent_card_skips_interface_with_out_of_range_port(port: int) -> None:
+    """An invalid explicit port is skipped so a later valid interface can be selected."""
+    valid_url = "https://agent.example.test/a2a"
+    agent_card = _card(f"https://agent.example.test:{port}/invalid", valid_url)
+
+    with (
+        patch("agent_framework_a2a._agent.ClientFactory") as mock_factory,
+        patch("agent_framework_a2a._agent.httpx.AsyncClient"),
+    ):
+        A2AAgent(agent_card=agent_card, allowed_hosts=["agent.example.test"])
+
+    for call in mock_factory.return_value.create.call_args_list:
+        assert [interface.url for interface in call.args[0].supported_interfaces] == [valid_url]
 
 
 def test_agent_card_fallback_uses_only_allowed_interface() -> None:

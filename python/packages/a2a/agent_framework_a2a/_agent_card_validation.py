@@ -107,7 +107,12 @@ def _interface_destination(url: str, allowed_schemes: frozenset[str]) -> tuple[s
     # httpx returns the IDNA-encoded (ASCII) host, matching how allow-list entries are normalized.
     raw_host = parsed.raw_host.decode("ascii")
     host = _normalize_ip(raw_host) or raw_host.lower().rstrip(".")
-    return host, parsed.port or _DEFAULT_PORTS[parsed.scheme]
+    port = parsed.port
+    if port is None:
+        port = _DEFAULT_PORTS[parsed.scheme]
+    elif not 1 <= port <= 65535:
+        return None
+    return host, port
 
 
 def filter_agent_card_interfaces(
