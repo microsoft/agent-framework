@@ -1588,6 +1588,17 @@ _STANDALONE_SESSION_STATE_KEY = "__agent_framework_fides_security__"
 _RESTORED_CONTEXT_LABEL_METADATA_KEY = "_agent_framework_fides_restored_context_label"
 
 
+def _contains_plain_enum(value: Any) -> bool:
+    """Identify approval arguments that need their enum members encoded as JSON values."""
+    if isinstance(value, Enum):
+        return not isinstance(value, (str, int, float))
+    if isinstance(value, dict):
+        return any(_contains_plain_enum(item) for item in cast(dict[str, Any], value).values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_plain_enum(item) for item in cast(Sequence[Any], value))
+    return False
+
+
 def _strict_json_value(
     value: Any,
     *,
@@ -3720,10 +3731,20 @@ class PolicyEnforcementFunctionMiddleware(FunctionMiddleware, _SecurityScopeBind
 
     def _build_function_call_content(self, context: FunctionInvocationContext) -> Content:
         """Reconstruct the current function call as Content for approval requests."""
+        name = context.function.name
+        arguments = self._current_arguments(context)
+        if _contains_plain_enum(arguments):
+            encoded = cast(
+                dict[str, Any],
+                _strict_json_value(arguments, path="approval invocation.arguments", canonical=False),
+            )
+            if self._signature_from_parts(name, encoded) != self._signature_from_parts(name, arguments):
+                raise ValueError("Policy approval arguments cannot retain their signature in JSON.")
+            arguments = encoded
         return Content.from_function_call(
             call_id=self._get_call_id(context),
-            name=context.function.name,
-            arguments=self._current_arguments(context),
+            name=name,
+            arguments=arguments,
             id=self._get_approval_id(context),
         )
 
@@ -3933,6 +3954,7 @@ class PolicyEnforcementFunctionMiddleware(FunctionMiddleware, _SecurityScopeBind
             and approval_response.approved is True
         )
         request_id = f"{approval_id}:replacement:{uuid.uuid4().hex}" if is_replacement else approval_id
+        function_call = self._build_function_call_content(context)
         if approval_id:
             self._store_pending_approval(approval_id, replace(binding, request_id=request_id))
         additional_properties: dict[str, Any] = {
@@ -3954,7 +3976,7 @@ class PolicyEnforcementFunctionMiddleware(FunctionMiddleware, _SecurityScopeBind
             ]
         context.result = Content.from_function_approval_request(
             id=request_id,
-            function_call=self._build_function_call_content(context),
+            function_call=function_call,
             additional_properties=additional_properties,
         )
         raise MiddlewareTermination("Policy approval required")

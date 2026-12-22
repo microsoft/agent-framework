@@ -24,11 +24,13 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from datetime import time as datetime_time
 from decimal import Decimal
+from enum import Enum
 from functools import cache, partial, wraps
+from math import isfinite
 from time import perf_counter, time, time_ns
 from typing import (
     TYPE_CHECKING,
@@ -50,7 +52,7 @@ from uuid import UUID, uuid4
 from opentelemetry import trace
 from opentelemetry.metrics import Histogram, NoOpHistogram
 from opentelemetry.util.types import AttributeValue
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
+from pydantic import BaseModel, Field, RootModel, TypeAdapter, ValidationError, create_model
 from pydantic_core import to_jsonable_python
 
 from ._serialization import SerializationMixin
@@ -643,6 +645,14 @@ def _immutable_scalar_token(value: Any) -> tuple[Any, ...] | None:
         return (Decimal, value.as_tuple())
     if value_type is UUID:
         return (UUID, value.int, value.is_safe)
+    if isinstance(value, Enum):
+        scalar = value.value
+        if type(scalar) not in (type(None), bool, int, float, str) or (
+            isinstance(scalar, float) and not isfinite(scalar)
+        ):
+            return None
+        if vars(value).keys() <= {"_value_", "_name_", "__objclass__", "_sort_order_"}:
+            return (value_type, value.name, _argument_comparison_token(scalar))
     return None
 
 
@@ -710,10 +720,63 @@ def _argument_authority_token(value: Any, *, boundary: str) -> Any:
 
 @dataclass(frozen=True)
 class _PreparedArgumentsState:
-    """Exact prepared arguments and their immutable comparison token."""
+    """Normalized arguments and the validated inferred values for this invocation."""
 
     arguments: dict[str, Any]
     token: Any
+    inferred_model: BaseModel | None
+
+
+def _contains_nested_model(value: Any) -> bool:
+    """Find inferred argument values that need their native model or dataclass instances."""
+    if isinstance(value, BaseModel) or (is_dataclass(value) and not isinstance(value, type)):
+        return True
+    if isinstance(value, dict):
+        return any(
+            _contains_nested_model(key) or _contains_nested_model(item)
+            for key, item in cast(dict[Any, Any], value).items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_nested_model(item) for item in cast(Iterable[Any], value))
+    return False
+
+
+def _inferred_projection_token(value: Any, *, native: bool) -> Any:
+    """Compare declared fields to their normalized values without invoking serializers again."""
+    if native and isinstance(value, BaseModel):
+        if isinstance(value, RootModel):
+            return _inferred_projection_token(cast(RootModel[Any], value).root, native=True)
+        model_fields = {name: getattr(value, name) for name in type(value).model_fields}
+        model_fields.update(value.model_extra or {})
+        return _inferred_projection_token(model_fields, native=True)
+    if native and is_dataclass(value) and not isinstance(value, type):
+        return _inferred_projection_token({item.name: getattr(value, item.name) for item in fields(value)}, native=True)
+
+    value_type = cast(type[object], type(value))
+    if value_type is dict:
+        return (
+            dict,
+            tuple(
+                (_inferred_projection_token(key, native=native), _inferred_projection_token(item, native=native))
+                for key, item in cast(dict[Any, Any], value).items()
+            ),
+        )
+    if value_type in (list, tuple):
+        return (
+            value_type,
+            tuple(_inferred_projection_token(item, native=native) for item in cast(Iterable[Any], value)),
+        )
+    if value_type in (set, frozenset):
+        return (
+            value_type,
+            _unordered_token(_inferred_projection_token(item, native=native) for item in cast(Iterable[Any], value)),
+        )
+    if value is None or value_type in (bool, int, float, str, bytes):
+        return _argument_comparison_token(value)
+    scalar_token = _immutable_scalar_token(value)
+    if scalar_token is not None:
+        return scalar_token
+    return _OpaqueArgumentToken(f"{value_type.__module__}.{value_type.__qualname__}", id(value))
 
 
 ApprovalMode: TypeAlias = Literal["always_require", "never_require"]
@@ -1421,46 +1484,37 @@ class FunctionTool(SerializationMixin):
             res = await asyncio.to_thread(self.__call__, **call_kwargs)
         return await res if inspect.isawaitable(res) else res
 
-    def _prepare_arguments(self, arguments: BaseModel | Mapping[str, Any] | None) -> dict[str, Any]:
-        """Validate and normalize arguments immediately before function execution."""
+    def _prepare_arguments(
+        self, arguments: BaseModel | Mapping[str, Any] | None
+    ) -> tuple[dict[str, Any], BaseModel | None]:
+        """Validate arguments and retain the inferred model for the function call."""
         if arguments is None:
-            return {}
+            return {}, None
 
-        validated_by_model = False
+        input_model = None if self._schema_supplied else self.input_model
         try:
             if isinstance(arguments, Mapping):
                 parsed_arguments = dict(arguments)
-                if self.input_model is not None and not self._schema_supplied:
-                    # exclude_unset (not exclude_none): keep arguments the model
-                    # explicitly provided even when their value is null, and drop
-                    # only the ones it left out, so the function's own defaults
-                    # apply. Excluding null instead would strip a required nullable
-                    # parameter the model deliberately set to null, failing the
-                    # invocation on the missing argument (#5934).
-                    parsed_arguments = self.input_model.model_validate(parsed_arguments).model_dump(exclude_unset=True)
-                    validated_by_model = True
             elif isinstance(arguments, BaseModel):
-                if (
-                    self.input_model is not None
-                    and not self._schema_supplied
-                    and not isinstance(arguments, self.input_model)
-                ):
-                    raise TypeError(f"Expected {self.input_model.__name__}, got {type(arguments).__name__}")
-                if self.input_model is not None and not self._schema_supplied:
-                    # An instance can skip validation (model_construct) or be changed after it,
-                    # so its data is validated like mapping arguments and the function receives
-                    # the annotated types (#8661). Checking its JSON form is not enough: a date
-                    # in a datetime field serializes to a valid string. Validation reports any
-                    # mismatch, so the dump skips pydantic's serializer warnings.
+                if input_model is not None:
+                    if not isinstance(arguments, input_model):
+                        raise TypeError(f"Expected {input_model.__name__}, got {type(arguments).__name__}")
+                    # A supplied model can have been constructed without validation or mutated.
+                    # Revalidate it like mapping arguments (#8661).
                     parsed_arguments = arguments.model_dump(exclude_unset=True, warnings=False)
-                    parsed_arguments = self.input_model.model_validate(parsed_arguments).model_dump(exclude_unset=True)
-                    validated_by_model = True
                 else:
                     parsed_arguments = arguments.model_dump(exclude_unset=True)
             else:
                 raise TypeError(
                     f"Expected mapping-like arguments for tool '{self.name}', got {type(arguments).__name__}"
                 )
+            if input_model is not None:
+                validated = input_model.model_validate(parsed_arguments)
+                # Show effective nested defaults in the normalized view. Omitted root
+                # parameters still use the function's defaults, and explicit nulls stay set (#5934).
+                if self._input_model_explicitly_provided:
+                    return validated.model_dump(exclude_unset=True), None
+                return validated.model_dump(include=validated.model_fields_set), validated
         except ValidationError as exc:
             raise _FunctionArgumentValidationError(
                 f"Invalid arguments for '{self.name}': {exc}",
@@ -1472,18 +1526,12 @@ class FunctionTool(SerializationMixin):
                 redacted_message=f"Invalid arguments for '{self.name}'.",
             ) from exc
 
-        if validated_by_model:
-            # The input model already enforced the full schema and converted JSON values
-            # to the annotated Python types (e.g. datetime, set, tuple), which the
-            # lightweight JSON type checks below would wrongly reject (#8661).
-            return parsed_arguments
-
         try:
             return _validate_arguments_against_schema(
                 arguments=parsed_arguments,
                 schema=self.parameters(),
                 tool_name=self.name,
-            )
+            ), None
         except TypeError as exc:
             raise _FunctionArgumentValidationError(str(exc)) from exc
 
@@ -1514,25 +1562,28 @@ class FunctionTool(SerializationMixin):
         self,
         context: FunctionInvocationContext,
         arguments: BaseModel | Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
+    ) -> _PreparedArgumentsState:
         """Prepare current context arguments once, reusing an unchanged prepared snapshot."""
         current_arguments = self._arguments_as_mapping(arguments)
         prepared_state = context.metadata.get(_PREPARED_ARGUMENTS_CONTEXT_KEY)
         if (
             current_arguments is not None
+            and context.function is self
             and isinstance(prepared_state, _PreparedArgumentsState)
             and _argument_comparison_token(current_arguments) == prepared_state.token
         ):
             context.arguments = prepared_state.arguments
-            return prepared_state.arguments
+            return prepared_state
 
-        validated_arguments = self._prepare_arguments(arguments)
-        context.arguments = validated_arguments
-        context.metadata[_PREPARED_ARGUMENTS_CONTEXT_KEY] = _PreparedArgumentsState(
+        validated_arguments, inferred_model = self._prepare_arguments(arguments)
+        prepared_state = _PreparedArgumentsState(
             arguments=validated_arguments,
             token=_argument_comparison_token(validated_arguments),
+            inferred_model=inferred_model,
         )
-        return validated_arguments
+        context.arguments = validated_arguments
+        context.metadata[_PREPARED_ARGUMENTS_CONTEXT_KEY] = prepared_state
+        return prepared_state
 
     @staticmethod
     def _ensure_security_arguments_unchanged(
@@ -1642,6 +1693,7 @@ class FunctionTool(SerializationMixin):
 
         Raises:
             TypeError: If arguments is not mapping-like or fails schema checks.
+            MiddlewareFailure: If inferred nested argument values differ from their normalized context mapping.
         """
         if self.declaration_only:
             raise ToolException(f"Function '{self.name}' is declaration only and cannot be invoked.")
@@ -1689,11 +1741,11 @@ class FunctionTool(SerializationMixin):
         current_arguments = self._arguments_as_mapping(arguments)
         approval_visible_arguments = self._approval_visible_arguments(arguments, context)
         self._ensure_security_arguments_unchanged(context, current_arguments)
-        validated_arguments = (
-            self._prepare_context_arguments(context, arguments)
-            if context is not None
-            else self._prepare_arguments(arguments)
-        )
+        if context is None:
+            validated_arguments, inferred_model = self._prepare_arguments(arguments)
+        else:
+            prepared = self._prepare_context_arguments(context, arguments)
+            validated_arguments, inferred_model = prepared.arguments, prepared.inferred_model
 
         effective_context = context
         if effective_context is None and self._context_parameter_name is not None:
@@ -1710,6 +1762,29 @@ class FunctionTool(SerializationMixin):
         self._ensure_approved_arguments_unchanged(effective_context, approval_visible_arguments)
 
         call_kwargs = dict(validated_arguments)
+        restored_native_values = False
+        if inferred_model is not None:
+            for name, value in inferred_model:
+                if name not in call_kwargs or not _contains_nested_model(value):
+                    continue
+                if effective_context is not None:
+                    native_token = _inferred_projection_token(value, native=True)
+                    normalized_token = _inferred_projection_token(call_kwargs[name], native=False)
+                    if (
+                        _contains_opaque_argument_token(native_token)
+                        or _contains_opaque_argument_token(normalized_token)
+                        or native_token != normalized_token
+                    ):
+                        from ._middleware import MiddlewareFailure
+
+                        raise MiddlewareFailure(
+                            "Cannot safely invoke inferred arguments that differ from the normalized mapping."
+                        )
+                call_kwargs[name] = value
+                restored_native_values = True
+        if restored_native_values and effective_context is not None:
+            # A tool can mutate its native inputs. Retain prepared values only until execution starts.
+            effective_context.metadata.pop(_PREPARED_ARGUMENTS_CONTEXT_KEY, None)
         observable_kwargs = dict(validated_arguments)
         if self._context_parameter_name is not None and effective_context is not None:
             call_kwargs[self._context_parameter_name] = effective_context
@@ -2715,13 +2790,13 @@ def _replacement_arguments(tool: FunctionTool, arguments: Mapping[str, Any]) -> 
         # raise anything. None of them can be represented, so all of them fail closed the same way.
         raise MiddlewareFailure(message) from exc
     try:
-        repaired = tool._prepare_arguments(arguments)  # pyright: ignore[reportPrivateUsage]
+        repaired, _ = tool._prepare_arguments(arguments)  # pyright: ignore[reportPrivateUsage]
     except _FunctionArgumentValidationError:
         # Arguments that do not validate (such as approval-visible security placeholders, or a
         # short-circuited repair) produce no values to reproduce.
         return json_arguments
     try:
-        reproduced = tool._prepare_arguments(json_arguments)  # pyright: ignore[reportPrivateUsage]
+        reproduced, _ = tool._prepare_arguments(json_arguments)  # pyright: ignore[reportPrivateUsage]
     except _FunctionArgumentValidationError as exc:
         raise MiddlewareFailure(message) from exc
     if _argument_comparison_token(reproduced) != _argument_comparison_token(repaired):
@@ -3002,10 +3077,10 @@ async def _auto_invoke_function(
         except Exception as exc:
             return _function_execution_error_result(function_call_content, tool.name, exc, config, direct_context)
     # Execute through middleware pipeline if available
-    arguments_prepared = False
+    prepared_state: _PreparedArgumentsState | None = None
     try:
-        args = tool._prepare_arguments(args)  # pyright: ignore[reportPrivateUsage]
-        arguments_prepared = True
+        args, inferred_model = tool._prepare_arguments(args)  # pyright: ignore[reportPrivateUsage]
+        prepared_state = _PreparedArgumentsState(args, _argument_comparison_token(args), inferred_model)
     except _FunctionArgumentValidationError:
         # Invalid provider arguments are intentionally exposed to middleware so
         # it has a supported opportunity to repair them before final validation.
@@ -3024,11 +3099,8 @@ async def _auto_invoke_function(
     if host_payload_budget is not None:
         middleware_context.metadata[_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY] = host_payload_budget
     middleware_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
-    if arguments_prepared:
-        middleware_context.metadata[_PREPARED_ARGUMENTS_CONTEXT_KEY] = _PreparedArgumentsState(
-            arguments=args,
-            token=_argument_comparison_token(args),
-        )
+    if prepared_state is not None:
+        middleware_context.metadata[_PREPARED_ARGUMENTS_CONTEXT_KEY] = prepared_state
 
     call_id = function_call_content.call_id
     if call_id is None:

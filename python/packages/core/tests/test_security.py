@@ -10875,6 +10875,65 @@ class TestVariableArgumentPolicy:
         assert result.type == "function_result"
         assert len(received) == 1 and math.isnan(received[0])
 
+    async def test_policy_approval_serializes_inferred_nested_enum_default(self) -> None:
+        from enum import Enum
+
+        from agent_framework import tool
+        from tests.core.conftest import MockBaseChatClient
+
+        class Permission(Enum):
+            READ = "read"
+
+        class Destination(BaseModel):
+            name: str
+            permission: Permission = Permission.READ
+
+        received: list[Permission] = []
+
+        @tool(additional_properties={"source_integrity": "trusted", "max_allowed_confidentiality": "public"})
+        def send(destination: Destination) -> str:
+            received.append(destination.permission)
+            return "sent"
+
+        config = SecureAgentConfig(approval_on_violation=True)
+        client = MockBaseChatClient()
+        session = AgentSession()
+        session.state[config.source_id] = {
+            "scope_id": session.session_id,
+            "context_label": json.dumps({"integrity": "trusted", "confidentiality": "private"}),
+        }
+        call = Content.from_function_call(
+            call_id="nested-enum",
+            name=send.name,
+            arguments={"destination": {"name": "archive"}},
+        )
+        client.run_responses = [
+            ChatResponse(messages=Message(role="assistant", contents=[call])),
+            ChatResponse(messages=Message(role="assistant", contents=["done"])),
+        ]
+        agent = Agent(
+            client=client,
+            tools=[send],
+            context_providers=[
+                InMemoryHistoryProvider(store_inputs=False, store_outputs=False),
+                config,
+            ],
+        )
+
+        first = await agent.run("Send the payload", session=session)
+        assert received == []
+        assert len(first.user_input_requests) == 1
+        approval = first.user_input_requests[0]
+        assert approval.function_call is not None
+        assert approval.function_call.parse_arguments() == {
+            "destination": {"name": "archive", "permission": "read"},
+        }
+
+        session = AgentSession.from_dict(json.loads(json.dumps(session.to_dict())))
+        final = await agent.run(approval.to_function_approval_response(approved=True), session=session)
+        assert final.text == "done"
+        assert received == [Permission.READ]
+
     async def test_security_policy_observes_custom_validator_transform_once(self) -> None:
         """Security middleware inspects the exact normalized value delivered to the tool."""
         tracker = LabelTrackingFunctionMiddleware()
