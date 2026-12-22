@@ -267,6 +267,14 @@ internal sealed class WorkflowSession : AgentSession
 
             foreach (AIContent content in message.Contents)
             {
+                // A host can send back the approval request this session surfaced along with its answer, as the
+                // AG-UI hosting does on a resume. The workflow still holds that request, so it is not new input.
+                if (content is ToolApprovalRequestContent toolApprovalRequestContent
+                    && this.TryGetPendingRequest(toolApprovalRequestContent.RequestId) is not null)
+                {
+                    continue;
+                }
+
                 string? contentId = GetResponseContentId(content);
 
                 // Skip duplicate response content for an already-matched content ID
@@ -306,6 +314,18 @@ internal sealed class WorkflowSession : AgentSession
                 ChatMessage cloned = message.Clone();
                 cloned.Contents = regularContents;
                 regularMessages.Add(cloned);
+            }
+        }
+
+        // On a resume, a host can also send back the conversation it already had, as AG-UI clients do on every
+        // run. Only the messages after the last assistant message are new input: the earlier ones are already in
+        // the workflow, and forwarding them would start another turn while the resumed one continues.
+        if (externalResponses.Count > 0)
+        {
+            int lastAssistantMessage = regularMessages.FindLastIndex(message => message.Role == ChatRole.Assistant);
+            if (lastAssistantMessage >= 0)
+            {
+                regularMessages.RemoveRange(0, lastAssistantMessage + 1);
             }
         }
 
