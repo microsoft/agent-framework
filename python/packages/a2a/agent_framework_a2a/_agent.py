@@ -317,7 +317,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         timeout: float | httpx.Timeout | None = None,
         supported_protocol_bindings: list[Literal["JSONRPC", "GRPC", "HTTP+JSON"] | str] | None = None,
         forwarded_kwargs: Sequence[str] | None = None,
-        allowed_hosts: Sequence[str] | None | Literal[_Unset.UNSET] = _UNSET,
+        allowed_hosts: Sequence[str] | Literal[_Unset.UNSET] | None = _UNSET,
         allow_insecure_http: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -337,9 +337,9 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             client: The A2A client for the agent.
             http_client: Optional httpx.AsyncClient to use. Agent-created clients do not persist
                 response cookies; supplied clients retain their configured cookie behavior and
-                remain caller-owned, including when ``client`` is also supplied. Agent-created clients
-                do not follow redirects; keep redirects disabled on supplied clients so a remote agent
-                cannot send requests and credentials to a host outside ``allowed_hosts``.
+                remain caller-owned, including when ``client`` is also supplied. When ``client`` is
+                omitted, a supplied HTTP client must have ``follow_redirects=False``. Keep redirects
+                disabled for the lifetime of the agent so requests stay on the selected endpoint.
             auth_interceptor: Optional authentication interceptor for secured endpoints.
             timeout: Request timeout configuration. Can be a float (applied to all timeout components),
                 httpx.Timeout object (for full control), or None (uses 10.0s connect, 60.0s read,
@@ -368,10 +368,13 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             ValueError: If neither ``agent_card`` nor ``url`` is provided, if ``allowed_hosts`` is missing or
                 invalid when the client is created from ``agent_card``, if ``allowed_hosts`` or
                 ``allow_insecure_http`` is set when the client is not created from ``agent_card``, or if the
-                card lists no acceptable interface URL.
+                card lists no acceptable interface URL. Also raised if ``http_client`` has redirects
+                enabled and ``client`` is omitted.
             TypeError: If ``allowed_hosts`` is a single string instead of a sequence of hosts.
         """
         creates_client_from_card = client is None and agent_card is not None
+        if client is None and http_client is not None and http_client.follow_redirects:
+            raise ValueError("'http_client' must have follow_redirects=False when A2AAgent creates its A2A client.")
         if not creates_client_from_card and (allowed_hosts is not _UNSET or allow_insecure_http):
             raise ValueError(
                 "'allowed_hosts' and 'allow_insecure_http' apply only when A2AAgent creates its client from "

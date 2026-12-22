@@ -31,6 +31,10 @@ If the remote service requires cookies for authentication, sessions, or load-bal
 Scope that client to the intended authenticated user or security context and
 manage its lifetime; do not share a user-specific cookie jar across users.
 
+**Breaking change:** When `A2AAgent` builds its own A2A client from `url=` or `agent_card=`, it rejects a supplied
+HTTP client with `follow_redirects=True`. Supply a client with `follow_redirects=False` (the HTTPX default) and
+keep redirects disabled while the agent uses it. A caller-built `client=` manages its own redirect policy.
+
 Supplied HTTP clients remain caller-owned even when `client=` is also provided.
 Applications that previously relied on the agent closing a supplied HTTP client
 in that combination must now close it explicitly.

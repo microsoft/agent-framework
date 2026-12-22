@@ -22,6 +22,10 @@ from a2a.types import (
 )
 from a2a.types import Message as A2AMessage
 from a2a.types import Role as A2ARole
+from a2a_agent_test_helpers import (  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[import-not-found]
+    _card,
+    _jsonrpc_reply,
+)
 from agent_framework import (
     AgentResponse,
     AgentResponseUpdate,
@@ -39,10 +43,6 @@ from pytest import fixture, mark, raises, warns
 
 from agent_framework_a2a import A2AAgentSession, A2AContinuationToken, A2AServiceSessionId
 from agent_framework_a2a._utils import get_uri_data
-from a2a_agent_test_helpers import (  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[import-not-found]
-    _card,
-    _jsonrpc_reply,
-)
 
 
 class MockA2AClient:
@@ -588,7 +588,9 @@ async def test_context_manager_does_not_close_caller_supplied_http_client(supply
         return httpx.Response(200, headers={"set-cookie": "server_cookie=retained; Path=/"})
 
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle_request), cookies={"caller_cookie": "kept"}
+        transport=httpx.MockTransport(handle_request),
+        cookies={"caller_cookie": "kept"},
+        follow_redirects=supply_a2a_client,
     ) as http_client:
         async with A2AAgent(
             url="https://a2a.example.test/",
@@ -1212,6 +1214,18 @@ def test_agent_card_requires_allowed_hosts() -> None:
         A2AAgent(agent_card=_card("https://agent.example.test/"))
 
     mock_async_client.assert_not_called()
+
+
+@mark.parametrize("use_agent_card", [False, True], ids=["url", "agent-card"])
+async def test_rejects_redirect_following_http_client_when_building_a2a_client(use_agent_card: bool) -> None:
+    """HTTP clients used to build the A2A client must not follow redirects."""
+    url = "https://agent.example.test/"
+    async with httpx.AsyncClient(follow_redirects=True) as http_client:
+        with raises(ValueError, match="http_client.*follow_redirects=False"):
+            if use_agent_card:
+                A2AAgent(agent_card=_card(url), allowed_hosts=["agent.example.test"], http_client=http_client)
+            else:
+                A2AAgent(url=url, http_client=http_client)
 
 
 @mark.parametrize(
@@ -3221,6 +3235,7 @@ async def test_context_manager_with_user_supplied_http_client() -> None:
     leave _close_http_client unset, so __aexit__ raised AttributeError.
     """
     mock_http_client = MagicMock()
+    mock_http_client.follow_redirects = False
     mock_http_client.aclose = AsyncMock()
 
     agent = A2AAgent(url="http://agent.example", http_client=mock_http_client)
