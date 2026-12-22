@@ -119,6 +119,11 @@ _READ_OPTIONS = {"consistency", "shard_key_selector", "timeout"}
 _WRITE_OPTIONS = {"ordering", "shard_key_selector", "timeout"}
 _BATCH_SIZE = 256
 _MAX_EXACT_INTEGER = 2**53 - 1
+_SCALAR_FIELD_TYPES = frozenset({"str", "int", "float", "bool"})
+# Data field types that can never hold an array, so ``is_empty`` alone separates a missing key from a value.
+_NON_ARRAY_FIELD_TYPES = _SCALAR_FIELD_TYPES | {"dict"}
+# From this server version, values_count counts a missing key as zero values, so it no longer detects presence.
+_MISSING_AS_ZERO_VERSION = (1, 19, 0)
 _CREATE_OPTIONS = {
     "shard_number",
     "replication_factor",
@@ -249,17 +254,58 @@ def _prepare_false_condition() -> models.HasIdCondition:
     return models.HasIdCondition(has_id=[])
 
 
-def _prepare_presence_condition(name: str) -> models.FieldCondition:
-    # Unlike is_empty, the server's values_count distinguishes missing from null and [].
+def _prepare_empty_condition(name: str) -> models.IsEmptyCondition:
+    # is_empty matches a missing key, null, and [] on every supported server version.
+    return models.IsEmptyCondition(is_empty=models.PayloadField(key=name))
+
+
+def _prepare_null_condition(name: str, *, legacy: bool = False) -> models.Condition:
+    if legacy:
+        # Before Qdrant 1.19.0, is_null matches an explicit null only.
+        return models.IsNullCondition(is_null=models.PayloadField(key=name))
+    # Since Qdrant 1.19.1, is_null also matches arrays containing null; is_empty restricts it to an explicit null.
+    return models.Filter(
+        must=[models.IsNullCondition(is_null=models.PayloadField(key=name)), _prepare_empty_condition(name)]
+    )
+
+
+def _prepare_presence_condition(field: VectorStoreField, *, legacy: bool = False) -> models.Condition:
+    name = field.storage_name or field.name
+    if legacy:
+        # Before Qdrant 1.19.0, values_count separates a missing key from null and [] in a single condition,
+        # which keeps filters within strict-mode limits such as filter_max_conditions.
+        return models.FieldCondition(key=name, values_count=models.ValuesCount(gte=0))
+    if field.type_ in _NON_ARRAY_FIELD_TYPES:
+        # Since Qdrant 1.19.0, values_count treats a missing key as zero values. A declared scalar or dict
+        # cannot hold [] ({} is not empty for Qdrant), so it is present exactly when it is non-empty or an
+        # explicit null.
+        return models.Filter(
+            should=[models.Filter(must_not=[_prepare_empty_condition(name)]), _prepare_null_condition(name)]
+        )
+    if field.type_ is None:
+        # An untyped field may hold [], which Qdrant 1.19+ cannot tell apart from a missing key.
+        raise NotImplementedError(
+            f"Qdrant 1.19+ cannot test presence of untyped field '{field.name}'; declare its type_."
+        )
+    # Only values_count separates [] from a missing key, and only on Qdrant servers before 1.19.0.
     return models.FieldCondition(key=name, values_count=models.ValuesCount(gte=0))
 
 
-def _prepare_null_condition(name: str) -> models.IsNullCondition:
-    return models.IsNullCondition(is_null=models.PayloadField(key=name))
+def _prepare_non_null_condition(field: VectorStoreField, *, legacy: bool = False) -> models.Filter:
+    name = field.storage_name or field.name
+    if not legacy and field.type_ in _NON_ARRAY_FIELD_TYPES:
+        return models.Filter(must_not=[_prepare_empty_condition(name)])
+    return models.Filter(
+        must=[_prepare_presence_condition(field, legacy=legacy)],
+        must_not=[_prepare_null_condition(name, legacy=legacy)],
+    )
 
 
-def _prepare_non_null_condition(name: str) -> models.Filter:
-    return models.Filter(must=[_prepare_presence_condition(name)], must_not=[_prepare_null_condition(name)])
+def _parse_server_version(version: str) -> tuple[int, int, int] | None:
+    parts = version.split("-", 1)[0].split(".")
+    if len(parts) < 3 or not all(part.isdigit() for part in parts[:3]):
+        return None
+    return int(parts[0]), int(parts[1]), int(parts[2])
 
 
 def _prepare_range_operand(value: Any) -> float:
@@ -360,6 +406,11 @@ class QdrantCollection(BaseVectorCollection[KeyT, ModelT], BaseVectorSearch[KeyT
     Portable filters require a server: Qdrant's local emulator has different
     null/missing and numeric matching behavior across supported SDK versions.
     Local mode supports unfiltered CRUD and dense search. Ordered retrieval is unsupported.
+    Qdrant 1.19+ servers cannot distinguish ``[]`` from a missing key, so ``exists``,
+    ``is_not_null``, and empty ``contains_all`` on collection fields also match points without the key,
+    and presence filters on untyped fields are rejected. On older servers, presence and null checks use a
+    single native condition each. The server version is read once, before the first filtered request;
+    if it cannot be read, the 1.19+ translation is used.
     """
 
     supported_key_types: ClassVar[set[str] | None] = {"int", "str", "UUID"}
@@ -415,6 +466,8 @@ class QdrantCollection(BaseVectorCollection[KeyT, ModelT], BaseVectorSearch[KeyT
         self.async_client = resolved_client
         self.managed_client = owns_client
         self._closed = False
+        self._legacy_presence = False
+        self._server_version_checked = False
 
     @property
     def _is_local(self) -> bool:
@@ -608,6 +661,17 @@ class QdrantCollection(BaseVectorCollection[KeyT, ModelT], BaseVectorSearch[KeyT
     def _prepare_result_key(self, key: Any) -> KeyT:
         return cast(KeyT, UUID(str(key)) if self.definition.key_field.type_ == "UUID" else key)
 
+    async def _prepare_native_filter(self, filter: FilterExpression | None) -> models.Filter | None:
+        if filter is not None and not self._is_local and not self._server_version_checked:
+            try:
+                version = _parse_server_version((await self.async_client.info()).version)
+            except Exception:
+                # Without a version, use the translation that is correct on every supported server.
+                version = None
+            self._legacy_presence = version is not None and version < _MISSING_AS_ZERO_VERSION
+            self._server_version_checked = True
+        return self._prepare_filter(filter)
+
     def _prepare_filter(self, filter: FilterExpression | None) -> models.Filter | None:
         if filter is None:
             return None
@@ -636,16 +700,17 @@ class QdrantCollection(BaseVectorCollection[KeyT, ModelT], BaseVectorSearch[KeyT
             raise NotImplementedError("Portable Qdrant filters do not operate on vector fields.")
         name = field.storage_name or field.name
         operator, value = expression.operator, expression.value
+        legacy = self._legacy_presence
         if operator == "exists":
-            return _prepare_presence_condition(name)
+            return _prepare_presence_condition(field, legacy=legacy)
         if operator == "is_null":
-            return _prepare_null_condition(name)
+            return _prepare_null_condition(name, legacy=legacy)
         if operator == "is_not_null":
-            return _prepare_non_null_condition(name)
+            return _prepare_non_null_condition(field, legacy=legacy)
         if operator in {"eq", "ne"}:
             condition = _prepare_equality_condition(name, value, field)
             return (
-                models.Filter(must=[_prepare_presence_condition(name)], must_not=[condition])
+                models.Filter(must=[_prepare_presence_condition(field, legacy=legacy)], must_not=[condition])
                 if operator == "ne"
                 else condition
             )
@@ -665,15 +730,15 @@ class QdrantCollection(BaseVectorCollection[KeyT, ModelT], BaseVectorSearch[KeyT
                 else _prepare_false_condition()
             )
             if operator == "not_in":
-                return models.Filter(must=[_prepare_non_null_condition(name)], must_not=[condition])
-            return models.Filter(must=[_prepare_non_null_condition(name), condition])
+                return models.Filter(must=[_prepare_non_null_condition(field, legacy=legacy)], must_not=[condition])
+            return models.Filter(must=[_prepare_non_null_condition(field, legacy=legacy), condition])
         if operator in {"contains", "contains_any", "contains_all"}:
             if field.type_ not in {"list", "tuple", "set", "Sequence"}:
                 raise NotImplementedError("Qdrant collection membership requires a declared collection field type.")
             operands: Sequence[Any] = [value] if operator == "contains" else value
             conditions = [_prepare_equality_condition(name, item, field, element=True) for item in operands]
             if operator == "contains_all":
-                return models.Filter(must=[_prepare_non_null_condition(name), *conditions])
+                return models.Filter(must=[_prepare_non_null_condition(field, legacy=legacy), *conditions])
             return models.Filter(should=conditions) if conditions else _prepare_false_condition()
         raise NotImplementedError(
             f"Qdrant does not support portable filter operator '{operator}'. "
@@ -731,7 +796,7 @@ class QdrantCollection(BaseVectorCollection[KeyT, ModelT], BaseVectorSearch[KeyT
                 )
                 result.extend(page)
             return result
-        native_filter = self._prepare_filter(filter)
+        native_filter = await self._prepare_native_filter(filter)
         records: list[models.Record] = []
         offset = None
         remaining_skip = skip
@@ -803,7 +868,7 @@ class QdrantCollection(BaseVectorCollection[KeyT, ModelT], BaseVectorSearch[KeyT
             if not math.isfinite(score_threshold):
                 raise ValueError("Qdrant score_threshold must be a finite number.")
         query = _prepare_dense_vector(vector, field.name)
-        native_filter = self._prepare_filter(filter)
+        native_filter = await self._prepare_native_filter(filter)
         response = await self.async_client.query_points(
             self.collection_name,
             query=query,
