@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from typing import Final
 
 import httpx
-from a2a.types import AgentCard
+from a2a.types import AgentCard, AgentInterface
 
 _DEFAULT_PORTS: Final[dict[str, int]] = {"https": 443, "http": 80}
 _BRACKETED_HOST_PATTERN: Final = re.compile(r"\[(?P<host>[^\[\]]+)\](?::(?P<port>[0-9]+))?")
@@ -125,7 +125,7 @@ def filter_agent_card_interfaces(
         ValueError: If no interface remains.
     """
     allowed_schemes = frozenset({"https", "http"}) if allow_insecure_http else frozenset({"https"})
-    allowed_interfaces = []
+    allowed_interfaces: list[AgentInterface] = []
     for interface in agent_card.supported_interfaces:
         destination = _interface_destination(interface.url, allowed_schemes)
         if destination is not None and (allowed_hosts is None or allowed_hosts.contains(*destination)):
