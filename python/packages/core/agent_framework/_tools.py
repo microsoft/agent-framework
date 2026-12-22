@@ -103,6 +103,23 @@ else:
 logger = logging.getLogger("agent_framework")
 
 
+def _update_function_invocation_metadata(
+    context: FunctionInvocationContext,
+    *,
+    call_id: str | None,
+    occurrence_id: str | None = None,
+) -> None:
+    """Replace invocation identity metadata without retaining missing values."""
+    if call_id is None:
+        context.metadata.pop("call_id", None)
+    else:
+        context.metadata["call_id"] = call_id
+    if occurrence_id is None:
+        context.metadata.pop("function_call_occurrence_id", None)
+    else:
+        context.metadata["function_call_occurrence_id"] = occurrence_id
+
+
 def _generate_function_call_occurrence_id() -> str:
     """Generate an Agent Framework identity for one function-call occurrence."""
     return f"af-call-{uuid4().hex}"
@@ -1570,6 +1587,23 @@ class FunctionTool(SerializationMixin):
         if _argument_authority_token(dict(approval_visible_arguments), boundary="approval") != approved_token:
             raise _FunctionArgumentsChangedAfterApproval(approval_visible_arguments)
 
+    def _active_security_materialization(
+        self,
+        context: FunctionInvocationContext | None,
+    ) -> tuple[FunctionInvocationContext, Callable[[Any], None]] | None:
+        """Return the active security context and its materializer when this call runs on that context."""
+        security_materialization = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.get()
+        if security_materialization is None:
+            return None
+        active_context, materialize, origin_task = security_materialization
+        if (
+            asyncio.current_task() is origin_task
+            and active_context.function is self
+            and (context is None or context is active_context)
+        ):
+            return active_context, materialize
+        return None
+
     @overload
     async def invoke(
         self,
@@ -1626,7 +1660,14 @@ class FunctionTool(SerializationMixin):
         Keyword Args:
             arguments: A mapping or model instance containing the arguments for the function.
             context: Explicit function invocation context carrying runtime kwargs.
-            tool_call_id: Optional tool call identifier used for telemetry and tracing.
+            tool_call_id: Optional provider call identifier used for telemetry, tracing, and
+                ``context.metadata["call_id"]``. Omitting it clears the context's call identity.
+                Occurrence metadata supplied with a matching context call ID is preserved;
+                changing or omitting the call ID clears it. The exception is a call that omits
+                ``context`` and adopts the active label-tracking context: a supplied
+                ``tool_call_id`` updates that context in the same way, and without one that
+                context keeps its identity. Identity metadata is updated before argument and
+                security validation, including when invocation fails.
             skip_parsing: When ``True``, bypass parsing and return the wrapped function's
                 raw value instead of a ``list[Content]``. This also bypasses
                 operation-scoped adapters that require normalized content. Defaults
@@ -1643,6 +1684,19 @@ class FunctionTool(SerializationMixin):
         Raises:
             TypeError: If arguments is not mapping-like or fails schema checks.
         """
+        security_materialization = self._active_security_materialization(context)
+        identity_context = context
+        # An adopted label-tracking context belongs to the middleware invocation in progress, so only a
+        # supplied call ID changes its identity.
+        if identity_context is None and security_materialization is not None and tool_call_id is not None:
+            identity_context = security_materialization[0]
+        if identity_context is not None:
+            occurrence_id = (
+                identity_context.metadata.get("function_call_occurrence_id")
+                if tool_call_id is not None and identity_context.metadata.get("call_id") == tool_call_id
+                else None
+            )
+            _update_function_invocation_metadata(identity_context, call_id=tool_call_id, occurrence_id=occurrence_id)
         if self.declaration_only:
             raise ToolException(f"Function '{self.name}' is declaration only and cannot be invoked.")
         global OBSERVABILITY_SETTINGS
@@ -1669,21 +1723,15 @@ class FunctionTool(SerializationMixin):
         if arguments is None and context is not None:
             arguments = context.arguments
 
-        security_materialization = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.get()
         if security_materialization is not None:
-            active_context, materialize, origin_task = security_materialization
-            if (
-                asyncio.current_task() is origin_task
-                and active_context.function is self
-                and (context is None or context is active_context)
-            ):
-                direct_arguments = self._arguments_as_mapping(arguments)
-                if direct_arguments is not None:
-                    active_context.arguments = direct_arguments
-                active_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
-                materialize(active_context)
-                arguments = active_context.arguments
-                context = active_context
+            active_context, materialize = security_materialization
+            direct_arguments = self._arguments_as_mapping(arguments)
+            if direct_arguments is not None:
+                active_context.arguments = direct_arguments
+            active_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
+            materialize(active_context)
+            arguments = active_context.arguments
+            context = active_context
 
         runtime_kwargs = dict(context.kwargs) if context is not None else {}
         current_arguments = self._arguments_as_mapping(arguments)
@@ -1702,6 +1750,7 @@ class FunctionTool(SerializationMixin):
                 arguments=validated_arguments,
                 kwargs=runtime_kwargs,
             )
+            _update_function_invocation_metadata(effective_context, call_id=tool_call_id)
         if effective_context is not None:
             effective_context.function = self
             effective_context.arguments = validated_arguments
@@ -2965,6 +3014,9 @@ async def _auto_invoke_function(
                     parent_service_session_state_keys=parent_service_session_state_keys,
                     tools=live_tools,
                 )
+                _update_function_invocation_metadata(
+                    direct_context, call_id=function_call_content.call_id, occurrence_id=function_call_content.id
+                )
                 direct_context.metadata[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = parent_approval_source_ids
                 direct_context.metadata[_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY] = (
                     effective_classified_without_approval
@@ -3034,10 +3086,7 @@ async def _auto_invoke_function(
     if call_id is None:
         raise KeyError(f'Function "{function_call_content.name}" is missing call_id.')
 
-    # Pass both provider correlation and framework occurrence identity to middleware.
-    middleware_context.metadata["call_id"] = call_id
-    if function_call_content.id is not None:
-        middleware_context.metadata["function_call_occurrence_id"] = function_call_content.id
+    _update_function_invocation_metadata(middleware_context, call_id=call_id, occurrence_id=function_call_content.id)
 
     # Pass through the original approval response so middleware can decide whether
     # this replay corresponds to a middleware-specific approval flow.

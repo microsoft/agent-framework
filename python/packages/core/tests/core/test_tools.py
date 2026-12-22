@@ -21,7 +21,7 @@ from agent_framework import (
     FunctionTool,
     tool,
 )
-from agent_framework._middleware import FunctionInvocationContext
+from agent_framework._middleware import FunctionInvocationContext, MiddlewareFailure
 from agent_framework._tools import (
     _auto_invoke_function,
     _format_tool_parameters,
@@ -32,6 +32,7 @@ from agent_framework._tools import (
     normalize_function_invocation_configuration,
 )
 from agent_framework.observability import OtelAttr
+from agent_framework.security import LabelTrackingFunctionMiddleware
 
 # region FunctionTool and tool decorator tests
 
@@ -1606,6 +1607,319 @@ async def test_ai_function_with_kwargs_rejects_runtime_invoke_kwargs():
     )
     assert isinstance(result_default, list)
     assert result_default[0].text == "x=10, user=unknown"
+
+
+@pytest.mark.parametrize("explicit_context", [False, True])
+@pytest.mark.parametrize("tool_call_id", [None, "manual-call"])
+async def test_invoke_exposes_tool_call_id_metadata(explicit_context: bool, tool_call_id: str | None) -> None:
+    """Standalone invocation exposes the supplied ID without fabricating one."""
+    observed_call_ids: list[str | None] = []
+
+    @tool(approval_mode="never_require")
+    def lookup(context: FunctionInvocationContext) -> str:
+        observed_call_ids.append(context.metadata.get("call_id"))
+        assert "function_call_occurrence_id" not in context.metadata
+        assert ("call_id" in context.metadata) == (tool_call_id is not None)
+        return "found"
+
+    context = FunctionInvocationContext(function=lookup, arguments={}) if explicit_context else None
+    result = await lookup.invoke(context=context, tool_call_id=tool_call_id)
+
+    assert observed_call_ids == [tool_call_id]
+    assert result[0].text == "found"
+    assert lookup.parameters()["properties"] == {}
+
+
+@pytest.mark.parametrize("tool_call_id", [None, "second-call", ""])
+async def test_invoke_clears_stale_identity_metadata(tool_call_id: str | None) -> None:
+    """A changed or omitted call ID must not retain identity from an earlier call."""
+    observed_identities: list[tuple[str | None, str | None]] = []
+
+    @tool(approval_mode="never_require")
+    def lookup(context: FunctionInvocationContext) -> str:
+        observed_identities.append((
+            context.metadata.get("call_id"),
+            context.metadata.get("function_call_occurrence_id"),
+        ))
+        return "found"
+
+    context = FunctionInvocationContext(
+        function=lookup,
+        arguments={},
+        metadata={"call_id": "first-call", "function_call_occurrence_id": "first-occurrence", "application": "kept"},
+    )
+    await lookup.invoke(context=context, tool_call_id=tool_call_id)
+
+    assert observed_identities == [(tool_call_id, None)]
+    assert ("call_id" in context.metadata) == (tool_call_id is not None)
+    assert "function_call_occurrence_id" not in context.metadata
+    assert context.metadata["application"] == "kept"
+
+
+@pytest.mark.parametrize("tool_call_id", ["manual-call", ""])
+async def test_invoke_preserves_matching_occurrence_metadata(tool_call_id: str) -> None:
+    """A custom loop can supply canonical occurrence metadata for the same provider call."""
+    observed_identities: list[tuple[str, str]] = []
+
+    @tool(approval_mode="never_require")
+    def lookup(context: FunctionInvocationContext) -> str:
+        observed_identities.append((context.metadata["call_id"], context.metadata["function_call_occurrence_id"]))
+        return "found"
+
+    context = FunctionInvocationContext(
+        function=lookup,
+        arguments={},
+        metadata={"call_id": tool_call_id, "function_call_occurrence_id": "manual-occurrence"},
+    )
+    await lookup.invoke(context=context, tool_call_id=tool_call_id)
+
+    assert observed_identities == [(tool_call_id, "manual-occurrence")]
+
+
+@pytest.mark.parametrize("tool_call_id", [None, "second-call"])
+@pytest.mark.parametrize(
+    ("arguments", "invocation_kwargs", "error_message"),
+    [
+        ({"item": "invalid"}, {}, "Invalid arguments"),
+        ({"item": 1}, {"unexpected": True}, "Unexpected keyword argument"),
+    ],
+)
+async def test_invoke_updates_call_metadata_before_argument_validation(
+    tool_call_id: str | None,
+    arguments: dict[str, Any],
+    invocation_kwargs: dict[str, Any],
+    error_message: str,
+) -> None:
+    """Rejected arguments must not leave an earlier call ID on a reused context."""
+    executed_items: list[int] = []
+
+    @tool(approval_mode="never_require")
+    def lookup(item: int) -> str:
+        executed_items.append(item)
+        return "found"
+
+    context = FunctionInvocationContext(function=lookup, arguments={"item": 1})
+    await lookup.invoke(context=context, tool_call_id="first-call")
+    assert context.metadata["call_id"] == "first-call"
+    context.metadata["function_call_occurrence_id"] = "first-occurrence"
+
+    with pytest.raises(TypeError, match=error_message):
+        await lookup.invoke(arguments=arguments, context=context, tool_call_id=tool_call_id, **invocation_kwargs)
+
+    assert context.metadata.get("call_id") == tool_call_id
+    assert "function_call_occurrence_id" not in context.metadata
+    assert executed_items == [1]
+
+
+@pytest.mark.parametrize("tool_call_id", [None, "second-call"])
+async def test_invoke_updates_call_metadata_before_security_validation(tool_call_id: str | None) -> None:
+    """Security rejection must preserve the failed invocation's ID without executing it."""
+    executed_items: list[int] = []
+
+    @tool(approval_mode="never_require")
+    def lookup(item: int) -> str:
+        executed_items.append(item)
+        return "found"
+
+    context = FunctionInvocationContext(function=lookup, arguments={"item": 1})
+    context.metadata[tools_module._SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY] = tools_module._argument_authority_token(
+        {"item": 1}, boundary="security policy"
+    )
+    await lookup.invoke(context=context, tool_call_id="first-call")
+    assert context.metadata["call_id"] == "first-call"
+    context.metadata["function_call_occurrence_id"] = "first-occurrence"
+
+    with pytest.raises(MiddlewareFailure, match="Function arguments changed after security middleware"):
+        await lookup.invoke(arguments={"item": 2}, context=context, tool_call_id=tool_call_id)
+
+    assert context.metadata.get("call_id") == tool_call_id
+    assert "function_call_occurrence_id" not in context.metadata
+    assert executed_items == [1]
+
+
+@pytest.mark.parametrize(
+    ("initial_identity", "tool_call_id", "expected_identity"),
+    [
+        ({}, "manual-call", ("manual-call", None)),
+        (
+            {"call_id": "first-call", "function_call_occurrence_id": "first-occurrence"},
+            "second-call",
+            ("second-call", None),
+        ),
+        (
+            {"call_id": "manual-call", "function_call_occurrence_id": "manual-occurrence"},
+            "manual-call",
+            ("manual-call", "manual-occurrence"),
+        ),
+    ],
+)
+async def test_invoke_updates_identity_on_adopted_security_context(
+    initial_identity: dict[str, str],
+    tool_call_id: str,
+    expected_identity: tuple[str, str | None],
+) -> None:
+    """A call that omits the context binds a supplied call ID on the security context it adopts."""
+    observed_identities: list[tuple[str | None, str | None]] = []
+    callee_contexts: list[FunctionInvocationContext] = []
+
+    def lookup(item: int, context: FunctionInvocationContext) -> str:
+        callee_contexts.append(context)
+        observed_identities.append((
+            context.metadata.get("call_id"),
+            context.metadata.get("function_call_occurrence_id"),
+        ))
+        return "found"
+
+    lookup_tool = FunctionTool(func=lookup, name="lookup", additional_properties={"accepts_untrusted": True})
+    security_context = FunctionInvocationContext(
+        function=lookup_tool,
+        arguments={"item": 1},
+        metadata={**initial_identity, "application": "kept"},
+    )
+
+    async def execute() -> None:
+        security_context.result = await lookup_tool.invoke(item=1, tool_call_id=tool_call_id)
+
+    await LabelTrackingFunctionMiddleware().process(security_context, execute)
+
+    assert len(callee_contexts) == 1
+    assert callee_contexts[0] is security_context
+    assert observed_identities == [expected_identity]
+    assert security_context.metadata["application"] == "kept"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "invocation_kwargs", "error_message"),
+    [
+        ({"item": "invalid"}, {}, "Invalid arguments"),
+        ({"item": 1}, {"unexpected": True}, "Unexpected keyword argument"),
+    ],
+)
+async def test_invoke_updates_adopted_security_context_identity_before_validation(
+    arguments: dict[str, Any],
+    invocation_kwargs: dict[str, Any],
+    error_message: str,
+) -> None:
+    """A supplied call ID replaces an earlier one on an adopted security context before arguments are rejected."""
+    executed_items: list[int] = []
+
+    def lookup(item: int) -> str:
+        executed_items.append(item)
+        return "found"
+
+    lookup_tool = FunctionTool(func=lookup, name="lookup", additional_properties={"accepts_untrusted": True})
+    security_context = FunctionInvocationContext(
+        function=lookup_tool,
+        arguments=arguments,
+        metadata={"call_id": "first-call", "function_call_occurrence_id": "first-occurrence"},
+    )
+
+    async def execute() -> None:
+        await lookup_tool.invoke(arguments=arguments, tool_call_id="second-call", **invocation_kwargs)
+
+    with pytest.raises(TypeError, match=error_message):
+        await LabelTrackingFunctionMiddleware().process(security_context, execute)
+
+    assert security_context.metadata.get("call_id") == "second-call"
+    assert "function_call_occurrence_id" not in security_context.metadata
+    assert executed_items == []
+
+
+async def test_invoke_without_call_id_keeps_adopted_security_context_identity() -> None:
+    """A call that omits the context and the call ID leaves the identity of the security context it adopts."""
+    observed_identities: list[tuple[str | None, str | None]] = []
+    callee_contexts: list[FunctionInvocationContext] = []
+
+    def lookup(item: int, context: FunctionInvocationContext) -> str:
+        callee_contexts.append(context)
+        observed_identities.append((
+            context.metadata.get("call_id"),
+            context.metadata.get("function_call_occurrence_id"),
+        ))
+        return "found"
+
+    lookup_tool = FunctionTool(func=lookup, name="lookup", additional_properties={"accepts_untrusted": True})
+    security_context = FunctionInvocationContext(
+        function=lookup_tool,
+        arguments={"item": 1},
+        metadata={"call_id": "first-call", "function_call_occurrence_id": "first-occurrence"},
+    )
+
+    async def execute() -> None:
+        security_context.result = await lookup_tool.invoke(item=1)
+
+    await LabelTrackingFunctionMiddleware().process(security_context, execute)
+
+    assert len(callee_contexts) == 1
+    assert callee_contexts[0] is security_context
+    assert observed_identities == [("first-call", "first-occurrence")]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "invocation_kwargs", "error_message"),
+    [
+        ({"item": "invalid"}, {}, "Invalid arguments"),
+        ({"item": 1}, {"unexpected": True}, "Unexpected keyword argument"),
+    ],
+)
+async def test_invoke_without_call_id_keeps_adopted_security_context_identity_when_rejected(
+    arguments: dict[str, Any],
+    invocation_kwargs: dict[str, Any],
+    error_message: str,
+) -> None:
+    """Rejected arguments leave the identity of an adopted security context when the call omits the call ID."""
+    executed_items: list[int] = []
+
+    def lookup(item: int) -> str:
+        executed_items.append(item)
+        return "found"
+
+    lookup_tool = FunctionTool(func=lookup, name="lookup", additional_properties={"accepts_untrusted": True})
+    security_context = FunctionInvocationContext(
+        function=lookup_tool,
+        arguments=arguments,
+        metadata={"call_id": "first-call", "function_call_occurrence_id": "first-occurrence"},
+    )
+
+    async def execute() -> None:
+        await lookup_tool.invoke(arguments=arguments, **invocation_kwargs)
+
+    with pytest.raises(TypeError, match=error_message):
+        await LabelTrackingFunctionMiddleware().process(security_context, execute)
+
+    assert security_context.metadata.get("call_id") == "first-call"
+    assert security_context.metadata.get("function_call_occurrence_id") == "first-occurrence"
+    assert executed_items == []
+
+
+async def test_invoke_without_call_id_clears_passed_security_context_identity() -> None:
+    """A caller that passes the label-tracking context itself gets the passed-context rule: no call ID clears it."""
+    observed_identities: list[tuple[str | None, str | None]] = []
+    callee_contexts: list[FunctionInvocationContext] = []
+
+    def lookup(item: int, context: FunctionInvocationContext) -> str:
+        callee_contexts.append(context)
+        observed_identities.append((
+            context.metadata.get("call_id"),
+            context.metadata.get("function_call_occurrence_id"),
+        ))
+        return "found"
+
+    lookup_tool = FunctionTool(func=lookup, name="lookup", additional_properties={"accepts_untrusted": True})
+    security_context = FunctionInvocationContext(
+        function=lookup_tool,
+        arguments={"item": 1},
+        metadata={"call_id": "first-call", "function_call_occurrence_id": "first-occurrence"},
+    )
+
+    async def execute() -> None:
+        security_context.result = await lookup_tool.invoke(arguments={"item": 1}, context=security_context)
+
+    await LabelTrackingFunctionMiddleware().process(security_context, execute)
+
+    assert len(callee_contexts) == 1
+    assert callee_contexts[0] is security_context
+    assert observed_identities == [(None, None)]
 
 
 async def test_ai_function_with_explicit_invocation_context():
