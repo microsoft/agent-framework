@@ -37,8 +37,14 @@ uv run python agent_with_a2a.py
 ```python
 from agent_framework.a2a import A2AAgent
 
-# Connect to a remote agent
-async with A2AAgent(url="http://localhost:5001/", agent_card=card) as agent:
+# Connect to a remote agent. A card's interface URLs decide where requests go, so list the hosts they may
+# point to. Only https URLs are used unless allow_insecure_http=True (for example, for this local server).
+async with A2AAgent(
+    url="http://localhost:5001/",
+    agent_card=card,
+    allowed_hosts=["localhost:5001"],
+    allow_insecure_http=True,
+) as agent:
     # Non-streaming
     response = await agent.run("Hello")
 

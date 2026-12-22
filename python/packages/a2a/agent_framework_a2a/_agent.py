@@ -7,6 +7,7 @@ import json
 import uuid
 import warnings
 from collections.abc import AsyncIterable, Awaitable, Mapping, Sequence
+from enum import Enum
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Final, Literal, TypeAlias, TypedDict, cast, overload
 
@@ -50,11 +51,19 @@ from agent_framework.observability import AgentTelemetryLayer
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
 
+from ._agent_card_validation import AllowedAgentCardHosts, filter_agent_card_interfaces
 from ._feature_usage import FeatureIndex
 from ._utils import AGENT_FRAMEWORK_METADATA_KEY, get_uri_data
 
 _A2A_METADATA_KEY: Final = "a2a"
 _LEGACY_A2A_METADATA_KEY: Final = "a2a_metadata"
+
+
+class _Unset(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Final = _Unset.UNSET
 
 
 class A2AServiceSessionId(TypedDict):
@@ -308,6 +317,8 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         timeout: float | httpx.Timeout | None = None,
         supported_protocol_bindings: list[Literal["JSONRPC", "GRPC", "HTTP+JSON"] | str] | None = None,
         forwarded_kwargs: Sequence[str] | None = None,
+        allowed_hosts: Sequence[str] | None | Literal[_Unset.UNSET] = _UNSET,
+        allow_insecure_http: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize the A2AAgent.
@@ -317,12 +328,18 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             id: The unique identifier for the agent, will be created automatically if not provided.
             description: A brief description of the agent's purpose. Defaults to agent_card.description
                 if agent_card is provided.
-            agent_card: The agent card for the agent.
-            url: The URL for the A2A server.
+            agent_card: The agent card for the agent. When the agent builds its own client from the card,
+                ``allowed_hosts`` is required and only the card's interface URLs that pass validation are used.
+                Treat cards fetched from a remote peer as untrusted: they decide where requests, prompts, and any
+                credentials from ``auth_interceptor`` or ``http_client`` are sent.
+            url: The URL for the A2A server. A caller-supplied URL is trusted and is not checked against
+                ``allowed_hosts``.
             client: The A2A client for the agent.
             http_client: Optional httpx.AsyncClient to use. Agent-created clients do not persist
                 response cookies; supplied clients retain their configured cookie behavior and
-                remain caller-owned, including when ``client`` is also supplied.
+                remain caller-owned, including when ``client`` is also supplied. Agent-created clients
+                do not follow redirects; keep redirects disabled on supplied clients so a remote agent
+                cannot send requests and credentials to a host outside ``allowed_hosts``.
             auth_interceptor: Optional authentication interceptor for secured endpoints.
             timeout: Request timeout configuration. Can be a float (applied to all timeout components),
                 httpx.Timeout object (for full control), or None (uses 10.0s connect, 60.0s read,
@@ -337,8 +354,39 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 +/-2**53 (protobuf ``Struct`` stores numbers as doubles), otherwise
                 ``AgentInvalidRequestException`` is raised. The receiving ``A2AExecutor`` decides
                 which keys it accepts.
+            allowed_hosts: Hosts that the ``agent_card`` interface URLs may point to. Required when the agent
+                creates its client from ``agent_card``; not accepted otherwise. Each entry is a DNS name or IP
+                literal with an optional port (bracket IPv6 literals that include a port), for example
+                ``"agent.example.com"`` or ``"agent.example.com:8443"``. An entry without a port allows any port
+                on that host. ``None`` allows any host; an empty sequence allows none. Interfaces that point
+                elsewhere are skipped, and ``ValueError`` is raised if none remain.
+            allow_insecure_http: Also accept ``http`` interface URLs from ``agent_card``, for example for local
+                development. By default only absolute ``https`` URLs are used.
             kwargs: any additional properties, passed to BaseAgent.
+
+        Raises:
+            ValueError: If neither ``agent_card`` nor ``url`` is provided, if ``allowed_hosts`` is missing or
+                invalid when the client is created from ``agent_card``, if ``allowed_hosts`` or
+                ``allow_insecure_http`` is set when the client is not created from ``agent_card``, or if the
+                card lists no acceptable interface URL.
+            TypeError: If ``allowed_hosts`` is a single string instead of a sequence of hosts.
         """
+        creates_client_from_card = client is None and agent_card is not None
+        if not creates_client_from_card and (allowed_hosts is not _UNSET or allow_insecure_http):
+            raise ValueError(
+                "'allowed_hosts' and 'allow_insecure_http' apply only when A2AAgent creates its client from "
+                "'agent_card'."
+            )
+        validated_hosts: AllowedAgentCardHosts | None = None
+        if creates_client_from_card:
+            if allowed_hosts is _UNSET:
+                raise ValueError(
+                    "'allowed_hosts' is required when A2AAgent creates its client from 'agent_card'. List the hosts "
+                    "the card's interface URLs may point to, or pass None to allow any host."
+                )
+            if allowed_hosts is not None:
+                validated_hosts = AllowedAgentCardHosts(allowed_hosts)
+
         # Default name/description from agent_card when not explicitly provided
         if agent_card is not None:
             if name is None:
@@ -362,6 +410,13 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 raise ValueError("Either agent_card or url must be provided")
             # Create minimal agent card from URL
             agent_card = minimal_agent_card(url, bindings)
+        else:
+            # The fallback below reads the filtered card, so it can only use validated interface URLs.
+            agent_card = filter_agent_card_interfaces(
+                agent_card,
+                allowed_hosts=validated_hosts,
+                allow_insecure_http=allow_insecure_http,
+            )
 
         # Create or use provided httpx client
         if http_client is None:
