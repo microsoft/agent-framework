@@ -915,6 +915,29 @@ class TestScopedContentProcessor:
         cached = await cache.get(f"purview:payment_required:{request.tenant_id}")
         assert isinstance(cached, PurviewPaymentRequiredError)
 
+    async def test_background_payment_error_survives_tiny_response_cache(
+        self, mock_client: AsyncMock, process_content_request_factory
+    ) -> None:
+        """A background 402 blocks subsequent requests for the same tenant even with a one-byte budget."""
+        from agent_framework_purview._exceptions import PurviewPaymentRequiredError
+
+        settings = PurviewSettings(max_cache_size_bytes=1, ignore_payment_required=False)
+        processor = ScopedContentProcessor(mock_client, settings)
+        mock_client.get_protection_scopes.side_effect = PurviewPaymentRequiredError("Payment required")
+        mock_client.process_content.return_value = ProcessContentResponse(id="ok")
+
+        await processor._process_with_scopes(process_content_request_factory())
+        await asyncio.gather(*processor._background_tasks)
+
+        with pytest.raises(PurviewPaymentRequiredError, match="Payment required"):
+            await processor._process_with_scopes(process_content_request_factory(user_id="another-user"))
+        mock_client.process_content.assert_awaited_once()
+        mock_client.get_protection_scopes.assert_awaited_once()
+
+        response = await processor._process_with_scopes(process_content_request_factory(tenant_id="another-tenant"))
+        await asyncio.gather(*processor._background_tasks)
+        assert response.id == "ok"
+
     async def test_map_messages_with_user_id_in_additional_properties(self, mock_client: AsyncMock) -> None:
         """Test user_id extraction from message additional_properties."""
         settings = PurviewSettings(
@@ -1373,6 +1396,53 @@ class TestScopedContentProcessorCaching:
         await processor.process_messages(messages, Activity.UPLOAD_TEXT, user_id="12345678-1234-1234-1234-123456789012")
 
         mock_client.get_protection_scopes.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("mode", "action", "expected_block"),
+        [
+            (ExecutionMode.EVALUATE_INLINE, DlpActionInfo(action=DlpAction.BLOCK_ACCESS), True),
+            (ExecutionMode.EVALUATE_OFFLINE, DlpActionInfo(restriction_action=RestrictionAction.BLOCK), True),
+            (ExecutionMode.EVALUATE_OFFLINE, DlpActionInfo(restriction_action=RestrictionAction.OTHER), False),
+        ],
+    )
+    async def test_oversized_scopes_apply_on_every_miss(
+        self,
+        mock_client: AsyncMock,
+        settings: PurviewSettings,
+        mode: ExecutionMode,
+        action: DlpActionInfo,
+        expected_block: bool,
+    ) -> None:
+        """Apply the scope verdict even when ProcessContent returns no actions and the scopes cannot fit."""
+        from agent_framework_purview._cache import InMemoryCacheProvider
+        from agent_framework_purview._models import ProtectionScopesResponse
+
+        cache = InMemoryCacheProvider(max_size_bytes=1)
+        processor = ScopedContentProcessor(mock_client, settings, cache_provider=cache)
+        scope = PolicyScope(
+            activities=ProtectionScopeActivities.UPLOAD_TEXT,
+            execution_mode=mode,
+            locations=[PolicyLocation(data_type="microsoft.graph.policyLocationApplication", value="app-id")],
+            policy_actions=[action],
+        )
+        mock_client.get_protection_scopes.return_value = ProtectionScopesResponse(scopes=[scope])
+        mock_client.process_content.side_effect = [
+            ProcessContentResponse(id="first"),
+            ProcessContentResponse(id="next"),
+        ]
+
+        decisions: list[bool] = []
+        for _ in range(2):
+            blocked, _ = await processor.process_messages(
+                [Message(role="user", contents=["Test"])], Activity.UPLOAD_TEXT
+            )
+            await asyncio.gather(*processor._background_tasks)
+            decisions.append(blocked)
+            assert cache._current_size_bytes == 0
+
+        assert mock_client.get_protection_scopes.await_count == 2
+        assert mock_client.process_content.await_count == 2
+        assert decisions == [expected_block, expected_block]
 
     async def test_payment_required_exception_cached_at_tenant_level(
         self, mock_client: AsyncMock, settings: PurviewSettings
