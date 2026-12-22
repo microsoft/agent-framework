@@ -33,6 +33,7 @@ public class AIJudgeLoopEvaluatorTests
 
         // Assert
         Assert.False(evaluation.ShouldReinvoke);
+        Assert.Equal("completed", context.AdditionalProperties["loop_exit_reason"]);
     }
 
     /// <summary>
@@ -51,6 +52,7 @@ public class AIJudgeLoopEvaluatorTests
 
         // Assert
         Assert.True(evaluation.ShouldReinvoke);
+        Assert.False(context.AdditionalProperties.ContainsKey("loop_exit_reason"));
         Assert.NotNull(evaluation.Feedback);
         Assert.Contains("the cost estimate is missing", evaluation.Feedback!);
         Assert.DoesNotContain(AIJudgeLoopEvaluator.GapAnalysisPlaceholder, evaluation.Feedback!);
