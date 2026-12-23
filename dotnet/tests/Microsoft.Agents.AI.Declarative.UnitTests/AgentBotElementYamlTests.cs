@@ -1,13 +1,18 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Agents.ObjectModel;
+using Microsoft.Agents.ObjectModel.Yaml;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.PowerFx;
+using Moq;
 
 namespace Microsoft.Agents.AI.Declarative.UnitTests;
 
@@ -36,8 +41,72 @@ public sealed class AgentBotElementYamlTests
     [Fact]
     public void FromYaml_NotPromptAgent_Throws()
     {
-        // Arrange & Act & Assert
-        Assert.Throws<InvalidDataException>(() => AgentBotElementYaml.FromYaml(PromptAgents.Workflow));
+        // Arrange & Act
+        var exception = Assert.Throws<InvalidDataException>(() => AgentBotElementYaml.FromYaml(PromptAgents.Workflow));
+
+        // Assert
+        Assert.Contains(nameof(GptComponentMetadata), exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FromYaml_RejectsEmptyInput()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentException>("text", () => AgentBotElementYaml.FromYaml(string.Empty));
+    }
+
+    [Fact]
+    public void WrapPromptAgentWithBot_OnlyBindsReferencedAllowedConfigurationWithValues()
+    {
+        // Arrange
+        var agent = AgentBotElementYaml.FromYaml("""
+            kind: Prompt
+            name: Review
+            model:
+              id: local-test
+              options:
+                temperature: =Env.Temperature
+                topP: =Env.TopP
+                topK: =Env.TopK
+            """);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Temperature"] = "0.5",
+            ["TopP"] = "0.9",
+            ["Unreferenced"] = "unused"
+        }).Build();
+
+        // Act
+        var bot = agent.WrapPromptAgentWithBot(configuration, ["temperature", "TopK", "Unreferenced"]);
+
+        // Assert
+        var variable = Assert.Single(bot.EnvironmentVariables);
+        Assert.Equal("Temperature", variable.SchemaName);
+        Assert.Equal("0.5", variable.ValueComponent?.Value);
+        var wrapped = Assert.Single(bot.Descendants().OfType<GptComponentMetadata>());
+        Assert.Equal(agent.Name, wrapped.Name);
+        Assert.Equal(agent.Model?.ModelNameHint, wrapped.Model?.ModelNameHint);
+        Assert.Equal(agent.Model?.Options?.Temperature?.ExpressionText, wrapped.Model?.Options?.Temperature?.ExpressionText);
+    }
+
+    [Fact]
+    public async Task CreateFromYamlAsync_PreservesMetadataAndOptionsAfterYamlRoundTripAsync()
+    {
+        // Arrange
+        ChatClientPromptAgentFactory factory = new(new Mock<IChatClient>().Object);
+        var definition = AgentBotElementYaml.FromYaml(PromptAgents.AgentWithOutputSchema);
+        var yaml = YamlSerializer.Serialize(definition);
+
+        // Act
+        var created = await factory.CreateFromYamlAsync(yaml, TestContext.Current.CancellationToken);
+
+        // Assert
+        var agent = Assert.IsType<ChatClientAgent>(created);
+        Assert.Equal("Translation Assistant", agent.Name);
+        Assert.Equal("gpt-4o", agent.ChatOptions?.ModelId);
+        Assert.Equal(0.9f, agent.ChatOptions?.Temperature);
+        var format = Assert.IsType<ChatResponseFormatJson>(agent.ChatOptions?.ResponseFormat);
+        Assert.Equal("The answer text.", format.Schema?.GetProperty("properties").GetProperty("answer").GetProperty("description").GetString());
     }
 
     [Fact]
@@ -220,7 +289,7 @@ public sealed class AgentBotElementYamlTests
     }
 
     [Fact]
-    public void FromYaml_WithVariableReferences()
+    public async Task FromYaml_WithVariableReferences()
     {
         // Arrange
         IConfiguration configuration = new ConfigurationBuilder()
@@ -234,7 +303,10 @@ public sealed class AgentBotElementYamlTests
             .Build();
 
         // Act
-        var agent = AgentBotElementYaml.FromYaml(PromptAgents.AgentWithVariableReferences, configuration);
+        var agent = AgentBotElementYaml.FromYaml(
+            PromptAgents.AgentWithVariableReferences,
+            configuration,
+            ["OpenAIEndpoint", "OpenAIApiKey", "Temperature", "TopP"]);
 
         // Assert
         Assert.NotNull(agent);
@@ -242,16 +314,16 @@ public sealed class AgentBotElementYamlTests
         CurrentModels model = (agent.Model as CurrentModels)!;
         Assert.NotNull(model);
         Assert.NotNull(model.Options);
-        Assert.Equal(0.9, Eval(model.Options?.Temperature, configuration));
-        Assert.Equal(0.8, Eval(model.Options?.TopP, configuration));
+        Assert.Equal(0.9, await EvalAsync(model.Options?.Temperature, configuration, TestContext.Current.CancellationToken));
+        Assert.Equal(0.8, await EvalAsync(model.Options?.TopP, configuration, TestContext.Current.CancellationToken));
         Assert.NotNull(model.Connection);
         Assert.IsType<ApiKeyConnection>(model.Connection);
         ApiKeyConnection connection = (model.Connection as ApiKeyConnection)!;
         Assert.NotNull(connection);
         Assert.NotNull(connection.Endpoint);
         Assert.NotNull(connection.Key);
-        Assert.Equal("endpoint", Eval(connection.Endpoint, configuration));
-        Assert.Equal("apiKey", Eval(connection.Key, configuration));
+        Assert.Equal("endpoint", await EvalAsync(connection.Endpoint, configuration, TestContext.Current.CancellationToken));
+        Assert.Equal("apiKey", await EvalAsync(connection.Key, configuration, TestContext.Current.CancellationToken));
     }
 
     /// <summary>
@@ -270,7 +342,7 @@ public sealed class AgentBotElementYamlTests
         public string? Occupation { get; set; }
     }
 
-    private static string? Eval(StringExpression? expression, IConfiguration? configuration = null)
+    private static async Task<string?> EvalAsync(StringExpression? expression, IConfiguration? configuration = null, CancellationToken cancellationToken = default)
     {
         if (expression is null)
         {
@@ -286,10 +358,10 @@ public sealed class AgentBotElementYamlTests
             }
         }
 
-        return expression.Eval(engine);
+        return await expression.EvalAsync(engine, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    private static double? Eval(NumberExpression? expression, IConfiguration? configuration = null)
+    private static async Task<double?> EvalAsync(NumberExpression? expression, IConfiguration? configuration = null, CancellationToken cancellationToken = default)
     {
         if (expression is null)
         {
@@ -305,6 +377,6 @@ public sealed class AgentBotElementYamlTests
             }
         }
 
-        return expression.Eval(engine);
+        return await expression.EvalAsync(engine, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 }

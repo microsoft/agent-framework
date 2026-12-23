@@ -4,8 +4,8 @@
 
 A ThreadSnapshotSession is opened once per run and owns every interaction
 with the AG-UI Thread Snapshot store: the load-once read, hydration replay,
-the effective-state overlay, resume message seeding, and the save whose
-storage failures must never surface on an already-streamed run.
+the effective-state overlay, resume message seeding, and ordered safe-point
+and terminal saves whose storage failures must never replace streamed events.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from ag_ui.core import (
     StateSnapshotEvent,
 )
 
+from ._message_adapters import _normalize_snapshot_content, sanitize_legacy_snapshot_media
 from ._run_common import _build_run_finished_event
 from ._snapshots import (
     AGUIThreadSnapshot,
@@ -38,7 +39,11 @@ def _event_messages_to_snapshot_dicts(messages: list[Any]) -> list[dict[str, Any
     safe_messages = make_json_safe(messages)
     if not isinstance(safe_messages, list):
         return []
-    return [cast(dict[str, Any], message) for message in safe_messages if isinstance(message, dict)]
+    snapshots = [cast(dict[str, Any], message) for message in safe_messages if isinstance(message, dict)]
+    for message in snapshots:
+        if message.get("role") == "user" and isinstance(message.get("content"), list):
+            message["content"] = _normalize_snapshot_content(message["content"])
+    return snapshots
 
 
 class ThreadSnapshotSession:
@@ -74,6 +79,18 @@ class ThreadSnapshotSession:
         stored: AGUIThreadSnapshot | None = None
         if store is not None and scope is not None:
             stored = await store.get(scope=scope, thread_id=thread_id)
+            if stored is not None and stored.messages:
+                sanitized_messages, replacements = sanitize_legacy_snapshot_media(stored.messages)
+                if replacements:
+                    stored = copy.deepcopy(stored)
+                    stored.messages = sanitized_messages
+                    logger.warning(
+                        "Replaced %d unsupported media URI(s) in legacy AG-UI snapshot history for "
+                        "scope=%s thread_id=%s.",
+                        replacements,
+                        scope,
+                        thread_id,
+                    )
         return cls(store=store, scope=scope, thread_id=thread_id, stored=stored)
 
     @property
@@ -155,11 +172,11 @@ class ThreadSnapshotSession:
         interrupt: list[dict[str, Any]] | None,
         session_state: dict[str, Any] | None,
     ) -> None:
-        """Commit the latest thread snapshot in one write when persistence is configured.
+        """Commit the latest thread snapshot when persistence is configured.
 
-        The run has already streamed by the time this is called, so a store
-        failure is logged and swallowed; the previous snapshot stays
-        authoritative for hydration.
+        Calls may follow already-emitted stream events, so a store failure is
+        logged and swallowed rather than changing the stream into a late
+        ``RUN_ERROR``. The previous snapshot stays authoritative for hydration.
         """
         if self._store is None or self._scope is None:
             return

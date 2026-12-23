@@ -13,6 +13,7 @@ using Microsoft.Agents.AI.Workflows.Declarative.Interpreter;
 using Microsoft.Agents.AI.Workflows.Declarative.Kit;
 using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 using Microsoft.Agents.ObjectModel;
+using Microsoft.Agents.ObjectModel.Abstractions;
 using Microsoft.Extensions.AI;
 using Microsoft.Shared.Diagnostics;
 
@@ -26,11 +27,15 @@ internal sealed class InvokeMcpToolExecutor(
     InvokeMcpTool model,
     IMcpToolHandler mcpToolHandler,
     ResponseAgentProvider agentProvider,
-    WorkflowFormulaState state) :
+    WorkflowFormulaState state,
+    byte[]? approvalHeaderFingerprintKey = null) :
     DeclarativeActionExecutor<InvokeMcpTool>(model, state)
 {
     private const string ApprovalSnapshotStateKey = nameof(_approvalSnapshots);
     private const string LegacyApprovalSnapshotStateKey = "_approvalSnapshot";
+    private const string ListToolsToolName = "tools/list";
+
+    private readonly McpApprovalFingerprinter _approvalFingerprinter = new(approvalHeaderFingerprintKey);
 
     /// <summary>
     /// Snapshots of evaluated parameters captured at approval-request time, keyed by
@@ -38,6 +43,12 @@ internal sealed class InvokeMcpToolExecutor(
     /// response is captured.
     /// </summary>
     private readonly ConcurrentDictionary<string, ApprovalSnapshot> _approvalSnapshots = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Header values captured at approval-request time. These snapshots are intentionally
+    /// kept in memory only so transport credentials are never persisted to workflow state.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, HeaderSnapshot> _approvalHeaderSnapshots = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Step identifiers for the MCP tool invocation workflow.
@@ -81,36 +92,25 @@ internal sealed class InvokeMcpToolExecutor(
         string? serverLabel = this.GetServerLabel();
         string toolName = this.GetToolName();
         bool requireApproval = this.GetRequireApproval();
+        bool autoSend = this.GetAutoSendValue();
         Dictionary<string, object?>? arguments = this.GetArguments();
         Dictionary<string, string>? headers = this.GetHeaders();
+        string? conversationId = this.GetConversationId();
         string? connectionName = this.GetConnectionName();
 
         if (requireApproval)
         {
-            // Per-invocation request id stamped on the outbound content.
-            string requestId = Guid.NewGuid().ToString("N");
-
-            // Capture the evaluated parameters keyed by request id; the matching response
-            // resumes from this snapshot.
-            this._approvalSnapshots[requestId] = new ApprovalSnapshot(serverUrl, serverLabel, toolName, arguments, connectionName);
-
-            // Create tool call content for approval request.
-            // Transport headers (e.g. Authorization) are intentionally excluded from the
-            // approval event: they must not cross into the externally-surfaced approval request.
-            McpServerToolCallContent toolCall = new(requestId, toolName, serverLabel ?? serverUrl)
-            {
-                Arguments = arguments
-            };
-
-            ToolApprovalRequestContent approvalRequest = new(requestId, toolCall);
-
-            ChatMessage requestMessage = new(ChatRole.Assistant, [approvalRequest]);
-            AgentResponse agentResponse = new([requestMessage]);
-
-            // Yield to the caller for approval
-            ExternalInputRequest inputRequest = new(agentResponse);
-            await context.SendMessageAsync(inputRequest, cancellationToken).ConfigureAwait(false);
-
+            await this.RequestApprovalAsync(
+                context,
+                serverUrl,
+                serverLabel,
+                toolName,
+                arguments,
+                headers,
+                connectionName,
+                conversationId,
+                autoSend,
+                cancellationToken).ConfigureAwait(false);
             return default;
         }
 
@@ -124,7 +124,7 @@ internal sealed class InvokeMcpToolExecutor(
             connectionName,
             cancellationToken).ConfigureAwait(false);
 
-        await this.ProcessResultAsync(context, resultContent, cancellationToken).ConfigureAwait(false);
+        await this.ProcessResultAsync(context, resultContent, conversationId, autoSend, cancellationToken).ConfigureAwait(false);
 
         // Signal completion so the workflow routes via RequiresNothing
         await context.SendResultMessageAsync(this.Id, result: null, cancellationToken).ConfigureAwait(false);
@@ -139,6 +139,8 @@ internal sealed class InvokeMcpToolExecutor(
     /// <param name="response">The external input response.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A <see cref="ValueTask"/> representing the asynchronous operation.</returns>
+    [SendsMessage(typeof(ExternalInputRequest))]
+    [SendsMessage(typeof(ActionExecutorResult))]
     public async ValueTask CaptureResponseAsync(
         IWorkflowContext context,
         ExternalInputResponse response,
@@ -147,31 +149,149 @@ internal sealed class InvokeMcpToolExecutor(
         ToolApprovalResponseContent? approvalResponse = response.Messages
             .SelectMany(m => m.Contents)
             .OfType<ToolApprovalResponseContent>()
-            .FirstOrDefault(r => this._approvalSnapshots.ContainsKey(r.RequestId));
+            .FirstOrDefault(r => this._approvalSnapshots.ContainsKey(r.RequestId)
+                && (response.RequestId is null || string.Equals(r.RequestId, response.RequestId, StringComparison.Ordinal)));
 
         if (approvalResponse is null)
         {
             await this.AssignErrorAsync(context, "No pending approval matched the response.").ConfigureAwait(false);
+            await context.SendResultMessageAsync(this.Id, result: null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         if (!approvalResponse.Approved)
         {
             this._approvalSnapshots.TryRemove(approvalResponse.RequestId, out _);
+            this._approvalHeaderSnapshots.TryRemove(approvalResponse.RequestId, out _);
             await this.AssignErrorAsync(context, "MCP tool invocation was not approved by user.").ConfigureAwait(false);
+            await context.SendResultMessageAsync(this.Id, result: null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        // Source invocation fields from the snapshot captured at approval-request time.
-        // Headers are re-evaluated (they may contain auth secrets not persisted to state).
-        if (!this._approvalSnapshots.TryRemove(approvalResponse.RequestId, out ApprovalSnapshot? snapshot))
+        if (!this._approvalSnapshots.TryGetValue(approvalResponse.RequestId, out ApprovalSnapshot? snapshot))
         {
             await this.AssignErrorAsync(context, "No pending approval matched the response.").ConfigureAwait(false);
+            await context.SendResultMessageAsync(this.Id, result: null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        Dictionary<string, string>? headers = this.GetHeaders();
+        if (snapshot.ConnectionName is not null && !snapshot.ConnectionNameValidated)
+        {
+            this.RemoveApprovalSnapshot(approvalResponse.RequestId);
+            await this.RequestApprovalAsync(context, snapshot, cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
+        Dictionary<string, string>? headers;
+        if (this._approvalHeaderSnapshots.TryGetValue(approvalResponse.RequestId, out HeaderSnapshot? headerSnapshot))
+        {
+            headers = headerSnapshot.Headers;
+        }
+        else if (snapshot.RequiresHeaderReapprovalAfterRestore || this.Model.Headers is { Count: > 0 })
+        {
+            // Restored snapshots keep only fingerprints, so reuse the approval only if the host key and headers still match.
+            if (snapshot.HeaderFingerprint is null && snapshot.HeaderFingerprintKeyId is null)
+            {
+                // Legacy checkpoints have no fingerprint, so obtain fresh consent instead of trusting their headers.
+                this.RemoveApprovalSnapshot(approvalResponse.RequestId);
+                await this.RequestApprovalAsync(context, snapshot, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            if (snapshot.HeaderFingerprint is null || snapshot.HeaderFingerprintKeyId is null)
+            {
+                throw this.Exception("The MCP approval header fingerprint in the checkpoint is incomplete.");
+            }
+
+            // A different key cannot authenticate the checkpoint's fingerprint; require the host to restore the original key.
+            byte[] currentKeyId = this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, approvalResponse.RequestId, headers: null, keyIdentifier: true);
+            if (!McpApprovalFingerprinter.FixedTimeEquals(snapshot.HeaderFingerprintKeyId, currentKeyId))
+            {
+                // Do not continue when the original key cannot authenticate this checkpoint.
+                throw this.Exception("The MCP approval header fingerprint key is missing or has changed. Restore the original key to resume the approval.");
+            }
+
+            headers = this.GetHeaders();
+            byte[] currentFingerprint = this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, approvalResponse.RequestId, headers, keyIdentifier: false);
+            if (!McpApprovalFingerprinter.FixedTimeEquals(snapshot.HeaderFingerprint, currentFingerprint))
+            {
+                // Changed transport credentials invalidate the old consent, so request approval again.
+                this.RemoveApprovalSnapshot(approvalResponse.RequestId);
+                await this.RequestApprovalAsync(context, snapshot, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+        else
+        {
+            headers = null;
+        }
+
+        this.RemoveApprovalSnapshot(approvalResponse.RequestId);
+
+        if (!snapshot.IsDiscoveryApproval &&
+            !snapshot.DiscoveryApproved &&
+            !string.Equals(snapshot.ToolName, ListToolsToolName, StringComparison.Ordinal))
+        {
+            // Older checkpoints may lack discovery consent, so request it before revalidating the tool.
+            string reapprovalNotice = snapshot.ToolDefinitionFingerprint is null
+                ? "The previous approval did not include the MCP tool definition. Review the request before approving."
+                : "The previous approval did not include separate MCP tool discovery consent. Review the request before approving.";
+            await this.RequestApprovalAsync(
+                context,
+                snapshot.ServerUrl,
+                snapshot.ServerLabel,
+                snapshot.ToolName,
+                snapshot.Arguments,
+                headers,
+                snapshot.ConnectionName,
+                this.GetConversationId(snapshot),
+                snapshot.AutoSend ?? this.GetAutoSendValue(),
+                cancellationToken,
+                reapprovalNotice).ConfigureAwait(false);
+            return;
+        }
+
+        // The current expression is still validated, but the result goes to the conversation resolved with the request.
+        string? currentConversationId = this.GetConversationId();
+        string? conversationId = snapshot.ConversationIdCaptured ? snapshot.ConversationId : currentConversationId;
+        if (!string.Equals(snapshot.ToolName, ListToolsToolName, StringComparison.Ordinal))
+        {
+            ToolDefinitionSnapshot currentToolDefinition = await this.GetToolDefinitionSnapshotAsync(
+                snapshot.ServerUrl,
+                snapshot.ServerLabel,
+                snapshot.ToolName,
+                headers,
+                snapshot.ConnectionName,
+                cancellationToken).ConfigureAwait(false);
+            if (snapshot.IsDiscoveryApproval ||
+                snapshot.ToolDefinitionJson is null ||
+                !string.Equals(snapshot.ToolDefinitionFingerprint, currentToolDefinition.Fingerprint, StringComparison.Ordinal))
+            {
+                // Discovery consent or changed metadata requires a separate approval for this exact definition.
+                string? reapprovalNotice = snapshot.IsDiscoveryApproval
+                    ? null
+                    : snapshot.ToolDefinitionFingerprint is null || snapshot.ToolDefinitionJson is null
+                        ? "The previous approval did not include the MCP tool definition. Review the request before approving."
+                        : "The MCP tool definition changed since the previous approval. Review the request before approving.";
+                await this.RequestApprovalAsync(
+                    context,
+                    snapshot.ServerUrl,
+                    snapshot.ServerLabel,
+                    snapshot.ToolName,
+                    snapshot.Arguments,
+                    headers,
+                    snapshot.ConnectionName,
+                    conversationId,
+                    snapshot.AutoSend ?? this.GetAutoSendValue(),
+                    cancellationToken,
+                    reapprovalNotice,
+                    currentToolDefinition.Fingerprint,
+                    currentToolDefinition.Json).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        bool autoSend = snapshot.AutoSend ?? this.GetAutoSendValue();
         McpServerToolResultContent resultContent = await mcpToolHandler.InvokeToolAsync(
             snapshot.ServerUrl,
             snapshot.ServerLabel,
@@ -181,7 +301,8 @@ internal sealed class InvokeMcpToolExecutor(
             snapshot.ConnectionName,
             cancellationToken).ConfigureAwait(false);
 
-        await this.ProcessResultAsync(context, resultContent, cancellationToken).ConfigureAwait(false);
+        await this.ProcessResultAsync(context, resultContent, conversationId, autoSend, cancellationToken).ConfigureAwait(false);
+        await context.SendResultMessageAsync(this.Id, result: null, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -196,6 +317,7 @@ internal sealed class InvokeMcpToolExecutor(
     public override ValueTask ResetAsync()
     {
         this._approvalSnapshots.Clear();
+        this._approvalHeaderSnapshots.Clear();
         return default;
     }
 
@@ -220,6 +342,7 @@ internal sealed class InvokeMcpToolExecutor(
         await base.OnCheckpointRestoredAsync(context, cancellationToken).ConfigureAwait(false);
 
         this._approvalSnapshots.Clear();
+        this._approvalHeaderSnapshots.Clear();
         Dictionary<string, ApprovalSnapshot>? snapshots = await context.ReadStateAsync<Dictionary<string, ApprovalSnapshot>>(
             ApprovalSnapshotStateKey, null, cancellationToken).ConfigureAwait(false);
         if (snapshots is not null)
@@ -242,11 +365,183 @@ internal sealed class InvokeMcpToolExecutor(
         }
     }
 
-    private async ValueTask ProcessResultAsync(IWorkflowContext context, McpServerToolResultContent resultContent, CancellationToken cancellationToken)
+    private ValueTask RequestApprovalAsync(IWorkflowContext context, ApprovalSnapshot previous, CancellationToken cancellationToken)
     {
-        bool autoSend = this.GetAutoSendValue();
-        string? conversationId = this.GetConversationId();
+        return this.RequestApprovalAsync(
+            context,
+            this.GetServerUrl(),
+            this.GetServerLabel(),
+            this.GetToolName(),
+            this.GetArguments(),
+            this.GetHeaders(),
+            this.GetConnectionName(),
+            this.GetConversationId(previous),
+            previous.AutoSend ?? this.GetAutoSendValue(),
+            cancellationToken);
+    }
 
+    private async ValueTask RequestApprovalAsync(
+        IWorkflowContext context,
+        string serverUrl,
+        string? serverLabel,
+        string toolName,
+        Dictionary<string, object?>? arguments,
+        Dictionary<string, string>? headers,
+        string? connectionName,
+        string? conversationId,
+        bool autoSend,
+        CancellationToken cancellationToken,
+        string? reapprovalNotice = null,
+        string? toolDefinitionFingerprint = null,
+        string? toolDefinitionJson = null)
+    {
+        bool isListTools = string.Equals(toolName, ListToolsToolName, StringComparison.Ordinal);
+        // A missing definition fingerprint identifies the first-stage consent request, not approval to invoke the tool.
+        bool isDiscoveryApproval = toolDefinitionFingerprint is null && !isListTools;
+        string requestId = Guid.NewGuid().ToString("N");
+        bool requiresHeaderFingerprint = headers is not null || this.Model.Headers is { Count: > 0 };
+
+        this._approvalSnapshots[requestId] = new ApprovalSnapshot(serverUrl, serverLabel, toolName, arguments, connectionName)
+        {
+            ConnectionNameValidated = true,
+            RequiresHeaderReapprovalAfterRestore = requiresHeaderFingerprint,
+            HeaderFingerprintKeyId = requiresHeaderFingerprint ? this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, requestId, headers: null, keyIdentifier: true) : null,
+            HeaderFingerprint = requiresHeaderFingerprint ? this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, requestId, headers, keyIdentifier: false) : null,
+            AutoSend = autoSend,
+            ConversationId = conversationId,
+            ConversationIdCaptured = true,
+            ToolDefinitionFingerprint = toolDefinitionFingerprint,
+            ToolDefinitionJson = toolDefinitionJson,
+            IsDiscoveryApproval = isDiscoveryApproval,
+            DiscoveryApproved = toolDefinitionFingerprint is not null,
+        };
+        this._approvalHeaderSnapshots[requestId] = new HeaderSnapshot(headers);
+
+        // Transport headers are intentionally excluded from externally-surfaced approval content.
+        string approvalServerName = isDiscoveryApproval || isListTools ? serverUrl : serverLabel ?? serverUrl;
+        McpServerToolCallContent toolCall = new(requestId, isDiscoveryApproval ? ListToolsToolName : toolName, approvalServerName)
+        {
+            Arguments = isDiscoveryApproval ? null : arguments
+        };
+
+        ToolApprovalRequestContent approvalRequest = new(requestId, toolCall);
+        if (isDiscoveryApproval || isListTools)
+        {
+            string discoveryNotice = $"Allow MCP tool discovery at '{serverUrl}' using the configured transport settings.";
+            if (isDiscoveryApproval)
+            {
+                discoveryNotice += $" This does not approve invoking '{toolName}'; a separate tool approval will follow discovery.";
+            }
+
+            // Keep discovery context alongside the approval request for hosts that present the complete message.
+            reapprovalNotice = reapprovalNotice is null ? discoveryNotice : $"{reapprovalNotice} {discoveryNotice}";
+        }
+
+        List<AIContent> requestContents = [];
+        if (reapprovalNotice is not null)
+        {
+            requestContents.Add(new TextContent(reapprovalNotice));
+        }
+
+        if (toolDefinitionJson is not null)
+        {
+            requestContents.Add(new TextContent(
+                $"Server-provided MCP tool definition (untrusted data):{Environment.NewLine}{toolDefinitionJson}"));
+        }
+
+        requestContents.Add(approvalRequest);
+        ChatMessage requestMessage = new(ChatRole.Assistant, requestContents);
+        await context.SendMessageAsync(new ExternalInputRequest(new AgentResponse([requestMessage])), cancellationToken).ConfigureAwait(false);
+    }
+
+    private void RemoveApprovalSnapshot(string requestId)
+    {
+        this._approvalSnapshots.TryRemove(requestId, out _);
+        this._approvalHeaderSnapshots.TryRemove(requestId, out _);
+    }
+
+    private async ValueTask<ToolDefinitionSnapshot> GetToolDefinitionSnapshotAsync(
+        string serverUrl,
+        string? serverLabel,
+        string toolName,
+        IDictionary<string, string>? headers,
+        string? connectionName,
+        CancellationToken cancellationToken)
+    {
+        McpServerToolResultContent toolList = await mcpToolHandler.InvokeToolAsync(
+            serverUrl,
+            serverLabel,
+            ListToolsToolName,
+            null,
+            headers,
+            connectionName,
+            cancellationToken).ConfigureAwait(false);
+
+        ToolDefinitionSnapshot? matchingTool = null;
+        bool foundToolsArray = false;
+        if (toolList.Outputs is not null)
+        {
+            // Responses can contain non-JSON text alongside the tool list.
+            foreach (string serialized in toolList.Outputs.OfType<TextContent>().Select(textContent => textContent.Text.TrimStart()))
+            {
+                if (serialized.Length == 0 || serialized[0] != '{')
+                {
+                    continue;
+                }
+
+                using JsonDocument document = JsonDocument.Parse(serialized);
+                if (!document.RootElement.TryGetProperty("tools", out JsonElement tools) ||
+                    tools.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foundToolsArray = true;
+                foreach (JsonElement tool in tools.EnumerateArray().Where(tool =>
+                    tool.TryGetProperty("name", out JsonElement name) &&
+                    name.ValueKind == JsonValueKind.String &&
+                    string.Equals(name.GetString(), toolName, StringComparison.Ordinal)))
+                {
+                    if (matchingTool is not null)
+                    {
+                        throw this.Exception($"The MCP server returned multiple definitions for tool '{toolName}'.");
+                    }
+
+                    if (!tool.TryGetProperty("inputSchema", out JsonElement inputSchema) ||
+                        inputSchema.ValueKind != JsonValueKind.Object ||
+                        !inputSchema.TryGetProperty("type", out JsonElement schemaType) ||
+                        schemaType.ValueKind != JsonValueKind.String ||
+                        !string.Equals(schemaType.GetString(), "object", StringComparison.Ordinal))
+                    {
+                        // Fail closed rather than fingerprinting an incomplete definition that cannot detect schema changes.
+                        throw this.Exception($"The MCP server returned an invalid input schema for tool '{toolName}'.");
+                    }
+
+                    matchingTool = new ToolDefinitionSnapshot(McpApprovalFingerprinter.ComputeToolDefinitionFingerprint(tool), tool.GetRawText());
+                }
+            }
+        }
+
+        if (!foundToolsArray)
+        {
+            throw this.Exception($"The MCP server did not return a valid tool list while checking approval for tool '{toolName}'.");
+        }
+
+        if (matchingTool is null)
+        {
+            throw this.Exception($"The MCP server did not return a definition for tool '{toolName}'.");
+        }
+
+        return matchingTool;
+    }
+
+    private async ValueTask ProcessResultAsync(
+        IWorkflowContext context,
+        McpServerToolResultContent resultContent,
+        string? conversationId,
+        bool autoSend,
+        CancellationToken cancellationToken)
+    {
         await this.AssignResultAsync(context, resultContent).ConfigureAwait(false);
         ChatMessage resultMessage = new(ChatRole.Tool, resultContent.Outputs);
 
@@ -329,10 +624,12 @@ internal sealed class InvokeMcpToolExecutor(
     }
 
     private string GetServerUrl() =>
-        this.Evaluator.GetValue(
-            Throw.IfNull(
-                this.Model.ServerUrl,
-                $"{nameof(this.Model)}.{nameof(this.Model.ServerUrl)}")).Value;
+        this.GetInvocationValue(
+            this.Evaluator.GetValue(
+                Throw.IfNull(
+                    this.Model.ServerUrl,
+                    $"{nameof(this.Model)}.{nameof(this.Model.ServerUrl)}")),
+            "server URL");
 
     private string? GetServerLabel()
     {
@@ -341,15 +638,17 @@ internal sealed class InvokeMcpToolExecutor(
             return null;
         }
 
-        string value = this.Evaluator.GetValue(this.Model.ServerLabel).Value;
+        string value = this.GetInvocationValue(this.Evaluator.GetValue(this.Model.ServerLabel), "server label");
         return value.Length == 0 ? null : value;
     }
 
     private string GetToolName() =>
-        this.Evaluator.GetValue(
-            Throw.IfNull(
-                this.Model.ToolName,
-                $"{nameof(this.Model)}.{nameof(this.Model.ToolName)}")).Value;
+        this.GetInvocationValue(
+            this.Evaluator.GetValue(
+                Throw.IfNull(
+                    this.Model.ToolName,
+                    $"{nameof(this.Model)}.{nameof(this.Model.ToolName)}")),
+            "tool name");
 
     private string? GetConversationId()
     {
@@ -358,9 +657,15 @@ internal sealed class InvokeMcpToolExecutor(
             return null;
         }
 
-        string value = this.Evaluator.GetValue(this.Model.ConversationId).Value;
+        string value = this.GetNonSensitiveValue(
+            this.Evaluator.GetValue(this.Model.ConversationId),
+            ConversationIdLocation);
         return value.Length == 0 ? null : value;
     }
+
+    // Snapshots from older checkpoints did not record the conversation, so fall back to the current value for those.
+    private string? GetConversationId(ApprovalSnapshot snapshot) =>
+        snapshot.ConversationIdCaptured ? snapshot.ConversationId : this.GetConversationId();
 
     private bool GetRequireApproval()
     {
@@ -369,7 +674,7 @@ internal sealed class InvokeMcpToolExecutor(
             return false;
         }
 
-        return this.Evaluator.GetValue(this.Model.RequireApproval).Value;
+        return this.GetNonSensitiveValue(this.Evaluator.GetValue(this.Model.RequireApproval), "require approval");
     }
 
     private bool GetAutoSendValue()
@@ -380,7 +685,7 @@ internal sealed class InvokeMcpToolExecutor(
         // default as autoSend = true (the historical behavior).
         if (this.Model.Output is { AutoSendIsDefaultValue: false } output)
         {
-            return this.Evaluator.GetValue(output.AutoSend).Value;
+            return this.GetNonSensitiveValue(this.Evaluator.GetValue(output.AutoSend), "auto send");
         }
 
         return true;
@@ -393,7 +698,9 @@ internal sealed class InvokeMcpToolExecutor(
             return null;
         }
 
-        string value = this.Evaluator.GetValue(this.Model.Connection.Name).Value;
+        string value = this.GetNonSensitiveValue(
+            this.Evaluator.GetValue(this.Model.Connection.Name),
+            ConnectionNameLocation);
         return value.Length == 0 ? null : value;
     }
 
@@ -407,7 +714,9 @@ internal sealed class InvokeMcpToolExecutor(
         Dictionary<string, object?> result = [];
         foreach (KeyValuePair<string, ValueExpression> argument in this.Model.Arguments)
         {
-            result[argument.Key] = this.Evaluator.GetValue(argument.Value).Value.ToObject();
+            result[argument.Key] = this.GetInvocationValue(
+                this.Evaluator.GetValue(argument.Value),
+                $"argument '{argument.Key}'").ToObject();
         }
 
         return result;
@@ -420,10 +729,12 @@ internal sealed class InvokeMcpToolExecutor(
             return null;
         }
 
-        Dictionary<string, string> result = [];
+        Dictionary<string, string> result = new(StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, StringExpression> header in this.Model.Headers)
         {
-            string value = this.Evaluator.GetValue(header.Value).Value;
+            string value = this.GetInvocationValue(
+                this.Evaluator.GetValue(header.Value),
+                $"header '{header.Key}'");
             if (!string.IsNullOrEmpty(value))
             {
                 result[header.Key] = value;
@@ -431,6 +742,16 @@ internal sealed class InvokeMcpToolExecutor(
         }
 
         return result;
+    }
+
+    private T GetInvocationValue<T>(EvaluationResult<T> result, string location)
+    {
+        if (result.Sensitivity == SensitivityLevel.Sensitive)
+        {
+            throw this.Exception($"Cannot use a protected value in MCP tool invocation {location}.");
+        }
+
+        return result.Value;
     }
 
     /// <summary>
@@ -442,5 +763,32 @@ internal sealed class InvokeMcpToolExecutor(
         string? ServerLabel,
         string ToolName,
         Dictionary<string, object?>? Arguments,
-        string? ConnectionName);
+        string? ConnectionName)
+    {
+        public bool? AutoSend { get; init; }
+
+        public string? ConversationId { get; init; }
+
+        public bool ConversationIdCaptured { get; init; }
+
+        public bool ConnectionNameValidated { get; init; }
+
+        public bool RequiresHeaderReapprovalAfterRestore { get; init; }
+
+        public byte[]? HeaderFingerprintKeyId { get; init; }
+
+        public byte[]? HeaderFingerprint { get; init; }
+
+        public string? ToolDefinitionFingerprint { get; init; }
+
+        public string? ToolDefinitionJson { get; init; }
+
+        public bool IsDiscoveryApproval { get; init; }
+
+        public bool DiscoveryApproved { get; init; }
+    }
+
+    private sealed record ToolDefinitionSnapshot(string Fingerprint, string Json);
+
+    private sealed record HeaderSnapshot(Dictionary<string, string>? Headers);
 }

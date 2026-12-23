@@ -1,0 +1,43 @@
+{
+  "tag": "python-1.29.0",
+  "packages": {
+    "agent-framework": "1.29.0",
+    "agent-framework-ag-ui": "1.9.0",
+    "agent-framework-claude": "1.0.0b261218",
+    "agent-framework-core": "1.29.0",
+    "agent-framework-foundry-hosting-responses": "1.0.0rc2",
+    "agent-framework-hosting-mcp": "1.0.0a261218",
+    "agent-framework-hyperlight": "1.0.0b261218",
+    "agent-framework-openai": "1.19.1",
+    "agent-framework-tools": "1.0.0b261218"
+  },
+  "smoke_imports": {
+    "agent-framework": [
+      "agent_framework:Agent"
+    ],
+    "agent-framework-ag-ui": [
+      "agent_framework.ag_ui:AgentFrameworkAgent"
+    ],
+    "agent-framework-claude": [
+      "agent_framework.anthropic:ClaudeAgent"
+    ],
+    "agent-framework-core": [
+      "agent_framework:Message"
+    ],
+    "agent-framework-foundry-hosting-responses": [
+      "agent_framework.foundry:ResponsesHostServer"
+    ],
+    "agent-framework-hosting-mcp": [
+      "agent_framework_hosting_mcp:AgentMCPTool"
+    ],
+    "agent-framework-hyperlight": [
+      "agent_framework.hyperlight:HyperlightCodeActProvider"
+    ],
+    "agent-framework-openai": [
+      "agent_framework.openai:OpenAIChatClient"
+    ],
+    "agent-framework-tools": [
+      "agent_framework.tools:LocalShellTool"
+    ]
+  }
+}

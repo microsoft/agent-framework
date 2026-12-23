@@ -11,9 +11,15 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 builder.Services.AddAGUIServer();
 
 // WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
+// make sure to also register an IsolationKeyProvider to scope sessions by principal in multi-user
 // deployments, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
+//
+// This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication
+// and enforce endpoint authorization, for example with MapAGUIServer(...).RequireAuthorization().
+// For claims-based isolation of persisted sessions, call builder.Services.AddHttpContextAccessor()
+// and builder.Services.UseClaimsBasedAgentIsolation(), using a claim that uniquely identifies each caller.
+// See the AG-UI samples README's "Security considerations" for configuration and client requirements.
 
 WebApplication app = builder.Build();
 

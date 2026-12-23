@@ -5,6 +5,10 @@
 from __future__ import annotations
 
 import inspect
+import json
+import math
+from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -266,6 +270,25 @@ class TestReturnTypeCoercion:
         assert result.reason == "all good"
 
     @pytest.mark.asyncio
+    async def test_dict_with_passed_and_score_keeps_score(self):
+        @evaluator
+        def passed_with_score(response: str) -> dict:
+            return {"passed": True, "score": 0.3}
+
+        result = await passed_with_score(_make_item())  # type: ignore[misc]  # pyrefly: ignore[not-async]  # ty: ignore[invalid-await]
+        assert result.passed is True
+        assert result.score == 0.3
+
+    @pytest.mark.asyncio
+    async def test_dict_with_score_and_string_passed_raises(self):
+        @evaluator
+        def bad_passed_with_score(response: str) -> dict:
+            return {"score": 0.1, "passed": "false", "reason": "judge said no"}
+
+        with pytest.raises(TypeError, match="non-boolean 'passed' value: 'false'"):
+            await bad_passed_with_score(_make_item())  # type: ignore[misc]  # pyrefly: ignore[not-async]  # ty: ignore[invalid-await]
+
+    @pytest.mark.asyncio
     async def test_check_result_passthrough(self):
         @evaluator
         def returns_check_result(response: str) -> CheckResult:
@@ -365,7 +388,7 @@ class TestErrorHandling:
         # Should return an awaitable
         assert inspect.isawaitable(result)
         check_result = await result
-        assert check_result.passed is True  # ty: ignore[unresolved-attribute]
+        assert check_result.passed is True  # ty: ignore[missing-attribute]
 
 
 # ---------------------------------------------------------------------------
@@ -528,7 +551,7 @@ class TestAutoWrapEvalChecks:
 
 
 def _make_tool_call_item(
-    calls: list[tuple[str, dict | None]],
+    calls: list[tuple[str, Any]],
     expected: list[ExpectedToolCall] | None = None,
 ) -> EvalItem:
     """Build an EvalItem with tool calls in the conversation."""
@@ -607,6 +630,88 @@ class TestToolCallArgsMatch:
         item = _make_tool_call_item(
             calls=[("get_weather", {"location": "LA"})],
             expected=[ExpectedToolCall("get_weather", {"location": "NYC"})],
+        )
+        result = tool_call_args_match(item)
+        assert result.passed is False
+        assert "args mismatch" in result.reason
+
+    @pytest.mark.parametrize("as_json", [False, True], ids=["dict", "json"])
+    @pytest.mark.parametrize(
+        "arguments, expected_passed",
+        [
+            pytest.param({"location": "NYC"}, False, id="missing"),
+            pytest.param({"location": "NYC", "units": None}, True, id="explicit-null"),
+            pytest.param({"location": "NYC", "units": "fahrenheit"}, False, id="non-null"),
+            pytest.param({"location": "NYC", "units": None, "days": 1}, True, id="extra-argument"),
+        ],
+    )
+    def test_null_argument_requires_key(self, arguments, expected_passed, as_json):
+        item = EvalItem(
+            conversation=[
+                Message(
+                    "assistant",
+                    [
+                        Content.from_function_call(
+                            "call_weather",
+                            "get_weather",
+                            arguments=json.dumps(arguments) if as_json else arguments,
+                        )
+                    ],
+                )
+            ],
+            expected_tool_calls=[ExpectedToolCall("get_weather", {"location": "NYC", "units": None})],
+        )
+
+        result = tool_call_args_match(item)
+
+        assert result.passed is expected_passed
+
+    def test_empty_expected_args_matches_none_actual_args(self):
+        item = _make_tool_call_item(
+            calls=[("get_weather", None)],
+            expected=[ExpectedToolCall("get_weather", {})],
+        )
+        result = tool_call_args_match(item)
+        assert result.passed is True
+
+    def test_empty_expected_args_matches_empty_actual_args(self):
+        item = _make_tool_call_item(
+            calls=[("get_weather", {})],
+            expected=[ExpectedToolCall("get_weather", {})],
+        )
+        result = tool_call_args_match(item)
+        assert result.passed is True
+
+    def test_empty_expected_args_matches_empty_string_actual_args(self):
+        item = _make_tool_call_item(
+            calls=[("get_weather", "")],
+            expected=[ExpectedToolCall("get_weather", {})],
+        )
+        result = tool_call_args_match(item)
+        assert result.passed is True
+
+    def test_empty_expected_args_does_not_match_invalid_json(self):
+        item = _make_tool_call_item(
+            calls=[("get_weather", "not-json")],
+            expected=[ExpectedToolCall("get_weather", {})],
+        )
+        result = tool_call_args_match(item)
+        assert result.passed is False
+        assert "args mismatch" in result.reason
+
+    def test_empty_expected_args_does_not_match_non_object_json(self):
+        item = _make_tool_call_item(
+            calls=[("get_weather", "[]")],
+            expected=[ExpectedToolCall("get_weather", {})],
+        )
+        result = tool_call_args_match(item)
+        assert result.passed is False
+        assert "args mismatch" in result.reason
+
+    def test_empty_expected_args_does_not_match_non_object_payload(self):
+        item = _make_tool_call_item(
+            calls=[("get_weather", [])],
+            expected=[ExpectedToolCall("get_weather", {})],
         )
         result = tool_call_args_match(item)
         assert result.passed is False
@@ -734,6 +839,42 @@ class TestPerItemResults:
         assert results.items[1].item_id == "1"
         assert results.items[1].input_text == "Q2"
         assert results.items[1].output_text == "R2"
+
+    @pytest.mark.asyncio
+    async def test_numeric_evaluator_scores_are_preserved(self):
+        @evaluator
+        def float_judge(response: str) -> float:
+            return 0.6
+
+        @evaluator
+        def dict_judge(response: str) -> dict:
+            return {"score": 0.3, "threshold": 0.2}
+
+        @evaluator
+        def bool_check(response: str) -> bool:
+            return True
+
+        results = await LocalEvaluator(float_judge, dict_judge, bool_check).evaluate([_make_item()])
+
+        scores = {s.name: s for s in results.items[0].scores}
+        assert scores["float_judge"].score == pytest.approx(0.6)
+        assert scores["float_judge"].passed is True
+        assert scores["dict_judge"].score == pytest.approx(0.3)
+        assert scores["dict_judge"].passed is True
+        # Boolean checks keep mapping to 1.0 / 0.0.
+        assert scores["bool_check"].score == 1.0
+
+    @pytest.mark.asyncio
+    async def test_numeric_evaluator_score_below_gate_raises(self):
+        @evaluator
+        def judge(response: str) -> float:
+            return 0.6
+
+        results = await LocalEvaluator(judge).evaluate([_make_item()])
+
+        results.assert_score_at_least(0.5)
+        with pytest.raises(EvalNotPassedError, match="judge=0.600"):
+            results.assert_score_at_least(0.8)
 
 
 # ---------------------------------------------------------------------------
@@ -873,7 +1014,7 @@ class TestToolCalledCheckModeAny:
         )
         check = tool_called_check("tool_a", "tool_b", mode="any")
         result = check(item)
-        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     async def test_any_mode_none_called(self):
         """mode='any' fails when no expected tools are called."""
@@ -885,8 +1026,8 @@ class TestToolCalledCheckModeAny:
         )
         check = tool_called_check("tool_a", "tool_b", mode="any")
         result = check(item)
-        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert "None of expected tools" in result.reason  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert "None of expected tools" in result.reason  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 class TestCoerceResultScoreError:
@@ -900,6 +1041,23 @@ class TestCoerceResultScoreError:
     def test_none_score_raises(self):
         with pytest.raises(TypeError, match="non-numeric 'score'"):
             _coerce_result({"score": None}, "test_check")
+
+    def test_non_boolean_passed_with_score_raises(self):
+        """Dict with score and non-boolean passed string raises TypeError (issue #10165)."""
+        with pytest.raises(TypeError, match="non-boolean 'passed' value: 'false'"):
+            _coerce_result({"score": 0.1, "passed": "false"}, "test_check")
+
+    def test_none_passed_with_score_raises(self):
+        """Dict with score and None passed raises TypeError."""
+        with pytest.raises(TypeError, match="non-boolean 'passed' value: None"):
+            _coerce_result({"score": 0.8, "passed": None}, "test_check")
+
+    def test_boolean_passed_with_score_respected(self):
+        """Valid boolean passed override is respected when score is present."""
+        result_false = _coerce_result({"score": 0.9, "passed": False}, "test_check")
+        assert result_false.passed is False
+        result_true = _coerce_result({"score": 0.1, "passed": True}, "test_check")
+        assert result_true.passed is True
 
 
 class TestBareCheckViaEvaluateAgent:
@@ -1188,6 +1346,56 @@ class TestAssertScoreAtLeast:
             parent.assert_score_at_least(0.5)
         # Offender from sub-result is surfaced.
         assert "0.200" in str(exc.value)
+
+    def test_evaluator_filter_missing_evaluator_raises(self) -> None:
+        results = _score_results(
+            [
+                EvalScoreResult(name="judge", score=0.9),
+                EvalScoreResult(name="relevance", score=0.85),
+            ],
+        )
+        with pytest.raises(EvalNotPassedError) as exc:
+            results.assert_score_at_least(0.8, evaluator="judeg")
+        msg = str(exc.value)
+        assert "No scores found for evaluator 'judeg'" in msg
+        assert "judge" in msg
+        assert "relevance" in msg
+
+    def test_evaluator_filter_empty_scores_raises(self) -> None:
+        results = _score_results([])
+        with pytest.raises(EvalNotPassedError) as exc:
+            results.assert_score_at_least(0.8, evaluator="relevance")
+        assert "No scores found for evaluator 'relevance'. Available evaluator(s): none" in str(exc.value)
+
+    def test_evaluator_filter_custom_msg_on_missing_evaluator(self) -> None:
+        results = _score_results([EvalScoreResult(name="judge", score=0.9)])
+        with pytest.raises(EvalNotPassedError) as exc:
+            results.assert_score_at_least(0.8, evaluator="missing", msg="Custom missing evaluator message")
+        assert str(exc.value) == "Custom missing evaluator message"
+
+    def test_evaluator_filter_matches_in_sub_results(self) -> None:
+        sub = _score_results([EvalScoreResult(name="sub_eval", score=0.85)])
+        parent = _score_results(
+            [EvalScoreResult(name="parent_eval", score=0.9)],
+            sub_results={"sub": sub},
+        )
+        # Should match "sub_eval" in sub-results and pass without error
+        parent.assert_score_at_least(0.8, evaluator="sub_eval")
+
+    def test_check_result_subclass_can_add_required_fields(self) -> None:
+        @dataclass
+        class LabelledCheckResult(CheckResult):
+            label: str
+
+        result = LabelledCheckResult(True, "ok", "check", "positive", score=0.7)
+        assert result.label == "positive"
+        assert result.score == 0.7
+
+    def test_nan_score_raises(self) -> None:
+        results = _score_results([EvalScoreResult(name="relevance", score=math.nan)])
+        with pytest.raises(EvalNotPassedError) as exc:
+            results.assert_score_at_least(0.5)
+        assert "relevance=nan" in str(exc.value)
 
 
 class TestAssertNoFailedItems:

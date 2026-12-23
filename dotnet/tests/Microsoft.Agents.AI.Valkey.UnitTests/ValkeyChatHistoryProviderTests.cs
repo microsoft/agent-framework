@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using Moq;
 using Valkey.Glide;
 
@@ -122,6 +123,30 @@ public sealed class ValkeyChatHistoryProviderTests
         Assert.Equal("custom_key", keys[0]);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Constructor_NonPositiveMaxMessages_ThrowsArgumentOutOfRangeException(int maxMessages)
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ValkeyChatHistoryProvider(
+                CreateMockConnection().Object,
+                _ => new ValkeyChatHistoryProvider.State("conv-1"),
+                new ValkeyChatHistoryProviderOptions { MaxMessages = maxMessages }));
+    }
+
+    [Fact]
+    public void Constructor_NegativeMaxMessagesToRetrieve_ThrowsArgumentOutOfRangeException()
+    {
+        // Act & Assert
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ValkeyChatHistoryProvider(
+                CreateMockConnection().Object,
+                _ => new ValkeyChatHistoryProvider.State("conv-1"),
+                new ValkeyChatHistoryProviderOptions { MaxMessagesToRetrieve = -1 }));
+    }
+
     // --- ProvideChatHistoryAsync tests ---
 
     [Fact]
@@ -154,6 +179,42 @@ public sealed class ValkeyChatHistoryProviderTests
     }
 
     [Fact]
+    public async Task ProvideChatHistoryAsync_MalformedMessage_LogsWarningAndReturnsRemainingHistoryAsync()
+    {
+        // Arrange
+        var db = new Mock<IDatabase>();
+        db.Setup(d => d.ListRangeAsync(It.IsAny<ValkeyKey>(), 0, -1))
+            .ReturnsAsync(
+            [
+                "{",
+                JsonSerializer.Serialize(new ChatMessage(ChatRole.Assistant, "stored message")),
+            ]);
+        var logger = new Mock<ILogger>();
+        var loggerFactory = new Mock<ILoggerFactory>();
+        loggerFactory.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+        var provider = new ValkeyChatHistoryProvider(
+            CreateMockConnection(db).Object,
+            _ => new ValkeyChatHistoryProvider.State("conv-1"),
+            loggerFactory: loggerFactory.Object);
+        var context = TestHelpers.CreateChatHistoryInvokingContext([new ChatMessage(ChatRole.User, "new request")]);
+
+        // Act
+        var result = await provider.InvokingAsync(context);
+
+        // Assert
+        Assert.Collection(result,
+            message => Assert.Equal("stored message", message.Text),
+            message => Assert.Equal("new request", message.Text));
+        logger.Verify(l => l.Log(
+            LogLevel.Warning,
+            It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((state, _) => state.ToString()!.Contains("Skipping malformed message", StringComparison.Ordinal)),
+            It.IsAny<JsonException>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once());
+    }
+
+    [Fact]
     public async Task ProvideChatHistoryAsync_WithMaxMessagesToRetrieve_UsesRangeQueryAsync()
     {
         // Arrange
@@ -174,6 +235,30 @@ public sealed class ValkeyChatHistoryProviderTests
         // Assert — should use -5, -1 range
         dbMock.Verify(d => d.ListRangeAsync(
             It.IsAny<ValkeyKey>(), -5, -1), Times.Once);
+    }
+
+    [Fact]
+    public async Task ProvideChatHistoryAsync_WithZeroMaxMessagesToRetrieve_ReturnsNoHistoryAsync()
+    {
+        // Arrange
+        var dbMock = new Mock<IDatabase>();
+        dbMock.Setup(d => d.ListRangeAsync(It.IsAny<ValkeyKey>(), It.IsAny<long>(), It.IsAny<long>()))
+            .ReturnsAsync([JsonSerializer.Serialize(new ChatMessage(ChatRole.Assistant, "stored"))]);
+
+        var provider = new ValkeyChatHistoryProvider(
+            CreateMockConnection(dbMock).Object,
+            _ => new ValkeyChatHistoryProvider.State("conv-1"),
+            new ValkeyChatHistoryProviderOptions { MaxMessagesToRetrieve = 0 });
+
+        var context = TestHelpers.CreateChatHistoryInvokingContext();
+
+        // Act
+        var result = await provider.InvokingAsync(context);
+
+        // Assert — LRANGE key 0 -1 would return the whole list, so no range query is made
+        Assert.DoesNotContain(result, m => m.Text == "stored");
+        dbMock.Verify(d => d.ListRangeAsync(
+            It.IsAny<ValkeyKey>(), It.IsAny<long>(), It.IsAny<long>()), Times.Never);
     }
 
     [Fact]

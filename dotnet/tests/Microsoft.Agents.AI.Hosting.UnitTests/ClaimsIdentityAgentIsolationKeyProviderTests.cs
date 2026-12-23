@@ -4,6 +4,7 @@ using System;
 using System.Security.Claims;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Moq;
 
 namespace Microsoft.Agents.AI.Hosting.UnitTests;
@@ -42,14 +43,14 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
     }
 
     /// <summary>
-    /// Verify that constructor accepts null IHttpContextAccessor.
+    /// Verify that the constructor requires an HTTP context accessor.
     /// </summary>
     [Fact]
-    public void Constructor_WithNullHttpContextAccessor_DoesNotThrow()
+    public void Constructor_WithNullHttpContextAccessor_Throws()
     {
-        // Act & Assert - should not throw
-        var provider = new ClaimsIdentityAgentIsolationKeyProvider(httpContextAccessor: null);
-        Assert.NotNull(provider);
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>("httpContextAccessor", () =>
+            new ClaimsIdentityAgentIsolationKeyProvider(httpContextAccessor: null!));
     }
 
     /// <summary>
@@ -92,6 +93,21 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
     }
 
     #endregion
+
+    [Fact]
+    public void UseClaimsBasedAgentIsolation_WithoutHttpContextAccessor_ThrowsOnResolution()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.UseClaimsBasedAgentIsolation();
+        using ServiceProvider serviceProvider = services.BuildServiceProvider();
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => serviceProvider.GetRequiredService<IsolationKeyProvider>());
+
+        // Assert
+        Assert.Contains(typeof(IHttpContextAccessor).FullName!, exception.Message, StringComparison.Ordinal);
+    }
 
     #region GetIsolationKeyAsync Tests
 
@@ -150,6 +166,24 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
         Assert.Equal(CustomClaimValue, result);
     }
 
+    [Fact]
+    public async Task GetIsolationKeyAsync_OptionsChangedAfterConstruction_UsesOriginalClaimTypeAsync()
+    {
+        // Arrange
+        this.SetupHttpContextWithIdentities(new ClaimsIdentity(
+            [new Claim(CustomClaimType, CustomClaimValue), new Claim(ClaimTypes.NameIdentifier, TestUserId)],
+            TestAuthenticationType));
+        var options = new ClaimsIdentityAgentIsolationKeyProviderOptions { ClaimType = CustomClaimType };
+        var provider = new ClaimsIdentityAgentIsolationKeyProvider(this._httpContextAccessorMock.Object, options);
+
+        // Act
+        options.ClaimType = ClaimTypes.NameIdentifier;
+        string? result = await provider.GetIsolationKeyAsync();
+
+        // Assert
+        Assert.Equal(CustomClaimValue, result);
+    }
+
     /// <summary>
     /// Verify that GetIsolationKeyAsync returns null when the specified claim is missing.
     /// </summary>
@@ -168,30 +202,17 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
     }
 
     /// <summary>
-    /// Verify behavior when HttpContextAccessor returns null HttpContext.
+    /// Verify that GetIsolationKeyAsync returns null without an HTTP context or a primary identity.
     /// </summary>
-    [Fact]
-    public async Task GetIsolationKeyAsyncReturnsNullWhenHttpContextNullAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetIsolationKeyAsyncReturnsNullWhenHttpContextOrIdentityMissingAsync(bool hasHttpContext)
     {
         // Arrange
-        this._httpContextAccessorMock.Setup(x => x.HttpContext).Returns((HttpContext?)null);
+        HttpContext? httpContext = hasHttpContext ? new DefaultHttpContext { User = new ClaimsPrincipal() } : null;
+        this._httpContextAccessorMock.Setup(x => x.HttpContext).Returns(httpContext);
         var provider = new ClaimsIdentityAgentIsolationKeyProvider(this._httpContextAccessorMock.Object);
-
-        // Act
-        string? result = await provider.GetIsolationKeyAsync();
-
-        // Assert
-        Assert.Null(result);
-    }
-
-    /// <summary>
-    /// Verify behavior when HttpContextAccessor itself is null.
-    /// </summary>
-    [Fact]
-    public async Task GetIsolationKeyAsyncReturnsNullWhenHttpContextAccessorNullAsync()
-    {
-        // Arrange
-        var provider = new ClaimsIdentityAgentIsolationKeyProvider(httpContextAccessor: null);
 
         // Act
         string? result = await provider.GetIsolationKeyAsync();
@@ -309,9 +330,61 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
         Assert.Null(result);
     }
 
+    /// <summary>
+    /// Verify that the configured claim is not read from an unauthenticated identity attached to an
+    /// authenticated principal whose authenticated identity lacks that claim.
+    /// </summary>
+    [Fact]
+    public async Task GetIsolationKeyAsyncIgnoresClaimOnUnauthenticatedSecondaryIdentityAsync()
+    {
+        // Arrange
+        var authenticatedIdentity = new ClaimsIdentity([new Claim("other-claim", "value")], TestAuthenticationType);
+        var unauthenticatedIdentity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "other-user")]);
+        this.SetupHttpContextWithIdentities(authenticatedIdentity, unauthenticatedIdentity);
+        var provider = new ClaimsIdentityAgentIsolationKeyProvider(this._httpContextAccessorMock.Object);
+
+        // Act
+        string? result = await provider.GetIsolationKeyAsync();
+
+        // Assert
+        Assert.Null(result);
+    }
+
+    /// <summary>
+    /// Verify that the authenticated identity's claim is used even when an unauthenticated identity
+    /// carrying a different value for the same claim type precedes it in the principal's claims.
+    /// </summary>
+    [Fact]
+    public async Task GetIsolationKeyAsyncPrefersAuthenticatedIdentityClaimOverUnauthenticatedIdentityAsync()
+    {
+        // Arrange - the primary identity is authenticated; the unauthenticated identity is ordered next,
+        // and a second authenticated identity carries the claim.
+        var primaryIdentity = new ClaimsIdentity([new Claim("other-claim", "value")], TestAuthenticationType);
+        var unauthenticatedIdentity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "other-user")]);
+        var secondaryAuthenticatedIdentity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, TestUserId)], "SecondAuth");
+        this.SetupHttpContextWithIdentities(primaryIdentity, unauthenticatedIdentity, secondaryAuthenticatedIdentity);
+        var provider = new ClaimsIdentityAgentIsolationKeyProvider(this._httpContextAccessorMock.Object);
+
+        // Act
+        string? result = await provider.GetIsolationKeyAsync();
+
+        // Assert
+        Assert.Equal(TestUserId, result);
+    }
+
     #endregion
 
     #region Helper Methods
+
+    private void SetupHttpContextWithIdentities(params ClaimsIdentity[] identities)
+    {
+        var httpContext = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(identities)
+        };
+
+        this._httpContextAccessorMock.Setup(x => x.HttpContext).Returns(httpContext);
+    }
 
     private void SetupHttpContextWithClaim(string claimType, string claimValue)
     {

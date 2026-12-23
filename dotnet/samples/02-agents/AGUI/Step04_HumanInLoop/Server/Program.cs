@@ -4,7 +4,6 @@ using System.ClientModel.Primitives;
 using System.ComponentModel;
 using Azure.Identity;
 using Microsoft.Agents.AI;
-using Microsoft.Agents.AI.Hosting;
 using Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
 using Microsoft.Extensions.AI;
 using OpenAI;
@@ -25,8 +24,14 @@ builder.Services.AddAGUIServer();
 builder.Services.AddKeyedSingleton<AgentSessionStore>("AGUIAssistant", new InMemoryAgentSessionStore());
 
 // WARNING: When session persistence is enabled, in a multi-user deployment you must also register an
-// AgentIsolationKeyProvider to scope sessions by principal, e.g.:
+// IsolationKeyProvider to scope sessions by principal, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
+//
+// This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication
+// and enforce endpoint authorization, for example with MapAGUIServer(...).RequireAuthorization().
+// For claims-based isolation of persisted sessions, call builder.Services.AddHttpContextAccessor()
+// and builder.Services.UseClaimsBasedAgentIsolation(), using a claim that uniquely identifies each caller.
+// See the AG-UI samples README's "Security considerations" for configuration and client requirements.
 
 WebApplication app = builder.Build();
 

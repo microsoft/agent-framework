@@ -63,8 +63,10 @@ class FileSearchConfig:
     token-efficient RAG retrieval on follow-up turns for large documents.
 
     The caller is responsible for creating and managing the vector store and
-    the ``file_search`` tool. Use :meth:`from_openai` or :meth:`from_foundry`
-    factory methods for convenience.
+    the ``file_search`` tool, including scoping them to the intended users or
+    sharing group. Agent sessions do not isolate retrieval from a shared vector
+    store. Use :meth:`from_openai` or :meth:`from_foundry` factory methods for
+    convenience.
 
     Args:
         backend: A ``FileSearchBackend`` that handles file upload/delete
@@ -87,10 +89,12 @@ class FileSearchConfig:
         vector_store_id: str,
         file_search_tool: Any,
     ) -> FileSearchConfig:
-        """Create a config for OpenAI Responses API (``OpenAIChatClient``).
+        """Create a config for an ``OpenAIChatClient`` targeting the OpenAI API.
+
+        The backend uploads files with ``purpose="user_data"``.
 
         Args:
-            client: An ``AsyncOpenAI`` or ``AsyncAzureOpenAI`` client.
+            client: The ``AsyncOpenAI`` client from ``OpenAIChatClient.client``.
             vector_store_id: The ID of the vector store to upload to.
             file_search_tool: Tool from ``OpenAIChatClient.get_file_search_tool()``.
         """
