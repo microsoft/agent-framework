@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft. All rights reserved.
 
-"""Helpers shared by A2A package tests."""
+"""Helpers for A2A workflow tests."""
 
 from a2a.types import Role, Task
 
