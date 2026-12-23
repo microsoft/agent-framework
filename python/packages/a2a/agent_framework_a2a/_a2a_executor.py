@@ -23,6 +23,7 @@ from agent_framework._telemetry import mark_feature_used
 from typing_extensions import override
 
 from ._feature_usage import FeatureIndex
+from ._session_scope import caller_session_id
 from ._utils import get_uri_data
 
 logger = logging.getLogger("agent_framework.a2a")
@@ -55,6 +56,11 @@ class A2AExecutor(AgentExecutor):
     The executor supports executing an Agent or WorkflowAgent. It provides comprehensive
     error handling with task status updates and supports various content types including text,
     binary data, and URI-based content.
+
+    Each request runs in a session whose id is derived from the A2A ``contextId``. For an
+    authenticated caller, the id is scoped by the caller's tenant and user name, so another
+    caller reusing the same ``contextId`` cannot restore the caller's durable history.
+    Unauthenticated callers use the raw ``contextId``.
 
     Example:
         .. code-block:: python
@@ -223,7 +229,7 @@ class A2AExecutor(AgentExecutor):
         try:
             await updater.start_work()
 
-            session = self._agent.create_session(session_id=task.context_id)
+            session = self._agent.create_session(session_id=caller_session_id(context.call_context, task.context_id))
 
             run_kwargs = self._build_run_kwargs(context)
             if self._stream:

@@ -54,6 +54,8 @@ app = Starlette(
 )
 ```
 
+For authenticated callers, `A2AExecutor` scopes the agent session id by the caller's tenant and user name (see `_session_scope.py`); unauthenticated callers use the raw `contextId`.
+
 ## Import Path
 
 ```python
