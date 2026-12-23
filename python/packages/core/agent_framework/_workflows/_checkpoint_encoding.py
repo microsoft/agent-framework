@@ -51,6 +51,7 @@ import base64
 import io
 import logging
 import pickle  # nosec  # ruff:ignore[suspicious-pickle-import]
+import zoneinfo
 from enum import EnumMeta
 from typing import Any, cast
 
@@ -106,6 +107,8 @@ _BLOCKED_FRAMEWORK_GLOBAL_KEYS: frozenset[str] = frozenset({
     "agent_framework._workflows._checkpoint_encoding:_base64_to_unpickle",
     "agent_framework._workflows._checkpoint_encoding:decode_checkpoint_value",
     "agent_framework._workflows._checkpoint_encoding:encode_checkpoint_value",
+    "agent_framework._workflows._checkpoint_encoding:ZoneInfo",
+    "agent_framework._workflows._checkpoint_encoding:_ZONEINFO_TYPE",
 })
 
 # Built-in globals considered safe for checkpoint deserialization.
@@ -168,6 +171,10 @@ _RESTRICTED_TYPE_GLOBAL_KEYS: frozenset[str] = frozenset({
     # Protocol 2 pickles use Python 2's module name for the same global.
     "__builtin__:type",
 })
+
+_ZONEINFO_UNPICKLE_ATTRIBUTE = "_unpickle"
+_ZONEINFO_TYPE = zoneinfo.ZoneInfo
+_ZONEINFO_UNPICKLE_DESCRIPTOR = _ZONEINFO_TYPE.__dict__["_unpickle"]
 
 
 def _restricted_type(*args: Any, **kwargs: Any) -> Any:
@@ -263,6 +270,18 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
                     f"Checkpoint deserialization blocked for nested type '{type_key}'. "
                     f"Include the nested type in 'allowed_types' before loading the checkpoint."
                 )
+            return resolved
+
+        # ZoneInfo.__reduce__ uses this bound classmethod reconstruction hook.
+        # Permit only this exact stdlib type and hook when ZoneInfo is explicitly allowlisted.
+        if (
+            obj is _ZONEINFO_TYPE
+            and name == _ZONEINFO_UNPICKLE_ATTRIBUTE
+            and self._is_allowed_type(obj)
+            and getattr(resolved, "__self__", None) is _ZONEINFO_TYPE
+            and getattr(resolved, "__name__", None) == _ZONEINFO_UNPICKLE_ATTRIBUTE
+            and _ZONEINFO_TYPE.__dict__.get(_ZONEINFO_UNPICKLE_ATTRIBUTE) is _ZONEINFO_UNPICKLE_DESCRIPTOR
+        ):
             return resolved
 
         # enum.pickle_by_enum_name reconstructs a member with getattr(EnumClass, member_name).

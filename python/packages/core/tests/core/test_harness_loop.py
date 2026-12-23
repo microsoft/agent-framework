@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, Awaitable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -11,10 +11,13 @@ from pydantic import BaseModel
 
 from agent_framework import (
     Agent,
+    AgentBudget,
     AgentContext,
+    AgentLoopBudgetTimeoutError,
     AgentMiddleware,
     AgentModeProvider,
     AgentResponse,
+    AgentResponseUpdate,
     AgentSession,
     BackgroundTaskInfo,
     BackgroundTaskStatus,
@@ -45,6 +48,7 @@ from agent_framework._harness._loop import (
     AgentLoopMiddleware,
 )
 from agent_framework._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+from agent_framework.exceptions import AgentInvalidResponseException
 
 from .conftest import MockBaseChatClient
 
@@ -1539,6 +1543,760 @@ async def test_streaming_escape_hatch_stops_on_pending_approval() -> None:
     assert AgentLoopMiddleware._has_pending_approval_request(final) is True
 
 
+# region outer loop budget
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"max_tokens": -1},
+        {"current_tokens": True},
+        {"max_duration": float("inf")},
+        {"max_cost": 1.0},
+        {"current_cost": float("nan")},
+        {"costs_per_million": {"input_token_count": 1}},
+        {"costs_per_million": {"default": 1, "typo": 2}},
+        {"costs_per_million": {"default": -1}},
+        {"costs_per_million": {"default": 0}, "cost_for_usage": lambda _: 0},
+    ],
+)
+def test_loop_budget_rejects_invalid_configuration(settings: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        AgentBudget(**settings)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("seeded_budget", "reason"),
+    [
+        ({"max_tokens": 10, "current_tokens": 10}, "token_budget_exceeded"),
+        ({"max_cost": 2.0, "current_cost": 2.0, "costs_per_million": {"default": 1}}, "cost_budget_exceeded"),
+        ({"max_duration": 0, "max_tokens": 0}, "time_budget_exceeded"),
+    ],
+)
+async def test_loop_budget_exhausted_seed_skips_dispatch(
+    stream: bool, seeded_budget: dict[str, Any], reason: str
+) -> None:
+    client = RecordingChatClient()
+    provider = _TurnScopedRecordingProvider()
+    agent = Agent(client=client, context_providers=[provider])
+    budget = AgentBudget(**seeded_budget)
+    middleware = [AgentLoopMiddleware(always_continue, budget=budget)]
+
+    if stream:
+        response_stream = agent.run("start", stream=True, middleware=middleware)
+        assert [update async for update in response_stream] == []
+        result = await response_stream.get_final_response()
+    else:
+        result = await agent.run("start", middleware=middleware)
+
+    assert client.received_messages == []
+    assert provider.after_calls == 0
+    assert result.messages == []
+    assert result.usage_details is None
+    assert result.additional_properties["loop_exit_reason"] == reason
+    assert result.additional_properties["loop_budget"]["current_tokens"] == budget.current_tokens
+    assert result.additional_properties["loop_budget"]["current_cost"] == budget.current_cost
+    assert result.additional_properties["loop_budget"]["run_tokens"] == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("return_final_only", [False, True])
+async def test_loop_budget_counts_final_iterations_once_and_supports_reseeding(
+    stream: bool, return_final_only: bool
+) -> None:
+    client = MockBaseChatClient[ChatOptions[None]]()
+    usage: UsageDetails = {
+        "input_token_count": 100,
+        "output_token_count": 20,
+        "cache_read_input_token_count": 40,
+        "cache_creation_input_token_count": 10,
+        "reasoning_output_token_count": 5,
+    }
+    rates = {"default": 10.0, "output_token_count": 50.0, "cache_read_input_token_count": 1.0}
+    expected_cost = (50 * 10 + 15 * 50 + 40 + 10 * 10 + 5 * 10) / 1_000_000
+    first_budget = AgentBudget(max_tokens=250, current_tokens=10, current_cost=1, costs_per_million=rates)
+    rates["default"] = 100.0  # The first budget owns its own copy.
+    agent = Agent(client=client)
+    budget = first_budget
+
+    for rounds in (2, 1):
+        client.run_responses = [
+            ChatResponse(
+                messages=Message("assistant", [f"pass {index}"]), model=f"deployment-{index}", usage_details=usage
+            )
+            for index in range(rounds)
+        ]
+        client.streaming_responses = [
+            [
+                ChatResponseUpdate(
+                    contents=[Content.from_text(f"pass {index}"), Content.from_usage({"input_token_count": 1})],
+                    model=f"deployment-{index}",
+                ),
+                ChatResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")]),
+            ]
+            for index in range(rounds)
+        ]
+        middleware = [AgentLoopMiddleware(always_continue, return_final_only=return_final_only, budget=budget)]
+        if stream:
+            response_stream = agent.run("start", stream=True, middleware=middleware)
+            result = await response_stream.get_final_response()
+        else:
+            result = await agent.run("start", middleware=middleware)
+
+        assert result.model == f"deployment-{rounds - 1}"
+        assert result.usage_details is not None
+        assert result.usage_details["input_token_count"] == (100 if stream or return_final_only else 100 * rounds)
+        report = result.additional_properties["loop_budget"]
+        assert report["current_tokens"] == budget.current_tokens
+        assert report["current_cost"] == budget.current_cost
+        assert report["run_tokens"] == 120 * rounds
+        assert report["run_cost"] == pytest.approx(rounds * expected_cost)
+        assert result.additional_properties["loop_exit_reason"] == "token_budget_exceeded"
+        budget = AgentBudget(
+            max_tokens=370,
+            current_tokens=report["current_tokens"] + report["run_tokens"],
+            current_cost=report["current_cost"] + report["run_cost"],
+            costs_per_million=first_budget.costs_per_million,
+        )
+    assert client.call_count == 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_budget_prices_iteration_models_and_skips_judge_at_limit(stream: bool) -> None:
+    client = MockBaseChatClient[ChatOptions[None]]()
+    for model in ("cheap", "expensive"):
+        response = ChatResponse(
+            messages=Message("assistant", ["pass"]), model=model, usage_details={"total_token_count": 1}
+        )
+        client.run_responses.append(response)
+        client.streaming_responses.append(response.to_updates())
+    judge = RecordingChatClient(texts=["VERDICT: MORE"])
+    priced_models: list[str] = []
+
+    def price(response: AgentResponse) -> float:
+        assert response.model is not None
+        assert response.usage_details == {"total_token_count": 1}
+        priced_models.append(response.model)
+        return 0.25 if response.model == "cheap" else 0.75
+
+    budget = AgentBudget(max_cost=1.0, cost_for_usage=price)
+    loop = AgentLoopMiddleware.with_judge(judge, max_iterations=2, budget=budget)
+    agent = Agent(client=client, middleware=[loop])
+    result = await (agent.run("start", stream=True).get_final_response() if stream else agent.run("start"))
+
+    assert priced_models == ["cheap", "expensive"]
+    assert judge.call_count == 1
+    assert result.additional_properties["loop_exit_reason"] == "cost_budget_exceeded"
+    assert result.additional_properties["loop_budget"]["run_cost"] == 1.0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_budget_does_not_infer_a_missing_model(stream: bool) -> None:
+    client = RecordingChatClient()
+    calls: list[str | None] = []
+
+    def price(response: AgentResponse) -> float:
+        calls.append(response.model)
+        return 0.125
+
+    agent = Agent(
+        client=client,
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue,
+                max_iterations=1,
+                budget=AgentBudget(
+                    cost_for_usage=price,
+                ),
+            )
+        ],
+    )
+    result = await (agent.run("start", stream=True).get_final_response() if stream else agent.run("start"))
+    assert calls == [None]
+    assert result.additional_properties["loop_budget"]["run_tokens"] is None
+    assert result.additional_properties["loop_budget"]["run_cost"] == 0.125
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("usage", "settings", "error", "match"),
+    [
+        ({"total_token_count": None}, {"max_tokens": 10}, AgentInvalidResponseException, "max_tokens"),
+        ({}, {"max_tokens": 10}, AgentInvalidResponseException, "max_tokens"),
+        (
+            {"total_token_count": 20},
+            {"max_cost": 1.0, "costs_per_million": {"default": 1}},
+            AgentInvalidResponseException,
+            "max_cost",
+        ),
+        (
+            {"input_token_count": 1, "output_token_count": 2, "cache_read_input_token_count": 2},
+            {"costs_per_million": {"default": 1}},
+            AgentInvalidResponseException,
+            "subsets",
+        ),
+        (
+            {"total_token_count": 1},
+            {"cost_for_usage": lambda _: float("nan")},
+            ValueError,
+            "cost_for_usage result",
+        ),
+    ],
+)
+async def test_loop_budget_rejects_unusable_metering(
+    stream: bool, usage: UsageDetails, settings: dict[str, Any], error: type[Exception], match: str
+) -> None:
+    client = MockBaseChatClient[ChatOptions[None]](function_invocation_configuration={"enabled": False})
+    response = ChatResponse(messages=Message("assistant", ["pass"]), usage_details=usage)
+    client.run_responses.append(response)
+    client.streaming_responses.append(response.to_updates())
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(always_continue, budget=AgentBudget(**settings))])
+
+    if stream:
+        response_stream = agent.run("start", stream=True)
+        with pytest.raises(error, match=match) as raised:
+            await response_stream.get_final_response()
+        with pytest.raises(error, match=match) as repeated:
+            await response_stream.get_final_response()
+        assert repeated.value is raised.value
+    else:
+        with pytest.raises(error, match=match):
+            await agent.run("start")
+
+    assert client.call_count == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("inject_status", [False, True])
+async def test_loop_budget_optionally_adds_meter_status_to_next_iteration(stream: bool, inject_status: bool) -> None:
+    inputs: list[list[str]] = []
+
+    class CaptureInputs(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            inputs.append([message.text for message in context.messages if message.role == "user"])
+            await call_next()
+
+    client = MockBaseChatClient[ChatOptions[None]](function_invocation_configuration={"enabled": False})
+    for text in ("first", "second"):
+        response = ChatResponse(
+            messages=Message("assistant", [text]),
+            usage_details={"input_token_count": 10, "output_token_count": 10},
+        )
+        client.run_responses.append(response)
+        client.streaming_responses.append(response.to_updates())
+    budget = AgentBudget(
+        max_tokens=60,
+        max_cost=1,
+        current_tokens=5,
+        current_cost=0.1,
+        costs_per_million={"default": 1_000},
+        inject_status_message=inject_status,
+    )
+    agent = Agent(
+        client=client,
+        middleware=[AgentLoopMiddleware(always_continue, budget=budget, max_iterations=2), CaptureInputs()],
+    )
+    result = await agent.run("start", stream=True).get_final_response() if stream else await agent.run("start")
+
+    assert inputs[0] == ["start"]
+    status_messages = [text for text in inputs[1] if text.startswith("Loop budget:")]
+    if inject_status:
+        assert len(status_messages) == 1
+        assert status_messages[0].startswith("Loop budget: tokens 25 / 60; estimated cost 0.12 / 1;")
+    else:
+        assert status_messages == []
+    assert result.additional_properties["loop_budget"]["run_tokens"] == 40
+    assert result.additional_properties["loop_budget"]["run_cost"] == pytest.approx(0.04)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_budget_preserves_completed_approval_without_required_usage(stream: bool) -> None:
+    client = _ApprovalChatClient()
+    judge = RecordingChatClient()
+    agent = Agent(
+        client=client,
+        middleware=[
+            AgentLoopMiddleware.with_judge(judge, max_iterations=1, budget=AgentBudget(max_tokens=1, max_duration=5))
+        ],
+    )
+    if stream:
+        response_stream = agent.run("approve this", stream=True)
+        updates = [update async for update in response_stream]
+        assert [content.id for update in updates for content in update.user_input_requests] == ["call-1"]
+        result = await response_stream.get_final_response()
+    else:
+        result = await agent.run("approve this")
+    assert [content.id for content in result.user_input_requests] == ["call-1"]
+    assert client.call_count == 1
+    assert judge.call_count == 0
+    assert result.additional_properties["loop_budget"]["run_tokens"] is None
+    assert "loop_exit_reason" not in result.additional_properties
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_callback", [False, True])
+async def test_loop_budget_keeps_measured_spend_before_unmetered_approval(stream: bool, use_callback: bool) -> None:
+    client = MockBaseChatClient[ChatOptions[None]](function_invocation_configuration={"enabled": False})
+    responses = [
+        ChatResponse(
+            messages=Message("assistant", ["first iteration"]),
+            usage_details={"input_token_count": 2, "output_token_count": 1},
+        ),
+        ChatResponse(messages=Message("assistant", [_approval_request_content()])),
+    ]
+    client.run_responses.extend(responses)
+    client.streaming_responses.extend(response.to_updates() for response in responses)
+
+    def price(response: AgentResponse) -> float:
+        assert response.usage_details is not None
+        inputs = response.usage_details["input_token_count"]
+        assert inputs is not None
+        return inputs / 2
+
+    budget = AgentBudget(
+        max_tokens=10,
+        max_cost=2,
+        costs_per_million=None if use_callback else {"default": 1_000_000 / 3},
+        cost_for_usage=price if use_callback else None,
+    )
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(always_continue, budget=budget)])
+
+    result = await agent.run("start", stream=True).get_final_response() if stream else await agent.run("start")
+
+    assert [content.id for content in result.user_input_requests] == ["call-1"]
+    assert client.call_count == 2
+    snapshot = result.additional_properties["loop_budget"]
+    assert snapshot["run_tokens"] is None
+    assert snapshot["run_cost"] is None
+    assert snapshot["known_run_tokens"] == 3
+    assert snapshot["known_run_cost"] == pytest.approx(1.0)
+
+
+async def test_streaming_loop_budget_releases_only_finalized_approval() -> None:
+    client = MockBaseChatClient[ChatOptions[None]](function_invocation_configuration={"enabled": False})
+    original = _approval_request_content()
+    revised = Content.from_function_approval_request(
+        id="call-1",
+        function_call=Content.from_function_call(call_id="call-1", name="write_file", arguments={"path": "revised"}),
+    )
+    client.streaming_responses.append([
+        ChatResponseUpdate(role="assistant", message_id="approval", contents=[original]),
+        ChatResponseUpdate(role="assistant", message_id="approval", contents=[revised], merge_mode="replace"),
+    ])
+    agent = Agent(
+        client=client,
+        middleware=[AgentLoopMiddleware(always_continue, budget=AgentBudget(max_duration=5))],
+    )
+
+    response_stream = agent.run("start", stream=True)
+    requests = [request async for update in response_stream for request in update.user_input_requests]
+    result = await response_stream.get_final_response()
+
+    assert [request.to_dict() for request in requests] == [revised.to_dict()]
+    assert requests == result.user_input_requests
+
+
+async def test_streaming_loop_budget_uses_explicit_finalized_zero_over_missing_stream_usage() -> None:
+    class ExplicitZero(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                yield AgentResponseUpdate(contents=[Content.from_usage({"total_token_count": None})])
+
+            context.result = ResponseStream(
+                updates(), finalizer=lambda _: AgentResponse(usage_details={"total_token_count": 0})
+            )
+
+    agent = Agent(
+        client=RecordingChatClient(),
+        middleware=[
+            AgentLoopMiddleware(always_continue, max_iterations=1, budget=AgentBudget(max_tokens=10)),
+            ExplicitZero(),
+        ],
+    )
+    result = await agent.run("start", stream=True).get_final_response()
+
+    assert result.additional_properties["loop_budget"]["run_tokens"] == 0
+    assert result.additional_properties["loop_exit_reason"] == "iteration_cap_reached"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_budget_preserves_completed_session_when_deadline_expires_between_iterations(stream: bool) -> None:
+    client = RecordingChatClient(service_mode=True)
+    provider = _TurnScopedRecordingProvider()
+
+    async def next_message(**_: object) -> str:
+        await asyncio.sleep(0.25)
+        return "never dispatched"
+
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue, next_message=next_message, fresh_context=True, budget=AgentBudget(max_duration=0.2)
+            )
+        ],
+    )
+    session = agent.create_session()
+    if stream:
+        response_stream = agent.run("start", session=session, stream=True)
+        updates = [update async for update in response_stream]
+        assert all(update.role != "user" for update in updates)
+        result = await response_stream.get_final_response()
+    else:
+        result = await agent.run("start", session=session)
+
+    assert "never dispatched" not in result.text
+    assert client.call_count == 1
+    assert session.service_session_id == "conv-1"
+    assert provider.after_calls == 1
+    assert result.additional_properties["loop_exit_reason"] == "time_budget_exceeded"
+
+
+async def test_streaming_loop_budget_starts_on_first_consumption() -> None:
+    agent = Agent(
+        client=RecordingChatClient(texts=["completed"]),
+        middleware=[AgentLoopMiddleware(always_continue, max_iterations=1, budget=AgentBudget(max_duration=0.2))],
+    )
+    response_stream = await agent.run("start", stream=True)
+    await asyncio.sleep(0.25)
+    result = await response_stream.get_final_response()
+
+    assert result.text == "completed"
+    assert result.additional_properties["loop_exit_reason"] == "iteration_cap_reached"
+
+
+async def test_non_streaming_loop_budget_finishes_inflight_iteration_before_stopping() -> None:
+    client = MockBaseChatClient[ChatOptions[None]]()
+    client.run_responses.append(
+        ChatResponse(messages=Message("assistant", ["completed"]), usage_details={"total_token_count": 50})
+    )
+    judge = RecordingChatClient()
+
+    class SlowAgentMiddleware(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            await asyncio.sleep(0.15)
+            await call_next()
+
+    budget = AgentBudget(max_tokens=1, max_duration=0.1, max_cost=0.25, cost_for_usage=lambda _: 0.25)
+    agent = Agent(
+        client=client, middleware=[AgentLoopMiddleware.with_judge(judge, budget=budget), SlowAgentMiddleware()]
+    )
+    result = await agent.run("start")
+
+    assert client.call_count == 1
+    assert judge.call_count == 0
+    assert result.text == "completed"
+    assert result.additional_properties["loop_exit_reason"] == "time_budget_exceeded"
+    assert result.additional_properties["loop_budget"]["run_tokens"] == 50
+
+
+@pytest.mark.parametrize("stall", ["read", "finalizer", "consumer"])
+async def test_streaming_loop_budget_aborts_without_releasing_partial_approval(stall: str) -> None:
+    cleanup_calls = 0
+    finalizations = 0
+    pricing_calls: list[UsageDetails | None] = []
+    blocker = asyncio.Event()
+    provider = _TurnScopedRecordingProvider()
+
+    class SlowClient(RecordingChatClient):
+        def _stream(
+            self, messages: Sequence[Message], conversation_id: str | None = None
+        ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                self.call_count += 1
+                yield ChatResponseUpdate(
+                    contents=[Content.from_text("started"), Content.from_usage({"total_token_count": 2})]
+                )
+                if self.call_count == 1:
+                    return
+                yield ChatResponseUpdate(contents=[Content.from_usage({"total_token_count": 6}, merge_mode="replace")])
+                yield ChatResponseUpdate(
+                    response_id="consumer-stall" if stall == "consumer" else None,
+                    contents=[Content.from_usage({"total_token_count": 1})],
+                )
+                yield ChatResponseUpdate(contents=[_approval_request_content()])
+                if stall == "read":
+                    await blocker.wait()
+
+            async def _finalize(updates: Sequence[ChatResponseUpdate]) -> ChatResponse:
+                nonlocal finalizations
+                if self.call_count == 2 and stall == "finalizer":
+                    await blocker.wait()
+                finalizations += 1
+                return ChatResponse.from_updates(updates)
+
+            async def _cleanup() -> None:
+                nonlocal cleanup_calls
+                cleanup_calls += 1
+                if stall == "consumer" and response._stream_error is None:  # pyright: ignore[reportPrivateUsage]
+                    await response.get_final_response()
+
+            response: ResponseStream[ChatResponseUpdate, ChatResponse] = ResponseStream(
+                _gen(), finalizer=_finalize, cleanup_hooks=[_cleanup]
+            )
+            return response
+
+    def price(response: AgentResponse) -> float:
+        pricing_calls.append(response.usage_details)
+        return 0.25
+
+    duration = 0.3
+    client = SlowClient()
+    loop = AgentLoopMiddleware(always_continue, budget=AgentBudget(max_duration=duration, cost_for_usage=price))
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        middleware=[loop],
+    )
+    response_stream = agent.run("start", stream=True)
+    seen_requests = []
+    with pytest.raises(AgentLoopBudgetTimeoutError) as raised:
+        async for update in response_stream:
+            seen_requests.extend(update.user_input_requests)
+            if stall == "consumer" and update.response_id == "consumer-stall":
+                await asyncio.sleep(duration + 0.05)
+
+    assert isinstance(raised.value, TimeoutError)
+    assert raised.value.loop_exit_reason == "time_budget_exceeded"
+    assert raised.value.loop_budget["run_tokens"] == 2
+    assert raised.value.loop_budget["run_cost"] == 0.25
+    assert raised.value.loop_budget["interrupted_tokens"] == 7
+    assert pricing_calls == [{"total_token_count": 2}]
+    assert seen_requests == []
+    assert cleanup_calls == 2
+    assert finalizations == 1
+    assert provider.after_calls == 0
+    with pytest.raises(AgentLoopBudgetTimeoutError) as repeated:
+        await response_stream.get_final_response()
+    assert repeated.value is raised.value
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_budget_keeps_unreported_counts_unknown_across_function_rounds(stream: bool) -> None:
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        """Return a fixed value."""
+        return "value"
+
+    def round_usage(inputs: int | None, outputs: int | None) -> UsageDetails:
+        return {"input_token_count": inputs, "output_token_count": outputs, "total_token_count": None}
+
+    def responses(first: UsageDetails, final: UsageDetails) -> list[ChatResponse]:
+        call = Content.from_function_call(call_id="call-1", name="lookup", arguments="{}")
+        return [
+            ChatResponse(messages=Message("assistant", [call]), usage_details=first),
+            ChatResponse(messages=Message("assistant", ["done"]), usage_details=final),
+        ]
+
+    async def run(first: UsageDetails, final: UsageDetails) -> AgentResponse:
+        client = MockBaseChatClient[ChatOptions[None]]()
+        client.run_responses.extend(responses(first, final))
+        client.streaming_responses.extend(response.to_updates() for response in responses(first, final))
+        budget = AgentBudget(max_tokens=1_000)
+        agent = Agent(
+            client=client,
+            tools=[lookup],
+            middleware=[AgentLoopMiddleware(always_continue, budget=budget, max_iterations=1)],
+        )
+        if stream:
+            return await agent.run("start", stream=True).get_final_response()
+        return await agent.run("start")
+
+    # Unreported totals must not count as zero; input plus output is used instead.
+    result = await run(round_usage(100, 20), round_usage(10, 5))
+    assert result.additional_properties["loop_budget"]["run_tokens"] == 135
+
+    # Rounds that report no counts cannot be metered, even after aggregation turns them into zeros.
+    with pytest.raises(AgentInvalidResponseException, match="Cannot evaluate max_tokens"):
+        await run(round_usage(None, None), round_usage(None, None))
+
+
+async def test_streaming_loop_budget_timeout_reaches_provider_through_function_invocation() -> None:
+    cleanup_errors: list[BaseException | None] = []
+    finalizations = 0
+    blocker = asyncio.Event()
+
+    class SlowFunctionClient(MockBaseChatClient[ChatOptions[None]]):
+        def _get_streaming_response(self, **kwargs: Any) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                yield ChatResponseUpdate(contents=[Content.from_text("started")])
+                await blocker.wait()
+
+            def _finalize(updates: Sequence[ChatResponseUpdate]) -> ChatResponse:
+                nonlocal finalizations
+                finalizations += 1
+                return ChatResponse.from_updates(updates)
+
+            async def _cleanup() -> None:
+                cleanup_errors.append(response._stream_error)  # pyright: ignore[reportPrivateUsage]
+
+            response: ResponseStream[ChatResponseUpdate, ChatResponse] = ResponseStream(
+                _gen(), finalizer=_finalize, cleanup_hooks=[_cleanup]
+            )
+            return response
+
+    duration = 0.2
+    loop = AgentLoopMiddleware(always_continue, budget=AgentBudget(max_duration=duration))
+    agent = Agent(client=SlowFunctionClient(), middleware=[loop])
+    response_stream = agent.run("start", stream=True)
+    with pytest.raises(AgentLoopBudgetTimeoutError):
+        async for _ in response_stream:
+            # Pause the consumer so the deadline is detected while the provider stream is suspended.
+            await asyncio.sleep(duration + 0.05)
+
+    assert len(cleanup_errors) == 1
+    assert cleanup_errors[0] is not None
+    assert finalizations == 0
+
+
+async def test_streaming_loop_budget_closes_stream_installed_during_timed_out_setup() -> None:
+    cleanup_calls = 0
+    blocker = asyncio.Event()
+
+    class SlowSetup(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            await call_next()
+            assert isinstance(context.result, ResponseStream)
+            resolved = context.result
+
+            def cleanup() -> None:
+                nonlocal cleanup_calls
+                cleanup_calls += 1
+
+            async def resolve() -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+                return resolved.with_cleanup_hook(cleanup)
+
+            context.result = ResponseStream.from_awaitable(resolve())
+            await context.result
+            await blocker.wait()
+
+    agent = Agent(
+        client=RecordingChatClient(),
+        middleware=[AgentLoopMiddleware(always_continue, budget=AgentBudget(max_duration=0.2)), SlowSetup()],
+    )
+    with pytest.raises(AgentLoopBudgetTimeoutError) as raised:
+        await agent.run("start", stream=True).get_final_response()
+    assert cleanup_calls == 1
+    assert raised.value.loop_budget["run_tokens"] == 0
+    assert raised.value.loop_budget["interrupted_tokens"] is None
+
+
+async def test_streaming_loop_budget_cancellation_during_timeout_cleanup_keeps_failed_readback() -> None:
+    cleanup_started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    class BlockCleanup(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            async def cleanup() -> None:
+                cleanup_started.set()
+                await blocker.wait()
+
+            await call_next()
+            assert isinstance(context.result, ResponseStream)
+            context.result.with_cleanup_hook(cleanup)
+
+    duration = 0.2
+    agent = Agent(
+        client=RecordingChatClient(texts=["partial"]),
+        middleware=[AgentLoopMiddleware(always_continue, budget=AgentBudget(max_duration=duration)), BlockCleanup()],
+    )
+    response_stream = agent.run("start", stream=True)
+
+    async def consume() -> None:
+        assert (await anext(response_stream)).text == "partial"
+        # Windows timers can wake up to one clock tick early, so sleep clearly past the deadline.
+        await asyncio.sleep(duration + 0.1)
+        await anext(response_stream)
+
+    pending = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+    finally:
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    with pytest.raises(AgentLoopBudgetTimeoutError):
+        await response_stream.get_final_response()
+
+
+@pytest.mark.parametrize("external_cancel", [False, True])
+async def test_streaming_loop_budget_preserves_unrelated_timeout_and_cancellation(external_cancel: bool) -> None:
+    ready = asyncio.Event()
+    closed = asyncio.Event()
+    blocker = asyncio.Event()
+    upstream_error = TimeoutError("provider timeout")
+
+    class FailingClient(RecordingChatClient):
+        def _stream(
+            self, messages: Sequence[Message], conversation_id: str | None = None
+        ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                try:
+                    yield ChatResponseUpdate(contents=[Content.from_text("started")])
+                    ready.set()
+                    if external_cancel:
+                        await blocker.wait()
+                    raise upstream_error
+                finally:
+                    closed.set()
+
+            return ResponseStream(_gen(), finalizer=ChatResponse.from_updates)
+
+    agent = Agent(
+        client=FailingClient(),
+        middleware=[AgentLoopMiddleware(always_continue, budget=AgentBudget(max_duration=10))],
+    )
+    task = asyncio.create_task(agent.run("start", stream=True).get_final_response())
+    await ready.wait()
+    if external_cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(TimeoutError) as raised:
+            await task
+        assert raised.value is upstream_error
+    assert closed.is_set()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_budget_does_not_count_child_usage_from_custom_tool(stream: bool) -> None:
+    parent_client = MockBaseChatClient[ChatOptions[None]]()
+    child_client = MockBaseChatClient[ChatOptions[None]]()
+    child = Agent(client=child_client)
+    child_client.run_responses.append(
+        ChatResponse(messages=Message("assistant", ["child answer"]), usage_details={"total_token_count": 900})
+    )
+    child_tokens: list[int | None] = []
+
+    @tool
+    async def delegate() -> str:
+        """Get a result from the child agent."""
+        result = await child.run("subtask")
+        assert result.usage_details is not None
+        child_tokens.append(result.usage_details["total_token_count"])
+        return result.text
+
+    for contents in ([Content.from_function_call(call_id="call-child", name="delegate")], ["parent answer"]):
+        response = ChatResponse(messages=Message("assistant", contents), usage_details={"total_token_count": 5})
+        parent_client.run_responses.append(response)
+        parent_client.streaming_responses.append(response.to_updates())
+    agent = Agent(
+        client=parent_client,
+        tools=[delegate],
+        middleware=[AgentLoopMiddleware(always_continue, budget=AgentBudget(max_tokens=10))],
+    )
+    result = await (agent.run("start", stream=True).get_final_response() if stream else agent.run("start"))
+
+    assert child_tokens == [900]
+    assert parent_client.call_count == 2
+    assert result.additional_properties["loop_budget"]["run_tokens"] == 10
+    assert result.additional_properties["loop_exit_reason"] == "token_budget_exceeded"
+
+
 # region turn-scoped after_run providers (#7236)
 
 
@@ -1947,3 +2705,223 @@ async def test_concurrent_same_agent_run_during_stream_pause_is_not_suppressed()
 
     # once for the loop boundary, once for the concurrent run's own boundary
     assert turn_scoped.after_calls == 2
+
+
+# --- Framework stop-reason tests ---
+
+LOOP_EXIT_REASON_KEY = "loop_exit_reason"
+
+
+async def test_loop_sets_iteration_cap_reason_in_additional_properties() -> None:
+    client = RecordingChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    response = await agent.run("task")
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_loop_sets_iteration_cap_reason_streaming() -> None:
+    client = RecordingChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    stream = agent.run("task", stream=True)
+    async for _ in stream:
+        pass
+    response = await stream.get_final_response()
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+class StaleExitReasonChatClient(RecordingChatClient):
+    """Stamps a stale ``loop_exit_reason`` on every response, emulating an inner provider or nested loop."""
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool = False,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        inner = super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+        if isinstance(inner, ResponseStream):
+
+            async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+                async for update in inner:
+                    update.additional_properties = {LOOP_EXIT_REASON_KEY: "stale_reason"}
+                    yield update
+
+            return ResponseStream(_gen(), finalizer=ChatResponse.from_updates)
+
+        async def _get() -> ChatResponse:
+            response = await inner
+            response.additional_properties = {LOOP_EXIT_REASON_KEY: "stale_reason"}
+            return response
+
+        return _get()
+
+
+async def test_loop_cap_overwrites_pre_existing_exit_reason() -> None:
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    response = await agent.run("task")
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_loop_cap_overwrites_pre_existing_exit_reason_streaming() -> None:
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: True, max_iterations=2)])
+
+    stream = agent.run("task", stream=True)
+    async for _ in stream:
+        pass
+    response = await stream.get_final_response()
+
+    assert client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_judge_sets_completed_in_additional_properties() -> None:
+    """Judge marks the response as completed when the task is answered."""
+    agent_client = RecordingChatClient(texts=["The task is fully complete."])
+    judge_client = RecordingChatClient(texts=['{"answered": true, "reasoning": "done"}'], honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    response = await agent.run("do the task")
+
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+async def test_judge_sets_completed_in_additional_properties_streaming() -> None:
+    agent_client = RecordingChatClient(texts=["The task is fully complete."])
+    judge_client = RecordingChatClient(texts=['{"answered": true, "reasoning": "done"}'], honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    stream = agent.run("do the task", stream=True)
+    async for _ in stream:
+        pass
+    response = await stream.get_final_response()
+
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+async def test_judge_sets_completed_only_once_answered() -> None:
+    """Judge does not stamp completed until the task is actually answered."""
+    agent_client = RecordingChatClient(texts=["Still working...", "Now done."])
+    judge_client = RecordingChatClient(
+        texts=['{"answered": false, "reasoning": "needs more"}', '{"answered": true, "reasoning": "done"}'],
+        honor_response_format=True,
+    )
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    response = await agent.run("do the task")
+
+    assert agent_client.call_count == 2
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_judge_is_skipped_when_cap_fires(stream: bool) -> None:
+    agent_client = RecordingChatClient()
+    judge_client = RecordingChatClient(texts=['{"answered": false}'] * 2, honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client, max_iterations=2)])
+
+    if stream:
+        updates = agent.run("do the task", stream=True)
+        async for _ in updates:
+            pass
+        response = await updates.get_final_response()
+    else:
+        response = await agent.run("do the task")
+
+    assert judge_client.call_count == 1
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "iteration_cap_reached"
+
+
+async def test_stale_inner_exit_reason_is_cleared_before_outer_evaluation() -> None:
+    """A stale inner loop_exit_reason must not leak into, or block, the outer loop's decision."""
+    agent_client = StaleExitReasonChatClient(texts=["The task is fully complete."])
+    judge_client = RecordingChatClient(texts=['{"answered": true, "reasoning": "done"}'], honor_response_format=True)
+    agent = Agent(client=agent_client, middleware=[AgentLoopMiddleware.with_judge(judge_client)])
+
+    response = await agent.run("do the task")
+
+    assert response.additional_properties.get(LOOP_EXIT_REASON_KEY) == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_stale_inner_exit_reason_is_cleared_when_loop_stops_without_reason(stream: bool) -> None:
+    """If the outer loop stops without stamping a reason, the inner stale value must not survive."""
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(lambda **_: False, max_iterations=5)])
+
+    if stream:
+        updates = agent.run("task", stream=True)
+        async for _ in updates:
+            pass
+        response = await updates.get_final_response()
+    else:
+        response = await agent.run("task")
+
+    assert LOOP_EXIT_REASON_KEY not in response.additional_properties
+
+
+async def test_loop_clears_stale_exit_reason_when_stream_terminates_before_finalizing() -> None:
+    class TerminateAfterUpdate(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Any) -> None:
+            async def generate() -> AsyncIterable[AgentResponseUpdate]:
+                yield AgentResponseUpdate(
+                    contents=[Content.from_text("partial answer")],
+                    role="assistant",
+                    additional_properties={LOOP_EXIT_REASON_KEY: "completed", "other_metadata": True},
+                )
+                raise MiddlewareTermination
+
+            context.result = ResponseStream(generate(), finalizer=AgentResponse.from_updates)
+
+    agent = Agent(
+        client=RecordingChatClient(),
+        middleware=[AgentLoopMiddleware(always_continue), TerminateAfterUpdate()],
+    )
+
+    stream = agent.run("task", stream=True)
+    updates = [update async for update in stream]
+    response = await stream.get_final_response()
+
+    assert updates[0].text == "partial answer"
+    assert response.additional_properties == {"other_metadata": True}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_loop_preserves_metadata_written_by_should_continue(stream: bool) -> None:
+    def should_continue(*, last_result: AgentResponse, iteration: int, **_: Any) -> bool:
+        assert LOOP_EXIT_REASON_KEY not in last_result.additional_properties
+        last_result.additional_properties["review"] = {"iteration": iteration}
+        if iteration == 1:
+            last_result.additional_properties["first_pass"] = True
+            return True
+        last_result.additional_properties[LOOP_EXIT_REASON_KEY] = "need_input"
+        return False
+
+    client = StaleExitReasonChatClient()
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(should_continue, max_iterations=3)])
+
+    if stream:
+        updates = agent.run("task", stream=True)
+        async for _ in updates:
+            pass
+        response = await updates.get_final_response()
+    else:
+        response = await agent.run("task")
+
+    assert client.call_count == 2
+    assert response.additional_properties["review"] == {"iteration": 2}
+    assert response.additional_properties[LOOP_EXIT_REASON_KEY] == "need_input"
+    if not stream:
+        assert response.additional_properties["first_pass"] is True

@@ -6024,6 +6024,31 @@ async def _await_provider_call(
         raise
 
 
+class _ProviderStreamScope:
+    """Close a provider stream on exit, forwarding the error its owning stream is being closed with.
+
+    Closing an async generator raises ``GeneratorExit`` at its suspended ``yield``, which hides why the
+    consumer closed it. Without this, the provider stream would finish cleanup as a success.
+    """
+
+    def __init__(self, stream: ResponseStream[Any, Any], owner: Sequence[ResponseStream[Any, Any]]) -> None:
+        self._stream = stream
+        self._owner = owner
+
+    async def __aenter__(self) -> ResponseStream[Any, Any]:
+        return self._stream
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        closing_error = self._owner[0]._closing_error if self._owner else None  # pyright: ignore[reportPrivateUsage]
+        if isinstance(exc, GeneratorExit) and closing_error is not None:
+            try:
+                await self._stream.close(closing_error)
+            except Exception:
+                logger.warning("Stream cleanup failed while handling an existing exception.", exc_info=True)
+            return
+        await self._stream.__aexit__(exc_type, exc, tb)
+
+
 async def _iterate_provider_stream(
     stream: AsyncIterable[_InvalidationResultT],
     on_invalidated: Callable[[ResponseInvalidatedException], None],
@@ -7232,7 +7257,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         """Run the non-streaming function invocation loop."""
         from ._compaction import _reconcile_compaction_summaries  # pyright: ignore[reportPrivateUsage]
         from ._middleware import MiddlewareFailure
-        from ._types import ChatResponse, add_usage_details
+        from ._types import ChatResponse, _add_usage_with_provenance  # pyright: ignore[reportPrivateUsage]
 
         errors_in_a_row = 0
         total_function_calls = int(budget_state.get("total_function_calls", 0) or 0)
@@ -7242,6 +7267,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         function_call_messages: list[Message] = []
         response: ChatResponse[Any] | None = None
         aggregated_usage: UsageDetails | None = None
+        unmeasured_usage: set[str] = set()
         max_iterations = self.function_invocation_configuration.get("max_iterations", DEFAULT_MAX_ITERATIONS)
         attempt_start = int(budget_state.get("attempt_count", 0) or 0)
         target = _SettlementTarget(
@@ -7311,8 +7337,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 recovery_input_messages=service_recovery_input_messages,
             )
             if settlement is not None:
-                aggregated_usage = add_usage_details(aggregated_usage, settlement.usage_details)
+                aggregated_usage = _add_usage_with_provenance(
+                    aggregated_usage, unmeasured_usage, settlement.usage_details
+                )
             response.usage_details = aggregated_usage
+            response._unmeasured_usage_counts = set(unmeasured_usage)  # pyright: ignore[reportPrivateUsage]
             _clear_budget_state_from_session(invocation_session, budget_state)
             return _clear_internal_conversation_id(response)
 
@@ -7377,7 +7406,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             )
             if options.get("tool_choice") == "none" and budget_state.get("truncated"):
                 _ensure_function_invocation_limit_fallback_response(response)
-            aggregated_usage = add_usage_details(aggregated_usage, response.usage_details)
+            aggregated_usage = _add_usage_with_provenance(aggregated_usage, unmeasured_usage, response.usage_details)
             self._update_function_invocation_continuation_state(
                 request_kwargs,
                 response,
@@ -7430,8 +7459,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     allow_non_oauth_results=function_processing.middleware_terminated,
                 )
                 if settlement is not None:
-                    aggregated_usage = add_usage_details(aggregated_usage, settlement.usage_details)
+                    aggregated_usage = _add_usage_with_provenance(
+                        aggregated_usage, unmeasured_usage, settlement.usage_details
+                    )
                 response.usage_details = aggregated_usage
+                response._unmeasured_usage_counts = set(unmeasured_usage)  # pyright: ignore[reportPrivateUsage]
                 _prepend_function_call_messages(response, function_call_messages[:terminal_prefix_length])
                 _clear_budget_state_from_session(invocation_session, budget_state)
                 return _clear_internal_conversation_id(response)
@@ -7490,7 +7522,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             {id(message) for message in function_call_messages},
         )
         _ensure_function_invocation_limit_fallback_response(response)
-        aggregated_usage = add_usage_details(aggregated_usage, response.usage_details)
+        aggregated_usage = _add_usage_with_provenance(aggregated_usage, unmeasured_usage, response.usage_details)
         self._update_function_invocation_continuation_state(
             request_kwargs,
             response,
@@ -7498,6 +7530,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             options=options,
         )
         response.usage_details = aggregated_usage
+        response._unmeasured_usage_counts = set(unmeasured_usage)  # pyright: ignore[reportPrivateUsage]
         _prepend_function_call_messages(response, function_call_messages)
         _clear_budget_state_from_session(invocation_session, budget_state)
         return _clear_internal_conversation_id(response)
@@ -7520,10 +7553,21 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         invalidation_error: list[ResponseInvalidatedException],
         recovery_input_messages: Sequence[Message] = (),
         recovery_enabled: bool = False,
+        owner: Sequence[ResponseStream[Any, Any]] = (),
     ) -> AsyncIterable[ChatResponseUpdate]:
-        """Run the streaming function invocation loop."""
+        """Run the streaming function invocation loop.
+
+        ``owner`` holds the ``ResponseStream`` that wraps this generator. When it is closed with an
+        error, the active provider stream is closed with the same error instead of as a success.
+        """
         from ._middleware import MiddlewareFailure
-        from ._types import ChatResponse, ChatResponseUpdate, Content, add_usage_details
+        from ._types import (
+            ChatResponse,
+            ChatResponseUpdate,
+            Content,
+            _add_usage_with_provenance,  # pyright: ignore[reportPrivateUsage]
+            _with_unreported_counts,  # pyright: ignore[reportPrivateUsage]
+        )
 
         errors_in_a_row = 0
         total_function_calls = int(budget_state.get("total_function_calls", 0) or 0)
@@ -7534,6 +7578,9 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         completed_usage: UsageDetails | None = None
         turn_usage: UsageDetails | None = None
         last_projected_usage: UsageDetails | None = None
+        # Counts no round has reported. Snapshots keep them as None so they are not metered as zero.
+        completed_unmeasured: set[str] = set()
+        turn_unmeasured: set[str] = set()
         max_iterations = self.function_invocation_configuration.get("max_iterations", DEFAULT_MAX_ITERATIONS)
         attempt_start = int(budget_state.get("attempt_count", 0) or 0)
 
@@ -7546,13 +7593,22 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     continue
                 if content.merge_mode == "replace":
                     turn_usage = copy.deepcopy(content.usage_details)
+                    turn_unmeasured.clear()
                 else:
-                    turn_usage = add_usage_details(turn_usage, content.usage_details)
+                    turn_usage = _add_usage_with_provenance(turn_usage, turn_unmeasured, content.usage_details)
                 if completed_usage is None:
                     continue
                 if projected_contents is None:
                     projected_contents = list(update.contents)
-                cumulative_usage = add_usage_details(completed_usage, turn_usage)
+                cumulative_unmeasured = set(completed_unmeasured)
+                cumulative_usage = _with_unreported_counts(
+                    _add_usage_with_provenance(
+                        completed_usage,
+                        cumulative_unmeasured,
+                        (turn_usage and _with_unreported_counts(turn_usage, turn_unmeasured)),
+                    ),
+                    cumulative_unmeasured,
+                )
                 # Copy only the objects mutated below. Other fields stay read-only, and raw provider objects may not
                 # support deepcopy.
                 projected_content = copy.copy(content)
@@ -7566,22 +7622,34 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             projected_update.contents = projected_contents
             return projected_update
 
+        def reported_usage(turn_response: ChatResponse[Any]) -> UsageDetails | None:
+            """Return one finalized turn's usage with never-reported counts kept as None."""
+            usage = turn_response.usage_details
+            unmeasured = turn_response._unmeasured_usage_counts  # pyright: ignore[reportPrivateUsage]
+            return usage and _with_unreported_counts(usage, unmeasured)
+
         def finish_usage_turn(final_usage: UsageDetails | None) -> ChatResponseUpdate | None:
             """Complete one provider turn and emit a correction if its final usage was not streamed."""
             nonlocal completed_usage, turn_usage, last_projected_usage
-            turn_total = final_usage if final_usage is not None else turn_usage
+            turn_total = (
+                final_usage
+                if final_usage is not None
+                else (turn_usage and _with_unreported_counts(turn_usage, turn_unmeasured))
+            )
+            turn_unmeasured.clear()
             if turn_total is None:
                 turn_usage = None
                 last_projected_usage = None
                 return None
             had_completed_usage = completed_usage is not None
-            completed_usage = add_usage_details(completed_usage, turn_total)
+            completed_usage = _add_usage_with_provenance(completed_usage, completed_unmeasured, turn_total)
+            completed_snapshot = _with_unreported_counts(completed_usage, completed_unmeasured)
             correction = None
-            if had_completed_usage and completed_usage != last_projected_usage:
+            if had_completed_usage and completed_snapshot != last_projected_usage:
                 correction = ChatResponseUpdate(
                     contents=[
                         Content.from_usage(
-                            copy.deepcopy(completed_usage),
+                            copy.deepcopy(completed_snapshot),
                             merge_mode="replace",
                         )
                     ]
@@ -7619,12 +7687,19 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             if settlement is None:
                 return None
             if settlement.usage_details is not None:
-                completed_usage = add_usage_details(completed_usage, settlement.usage_details)
+                completed_usage = _add_usage_with_provenance(
+                    completed_usage, completed_unmeasured, settlement.usage_details
+                )
             return ChatResponseUpdate(
                 response_id=settlement.response_id,
                 conversation_id=settlement.conversation_id,
                 contents=(
-                    [Content.from_usage(copy.deepcopy(completed_usage), merge_mode="replace")]
+                    [
+                        Content.from_usage(
+                            copy.deepcopy(_with_unreported_counts(completed_usage, completed_unmeasured)),
+                            merge_mode="replace",
+                        )
+                    ]
                     if completed_usage is not None
                     else []
                 ),
@@ -7740,7 +7815,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             streamed_names_by_call_id: dict[str, str] = {}
             last_streamed_identity: tuple[str, str] | None = None
             warned_empty_call_ids: set[str] = set()
-            async with inner_stream:
+            async with _ProviderStreamScope(inner_stream, owner):
                 async for update in _iterate_provider_stream(inner_stream, on_invalidated, on_failure):
                     for content in update.contents:
                         if content.type != "function_call":
@@ -7805,7 +7880,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 recovery_enabled=recovery_enabled,
             )
             caller_owned_results = False
-            if usage_correction := finish_usage_turn(response.usage_details):
+            if usage_correction := finish_usage_turn(reported_usage(response)):
                 yield usage_correction
             fallback_added = False
             if options.get("tool_choice") == "none" and budget_state.get("truncated"):
@@ -7919,8 +7994,9 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             ),
         )
         turn_usage = None
+        turn_unmeasured.clear()
         last_projected_usage = None
-        async with final_inner_stream:
+        async with _ProviderStreamScope(final_inner_stream, owner):
             async for update in _iterate_provider_stream(final_inner_stream, on_invalidated, on_failure):
                 update = _drop_unexecutable_tool_contents_from_update(update)
                 if update is None:
@@ -7932,7 +8008,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             prepared_messages,
             recovery_enabled=recovery_enabled,
         )
-        if usage_correction := finish_usage_turn(final_response.usage_details):
+        if usage_correction := finish_usage_turn(reported_usage(final_response)):
             yield usage_correction
         fallback_added = _ensure_function_invocation_limit_fallback_response(final_response)
         self._update_function_invocation_continuation_state(
@@ -8135,7 +8211,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 raise invalidation_error[0]
             return self._finalize_function_invocation_updates(updates, response_format=response_format)
 
-        return ResponseStream(
+        owner: list[ResponseStream[Any, Any]] = []
+        function_stream = ResponseStream(
             self._stream_response_with_function_invocation(
                 super_get_response=super_get_response,
                 messages=messages,
@@ -8152,9 +8229,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 invalidation_error=invalidation_error,
                 recovery_input_messages=recovery_input_messages,
                 recovery_enabled=recovery_enabled,
+                owner=owner,
             ),
             finalizer=finalize_stream,
         )
+        owner.append(function_stream)
+        return function_stream
 
 
 # Alias for the @tool decorator, used by security tools and samples

@@ -1556,25 +1556,31 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         stream = stream.with_transform_hook(_propagate_conversation_id).with_result_hook(_post_hook)
 
         async def _with_evaluation_metadata() -> AsyncIterable[AgentResponseUpdate]:
-            async with stream:
-                async for update in stream:
-                    yield update
-                response = await stream.get_final_response()
-                metadata_update = AgentResponseUpdate(
-                    continuation_token=response.continuation_token,
-                    additional_properties={
-                        _EVALUATION_TOOLS_METADATA_KEY: deepcopy(
-                            response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY]
-                        )
-                    },
-                )
-                _copy_operation_state(response, metadata_update)
-                yield metadata_update
+            async for update in stream:
+                yield update
+            response = await stream.get_final_response()
+            metadata_update = AgentResponseUpdate(
+                continuation_token=response.continuation_token,
+                additional_properties={
+                    _EVALUATION_TOOLS_METADATA_KEY: deepcopy(
+                        response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY]
+                    )
+                },
+            )
+            _copy_operation_state(response, metadata_update)
+            yield metadata_update
 
         async def _finalize_with_metadata(updates: Sequence[AgentResponseUpdate]) -> AgentResponse[Any]:
             return await stream.get_final_response()
 
-        return ResponseStream(_with_evaluation_metadata(), finalizer=_finalize_with_metadata)
+        async def _close_with_error() -> None:
+            # A generator's aclose() only conveys GeneratorExit, not the stream failure.
+            await stream.close(wrapped._stream_error)  # pyright: ignore[reportPrivateUsage]
+
+        wrapped = ResponseStream(
+            _with_evaluation_metadata(), finalizer=_finalize_with_metadata, cleanup_hooks=[_close_with_error]
+        )
+        return wrapped
 
     def _finalize_response_updates(
         self,
