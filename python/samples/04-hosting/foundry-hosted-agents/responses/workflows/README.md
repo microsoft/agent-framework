@@ -1,45 +1,143 @@
-# What this sample demonstrates
+# Native Responses workflows
 
-An [Agent Framework](https://github.com/microsoft/agent-framework) workflow demonstrating **multi-agent chaining** and hosted using the **Responses protocol**. It shows how to use the Agent Framework's `WorkflowBuilder` to compose a pipeline of specialized agents — a slogan writer, a legal reviewer, and a formatter — that process a request sequentially. Each agent receives only the output of the previous agent, and only the final formatted result is returned to the caller.
+This sample hosts built Agent Framework workflows directly with
+`ResponsesWorkflowHostServer(workflow=..., parse_input=...)`; it does not wrap them
+with `.as_agent()`.
 
-> The workflow will be used as an agent. Read more about Agent Framework workflows in the [Agent Framework documentation](https://learn.microsoft.com/en-us/agent-framework/workflows/) and workflow as an agent in the [Workflow as an Agent documentation](https://learn.microsoft.com/en-us/agent-framework/workflows/as-agents?pivots=programming-language-python).
+- [`main.py`](main.py) parses a typed `SloganRequest`, builds fresh agents,
+  clients, credentials, executors, and a graph for every hosted request, and
+  keeps stable workflow/executor IDs so a later turn can restore its exact
+  checkpoint.
+- [`approval.py`](approval.py) pauses on an approval request and resumes only
+  after the caller answers the complete pending reply batch. Its "publish"
+  operation is deliberately simulated and makes no external change.
 
-> This sample requires a more advanced model because the model needs to continue the conversation from an assistant message. Not all models perform well in this scenario. Tested with OpenAI's model `gpt-5.4`.
+The Foundry sandbox (`agent_session_id`) is the trusted user-isolation boundary.
+Responses `response.id`/`previous_response_id` select caller-visible turns
+inside that sandbox. The MAF checkpoint ID is private workflow state and is
+bound to the exact outer response; none of these IDs is a downstream model
+`service_session_id`.
 
-## How It Works
+The workflow host requires a request-aware factory, even for one-shot execution.
+A built `Workflow` instance is rejected at construction, not cloned. Every factory invocation
+must create fresh mutable resources, while workflow names and executor IDs
+remain stable. `store=False` is one-shot and cannot expose a resumable pause.
 
-### Model Integration
+## Run locally
 
-The agent creates three specialized `Agent` instances sharing the same `FoundryChatClient`: a **writer** that generates slogans, a **legal reviewer** that ensures compliance, and a **formatter** that styles the output. Each agent is wrapped in an `AgentExecutor` with `context_mode="last_agent"` so it only sees the previous agent's output. The `WorkflowBuilder` wires them into a linear pipeline and limits the output to the formatter's result.
-
-See [main.py](main.py) for the full implementation.
-
-### Agent Hosting
-
-The workflow is exposed as an agent via `.as_agent()` and hosted using the
-[Agent Framework](https://github.com/microsoft/agent-framework) with `ResponsesHostServer`. The host receives a
-callable that builds a fresh `FoundryChatClient`, workflow, executors, and agents for each request.
-
-## Running the Agent Host
-
-Follow the instructions in the [Running the Agent Host Locally](../../README.md#running-the-agent-host-locally) section of the README in the parent directory to run the agent host.
-
-## Interacting with the agent
-
-> Depending on how you run the agent host, you can invoke the agent using `curl` (`Invoke-WebRequest` in PowerShell) or `azd`. Please refer to the [parent README](../../README.md) for more details. Use this README for sample queries you can send to the agent.
-
-Send a POST request to the server with a JSON body containing an `"input"` field to interact with the agent. For example:
-
-```bash
-curl -X POST http://localhost:8088/responses -H "Content-Type: application/json" -d '{"input": "Create a slogan for a new electric SUV that is affordable and fun to drive."}'
-```
-
-Invoke with `azd`:
+Both entry points listen on `http://localhost:8088`; run one at a time. They use
+the current workspace packages, so sync the workspace once from a fresh checkout
+(see [Running the Agent Host Locally](../../README.md#running-the-agent-host-locally)):
 
 ```bash
-azd ai agent invoke --local "Create a slogan for a new electric SUV that is affordable and fun to drive."
+cd agent-framework/python
+uv sync --all-extras --all-groups
+cd samples/04-hosting/foundry-hosted-agents/responses/workflows
 ```
 
-## Deploying the Agent to Foundry
+Locally there is no platform-assigned sandbox. Set a stable
+`FOUNDRY_AGENT_SESSION_ID` so that a later turn resolves the same scoped
+checkpoint; without it every request gets a new generated sandbox ID and a
+continuation fails with `invalid_prompt`.
 
-To host the agent on Foundry, follow the instructions in the [Deploying the Agent to Foundry](../../README.md#deploying-the-agent-to-foundry) section of the README in the parent directory.
+### `main.py`: typed slogan request
+
+`main.py` calls a Foundry model. Set `FOUNDRY_PROJECT_ENDPOINT` and
+`FOUNDRY_MODEL` (for example in a `.env` file) and sign in with `az login`.
+
+```bash
+FOUNDRY_AGENT_SESSION_ID=local-dev uv run --no-sync python main.py
+```
+
+The input text is a JSON `SloganRequest` with `topic` and an optional `style`:
+
+```bash
+curl -X POST http://localhost:8088/responses \
+  -H "Content-Type: application/json" \
+  -d '{"input":"{\"topic\":\"an affordable electric SUV\",\"style\":\"retro\"}","store":true}'
+```
+
+### `approval.py`: stored approval pause and resume
+
+`approval.py` needs no model or Azure credentials; its "publish" step is simulated.
+
+```bash
+FOUNDRY_AGENT_SESSION_ID=local-dev uv run --no-sync python approval.py
+```
+
+1. Start the workflow with a JSON `PublicationRequest` containing `summary`.
+   Use `store: true`; `store: false` is one-shot and cannot expose a resumable
+   pause.
+
+   ```bash
+   curl -X POST http://localhost:8088/responses \
+     -H "Content-Type: application/json" \
+     -d '{"input":"{\"summary\":\"Q3 results\"}","store":true}'
+   ```
+
+   The response completes with a pending approval request (abridged):
+
+   ```json
+   {
+     "id": "caresp_...F15p",
+     "status": "completed",
+     "output": [
+       {
+         "type": "mcp_approval_request",
+         "id": "mcpr_...gD8IQ8PD",
+         "server_label": "agent_framework",
+         "name": "publish_summary",
+         "arguments": "{\"summary\": \"Q3 results\"}"
+       }
+     ]
+   }
+   ```
+
+2. Resume with an `mcp_approval_response` whose `approval_request_id` is the
+   returned `mcpr_...` item ID. Set the outer `previous_response_id` to the
+   paused response's `id` and keep `store: true`:
+
+   ```bash
+   curl -X POST http://localhost:8088/responses \
+     -H "Content-Type: application/json" \
+     -d '{
+       "input": [{"type": "mcp_approval_response", "approval_request_id": "mcpr_...gD8IQ8PD", "approve": true}],
+       "previous_response_id": "caresp_...F15p",
+       "store": true
+     }'
+   ```
+
+   The workflow restores the exact checkpoint for that response and yields its
+   typed result (abridged):
+
+   ```json
+   {
+     "previous_response_id": "caresp_...F15p",
+     "status": "completed",
+     "output": [{"type": "structured_outputs", "output": {"summary": "Q3 results", "approved": true}}]
+   }
+   ```
+
+   Send `"approve": false` to get `"approved": false` instead.
+
+The caller must answer the complete pending reply batch. Reusing an old, forged,
+duplicate, partial, cross-user, or cross-sandbox reply is rejected.
+
+### Invalid typed input
+
+Both parsers translate a pydantic `ValidationError` to `InvalidHostedRequest`,
+so malformed input fails the response with the caller-visible `invalid_prompt`
+code and the parser's message instead of `server_error`:
+
+```bash
+curl -X POST http://localhost:8088/responses \
+  -H "Content-Type: application/json" \
+  -d '{"input":"not json","store":true}'
+```
+
+```json
+{"status": "failed", "error": {"code": "invalid_prompt", "message": "Input must be JSON text such as {\"summary\": \"Q3 results\"}."}}
+```
+
+For Foundry deployment instructions, see the
+[parent README](../../README.md#deploying-the-agent-to-foundry).

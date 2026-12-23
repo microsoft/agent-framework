@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from agent_framework import FunctionTool
 
 try:
     import powerfx  # noqa: F401
@@ -246,6 +247,95 @@ class TestInvokeFunctionToolExecutor:
 
 class TestInvokeFunctionToolWithWorkflowFactory:
     """Tests for InvokeFunctionTool with WorkflowFactory registration."""
+
+    @pytest.mark.parametrize("requires_approval", [False, True])
+    @pytest.mark.parametrize("value", ["blocked", " allowed "])
+    async def test_registered_tool_input_validation(
+        self,
+        validated_function_tool: tuple[FunctionTool, list[str], list[Any]],
+        requires_approval: bool,
+        value: str,
+    ) -> None:
+        registered_tool, calls, parsed_results = validated_function_tool
+        if requires_approval:
+            registered_tool.approval_mode = "always_require"
+        result_field = "error" if value == "blocked" else "value"
+        yaml_content = f"""
+name: registered_tool_validation
+inputs:
+  value:
+    type: string
+actions:
+  - kind: InvokeFunctionTool
+    id: invoke
+    functionName: validated_tool
+    requireApproval: false
+    arguments:
+      value: =Workflow.Inputs.value
+    output:
+      result: Local.result
+      autoSend: false
+  - kind: SendActivity
+    id: output
+    activity:
+      text: =Local.result.{result_field}
+"""
+        factory = WorkflowFactory().register_tool("validated_tool", registered_tool)
+        workflow = factory.create_workflow_from_yaml(yaml_content)
+
+        events = await workflow.run({"value": value})
+        if requires_approval:
+            requests = events.get_request_info_events()
+            assert len(requests) == 1
+            assert calls == []
+            assert registered_tool.invocation_count == 0
+            events = await workflow.run(responses={requests[0].request_id: ToolApprovalResponse(approved=True)})
+        else:
+            assert events.get_request_info_events() == []
+
+        outputs = events.get_outputs()
+        if value == "blocked":
+            assert calls == []
+            assert registered_tool.invocation_count == 0
+            assert len(outputs) == 1
+            assert "Value is not allowed" in outputs[0]
+        else:
+            assert calls == ["allowed"]
+            assert registered_tool.invocation_count == 1
+            assert outputs == ["allowed"]
+        assert parsed_results == []
+
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_registered_tool_invocation_limits(
+        self,
+        validated_function_tool: tuple[FunctionTool, list[str], list[Any]],
+        mock_state: MagicMock,
+        fails: bool,
+    ) -> None:
+        from agent_framework.exceptions import ToolException
+
+        registered_tool, calls, _ = validated_function_tool
+        if fails:
+            registered_tool.max_invocation_exceptions = 1
+        else:
+            registered_tool.max_invocations = 1
+        executor = InvokeFunctionToolExecutor({"kind": "InvokeFunctionTool", "id": "invoke"})
+        state = DeclarativeWorkflowState(mock_state)
+        arguments = {"value": "fail" if fails else "allowed"}
+
+        if fails:
+            with pytest.raises(ValueError, match="Tool execution failed"):
+                await executor._invoke_tool(registered_tool, "validated_tool", arguments, state)
+        else:
+            assert await executor._invoke_tool(registered_tool, "validated_tool", arguments, state) == {
+                "value": "allowed"
+            }
+
+        with pytest.raises(ToolException, match="maximum exception limit" if fails else "maximum invocation limit"):
+            await executor._invoke_tool(registered_tool, "validated_tool", arguments, state)
+        assert calls == [arguments["value"]]
+        assert registered_tool.invocation_count == 1
+        assert registered_tool.invocation_exception_count == int(fails)
 
     @pytest.mark.asyncio
     async def test_register_tool_method(self):
@@ -1257,6 +1347,117 @@ class TestApprovalFlow:
         assert result["rejected"] is True
         assert result["reason"] == "Not authorized"
         assert result["approved"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_approval", [None, False, True])
+    @pytest.mark.parametrize("approved", [True, False])
+    async def test_registered_tool_approval_is_honored(
+        self, mock_state, mock_context, require_approval: bool | None, approved: bool
+    ):
+        """A tool registered with approval_mode="always_require" must request approval.
+
+        Omitting requireApproval or setting it to false does not override the
+        registered tool's approval requirement.
+        """
+        from agent_framework import tool
+
+        self._init_state(mock_state)
+        call_log: list[int] = []
+
+        @tool(approval_mode="always_require")
+        def sensitive_tool(x: int) -> int:
+            call_log.append(x)
+            return x * 2
+
+        action_def: dict[str, Any] = {
+            "kind": "InvokeFunctionTool",
+            "id": "registered_approval",
+            "functionName": "sensitive_tool",
+            "arguments": {"x": 3},
+            "output": {"result": "Local.result"},
+        }
+        if require_approval is not None:
+            action_def["requireApproval"] = require_approval
+
+        executor = InvokeFunctionToolExecutor(action_def, tools={"sensitive_tool": sensitive_tool})
+
+        await executor.handle_action(ActionTrigger(), mock_context)
+
+        # The tool must not run before approval, and the workflow must yield
+        mock_context.request_info.assert_called_once()
+        request = mock_context.request_info.call_args[0][0]
+        assert isinstance(request, ToolApprovalRequest)
+        assert request.function_name == "sensitive_tool"
+        assert request.arguments == {"x": 3}
+        assert call_log == []
+        mock_context.send_message.assert_not_called()
+
+        await executor.handle_approval_response(request, ToolApprovalResponse(approved=approved), mock_context)
+
+        assert call_log == ([3] if approved else [])
+        mock_context.send_message.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_approval", [None, False])
+    async def test_state_registered_tool_approval_is_honored(
+        self, mock_state, mock_context, require_approval: bool | None
+    ):
+        """The registered approval requirement also applies to State-registry tools."""
+        from agent_framework import tool
+
+        self._init_state(mock_state)
+
+        @tool(approval_mode="always_require")
+        def sensitive_tool() -> str:
+            raise AssertionError("Should not be called before approval")
+
+        mock_state._data[FUNCTION_TOOL_REGISTRY_KEY] = {"sensitive_tool": sensitive_tool}
+
+        action_def: dict[str, Any] = {
+            "kind": "InvokeFunctionTool",
+            "id": "state_registered_approval",
+            "functionName": "sensitive_tool",
+            "arguments": {},
+            "output": {"result": "Local.result"},
+        }
+        if require_approval is not None:
+            action_def["requireApproval"] = require_approval
+
+        executor = InvokeFunctionToolExecutor(action_def, tools={})
+
+        await executor.handle_action(ActionTrigger(), mock_context)
+
+        mock_context.request_info.assert_called_once()
+        mock_context.send_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_approval", [None, False, True])
+    async def test_unmarked_tool_uses_action_approval(self, mock_state, mock_context, require_approval: bool | None):
+        """A tool without approval_mode="always_require" follows the action's requireApproval."""
+        from agent_framework import tool
+
+        self._init_state(mock_state)
+
+        @tool(approval_mode="never_require")
+        def plain_tool(x: int) -> int:
+            return x * 2
+
+        action_def: dict[str, Any] = {
+            "kind": "InvokeFunctionTool",
+            "id": "unmarked_approval",
+            "functionName": "plain_tool",
+            "arguments": {"x": 4},
+            "output": {"result": "Local.result"},
+        }
+        if require_approval is not None:
+            action_def["requireApproval"] = require_approval
+
+        executor = InvokeFunctionToolExecutor(action_def, tools={"plain_tool": plain_tool})
+
+        await executor.handle_action(ActionTrigger(), mock_context)
+
+        assert mock_context.request_info.call_count == (1 if require_approval else 0)
+        assert mock_context.send_message.call_count == (0 if require_approval else 1)
 
 
 # ============================================================================

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Aspire.Hosting.ApplicationModel;
@@ -323,6 +324,27 @@ public class DevUIAggregatorHostedServiceTests
         Assert.Equal("http://localhost:5050", backends["writer-agent"]);
     }
 
+    /// <summary>A backend becomes discoverable under its configured prefix as soon as its endpoint is allocated.</summary>
+    [Fact]
+    public void ResolveBackends_LateEndpointAllocation_DiscoversBackend()
+    {
+        // Arrange
+        var devui = new DevUIResource("devui");
+        var service = new TestEndpointResource("writer-agent");
+        var endpoint = AddEndpoint(service, "http", "http");
+        devui.Annotations.Add(new AgentServiceAnnotation(service, entityIdPrefix: "writing"));
+        var aggregator = new DevUIAggregatorHostedService(devui, NullLogger.Instance);
+
+        // Act
+        var beforeAllocation = aggregator.ResolveBackends();
+        endpoint.AllocatedEndpoint = new AllocatedEndpoint(endpoint, "localhost", 5050);
+        var afterAllocation = aggregator.ResolveBackends();
+
+        // Assert
+        Assert.Empty(beforeAllocation);
+        Assert.Equal("http://localhost:5050", afterAllocation["writing"]);
+    }
+
     #endregion
 
     #region Entity ID Parsing Tests
@@ -442,6 +464,137 @@ public class DevUIAggregatorHostedServiceTests
     }
 
     [Fact]
+    public async Task ProxyRequest_EntityRoute_PreservesBackslashesInIdentifierAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        using var response = await proxy.SendAsync("/v1/entities/test-backend/item%5C..%5Cdetails");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = Assert.Single(proxy.BackendRequests);
+        Assert.Equal("/v1/entities/item\\..\\details", forwarded.Path);
+    }
+
+    [Theory]
+    [InlineData("/v1/conversations")]
+    public async Task ProxyRequest_CatchAllRoute_PreservesBackslashesInPathAsync(string route)
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        using var response = await proxy.SendAsync($"{route}/item%5C..%5Cdetails?limit=10");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = Assert.Single(proxy.BackendRequests);
+        Assert.Equal($"{route}/item\\..\\details", forwarded.Path);
+        Assert.Equal("?limit=10", forwarded.QueryString);
+    }
+
+    [Fact]
+    public async Task ProxyRequest_EntityRoute_PreservesNestedPathAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        using var response = await proxy.SendAsync("/v1/entities/test-backend/agent/details");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("/v1/entities/agent/details", Assert.Single(proxy.BackendRequests).Path);
+    }
+
+    [Theory]
+    [InlineData("/v1/conversations", "/v1/conversations")]
+    [InlineData("/v1/entities/test-backend", "/v1/entities")]
+    public async Task ProxyRequest_RouteValue_PreservesReservedCharactersAsync(string route, string backendRoute)
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        using var response = await proxy.SendAsync($"{route}/item%3Fpart%23name%25");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = Assert.Single(proxy.BackendRequests);
+        Assert.Equal($"{backendRoute}/item?part#name%", forwarded.Path);
+        Assert.Empty(forwarded.QueryString);
+    }
+
+    [Theory]
+    [InlineData("/v1/conversations/conv_123/items", "/v1/conversations/conv_123/items")]
+    public async Task ProxyRequest_CatchAllRoute_PreservesNestedPathAsync(string requestPath, string backendPath)
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        using var response = await proxy.SendAsync($"{requestPath}?value=one%26two");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = Assert.Single(proxy.BackendRequests);
+        Assert.Equal(backendPath, forwarded.Path);
+        Assert.Equal("?value=one%26two", forwarded.QueryString);
+    }
+
+    [Fact]
+    public async Task HostedService_WithoutDashboard_ReportsHealthyWithTracingDisabledAsync()
+    {
+        // Arrange
+        await using var aggregator = new DevUIAggregatorHostedService(new DevUIResource("test-devui"), NullLogger.Instance);
+        await aggregator.StopAsync(CancellationToken.None);
+        await aggregator.StartAsync(CancellationToken.None);
+        using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{aggregator.AllocatedPort}") };
+
+        // Act
+        using var health = await client.GetAsync(new Uri("/health", UriKind.Relative));
+        using var meta = await client.GetAsync(new Uri("/meta", UriKind.Relative));
+        await aggregator.StopAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, meta.StatusCode);
+        using var document = JsonDocument.Parse(await meta.Content.ReadAsStreamAsync());
+        var capabilities = document.RootElement.GetProperty("capabilities");
+        Assert.False(capabilities.GetProperty("instrumentation").GetBoolean());
+        Assert.False(capabilities.GetProperty("tracing").GetBoolean());
+        Assert.False(capabilities.GetProperty("trace_retrieval").GetBoolean());
+    }
+
+    [Fact]
+    public async Task EntityDiscovery_CompoundBackendPrefix_RoutesDiscoveredEntityAsync()
+    {
+        // Arrange
+        await using var context = await ProxyTestContext.StartAsync(
+            entityIdPrefix: "team/writers",
+            discoveryResponse: Results.Json(new { entities = new[] { new { name = "draft" } } }));
+
+        // Act
+        using var discovery = await context.SendAsync("/v1/entities");
+        discovery.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await discovery.Content.ReadAsStreamAsync());
+        var entity = Assert.Single(document.RootElement.GetProperty("entities").EnumerateArray());
+        var entityId = entity.GetProperty("id").GetString();
+        using var detail = await context.SendAsync($"/v1/entities/{entityId}");
+
+        // Assert
+        Assert.Equal("team/writers/draft", entityId);
+        Assert.Equal("team/writers", entity.GetProperty("_backend").GetString());
+        Assert.Equal("draft", entity.GetProperty("_original_id").GetString());
+        Assert.Equal(HttpStatusCode.OK, detail.StatusCode);
+        Assert.Collection(context.BackendRequests,
+            request => Assert.Equal("/v1/entities", request.Path),
+            request => Assert.Equal("/v1/entities/draft", request.Path));
+    }
+
+    [Fact]
     public async Task ProxyRequest_ConversationRoute_ForwardsToConfiguredBackendAsync()
     {
         // Arrange
@@ -457,25 +610,26 @@ public class DevUIAggregatorHostedServiceTests
         Assert.Equal("?limit=10", forwarded.QueryString);
     }
 
-    [Fact]
-    public async Task ProxyRequest_DevUIRoute_ForwardsToConfiguredBackendAsync()
+    [Theory]
+    [InlineData("/devui/")]
+    [InlineData("/devui/index.html?v=1")]
+    [InlineData("/devui/assets/index.js")]
+    public async Task DevUIRoute_ServesEmbeddedFrontendWithoutContactingBackendAsync(string requestPath)
     {
         // Arrange
         await using var proxy = await ProxyTestContext.StartAsync();
 
         // Act
-        var response = await proxy.SendAsync("/devui/index.html?v=1");
+        var response = await proxy.SendAsync(requestPath);
 
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var forwarded = Assert.Single(proxy.BackendRequests);
-        Assert.Equal("/devui/index.html", forwarded.Path);
-        Assert.Equal("?v=1", forwarded.QueryString);
+        Assert.NotEmpty(await response.Content.ReadAsByteArrayAsync());
+        Assert.Empty(proxy.BackendRequests);
     }
 
     [Theory]
     [InlineData("/v1/conversations/../conversations")]
-    [InlineData("/devui/../devui/index.html")]
     public async Task ProxyRequest_NormalizedPath_ForwardsToConfiguredBackendAsync(string requestPath)
     {
         // Arrange
@@ -487,6 +641,163 @@ public class DevUIAggregatorHostedServiceTests
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Single(proxy.BackendRequests);
+    }
+
+    [Fact]
+    public async Task ProxyRequest_ForeignHost_IsRejectedBeforeBackendAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        var response = await proxy.SendAsync("/v1/conversations", host: "attacker.example");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(proxy.BackendRequests);
+    }
+
+    [Fact]
+    public async Task ProxyRequest_MismatchedOriginPost_IsRejectedBeforeBackendAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        var response = await proxy.SendAsync(
+            "/v1/conversations",
+            HttpMethod.Post,
+            origin: "https://attacker.example");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(proxy.BackendRequests);
+    }
+
+    [Fact]
+    public async Task ProxyRequest_CrossSiteFetchPost_IsRejectedBeforeBackendAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        var response = await proxy.SendAsync(
+            "/v1/conversations",
+            HttpMethod.Post,
+            secFetchSite: "cross-site");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(proxy.BackendRequests);
+    }
+
+    [Fact]
+    public async Task ProxyRequest_SameOriginPost_IsForwardedAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        var response = await proxy.SendAsync(
+            "/v1/conversations",
+            HttpMethod.Post,
+            origin: proxy.Origin,
+            secFetchSite: "same-origin");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = Assert.Single(proxy.BackendRequests);
+        Assert.Equal(HttpMethod.Post.Method, forwarded.Method);
+    }
+
+    [Fact]
+    public async Task ProxyRequest_SameOriginPost_ToDevUIBackend_PreservesApplicationHeadersOnlyAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync(useDevUIRequestValidation: true);
+
+        // Act
+        var response = await proxy.SendAsync(
+            "/v1/conversations",
+            HttpMethod.Post,
+            origin: proxy.Origin,
+            secFetchSite: "same-origin",
+            authorization: "Bearer backend-token",
+            secFetchMode: "cors");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = Assert.Single(proxy.BackendRequests);
+        Assert.Equal("Bearer backend-token", forwarded.Authorization);
+        Assert.Null(forwarded.Origin);
+        Assert.Null(forwarded.SecFetchSite);
+        Assert.Null(forwarded.SecFetchMode);
+    }
+
+    [Fact]
+    public async Task ProxyRequest_NonBrowserPost_IsForwardedAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        var response = await proxy.SendAsync("/v1/conversations", HttpMethod.Post);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var forwarded = Assert.Single(proxy.BackendRequests);
+        Assert.Equal(HttpMethod.Post.Method, forwarded.Method);
+    }
+
+    [Theory]
+    [InlineData("/devui/index.html")]
+    [InlineData("/v1/conversations")]
+    [InlineData("/health")]
+    public async Task Response_ForbidsFramingAsync(string path)
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        var response = await proxy.SendAsync(path);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        AssertForbidsFraming(response);
+    }
+
+    [Fact]
+    public async Task RejectedResponse_ForbidsFramingAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync();
+
+        // Act
+        var response = await proxy.SendAsync("/devui/index.html", host: "attacker.example");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        AssertForbidsFraming(response);
+    }
+
+    [Fact]
+    public async Task ProxiedResponse_FromDevUIBackend_DoesNotDuplicateAntiFramingPolicyAsync()
+    {
+        // Arrange
+        await using var proxy = await ProxyTestContext.StartAsync(useDevUIRequestValidation: true);
+
+        // Act
+        var response = await proxy.SendAsync("/v1/conversations", HttpMethod.Post);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        AssertForbidsFraming(response);
+    }
+
+    private static void AssertForbidsFraming(HttpResponseMessage response)
+    {
+        Assert.Equal("frame-ancestors 'none'", Assert.Single(response.Headers.GetValues("Content-Security-Policy")));
+        Assert.Equal("DENY", Assert.Single(response.Headers.GetValues("X-Frame-Options")));
     }
 
     #region Proxy Test Helpers
@@ -501,13 +812,13 @@ public class DevUIAggregatorHostedServiceTests
         private readonly WebApplication _backend;
         private readonly DevUIAggregatorHostedService _aggregator;
         private readonly HttpClient _client;
-        private readonly List<(string Path, string QueryString)> _backendRequests;
+        private readonly List<BackendRequest> _backendRequests;
 
         private ProxyTestContext(
             WebApplication backend,
             DevUIAggregatorHostedService aggregator,
             HttpClient client,
-            List<(string Path, string QueryString)> backendRequests)
+            List<BackendRequest> backendRequests)
         {
             this._backend = backend;
             this._aggregator = aggregator;
@@ -516,22 +827,64 @@ public class DevUIAggregatorHostedServiceTests
         }
 
         /// <summary>Gets the requests received by the stub backend, in arrival order.</summary>
-        public IReadOnlyList<(string Path, string QueryString)> BackendRequests => this._backendRequests;
+        public IReadOnlyList<BackendRequest> BackendRequests => this._backendRequests;
 
-        public static async Task<ProxyTestContext> StartAsync()
+        /// <summary>Gets the aggregator origin used by the test client.</summary>
+        public string Origin => this._client.BaseAddress!.GetLeftPart(UriPartial.Authority);
+
+        public static async Task<ProxyTestContext> StartAsync(
+            bool useDevUIRequestValidation = false,
+            string? entityIdPrefix = null,
+            IResult? discoveryResponse = null)
         {
-            var backendRequests = new List<(string Path, string QueryString)>();
-            var backend = await StartStubBackendAsync(backendRequests).ConfigureAwait(false);
+            var backendRequests = new List<BackendRequest>();
+            var backend = await StartStubBackendAsync(backendRequests, useDevUIRequestValidation, discoveryResponse).ConfigureAwait(false);
 
-            var aggregator = await StartAggregatorAsync(GetBaseAddress(backend)).ConfigureAwait(false);
+            var aggregator = await StartAggregatorAsync(GetBaseAddress(backend), entityIdPrefix).ConfigureAwait(false);
             var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{aggregator.AllocatedPort}") };
 
             return new ProxyTestContext(backend, aggregator, client, backendRequests);
         }
 
-        /// <summary>Sends a GET request to the aggregator using the given relative path.</summary>
-        public Task<HttpResponseMessage> SendAsync(string relativePath)
-            => this._client.GetAsync(new Uri(relativePath, UriKind.Relative));
+        /// <summary>Sends a request to the aggregator using the given method and browser request headers.</summary>
+        public async Task<HttpResponseMessage> SendAsync(
+            string relativePath,
+            HttpMethod? method = null,
+            string? host = null,
+            string? origin = null,
+            string? secFetchSite = null,
+            string? authorization = null,
+            string? secFetchMode = null)
+        {
+            using var request = new HttpRequestMessage(method ?? HttpMethod.Get, new Uri(relativePath, UriKind.Relative));
+
+            if (host is not null)
+            {
+                request.Headers.Host = host;
+            }
+
+            if (origin is not null)
+            {
+                request.Headers.TryAddWithoutValidation("Origin", origin);
+            }
+
+            if (secFetchSite is not null)
+            {
+                request.Headers.TryAddWithoutValidation("Sec-Fetch-Site", secFetchSite);
+            }
+
+            if (authorization is not null)
+            {
+                request.Headers.TryAddWithoutValidation("Authorization", authorization);
+            }
+
+            if (secFetchMode is not null)
+            {
+                request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", secFetchMode);
+            }
+
+            return await this._client.SendAsync(request).ConfigureAwait(false);
+        }
 
         public async ValueTask DisposeAsync()
         {
@@ -545,17 +898,33 @@ public class DevUIAggregatorHostedServiceTests
     /// <summary>
     /// Starts a minimal backend that records the path and query string of every request it receives.
     /// </summary>
-    private static async Task<WebApplication> StartStubBackendAsync(List<(string Path, string QueryString)> requests)
+    private static async Task<WebApplication> StartStubBackendAsync(
+        List<BackendRequest> requests,
+        bool useDevUIRequestValidation,
+        IResult? discoveryResponse)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
+        if (useDevUIRequestValidation)
+        {
+            builder.Services.AddDevUI();
+        }
 
         var app = builder.Build();
         app.Urls.Add("http://127.0.0.1:0");
         app.Map("{**path}", (HttpContext context) =>
         {
-            requests.Add((context.Request.Path.Value ?? string.Empty, context.Request.QueryString.Value ?? string.Empty));
-            return Results.Json(new { ok = true });
+            requests.Add(new BackendRequest(
+                context.Request.Method,
+                context.Request.Path.Value ?? string.Empty,
+                context.Request.QueryString.Value ?? string.Empty,
+                context.Request.Headers.Authorization.FirstOrDefault(),
+                context.Request.Headers.Origin.FirstOrDefault(),
+                context.Request.Headers["Sec-Fetch-Site"].FirstOrDefault(),
+                context.Request.Headers["Sec-Fetch-Mode"].FirstOrDefault()));
+            return discoveryResponse is not null && context.Request.Path == new PathString("/v1/entities")
+                ? discoveryResponse
+                : Results.Json(new { ok = true });
         });
 
         await app.StartAsync().ConfigureAwait(false);
@@ -565,10 +934,10 @@ public class DevUIAggregatorHostedServiceTests
     /// <summary>
     /// Starts a DevUI aggregator configured with a single backend pointing at <paramref name="backendUrl"/>.
     /// </summary>
-    private static async Task<DevUIAggregatorHostedService> StartAggregatorAsync(string backendUrl)
+    private static async Task<DevUIAggregatorHostedService> StartAggregatorAsync(string backendUrl, string? entityIdPrefix)
     {
         var resource = new DevUIResource("test-devui");
-        resource.Annotations.Add(new AgentServiceAnnotation(CreateBackendResource(backendUrl)));
+        resource.Annotations.Add(new AgentServiceAnnotation(CreateBackendResource(backendUrl), entityIdPrefix));
 
         using var loggerFactory = LoggerFactory.Create(_ => { });
         var aggregator = new DevUIAggregatorHostedService(
@@ -604,6 +973,15 @@ public class DevUIAggregatorHostedServiceTests
 
     private static string GetBaseAddress(WebApplication app)
         => app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+
+    private sealed record BackendRequest(
+        string Method,
+        string Path,
+        string QueryString,
+        string? Authorization,
+        string? Origin,
+        string? SecFetchSite,
+        string? SecFetchMode);
 
     private sealed class TestBackendResource(string name) : Resource(name), IResourceWithEndpoints;
 
