@@ -34,7 +34,7 @@ A parent agent receives a list of stock tickers and uses a web-search background
 
 - A Microsoft Foundry project with an OpenAI model deployment
 - Set the following environment variables:
-  - `FOUNDRY_PROJECT_ENDPOINT` — Your Microsoft Foundry project endpoint
+  - `FOUNDRY_PROJECT_ENDPOINT` — Your Foundry project endpoint URL (e.g., `https://your-resource.services.ai.azure.com/api/projects/your-project`)
   - `FOUNDRY_MODEL` — Model deployment name (defaults to `gpt-5.4`)
 
 ## Running the Sample

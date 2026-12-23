@@ -10,7 +10,7 @@ import logging
 import sys
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypedDict, cast, overload
 
 from agent_framework import (
     AgentMiddlewareTypes,
@@ -52,10 +52,6 @@ if sys.version_info >= (3, 13):
     from typing import TypeVar  # pragma: no cover
 else:
     from typing_extensions import TypeVar  # pragma: no cover
-if sys.version_info >= (3, 11):
-    from typing import TypedDict  # pragma: no cover
-else:
-    from typing_extensions import TypedDict  # pragma: no cover
 
 if TYPE_CHECKING:
     from claude_agent_sdk import (
@@ -79,7 +75,7 @@ _MCP_TOOL_MESSAGE = (
     "connects to MCP servers itself, so a framework-managed MCPTool would keep none of its "
     "framework behavior. Configure the server natively instead, for example "
     "default_options={{'mcp_servers': {{'{name}': "
-    "{{'type': 'stdio', 'command': 'python', 'args': ['server.py']}}}}}}, or use a ChatAgent, "
+    "{{'type': 'stdio', 'command': 'python', 'args': ['server.py']}}}}}}, or use an Agent with a chat client, "
     "where the framework owns the connection."
 )
 
@@ -270,6 +266,14 @@ class ClaudeAgentOptions(TypedDict, total=False):
     fork_session: bool
     """When True, resumed sessions fork to a new session ID."""
 
+    verbatim_prompts: bool
+    """Deliver prompt text to Claude Code exactly as given. Default: True.
+
+    When True, Claude Code does not expand ``@path`` file mentions or dispatch slash commands
+    found in prompt text. Set to False only when every prompt comes from a trusted source,
+    because prompt text can then read local files or change Claude Code settings
+    without going through tool permissions."""
+
     on_function_approval: FunctionApprovalCallback
     """Approval callback for ``FunctionTool`` instances declared with
     ``approval_mode="always_require"``. The callback is awaited (sync or async)
@@ -339,7 +343,10 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
 
         Keyword Args:
             client: Optional pre-configured ClaudeSDKClient instance. If not provided,
-                a new client will be created using the other parameters.
+                a new client will be created using the other parameters. An injected
+                client remains caller-owned and bypasses client settings and .env loading.
+                Configure it with ``verbatim_prompts=True`` unless every prompt comes from
+                a trusted source; a warning is logged otherwise.
             id: Unique identifier for the agent.
             name: Name of the agent.
             description: Description of the agent.
@@ -379,19 +386,21 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
         self._mcp_servers: dict[str, Any] = opts.pop("mcp_servers", None) or {}
         self._function_approval_handler: FunctionApprovalCallback | None = opts.pop("on_function_approval", None)
 
-        # Load settings from environment and options
-        self._settings = load_settings(
-            ClaudeAgentSettings,
-            env_prefix="CLAUDE_AGENT_",
-            cli_path=cli_path,
-            model=model,
-            cwd=cwd,
-            permission_mode=permission_mode,
-            max_turns=max_turns,
-            max_budget_usd=max_budget_usd,
-            env_file_path=env_file_path,
-            env_file_encoding=env_file_encoding,
-        )
+        # Resolve client configuration only for clients created by the framework.
+        self._settings: ClaudeAgentSettings = {}
+        if self._owns_client:
+            self._settings = load_settings(
+                ClaudeAgentSettings,
+                env_prefix="CLAUDE_AGENT_",
+                cli_path=cli_path,
+                model=model,
+                cwd=cwd,
+                permission_mode=permission_mode,
+                max_turns=max_turns,
+                max_budget_usd=max_budget_usd,
+                env_file_path=env_file_path,
+                env_file_encoding=env_file_encoding,
+            )
 
         # Separate built-in tools (strings) from custom tools (callables/FunctionTool)
         self._builtin_tools: list[str] = []
@@ -399,12 +408,27 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
         self._normalize_tools(tools)
 
         self._default_options = opts
+        self._warn_if_not_verbatim()
         self._started = False
         # An injected client is a single Claude conversation; bind it to the first
         # session that uses it and serialize access so distinct sessions cannot
         # share it and concurrent runs cannot race its connection or interleave.
         self._injected_session: AgentSession | None = None
         self._client_lock = asyncio.Lock()
+
+    def _warn_if_not_verbatim(self) -> None:
+        if self._client is not None and not self._owns_client:
+            enabled = getattr(getattr(self._client, "options", None), "verbatim_prompts", False) is True
+            source = "The injected ClaudeSDKClient does not set verbatim_prompts=True"
+        else:
+            enabled = self._default_options.get("verbatim_prompts", True) is not False
+            source = "verbatim_prompts is disabled"
+        if not enabled:
+            logger.warning(
+                "%s. Claude Code will expand @path file mentions and run slash commands found in prompt text, "
+                "bypassing tool permissions. Only use this when every prompt comes from a trusted source.",
+                source,
+            )
 
     def _normalize_tools(
         self,
@@ -624,6 +648,10 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
 
         # Always enable partial messages for streaming support
         opts["include_partial_messages"] = True
+
+        # Treat prompt text as data unless the caller explicitly opted out.
+        if opts.get("verbatim_prompts") is not False:
+            opts["verbatim_prompts"] = True
 
         return SDKOptions(**opts)
 
@@ -992,19 +1020,28 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
                 usage = message.usage or {}
                 input_tokens = usage.get("input_tokens")
                 output_tokens = usage.get("output_tokens")
+                cache_creation_tokens = usage.get("cache_creation_input_tokens")
+                cache_read_tokens = usage.get("cache_read_input_tokens")
+                # Anthropic's input_tokens excludes cache creation/read; total input
+                # (and gen_ai.usage.input_tokens) must include them, matching other
+                # connectors and the GenAI semconv.
+                input_total = input_tokens
+                for cache_tokens in (cache_creation_tokens, cache_read_tokens):
+                    if isinstance(cache_tokens, int):
+                        input_total = cache_tokens if input_total is None else input_total + cache_tokens
                 total_token_count = (
-                    input_tokens + output_tokens
-                    if isinstance(input_tokens, int) and isinstance(output_tokens, int)
+                    input_total + output_tokens
+                    if isinstance(input_total, int) and isinstance(output_tokens, int)
                     else None
                 )
                 usage_details = UsageDetails(**{
                     key: value
                     for key, value in {
-                        "input_token_count": input_tokens,
+                        "input_token_count": input_total,
                         "output_token_count": output_tokens,
                         "total_token_count": total_token_count,
-                        "cache_creation_input_token_count": usage.get("cache_creation_input_tokens"),
-                        "cache_read_input_token_count": usage.get("cache_read_input_tokens"),
+                        "cache_creation_input_token_count": cache_creation_tokens,
+                        "cache_read_input_token_count": cache_read_tokens,
                     }.items()
                     if isinstance(value, int)
                 })
