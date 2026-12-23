@@ -356,9 +356,7 @@ async def test_deadline_during_result_validation_discards_staged_result(read_onl
     from agent_framework._tools import FunctionTool
 
     class SlowValidation(FunctionMiddleware):
-        async def process(
-            self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]
-        ) -> None:
+        async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
             await call_next()
             assert context.result == "unvalidated result"
             await asyncio.Event().wait()

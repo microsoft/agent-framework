@@ -5,6 +5,7 @@
 import asyncio
 import runpy
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -13,13 +14,19 @@ from agent_framework import Agent, ChatResponse, Content, FunctionTool, Message,
 from .conftest import MockBaseChatClient
 
 
-@pytest.mark.asyncio
-async def test_mutating_deadline_aborts_real_agent_concurrent_batch(chat_client_base: MockBaseChatClient) -> None:
-    """A fatal timeout waits for a deadline-configured sibling's cleanup."""
+@pytest.fixture
+def deadline_sample() -> dict[str, Any]:
+    """Load the sample before the async test starts."""
     sample_path = Path(__file__).resolve().parents[4] / "samples/02-agents/middleware/per_tool_execution_deadlines.py"
-    sample = runpy.run_path(str(sample_path))
-    policy_type = sample["DeadlinePolicy"]
-    middleware_type = sample["PerToolDeadlineMiddleware"]
+    return runpy.run_path(str(sample_path))
+
+
+async def test_mutating_deadline_aborts_real_agent_concurrent_batch(
+    chat_client_base: MockBaseChatClient, deadline_sample: dict[str, Any]
+) -> None:
+    """A fatal timeout waits for a deadline-configured sibling's cleanup."""
+    policy_type = deadline_sample["DeadlinePolicy"]
+    middleware_type = deadline_sample["PerToolDeadlineMiddleware"]
 
     sibling_started = asyncio.Event()
     sibling_cleanup_finished = asyncio.Event()
