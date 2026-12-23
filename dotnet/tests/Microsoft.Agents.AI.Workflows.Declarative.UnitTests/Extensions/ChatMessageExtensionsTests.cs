@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
@@ -333,6 +334,33 @@ public sealed class ChatMessageExtensionsTests
         Assert.NotNull(result);
         AIContent content = Assert.Single(result.Contents);
         Assert.IsType<UriContent>(content);
+    }
+
+    /// <summary>
+    /// Verifies that workflow state preserves image URLs and infers their media types without a separate media-type field.
+    /// </summary>
+    [Theory]
+    [InlineData("image.JPG", "image/jpeg")]
+    [InlineData("image.Jpeg", "image/jpeg")]
+    [InlineData("image.PNG", "image/png")]
+    [InlineData("image.GIF", "image/gif")]
+    [InlineData("image.WebP", "image/webp")]
+    [InlineData("image", "image/*")]
+    public void ToChatMessage_InfersMediaTypeFromStoredImageUrl(string path, string mediaType)
+    {
+        // Arrange
+        Uri url = new($"https://example.com/{path}");
+        ChatMessage message = new(ChatRole.User, [new UriContent(url, "image/*")]);
+        DataValue record = message.ToRecord().ToDataValue();
+
+        // Act
+        ChatMessage? restored = record.ToChatMessage();
+
+        // Assert
+        Assert.NotNull(restored);
+        UriContent image = Assert.IsType<UriContent>(Assert.Single(restored.Contents));
+        Assert.Equal(url, image.Uri);
+        Assert.Equal(mediaType, image.MediaType);
     }
 
     [Fact]
@@ -908,6 +936,39 @@ public sealed class ChatMessageExtensionsTests
         Assert.Collection(result.Contents,
             content => Assert.Same(firstCanonical, content),
             content => Assert.Same(secondCanonical, content));
+    }
+
+    /// <summary>Inline and URI attachments retain input order when a provider returns them in a different order.</summary>
+    [Fact]
+    public void MergeForLastMessageMatchesReorderedInlineAndUriAttachments()
+    {
+        // Arrange
+        Uri preview = new("https://media.example/preview");
+        Uri detail = new("https://media.example/detail");
+        const string FirstData = "data:image/png;base64,QUE=";
+        const string SecondData = "data:image/png;base64,QkI=";
+        ChatMessage input = new(ChatRole.User, [
+            new UriContent(preview, "image/png"),
+            new DataContent(FirstData, "image/png"),
+            new UriContent(detail, "image/png"),
+            new DataContent(SecondData, "image/png"),
+        ]);
+        UriContent canonicalPreview = new(preview, "IMAGE/PNG");
+        UriContent canonicalDetail = new(detail, "image/png");
+        DataContent canonicalFirst = new(FirstData, "image/png");
+        DataContent canonicalSecond = new(SecondData, "image/png");
+        ChatMessage roundTripped = new(ChatRole.User, [canonicalSecond, canonicalDetail, canonicalFirst, canonicalPreview]);
+
+        // Act
+        ChatMessage result = input.MergeForLastMessage(roundTripped);
+
+        // Assert
+        Assert.Same(roundTripped, result);
+        Assert.Collection(result.Contents,
+            content => Assert.Same(canonicalPreview, content),
+            content => Assert.Same(canonicalFirst, content),
+            content => Assert.Same(canonicalDetail, content),
+            content => Assert.Same(canonicalSecond, content));
     }
 
     [Fact]

@@ -10,6 +10,7 @@ import re
 from collections.abc import Mapping, MutableMapping
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, time
+from enum import Enum
 from functools import lru_cache
 from typing import Any, ClassVar, Final, Protocol, TypeGuard, TypeVar, cast, runtime_checkable
 
@@ -163,7 +164,11 @@ def _serialize_value(
     active_container_ids: set[int] | None = None,
     stringify_dict_keys: bool = False,
 ) -> Any:
-    """Recursively serialize a value while preserving skip semantics."""
+    """Recursively serialize a value while preserving skip semantics.
+
+    Supports JSON-compatible scalars, serializable objects, mappings, and sequences
+    including lists and tuples.
+    """
     if active_container_ids is None:
         active_container_ids = set()
     if type(value) in _JSON_SCALAR_TYPES:
@@ -177,15 +182,15 @@ def _serialize_value(
             attribute_name=attribute_name,
             active_container_ids=active_container_ids,
         )
-    if isinstance(value, list):
-        value_as_list = cast(list[Any], value)
-        container_id = id(value_as_list)
+    if isinstance(value, (list, tuple)):
+        value_as_sequence = cast(list[Any] | tuple[Any, ...], value)
+        container_id = id(value_as_sequence)
         if container_id in active_container_ids:
             raise ValueError("Circular reference detected")
         active_container_ids.add(container_id)
         try:
             serialized_list: list[Any] = []
-            for item in value_as_list:
+            for item in value_as_sequence:
                 serialized = _serialize_value(
                     item,
                     exclude=exclude,
@@ -734,9 +739,9 @@ def make_json_safe(obj: Any) -> Any:
     """Recursively convert an object to a JSON-serializable form.
 
     Handles dataclasses, Pydantic models, objects with ``to_dict``/``dict``/``__dict__``,
-    datetimes, bytes (base64), lists, dicts, and primitives.  Falls back to ``str()`` for
-    any remaining non-serializable value so that ``json.dumps`` never raises a
-    ``TypeError``.
+    enum members (as their values), datetimes, bytes (base64), lists, dicts, and primitives.
+    Falls back to ``str()`` for any remaining non-serializable value so that ``json.dumps``
+    never raises a ``TypeError``.
 
     Args:
         obj: Object to make JSON safe.
@@ -771,6 +776,11 @@ def make_json_safe(obj: Any) -> Any:
             return make_json_safe(obj.dict())  # type: ignore[no-any-return]
         except TypeError:
             pass
+    if isinstance(obj, Enum):
+        # After the serializer hooks, so an enum that defines one keeps it. A plain Enum member
+        # is not a scalar, and its ``__dict__`` points back at the enum class, so the generic
+        # fallback below would recurse until RecursionError.
+        return make_json_safe(obj.value)
     if isinstance(obj, dict):
         return {str(key): make_json_safe(value) for key, value in obj.items()}  # type: ignore[misc]
     if isinstance(obj, (list, tuple)):

@@ -4,19 +4,18 @@
 
 The agent is asked to count down from a target number, pacing its own output with a short remark
 before each number so a response takes a while to fully generate. This sample currently runs
-without steering; the hosting layer rejects ``steerable_conversations=True`` until a patched
-AgentServer SDK is released and verified.
+without steering; ``steerable_conversations`` is not a host parameter and framework-generated
+SDK options keep steering disabled.
 
 Environment variables:
     FOUNDRY_PROJECT_ENDPOINT: Microsoft Foundry project endpoint.
-    AZURE_AI_MODEL_DEPLOYMENT_NAME: Model deployment name.
+    FOUNDRY_MODEL: Model deployment name.
 """
 
 import os
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import ResponsesHostServer
+from agent_framework.foundry import FoundryChatClient, ResponsesHostServer
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 
@@ -26,7 +25,7 @@ load_dotenv()
 def main() -> None:
     client = FoundryChatClient(
         project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
-        model=os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"],
+        model=os.environ.get("FOUNDRY_MODEL") or os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"],
         credential=DefaultAzureCredential(),
     )
 
@@ -42,7 +41,7 @@ def main() -> None:
 
     server = ResponsesHostServer(
         agent=agent,
-        history_source="agent_server",
+        history_source="host_managed",
         log_level="DEBUG",
     )
     server.run()

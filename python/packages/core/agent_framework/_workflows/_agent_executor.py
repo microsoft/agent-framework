@@ -4,11 +4,12 @@ import copy
 import inspect
 import logging
 import sys
+import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, Never, cast
 
-from typing_extensions import Never, TypedDict
+from typing_extensions import TypedDict
 
 from agent_framework import Content
 
@@ -20,10 +21,20 @@ from .._sessions import (
     InMemoryHistoryProvider,
     _paired_local_function_results,  # pyright: ignore[reportPrivateUsage]
 )
-from .._types import AgentResponse, AgentResponseUpdate, Message, ResponseStream
+from .._types import (
+    _EVALUATION_TOOLS_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    AgentResponse,
+    AgentResponseUpdate,
+    Message,
+    ResponseStream,
+    _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
+    _get_operation_state,  # pyright: ignore[reportPrivateUsage]
+    _set_operation_state,  # pyright: ignore[reportPrivateUsage]
+)
 from ..exceptions import AgentInvalidResponseException, WorkflowCheckpointException
 from ._agent_utils import prepare_agent_run_args, resolve_agent_id, resolve_executor_kwargs
 from ._const import INTERNAL_SOURCE_ID, RESOLVED_WORKFLOW_RUN_KWARGS_KEY, WORKFLOW_RUN_KWARGS_KEY
+from ._events import WorkflowEvent, _framework_event_origin  # pyright: ignore[reportPrivateUsage]
 from ._executor import Executor, handler
 from ._message_utils import normalize_messages_input
 from ._request_info_mixin import response_handler
@@ -304,6 +315,16 @@ class AgentExecutor(Executor):
     response to be sent downstream.
 
     The executor automatically detects the mode via WorkflowContext.is_streaming().
+
+    In streaming mode, ``replace`` usage in the yielded updates is cumulative from the start of the current
+    handler invocation. When one invocation runs the agent more than once, later runs' ``replace`` usage
+    snapshots include the usage of the earlier runs. Responses sent downstream keep their per-run usage.
+
+    Each executor keeps one ``AgentSession`` between runs, together with its cached messages and
+    pending user-input requests. Conversation history, pending approvals, and standing approval rules live in
+    that session, and the session is not tied to a caller. Do not let one executor, or a workflow that holds
+    it, serve callers that need independent state. Create the workflow and its executors for each caller or
+    conversation instead, and persist continuation through checkpoints.
     """
 
     def __init__(
@@ -314,6 +335,7 @@ class AgentExecutor(Executor):
         id: str | None = None,
         context_mode: Literal["full", "last_agent", "custom"] | None = None,
         context_filter: Callable[[list[Message]], list[Message]] | None = None,
+        ensure_trailing_user_turn: bool = False,
     ):
         """Initialize the executor with a unique identifier.
 
@@ -332,7 +354,12 @@ class AgentExecutor(Executor):
             context_filter: A function that takes the full conversation (list of Messages) as input and returns
                 a filtered list of Messages to be used as context for the agent run. This is required
                 if context_mode is set to "custom".
+            ensure_trailing_user_turn: If True, appends a synthetic user continuation message
+                ("please continue.") when the cache ends on an assistant message. Some
+                chat-completions providers return empty text when the prompt ends on
+                ``assistant``. Defaults to False to preserve existing behavior.
         """
+        self._ensure_trailing_user_turn = ensure_trailing_user_turn
         # Prefer provided id; else use agent.name if present; else generate deterministic prefix
         exec_id = id or resolve_agent_id(agent)
         if not exec_id:
@@ -350,6 +377,8 @@ class AgentExecutor(Executor):
         self._cache: list[Message] = []
         # This tracks the full conversation after each run
         self._full_conversation: list[Message] = []
+        # Usage projection of the current handler invocation, keyed by its per-invocation context.
+        self._invocation_usage: tuple[weakref.ref[WorkflowContext[Any, Any]], _CumulativeUsageProjector] | None = None
 
         # Context mode validation
         self._context_mode = context_mode or "full"
@@ -641,10 +670,10 @@ class AgentExecutor(Executor):
         ):
             cancellation_result = Content.from_function_result(
                 call_id=cancelled_request.call_id,
+                id=cancelled_request.id,
                 result="Error: Tool call was cancelled.",
                 additional_properties={"cancelled": True},
             )
-            cancellation_result.id = cancelled_request.id
             self._queue_pending_response(request_id, cancellation_result)
         elif cancelled_request is not None and cancelled_request.type == "computer_tool_call":
             self._queue_pending_response(
@@ -746,14 +775,21 @@ class AgentExecutor(Executor):
         containing incremental updates (streaming mode) or a single output event (type='output')
         containing the complete response (non-streaming mode).
         """
+        invocation_messages = self._build_invocation_messages()
         self._session.state[_WORKFLOW_DEFER_COMPUTER_FUNCTION_RESULTS_KEY] = True
         try:
             if ctx.is_streaming():
                 # Streaming mode: emit incremental updates
-                response = await self._run_agent_streaming(cast(WorkflowContext[Never, AgentResponseUpdate], ctx))
+                response = await self._run_agent_streaming(
+                    cast(WorkflowContext[Never, AgentResponseUpdate], ctx),
+                    messages=invocation_messages,
+                )
             else:
                 # Non-streaming mode: use run() and emit single event
-                response = await self._run_agent(cast(WorkflowContext[Never, AgentResponse], ctx))
+                response = await self._run_agent(
+                    cast(WorkflowContext[Never, AgentResponse], ctx),
+                    messages=invocation_messages,
+                )
         finally:
             self._session.state.pop(_WORKFLOW_DEFER_COMPUTER_FUNCTION_RESULTS_KEY, None)
 
@@ -771,11 +807,39 @@ class AgentExecutor(Executor):
         await ctx.send_message(agent_response)
         self._cache.clear()
 
-    async def _run_agent(self, ctx: WorkflowContext[Never, AgentResponse]) -> AgentResponse | None:
+    def _build_invocation_messages(self) -> list[Message]:
+        """Return an invocation-only copy of the cache with trailing user turn if needed.
+
+        The copy — not ``self._cache`` — is what gets passed to the agent's
+        ``run()`` call, so the synthetic "please continue." message never
+        persists in the cache or ``full_conversation``. Only the invocation
+        that needs the trailing user turn sees it; downstream agents in a
+        multi-agent chain are unaffected.
+        """
+        messages = list(self._cache)
+        if self._ensure_trailing_user_turn and messages and messages[-1].role == "assistant":
+            logger.debug(
+                "AgentExecutor %s: cache ends on an assistant message; appending a synthetic "
+                "continuation turn to the invocation-only copy to avoid empty completions from "
+                "providers that require a trailing user message.",
+                self.id,
+            )
+            messages.append(Message(role="user", contents=["please continue."]))
+        return messages
+
+    async def _run_agent(
+        self,
+        ctx: WorkflowContext[Never, AgentResponse],
+        *,
+        messages: list[Message] | None = None,
+    ) -> AgentResponse | None:
         """Execute the underlying agent in non-streaming mode.
 
         Args:
             ctx: The workflow context for emitting events.
+            messages: Invocation-only message list. If provided, used instead
+                of ``self._cache`` so the synthetic trailing user turn does
+                not persist in the cache.
 
         Returns:
             The complete AgentResponse, or None if waiting for user input.
@@ -785,7 +849,8 @@ class AgentExecutor(Executor):
         function_invocation_kwargs, client_kwargs = self._prepare_agent_run_args(raw_run_kwargs, resolved_run_kwargs)
         tools = ctx.get_runtime_tools()
 
-        if not self._cache:
+        cache = messages if messages is not None else self._cache
+        if not cache:
             logger.warning(
                 "AgentExecutor %s: Running agent with empty message cache. "
                 "This could lead to service error for some LLM providers.",
@@ -801,7 +866,7 @@ class AgentExecutor(Executor):
         }
         if tools is not None and self._accepts_runtime_tools:
             run_kwargs["tools"] = tools
-        response = await run_agent(self._cache, **run_kwargs)
+        response = await run_agent(cache, **run_kwargs)
 
         # Handle any user input requests
         if response.user_input_requests:
@@ -826,11 +891,19 @@ class AgentExecutor(Executor):
         await ctx.yield_output(response)
         return response
 
-    async def _run_agent_streaming(self, ctx: WorkflowContext[Never, AgentResponseUpdate]) -> AgentResponse | None:
+    async def _run_agent_streaming(
+        self,
+        ctx: WorkflowContext[Never, AgentResponseUpdate],
+        *,
+        messages: list[Message] | None = None,
+    ) -> AgentResponse | None:
         """Execute the underlying agent in streaming mode and collect the full response.
 
         Args:
             ctx: The workflow context for emitting events.
+            messages: Invocation-only message list. If provided, used instead
+                of ``self._cache`` so the synthetic trailing user turn does
+                not persist in the cache.
 
         Returns:
             The complete AgentResponse, or None if waiting for user input.
@@ -840,7 +913,8 @@ class AgentExecutor(Executor):
         function_invocation_kwargs, client_kwargs = self._prepare_agent_run_args(raw_run_kwargs, resolved_run_kwargs)
         tools = ctx.get_runtime_tools()
 
-        if not self._cache:
+        cache = messages if messages is not None else self._cache
+        if not cache:
             logger.warning(
                 "AgentExecutor %s: Running agent with empty message cache. "
                 "This could lead to service error for some LLM providers.",
@@ -848,8 +922,75 @@ class AgentExecutor(Executor):
             )
 
         updates: list[AgentResponseUpdate] = []
-        deferred_computer_updates: list[AgentResponseUpdate] = []
+        deferred_computer_updates: list[tuple[AgentResponseUpdate, int]] = []
         awaiting_computer_finalization = False
+        operation_sequence = 0
+        active_operation_id: int | None = None
+        active_response_id: str | None = None
+        active_operation_open = False
+        active_continuation_seen = False
+        active_terminal_state_emitted = False
+        last_operation_id: int | None = None
+        last_response_id: str | None = None
+        last_continuation_seen = False
+        last_terminal_state_emitted = False
+
+        def operation_for_update(update: AgentResponseUpdate) -> int:
+            nonlocal operation_sequence, active_operation_id, active_response_id, active_operation_open
+            nonlocal active_continuation_seen, active_terminal_state_emitted
+
+            response_id = update.response_id
+            if (
+                not active_operation_open
+                and last_operation_id is not None
+                and response_id is None
+                and not update.contents
+                and update.additional_properties is not None
+                and _EVALUATION_TOOLS_METADATA_KEY in update.additional_properties
+            ):
+                # Agent/RawAgent append this ID-less metadata after provider finalization.
+                return last_operation_id
+
+            if (
+                active_operation_id is None
+                or not active_operation_open
+                or (response_id is not None and active_response_id is not None and response_id != active_response_id)
+            ):
+                operation_sequence += 1
+                active_operation_id = operation_sequence
+                active_response_id = response_id
+                active_continuation_seen = False
+                active_terminal_state_emitted = False
+            elif response_id is not None and active_response_id is None:
+                active_response_id = response_id
+
+            active_operation_open = True
+            return active_operation_id
+
+        def operation_for_response(response_id: str | None) -> int | None:
+            nonlocal active_response_id
+
+            if response_id is not None:
+                if (
+                    active_operation_open
+                    and active_operation_id is not None
+                    and active_response_id in (None, response_id)
+                ):
+                    active_response_id = response_id
+                    return active_operation_id
+                if last_operation_id is not None and last_response_id in (None, response_id):
+                    return last_operation_id
+                return None
+            return active_operation_id if active_operation_open else last_operation_id
+
+        def mark_terminal_state_emitted(operation_id: int) -> None:
+            nonlocal active_terminal_state_emitted, last_terminal_state_emitted
+
+            if operation_id == active_operation_id:
+                active_terminal_state_emitted = True
+            elif operation_id == last_operation_id:
+                last_terminal_state_emitted = True
+
         run_agent_stream = cast(Callable[..., ResponseStream[AgentResponseUpdate, AgentResponse[Any]]], self._agent.run)
         run_kwargs: dict[str, Any] = {
             "stream": True,
@@ -859,13 +1000,18 @@ class AgentExecutor(Executor):
         }
         if tools is not None and self._accepts_runtime_tools:
             run_kwargs["tools"] = tools
-        stream = run_agent_stream(self._cache, **run_kwargs)
+        stream = run_agent_stream(cache, **run_kwargs)
+        usage_projector = self._invocation_usage_projector(ctx)
         async for update in stream:
             updates.append(update)
+            operation_id = operation_for_update(update)
+            operation_state = _get_operation_state(update)
+            if update.continuation_token is not None and operation_state != "terminal":
+                active_continuation_seen = True
             if any(content.type == "computer_tool_call" and content.user_input_request for content in update.contents):
                 awaiting_computer_finalization = True
             if awaiting_computer_finalization:
-                deferred_computer_updates.append(update)
+                deferred_computer_updates.append((update, operation_id))
             elif update.user_input_requests:
                 user_input_request_count = len(update.user_input_requests)
                 total_message_content_count = len(update.contents)
@@ -883,7 +1029,15 @@ class AgentExecutor(Executor):
                 # Only yield output events for updates that do not contain user input requests.
                 # This is to avoid emitting two events of different types ('output' and 'request_info')
                 # that carry the same payload.
-                await ctx.yield_output(update)
+                await ctx.yield_output(usage_projector.project(update))
+                if operation_state == "terminal":
+                    active_terminal_state_emitted = True
+            if operation_state == "terminal":
+                last_operation_id = operation_id
+                last_response_id = active_response_id
+                last_continuation_seen = active_continuation_seen
+                last_terminal_state_emitted = active_terminal_state_emitted
+                active_operation_open = False
 
         # Prefer stream finalization when available so result hooks run
         # (e.g., thread conversation updates). Fall back to reconstructing from updates
@@ -904,13 +1058,14 @@ class AgentExecutor(Executor):
         else:
             response = AgentResponse.from_updates(updates)
 
+        final_operation_id = operation_for_response(response.response_id)
         completed_computer_calls = {
             (content.id, content.call_id)
             for message in response.messages
             for content in message.contents
             if content.type == "computer_tool_call" and not content.user_input_request
         }
-        for update in deferred_computer_updates:
+        for update, operation_id in deferred_computer_updates:
             for content in update.contents:
                 if content.type == "computer_tool_call" and (content.id, content.call_id) in completed_computer_calls:
                     content.user_input_request = False
@@ -918,19 +1073,53 @@ class AgentExecutor(Executor):
             output_contents = [content for content in update.contents if not content.user_input_request]
             if output_contents:
                 if len(output_contents) == len(update.contents):
-                    await ctx.yield_output(update)
+                    await ctx.yield_output(usage_projector.project(update))
                 else:
                     output_update = copy.copy(update)
                     output_update.contents = output_contents
-                    await ctx.yield_output(output_update)
+                    await ctx.yield_output(usage_projector.project(output_update))
+                if _get_operation_state(update) == "terminal":
+                    mark_terminal_state_emitted(operation_id)
+        usage_projector.complete_inner_stream()
 
         # The finalized response is authoritative: streamed calls can have been
         # satisfied by later output items in the same turn.
+        if final_operation_id == active_operation_id:
+            final_continuation_seen = active_continuation_seen
+            final_terminal_state_emitted = active_terminal_state_emitted
+            effective_response_id = active_response_id
+        else:
+            final_continuation_seen = last_continuation_seen
+            final_terminal_state_emitted = last_terminal_state_emitted
+            effective_response_id = last_response_id
+        if effective_response_id is None:
+            effective_response_id = response.response_id
+        if (
+            _get_operation_state(response) == "terminal"
+            and final_operation_id is not None
+            and final_continuation_seen
+            and not final_terminal_state_emitted
+        ):
+            # Preserve terminal state without publishing an empty response update.
+            terminal_update = AgentResponseUpdate(response_id=effective_response_id)
+            _set_operation_state(terminal_update, "terminal")
+            with _framework_event_origin():
+                await ctx.add_event(WorkflowEvent("intermediate", executor_id=self.id, data=terminal_update))
+
         if response.user_input_requests:
             await self._register_user_input_requests(response.user_input_requests, ctx, response=response)
             return None
 
         return response
+
+    def _invocation_usage_projector(self, ctx: WorkflowContext[Any, Any]) -> _CumulativeUsageProjector:
+        """Return the usage projector shared by the agent runs of the handler invocation that owns ``ctx``."""
+        current = self._invocation_usage
+        if current is not None and current[0]() is ctx:
+            return current[1]
+        projector = _CumulativeUsageProjector()
+        self._invocation_usage = (weakref.ref(ctx), projector)
+        return projector
 
     async def _register_user_input_requests(
         self,

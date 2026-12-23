@@ -89,9 +89,7 @@ public class TestRunContext : IRunnerContext
             => runnerContext.SendMessageAsync(executorId, message, targetId, cancellationToken);
 
         public ValueTask<T> ReadOrInitStateAsync<T>(string key, Func<T> initialStateFactory, string? scopeName = null, CancellationToken cancellationToken = default)
-        {
-            return new(initialStateFactory());
-        }
+            => runnerContext.StateManager.ReadOrInitStateAsync(new ScopeId(executorId, scopeName), key, initialStateFactory);
 
         public IReadOnlyDictionary<string, string>? TraceContext => traceContext;
 
@@ -151,7 +149,9 @@ public class TestRunContext : IRunnerContext
     public bool IsCheckpointingEnabled => false;
     public bool ConcurrentRunsEnabled => false;
 
-    WorkflowTelemetryContext IRunnerContext.TelemetryContext => WorkflowTelemetryContext.Disabled;
+    internal WorkflowTelemetryContext TelemetryContext { get; init; } = WorkflowTelemetryContext.Disabled;
+
+    WorkflowTelemetryContext IRunnerContext.TelemetryContext => this.TelemetryContext;
 
     ValueTask<Executor> IRunnerContext.EnsureExecutorAsync(string executorId, IStepTracer? tracer, CancellationToken cancellationToken) =>
         new(this.Executors[executorId]);

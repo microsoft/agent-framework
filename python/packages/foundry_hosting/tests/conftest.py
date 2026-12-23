@@ -2,17 +2,12 @@
 
 """Fixtures for Foundry Hosting tests."""
 
-from collections.abc import Iterator
+import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
-import pytest
+# Cross-protocol hosting fixtures and helpers live with the shared Foundry Hosting package tests.
+_SHARED_TEST_HELPERS = str(Path(__file__).resolve().parent / "foundry_hosting")
+if _SHARED_TEST_HELPERS not in sys.path:
+    sys.path.insert(0, _SHARED_TEST_HELPERS)
 
-
-@pytest.fixture(autouse=True)
-def isolate_local_agentserver_state_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Give each test attempt an independent local AgentServer state root."""
-    # pytest-retry bypasses the report hooks needed by tmp_path's teardown bookkeeping.
-    with TemporaryDirectory(prefix="agentserver-test-") as directory:
-        monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(Path(directory) / "agentserver-state"))
-        yield
+from hosting_test_fixtures import *  # noqa  # pyright: ignore  # pyrefly: ignore  # ty: ignore[import-not-found]

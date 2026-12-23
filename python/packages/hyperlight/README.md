@@ -2,6 +2,88 @@
 
 Hyperlight-backed CodeAct integrations for Microsoft Agent Framework.
 
+## FIDES compatibility
+
+> [!WARNING]
+> **Granular FIDES integration is not supported with CodeAct providers.** CodeAct
+> combines many tool calls inside one generated-code execution and consumes native
+> values with `skip_parsing=True`. Nested calls therefore bypass the normalized
+> `Content` boundary and function middleware where FIDES labels and policies apply.
+>
+> Registering tools with recognized FIDES `additional_properties` logs a warning,
+> but does not block execution. This is a best-effort diagnostic: FIDES also uses
+> defaults for unannotated tools, so no warning does not imply support or safety.
+> Keep tools that require FIDES as direct agent tools, not Hyperlight-managed tools,
+> and enforce authorization and destination restrictions inside host functions.
+> Sandbox isolation does not supply FIDES enforcement. For coarse-grained handling,
+> pass `additional_properties` to `HyperlightCodeActProvider` or
+> `HyperlightExecuteCodeTool`; those properties label the complete outer
+> `execute_code` result, not nested results, intermediate values, or prior side
+> effects.
+> See the [FIDES guide](../../samples/02-agents/security/FIDES_DEVELOPER_GUIDE.md).
+
+```python
+codeact = HyperlightCodeActProvider(
+    tools=[search, fetch],
+    additional_properties={
+        "source_integrity": "untrusted",
+        "confidentiality": "private",
+    },
+)
+```
+
+## Error diagnostics
+
+Host tool callbacks expose a generic `RuntimeError("Host tool execution failed.")`
+by default, before diagnostics reach generated code. Raw sandbox failure details
+are omitted from error contents. Successful outputs and known-safe output-limit
+or cleanup errors retain their existing behavior.
+
+Both `HyperlightCodeActProvider` and `HyperlightExecuteCodeTool` accept the
+host-side option `include_detailed_errors=True` for trusted channels. It preserves
+original callback exceptions and sandbox error details, which may contain
+sensitive data. It is not a parameter of `execute_code` and is independent of the
+outer chat client's error policy and sensitive-data logging.
+
+The policy is captured in each run snapshot and serialized state. Sandbox cache
+keys include it, so detailed-error callbacks are not reused for redacted runs.
+Initialization, snapshot restore, and execution failures follow the same policy.
+Failed sandbox entries are retired; cancellation and system-exit signals still
+propagate without becoming ordinary execution errors.
+
+## Execution limits
+
+Guest execution has a finite 30-second budget by default. Both
+`HyperlightCodeActProvider` and `HyperlightExecuteCodeTool` accept the host-side
+`execution_timeout_seconds` option, which must be a positive finite number.
+Applications that intentionally run longer must configure a larger budget.
+The option is captured in provider run snapshots and serialized state; it is
+not a model-controlled `execute_code` argument.
+
+Reaching the budget returns an error content with
+`Code execution exceeded its time limit.` Caller task cancellation interrupts
+guest execution and propagates `asyncio.CancelledError`. Cancellation waits for
+native execution and its interruption thread to finish, even if the caller
+cancels again. Queued cancellation does not interrupt another invocation.
+The next invocation restores the warm snapshot before reusing the sandbox.
+
+The budget starts on the sandbox's owning worker, not while waiting for that
+worker. Initialization and warm-up share the invocation's budget, but runtime
+initialization and host tool callbacks cannot be interrupted. Host tools must
+enforce their own cancellation and time limits. Completed results and unrelated
+execution failures are not replaced with a timeout that arrives late.
+
+Guest execution uses the cross-thread `Sandbox.interrupt_handle()` API documented
+for Hyperlight SDK 0.9.0 or later. Installation requires SDK 0.10.0 or later.
+
+To run the native regressions on a KVM host with the required SDK and both
+backends installed:
+
+```bash
+HYPERLIGHT_RUN_GUEST_TESTS=true uv run --directory python/packages/hyperlight pytest \
+  tests/hyperlight/test_execution_limits.py -m integration
+```
+
 ## Installation
 
 ```bash
@@ -10,9 +92,9 @@ pip install agent-framework-hyperlight --pre
 
 This package depends on `hyperlight-sandbox`, the packaged Python guest, and the
 Wasm backend package on supported platforms. The backend is currently installed
-for Python 3.10 through 3.14. If a compatible backend is not published for your
-current platform and Python version, `execute_code` will fail at runtime when it
-tries to create the sandbox.
+for supported Python versions 3.11 through 3.15 on Linux x86_64 and Windows AMD64. If a compatible
+backend is not published for your current platform and Python version,
+`execute_code` will fail at runtime when it tries to create the sandbox.
 
 ## Quick start
 
@@ -108,9 +190,9 @@ from agent_framework_hyperlight import HyperlightCodeActProvider, FileMount
 codeact = HyperlightCodeActProvider(
     tools=[compute],
     file_mounts=[
-        "/host/data",                                 # shorthand — same path in sandbox
-        ("/host/models", "/sandbox/models"),           # explicit host → sandbox mapping
-        FileMount("/host/config", "/sandbox/config"),  # named tuple
+        "data",                                  # shorthand — same relative path in sandbox
+        ("./models", "models"),                  # explicit host → sandbox mapping
+        FileMount("./config", "/input/config"),  # named tuple
     ],
     allowed_domains=[
         "api.github.com",                             # all methods
@@ -212,8 +294,10 @@ network requests; enforce any required destination policy in the host tool.
   lazy-loading namespace `agent_framework.hyperlight`.
 - `file_mounts` accepts a single string shorthand, an explicit `(host_path,
   mount_path)` pair, or a `FileMount` named tuple. The host-side path in the
-  explicit forms may be a `str` or `Path`. Use the explicit two-value form when
-  the host path differs from the sandbox path.
+  explicit forms may be a `str` or `Path`. Mount paths are relative to `/input`;
+  an optional `/input/` prefix is accepted. Use the explicit two-value form
+  when the host path differs from the sandbox path. A string shorthand uses its
+  relative host path as its mount path.
 - `allowed_domains` accepts a single string target such as `"github.com"` to
   allow all backend-supported methods, an explicit `(target, method_or_methods)`
   tuple such as `("github.com", "GET")`, or an `AllowedDomain` named tuple.
