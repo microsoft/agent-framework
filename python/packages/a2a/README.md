@@ -85,3 +85,9 @@ See the [A2A agent examples](../../samples/04-hosting/a2a/) which demonstrate:
 The hosting example above focuses on protocol wiring and does not add authentication or authorization by itself. Production A2A hosts should protect their HTTP or JSON-RPC entry points with the deployment's normal auth layer and verify that each caller is allowed to access the requested agent, task, or session.
 
 Task, thread, context, and session identifiers used by an A2A host are routing handles, not bearer credentials. Do not rely on client-supplied identifiers alone to select or mutate persisted state; bind them to authenticated user, tenant, or workspace context first.
+
+### Hosting workflow agents
+
+`A2AExecutor` gives each A2A context its own `AgentSession`, but a `WorkflowAgent` does not pass that session to the `AgentExecutor` instances inside its workflow. Each `AgentExecutor` keeps its own session, conversation history, and pending approvals between runs. To keep that state from crossing contexts, `A2AExecutor` binds a hosted `WorkflowAgent`'s `AgentExecutor` instances (including those in nested workflows) and their sessions to the first A2A context they serve. A request from another context fails before the workflow runs and returns a generic failure message.
+
+To serve several A2A contexts with a workflow, create the workflow, its `AgentExecutor` instances, the `WorkflowAgent`, and the `A2AExecutor` for each context. Alternatively, host a plain agent that keeps its state in the per-context session `A2AExecutor` passes to it.
