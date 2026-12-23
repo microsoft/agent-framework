@@ -1,21 +1,42 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+from __future__ import annotations
+
 import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterable, Awaitable, Mapping, Sequence
-from typing import Any, cast
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import Mock, patch
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from typing_extensions import Self
+
+if TYPE_CHECKING:
+    import opentelemetry._logs as otel_logs
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+else:
+    try:
+        import opentelemetry.logs as otel_logs
+    except ModuleNotFoundError:
+        import opentelemetry._logs as otel_logs
+
+    try:
+        from opentelemetry.sdk.logs import LoggerProvider
+        from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    except ModuleNotFoundError:
+        from opentelemetry.sdk._logs import LoggerProvider
+        from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
 from agent_framework import (
     AGENT_FRAMEWORK_USER_AGENT,
     Agent,
     AgentResponse,
     BaseChatClient,
+    ChatOptions,
     ChatResponse,
     ChatResponseUpdate,
     Content,
@@ -25,6 +46,7 @@ from agent_framework import (
     ResponseStream,
     SupportsAgentRun,
     UsageDetails,
+    WorkflowRunState,
     prepend_agent_framework_to_user_agent,
     tool,
 )
@@ -38,6 +60,7 @@ from agent_framework.observability import (
     _capture_message_events_v1_36,
     _capture_message_span_attributes_latest_experimental,
     _get_instructions_from_options,
+    _import_otel_logs,
     _to_otel_choice_v1_36,
     _to_otel_input_events_v1_36,
     get_function_span,
@@ -50,6 +73,49 @@ def _span_attributes(span: Any) -> dict[str, Any]:
 
 
 # region Test constants
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    ["opentelemetry.logs", "opentelemetry.sdk.logs", "opentelemetry.sdk.logs.export"],
+)
+def test_import_otel_logs_prefers_public_module(module_name: str) -> None:
+    expected = ModuleType(module_name)
+    with patch("agent_framework.observability.importlib.import_module", return_value=expected) as import_module:
+        assert _import_otel_logs(module_name) is expected
+    import_module.assert_called_once_with(module_name)
+
+
+@pytest.mark.parametrize(
+    ("module_name", "missing_name"),
+    [
+        ("opentelemetry.logs", "opentelemetry.logs"),
+        ("opentelemetry.sdk.logs", "opentelemetry.sdk.logs"),
+        ("opentelemetry.sdk.logs.export", "opentelemetry.sdk.logs"),
+        ("opentelemetry.sdk.logs.export", "opentelemetry.sdk.logs.export"),
+    ],
+)
+def test_import_otel_logs_falls_back_to_legacy_module(module_name: str, missing_name: str) -> None:
+    legacy_name = module_name.replace(".logs", "._logs")
+    expected = ModuleType(legacy_name)
+    with patch(
+        "agent_framework.observability.importlib.import_module",
+        side_effect=[ModuleNotFoundError(name=missing_name), expected],
+    ) as import_module:
+        assert _import_otel_logs(module_name) is expected
+    assert [call.args[0] for call in import_module.call_args_list] == [module_name, legacy_name]
+
+
+@pytest.mark.parametrize("module_name", ["opentelemetry.logs", "opentelemetry.sdk.logs.export"])
+def test_import_otel_logs_does_not_hide_missing_dependencies(module_name: str) -> None:
+    error = ModuleNotFoundError(name="missing_dependency")
+    with (
+        patch("agent_framework.observability.importlib.import_module", side_effect=error) as import_module,
+        pytest.raises(ModuleNotFoundError) as raised,
+    ):
+        _import_otel_logs(module_name)
+    assert raised.value is error
+    import_module.assert_called_once_with(module_name)
 
 
 def test_role_event_map():
@@ -297,6 +363,31 @@ async def test_chat_client_observability(mock_chat_client, span_exporter: InMemo
     if enable_sensitive_data:
         assert span.attributes[OtelAttr.INPUT_MESSAGES] is not None  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
         assert span.attributes[OtelAttr.OUTPUT_MESSAGES] is not None  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("enable_sensitive_data", [False], indirect=True)
+async def test_chat_client_observability_accepts_model_in_client_kwargs(
+    mock_chat_client, span_exporter: InMemorySpanExporter, enable_sensitive_data, stream: bool
+):
+    """Test that model in client_kwargs overrides the default model without TypeError."""
+    client = mock_chat_client()
+
+    messages = [Message(role="user", contents=["Test message"])]
+    span_exporter.clear()
+    if stream:
+        resp_stream = client.get_response(messages=messages, stream=True, client_kwargs={"model": "override-model"})
+        async for _ in resp_stream:
+            pass
+        response = await resp_stream.get_final_response()
+    else:
+        response = await client.get_response(messages=messages, client_kwargs={"model": "override-model"})
+    assert response is not None
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    assert span.attributes is not None  # ensure attributes dict exists for type checkers
+    assert span.attributes[OtelAttr.REQUEST_MODEL] == "override-model"
 
 
 @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
@@ -783,7 +874,7 @@ def mock_chat_agent():
                 finalizer=AgentResponse.from_updates,
             )
 
-    class MockChatClientAgent(AgentTelemetryLayer, _MockChatClientAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[invalid-method-override]
+    class MockChatClientAgent(AgentTelemetryLayer, _MockChatClientAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[incompatible-method-override]
         pass
 
     return MockChatClientAgent
@@ -799,7 +890,7 @@ async def test_agent_telemetry_conversation_override_is_scoped(
         _use_telemetry_conversation_id,  # pyright: ignore[reportPrivateUsage]
     )
 
-    agent = mock_chat_agent()  # type: ignore[operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    agent = mock_chat_agent()  # type: ignore[operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
     session = AgentSession(service_session_id="provider-conversation")
     span_exporter.clear()
 
@@ -825,7 +916,7 @@ async def test_agent_span_captures_response_telemetry_without_inner_chat_span(
 ):
     """Agent spans should retain response telemetry when no inner chat span owns it."""
 
-    agent = mock_chat_agent()  # type: ignore[operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    agent = mock_chat_agent()  # type: ignore[operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
 
     span_exporter.clear()
     response = await agent.run("Test message")
@@ -851,7 +942,7 @@ async def test_agent_streaming_response_with_diagnostics_enabled(
     mock_chat_agent: SupportsAgentRun, span_exporter: InMemorySpanExporter, enable_sensitive_data
 ):
     """Test agent streaming telemetry through the agent telemetry mixin."""
-    agent = mock_chat_agent()  # type: ignore[operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    agent = mock_chat_agent()  # type: ignore[operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
     span_exporter.clear()
     updates = []
     stream = agent.run("Test message", stream=True)
@@ -871,7 +962,7 @@ async def test_agent_streaming_response_with_diagnostics_enabled(
     assert span.attributes[OtelAttr.AGENT_DESCRIPTION] == "Test agent description"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     assert span.attributes[OtelAttr.REQUEST_MODEL] == "TestModel"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
     if enable_sensitive_data:
-        assert span.attributes.get(OtelAttr.OUTPUT_MESSAGES) is not None  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]  # Streaming, so no usage yet
+        assert span.attributes.get(OtelAttr.OUTPUT_MESSAGES) is not None  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]  # Streaming, so no usage yet
 
 
 @pytest.mark.parametrize("enable_sensitive_data", [False], indirect=True)
@@ -1484,6 +1575,39 @@ def test_get_exporters_from_env_env_only_headers_unaffected_by_origin_guard(monk
 # region Test create_resource
 
 
+def test_create_resource_includes_agent_framework_attribute(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resources include the Agent Framework marker as a string, not a boolean."""
+    from agent_framework.observability import create_resource
+
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+
+    resource = create_resource()
+
+    assert resource.attributes["microsoft.agent-framework"] == "True"
+    assert "microsoft.foundry" not in resource.attributes
+
+
+def test_create_resource_agent_framework_attribute_preserves_override_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default marker follows existing environment and explicit attribute precedence."""
+    from agent_framework.observability import create_resource
+
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "microsoft.agent-framework=environment")
+
+    assert create_resource().attributes["microsoft.agent-framework"] == "environment"
+    assert (
+        create_resource(attributes={"microsoft.agent-framework": "explicit"}).attributes["microsoft.agent-framework"]
+        == "explicit"
+    )
+    assert (
+        create_resource(
+            attributes={"microsoft.agent-framework": "explicit"}, **{"microsoft.agent-framework": "keyword"}
+        ).attributes["microsoft.agent-framework"]
+        == "keyword"
+    )
+
+
 def test_create_resource_from_env(monkeypatch):
     """Test create_resource reads OTEL environment variables."""
     from agent_framework.observability import create_resource
@@ -1706,7 +1830,7 @@ def test_create_otlp_exporters_grpc_missing_dependency():
 )
 def test_configure_otel_providers_with_views(monkeypatch):
     """Test configure_otel_providers accepts views parameter."""
-    from opentelemetry.sdk.metrics import View  # type: ignore[attr-defined]  # ty: ignore[unresolved-import]
+    from opentelemetry.sdk.metrics import View  # type: ignore[attr-defined]  # ty: ignore[missing-module-member]
     from opentelemetry.sdk.metrics.view import DropAggregation
 
     from agent_framework.observability import configure_otel_providers
@@ -1991,21 +2115,20 @@ def test_enable_instrumentation_message_events_preserves_providers(
     monkeypatch, span_exporter, log_record_exporter, is_setup: bool
 ) -> None:
     from opentelemetry import metrics, trace
-    from opentelemetry._logs import get_logger_provider
 
     import agent_framework.observability as observability
 
     settings = observability.OBSERVABILITY_SETTINGS
     monkeypatch.setattr(settings, "enable_console_exporters", True)
     monkeypatch.setattr(settings, "_executed_setup", is_setup)
-    providers = (trace.get_tracer_provider(), get_logger_provider(), metrics.get_meter_provider())
+    providers = (trace.get_tracer_provider(), otel_logs.get_logger_provider(), metrics.get_meter_provider())
     with patch.object(settings, "_configure") as configure:
         for message_events in [False, True, None]:
             observability.enable_instrumentation(enable_message_events=message_events)
             assert settings.is_setup is is_setup
             assert settings.enable_console_exporters is True
             assert trace.get_tracer_provider() is providers[0]
-            assert get_logger_provider() is providers[1]
+            assert otel_logs.get_logger_provider() is providers[1]
             assert metrics.get_meter_provider() is providers[2]
         configure.assert_not_called()
 
@@ -3040,31 +3163,44 @@ def test_start_workflow_span_does_not_attach_as_current(span_exporter: InMemoryS
     assert spans[0].attributes["key"] == "value"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
 
 
-def test_create_workflow_span_uses_scoped_conversation_id(span_exporter: InMemorySpanExporter) -> None:
-    """An ambient conversation id is applied only within its workflow execution scope."""
+@pytest.mark.parametrize("workflow_name", [None, "", "customer_support_pipeline"])
+@pytest.mark.parametrize("unattached", [False, True])
+def test_workflow_span_uses_scoped_conversation_id(
+    span_exporter: InMemorySpanExporter, workflow_name: str | None, unattached: bool
+) -> None:
+    """Named and unnamed workflow spans retain scoped conversation ids with either span factory."""
     from agent_framework.observability import (
         OtelAttr,
         _use_telemetry_conversation_id,  # pyright: ignore[reportPrivateUsage]
         create_workflow_span,
+        start_workflow_span,
     )
 
+    span_factory = start_workflow_span if unattached else create_workflow_span
+    attributes: dict[str, str | int] = {OtelAttr.WORKFLOW_NAME: workflow_name} if workflow_name is not None else {}
     span_exporter.clear()  # type: ignore[attr-defined]
     with _use_telemetry_conversation_id("application-thread"):
-        with create_workflow_span(OtelAttr.WORKFLOW_RUN_SPAN):
+        with span_factory(OtelAttr.WORKFLOW_RUN_SPAN, attributes=attributes):
             pass
-        with create_workflow_span(
+        with span_factory(
             OtelAttr.WORKFLOW_RUN_SPAN,
-            attributes={OtelAttr.CONVERSATION_ID: "explicit-thread"},
+            attributes={**attributes, OtelAttr.CONVERSATION_ID: "explicit-thread"},
         ):
             pass
-        with create_workflow_span(OtelAttr.MESSAGE_SEND_SPAN):
+        with span_factory(OtelAttr.MESSAGE_SEND_SPAN, attributes=attributes):
             pass
-    with create_workflow_span(OtelAttr.WORKFLOW_RUN_SPAN):
+    with span_factory(OtelAttr.WORKFLOW_RUN_SPAN, attributes=attributes):
         pass
 
     spans = span_exporter.get_finished_spans()  # type: ignore[attr-defined]
-    workflow_spans = [span for span in spans if span.name == OtelAttr.WORKFLOW_RUN_SPAN]
+    workflow_spans = [
+        span
+        for span in spans
+        if span.attributes is not None and span.attributes.get(OtelAttr.OPERATION) == "invoke_workflow"
+    ]
     assert len(workflow_spans) == 3
+    expected_name = f"invoke_workflow {workflow_name}" if workflow_name else "invoke_workflow"
+    assert all(span.name == expected_name for span in workflow_spans)
     ambient_attributes = workflow_spans[0].attributes
     explicit_attributes = workflow_spans[1].attributes
     unscoped_attributes = workflow_spans[2].attributes
@@ -3078,6 +3214,9 @@ def test_create_workflow_span_uses_scoped_conversation_id(span_exporter: InMemor
     message_send_attributes = message_send_span.attributes
     assert message_send_attributes is not None
     assert OtelAttr.CONVERSATION_ID not in message_send_attributes
+    assert OtelAttr.OPERATION not in message_send_attributes
+    assert OtelAttr.CONVERSATION_ID not in attributes
+    assert OtelAttr.OPERATION not in attributes
 
 
 def test_create_processing_span(span_exporter):
@@ -3790,7 +3929,7 @@ async def test_agent_observability(span_exporter: InMemorySpanExporter, enable_s
 
             yield AgentResponseUpdate(contents=[Content.from_text("Test")], role="assistant")
 
-    class MockAgent(AgentTelemetryLayer, _MockAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[invalid-method-override]
+    class MockAgent(AgentTelemetryLayer, _MockAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = MockAgent()
@@ -3840,7 +3979,7 @@ async def test_agent_observability_with_exception(
         async def run(self, messages=None, *, stream: bool = False, session=None, **kwargs):
             raise RuntimeError(f"Agent failed: {private_error_detail}")
 
-    class FailingAgent(AgentTelemetryLayer, _FailingAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[invalid-method-override]
+    class FailingAgent(AgentTelemetryLayer, _FailingAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = FailingAgent()
@@ -3915,7 +4054,7 @@ async def test_agent_streaming_observability(span_exporter: InMemorySpanExporter
                 finalizer=AgentResponse.from_updates,
             )
 
-    class StreamingAgent(AgentTelemetryLayer, _StreamingAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[invalid-method-override]
+    class StreamingAgent(AgentTelemetryLayer, _StreamingAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = StreamingAgent()
@@ -4183,9 +4322,6 @@ def test_capture_messages_preserves_custom_finish_reason(span_exporter: InMemory
 def test_capture_messages_exports_native_otel_event(span_exporter: InMemorySpanExporter, monkeypatch):
     """The SDK receives a native body, dedicated event name, and current span context."""
     from opentelemetry import trace
-    from opentelemetry._logs import get_logger
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
     import agent_framework.observability as observability
 
@@ -4196,7 +4332,7 @@ def test_capture_messages_exports_native_otel_event(span_exporter: InMemorySpanE
     monkeypatch.setattr(
         observability,
         "otel_event_logger",
-        get_logger("agent_framework.test", logger_provider=logger_provider),
+        otel_logs.get_logger("agent_framework.test", logger_provider=logger_provider),
     )
     tracer = trace.get_tracer("test")
 
@@ -4269,7 +4405,7 @@ async def test_agent_streaming_exception(span_exporter: InMemorySpanExporter, en
                 finalizer=AgentResponse.from_updates,
             )
 
-    class FailingStreamingAgent(AgentTelemetryLayer, _FailingStreamingAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[invalid-method-override]
+    class FailingStreamingAgent(AgentTelemetryLayer, _FailingStreamingAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = FailingStreamingAgent()
@@ -4361,7 +4497,7 @@ async def test_agent_when_disabled(span_exporter: InMemorySpanExporter):
 
             yield AgentResponseUpdate(contents=[Content.from_text("test")], role="assistant")
 
-    class TestAgent(AgentTelemetryLayer, _TestAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[invalid-method-override]
+    class TestAgent(AgentTelemetryLayer, _TestAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = TestAgent()
@@ -4414,7 +4550,7 @@ async def test_agent_streaming_when_disabled(span_exporter: InMemorySpanExporter
         async def _run_stream(self, messages=None, *, session=None, **kwargs):
             yield AgentResponseUpdate(contents=[Content.from_text("test")], role="assistant")
 
-    class TestAgent(AgentTelemetryLayer, _TestAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[invalid-method-override]
+    class TestAgent(AgentTelemetryLayer, _TestAgent):  # type: ignore[misc]  # pyrefly: ignore[inconsistent-inheritance]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = TestAgent()
@@ -4430,6 +4566,133 @@ async def test_agent_streaming_when_disabled(span_exporter: InMemorySpanExporter
 
 
 # region Test _configure_providers
+
+
+def test_configure_log_export_requires_logging_instrumentation_with_new_sdk(monkeypatch) -> None:
+    from agent_framework.observability import ObservabilitySettings
+
+    sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
+    monkeypatch.delattr(sdk_logs, "LoggingHandler", raising=False)
+    monkeypatch.setitem(sys.modules, "opentelemetry.instrumentation.logging.handler", None)
+    settings = ObservabilitySettings()
+
+    with (
+        patch("opentelemetry.trace.set_tracer_provider") as set_tracer,
+        patch.object(otel_logs, "set_logger_provider") as set_logger,
+        patch("opentelemetry.metrics.set_meter_provider") as set_meter,
+        pytest.raises(ModuleNotFoundError, match="Please install `opentelemetry-instrumentation-logging`"),
+    ):
+        settings._configure_providers([InMemoryLogRecordExporter(), InMemorySpanExporter()])
+    set_tracer.assert_not_called()
+    set_logger.assert_not_called()
+    set_meter.assert_not_called()
+
+
+@pytest.mark.parametrize("handler_path", ["sdk", "relocated"])
+@pytest.mark.parametrize(
+    ("body", "args", "formatter", "expected_body"),
+    [
+        ({"status": "ok"}, (), None, {"status": "ok"}),
+        (["ok", 1], (), None, ["ok", 1]),
+        (WorkflowRunState.FAILED, (), None, "WorkflowRunState.FAILED"),
+        ("status=%s", ("ok",), None, "status=ok"),
+        ({"status": "ok"}, (), "formatted: %(message)s", "formatted: {'status': 'ok'}"),
+    ],
+)
+def test_configure_providers_preserves_log_bodies(
+    body, args, formatter, expected_body, handler_path, monkeypatch
+) -> None:
+    from agent_framework.observability import ObservabilitySettings
+
+    sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
+    if handler_path == "relocated":
+        pytest.importorskip(
+            "opentelemetry.instrumentation.logging.handler", reason="The relocated logging handler is not installed."
+        )
+        monkeypatch.delattr(sdk_logs, "LoggingHandler", raising=False)
+    elif not hasattr(sdk_logs, "LoggingHandler"):
+        pytest.skip("This SDK no longer provides a logging handler.")
+
+    exporter = InMemoryLogRecordExporter()
+    with (
+        patch.object(otel_logs, "set_logger_provider") as set_logger,
+        patch("agent_framework.observability.logger.addHandler") as add_handler,
+    ):
+        ObservabilitySettings()._configure_providers([exporter])
+
+    provider = set_logger.call_args.args[0]
+    handler = add_handler.call_args.args[0]
+    try:
+        if formatter:
+            handler.setFormatter(logging.Formatter(formatter))
+        handler.handle(
+            logging.LogRecord("agent_framework", logging.WARNING, __file__, 1, body, args, None, func="test_function")
+        )
+        provider.force_flush()
+        log_record = exporter.get_finished_logs()[0].log_record
+        assert log_record.body == expected_body
+        assert log_record.attributes is not None
+        assert log_record.attributes["code.file.path"] == __file__
+        assert log_record.attributes["code.function.name"] == "test_function"
+        assert log_record.attributes["code.line.number"] == 1
+    finally:
+        handler.close()
+        provider.shutdown()
+
+
+def test_configure_providers_share_agent_framework_resource() -> None:
+    """Exported logs, spans, and metrics carry the same marked resource."""
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricExporter
+
+    from agent_framework.observability import ObservabilitySettings
+
+    span_exporter = InMemorySpanExporter()
+    log_exporter = InMemoryLogRecordExporter()
+    metric_reader = InMemoryMetricReader()
+    metric_exporter = Mock(spec=MetricExporter)
+    settings = ObservabilitySettings(
+        service_name="foundry-test",
+        resource_attributes={"deployment.environment": "test"},
+    )
+
+    with (
+        patch("opentelemetry.trace.set_tracer_provider") as set_tracer,
+        patch.object(otel_logs, "set_logger_provider") as set_logger,
+        patch("opentelemetry.metrics.set_meter_provider") as set_meter,
+        patch("opentelemetry.sdk.metrics.export.PeriodicExportingMetricReader", return_value=metric_reader),
+        patch("agent_framework.observability.logger.addHandler") as add_handler,
+    ):
+        settings._configure_providers([span_exporter, log_exporter, metric_exporter])
+
+    tracer_provider = set_tracer.call_args.args[0]
+    logger_provider = set_logger.call_args.args[0]
+    meter_provider = set_meter.call_args.args[0]
+    try:
+        with tracer_provider.get_tracer("test").start_as_current_span("test"):
+            pass
+        handler = add_handler.call_args.args[0]
+        handler.handle(logging.LogRecord("agent_framework", logging.WARNING, __file__, 1, "test log", (), None))
+        meter_provider.get_meter("test").create_counter("test_counter").add(1)
+        tracer_provider.force_flush()
+        logger_provider.force_flush()
+
+        assert log_exporter.get_finished_logs()[0].log_record.body == "test log"
+        metrics_data = metric_reader.get_metrics_data()
+        assert metrics_data is not None
+        resources = [
+            span_exporter.get_finished_spans()[0].resource,
+            log_exporter.get_finished_logs()[0].resource,
+            metrics_data.resource_metrics[0].resource,
+        ]
+        for resource in resources:
+            assert resource is resources[0]
+            assert resource.attributes["microsoft.agent-framework"] == "True"
+            assert resource.attributes["service.name"] == "foundry-test"
+            assert resource.attributes["deployment.environment"] == "test"
+    finally:
+        tracer_provider.shutdown()
+        logger_provider.shutdown()
+        meter_provider.shutdown()
 
 
 def test_configure_providers_with_span_exporters(monkeypatch):
@@ -4991,8 +5254,8 @@ def test_capture_response(span_exporter: InMemorySpanExporter):
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
     # Verify attributes were set on the span
-    assert spans[0].attributes.get(OtelAttr.INPUT_TOKENS) == 100  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert spans[0].attributes.get(OtelAttr.OUTPUT_TOKENS) == 50  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert spans[0].attributes.get(OtelAttr.INPUT_TOKENS) == 100  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert spans[0].attributes.get(OtelAttr.OUTPUT_TOKENS) == 50  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_capture_response_records_zero_token_usage():
@@ -5106,8 +5369,8 @@ async def test_layer_ordering_span_sequence_with_function_calling(span_exporter:
     assert sorted_spans[1].name.startswith("execute_tool"), (
         f"Second span should be 'execute_tool', got '{sorted_spans[1].name}'"
     )
-    assert sorted_spans[1].attributes.get(OtelAttr.TOOL_NAME) == "get_weather"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert sorted_spans[1].attributes.get(OtelAttr.OPERATION.value) == OtelAttr.TOOL_EXECUTION_OPERATION  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert sorted_spans[1].attributes.get(OtelAttr.TOOL_NAME) == "get_weather"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert sorted_spans[1].attributes.get(OtelAttr.OPERATION.value) == OtelAttr.TOOL_EXECUTION_OPERATION  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     # Third span: second chat (LLM call with function result)
     assert sorted_spans[2].name.startswith("chat"), f"Third span should be 'chat', got '{sorted_spans[2].name}'"
@@ -5157,12 +5420,12 @@ async def test_agent_and_chat_spans_do_not_duplicate_response_telemetry(
 
             return _get()
 
-    agent = Agent(
+    agent = Agent[ChatOptions](
         client=NestedTelemetryChatClient(),  # ty: ignore[invalid-argument-type]
         id="nested_agent_id",
         name="nested_agent",
         description="Nested telemetry agent",
-        default_options={"model": "NestedModel"},  # pyrefly: ignore[bad-argument-type]
+        default_options={"model": "NestedModel"},
     )
 
     span_exporter.clear()
@@ -5528,7 +5791,7 @@ async def test_tool_arguments_pydantic_preserves_non_ascii_characters(
     span_exporter.clear()
     # Use the tool's input_model to properly pass the Pydantic model argument
     input_model = greet_with_model.input_model
-    await greet_with_model.invoke(arguments=input_model(greeting=Greeting(message=japanese_text)))  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[call-non-callable]
+    await greet_with_model.invoke(arguments=input_model(greeting=Greeting(message=japanese_text)))  # type: ignore[misc, operator]  # pyrefly: ignore[not-callable]  # ty: ignore[not-callable]
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
@@ -5969,7 +6232,7 @@ def test_capture_response_with_error_type(span_exporter: InMemorySpanExporter):
 
     spans = span_exporter.get_finished_spans()
     assert len(spans) == 1
-    assert spans[0].attributes.get(OtelAttr.ERROR_TYPE) == "ValueError"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert spans[0].attributes.get(OtelAttr.ERROR_TYPE) == "ValueError"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_filter_metric_attributes() -> None:
@@ -6536,11 +6799,11 @@ async def test_agent_invoke_span_aggregates_usage_across_tool_calls(span_exporte
 
     spans = span_exporter.get_finished_spans()
 
-    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(invoke_spans) == 1
     agent_span = invoke_spans[0]
 
-    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(chat_spans) == 2
 
     chat_0_attrs = chat_spans[0].attributes
@@ -6589,11 +6852,11 @@ async def test_agent_invoke_span_usage_single_call(span_exporter: InMemorySpanEx
     await agent.run(messages="Hi")
 
     spans = span_exporter.get_finished_spans()
-    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(invoke_spans) == 1
 
-    assert invoke_spans[0].attributes.get(OtelAttr.INPUT_TOKENS) == 100  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert invoke_spans[0].attributes.get(OtelAttr.OUTPUT_TOKENS) == 50  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert invoke_spans[0].attributes.get(OtelAttr.INPUT_TOKENS) == 100  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert invoke_spans[0].attributes.get(OtelAttr.OUTPUT_TOKENS) == 50  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 @pytest.mark.parametrize("enable_sensitive_data", [False], indirect=True)
@@ -6636,13 +6899,13 @@ async def test_agent_invoke_span_aggregates_usage_on_max_iterations_exhaustion(s
 
     spans = span_exporter.get_finished_spans()
 
-    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(invoke_spans) == 1
     agent_span = invoke_spans[0]
 
     # The invoke_agent span must aggregate usage from the in-loop call and the final exhaustion call
-    assert agent_span.attributes.get(OtelAttr.INPUT_TOKENS) == 500  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert agent_span.attributes.get(OtelAttr.OUTPUT_TOKENS) == 100  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert agent_span.attributes.get(OtelAttr.INPUT_TOKENS) == 500  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert agent_span.attributes.get(OtelAttr.OUTPUT_TOKENS) == 100  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 # region Test span nesting (parent-child relationships)
@@ -6692,11 +6955,11 @@ async def test_chat_span_nested_under_agent_span(span_exporter: InMemorySpanExpo
 
             return _get()
 
-    agent = Agent(
+    agent = Agent[ChatOptions](
         client=NestedChatClient(),  # ty: ignore[invalid-argument-type]
         id="nested_agent_id",
         name="nested_agent",
-        default_options={"model": "NestedModel"},  # pyrefly: ignore[bad-argument-type]
+        default_options={"model": "NestedModel"},
     )
 
     span_exporter.clear()
@@ -6810,11 +7073,11 @@ async def test_function_call_spans_nested_under_agent_span(span_exporter: InMemo
 
             return _get()
 
-    agent = Agent(
+    agent = Agent[ChatOptions](
         client=NestedToolChatClient(),  # ty: ignore[invalid-argument-type]
         id="tool_agent_id",
         name="tool_agent",
-        default_options={"model": "ToolModel", "tools": [get_weather], "tool_choice": "auto"},  # pyrefly: ignore[bad-argument-type]
+        default_options={"model": "ToolModel", "tools": [get_weather], "tool_choice": "auto"},
     )
 
     span_exporter.clear()
@@ -6828,9 +7091,9 @@ async def test_function_call_spans_nested_under_agent_span(span_exporter: InMemo
 
     spans = span_exporter.get_finished_spans()
 
-    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    tool_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.TOOL_EXECUTION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    tool_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.TOOL_EXECUTION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     assert len(invoke_spans) == 1, f"Expected 1 invoke_agent span, got {len(invoke_spans)}"
     assert len(chat_spans) == 2, f"Expected 2 chat spans, got {len(chat_spans)}"
@@ -6914,23 +7177,23 @@ async def test_parallel_function_call_spans_nested_under_agent_span(span_exporte
 
             return _get_final()
 
-    agent = Agent(
+    agent = Agent[ChatOptions](
         client=ParallelToolChatClient(),  # ty: ignore[invalid-argument-type]
         id="parallel_tool_agent_id",
         name="parallel_tool_agent",
-        default_options={"model": "ToolModel", "tools": [first_tool, second_tool], "tool_choice": "auto"},  # pyrefly: ignore[bad-argument-type]
+        default_options={"model": "ToolModel", "tools": [first_tool, second_tool], "tool_choice": "auto"},
     )
 
     span_exporter.clear()
     await agent.run("Call both tools.")
 
     spans = span_exporter.get_finished_spans()
-    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    tool_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.TOOL_EXECUTION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    invoke_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    tool_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.TOOL_EXECUTION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     assert len(invoke_spans) == 1
     assert len(tool_spans) == 2
-    assert {s.attributes.get(OtelAttr.TOOL_NAME.value) for s in tool_spans} == {"first_tool", "second_tool"}  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert {s.attributes.get(OtelAttr.TOOL_NAME.value) for s in tool_spans} == {"first_tool", "second_tool"}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     agent_span = invoke_spans[0]
     agent_context = agent_span.context
@@ -6968,7 +7231,7 @@ async def test_chat_span_nested_under_explicit_outer_span(
             await client.get_response(messages=[Message(role="user", contents=["Test"])], options={"model": "Test"})
 
     spans = span_exporter.get_finished_spans()
-    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(chat_spans) == 1
     chat_span = chat_spans[0]
 
@@ -7041,7 +7304,7 @@ async def test_http_span_nested_under_chat_span(span_exporter: InMemorySpanExpor
         await client.get_response(messages=[Message(role="user", contents=["Test"])], options={"model": "Test"})
 
     spans = span_exporter.get_finished_spans()
-    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     http_spans = [s for s in spans if s.name == "HTTP POST"]
     assert len(chat_spans) == 1
     assert len(http_spans) == 1
@@ -7219,7 +7482,7 @@ async def test_chat_streaming_super_failure_closes_span(span_exporter: InMemoryS
         client.get_response(stream=True, messages=[Message(role="user", contents=["Test"])], options={"model": "Test"})
 
     spans = span_exporter.get_finished_spans()
-    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    chat_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.CHAT_COMPLETION_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(chat_spans) == 1
     assert chat_spans[0].status.status_code == StatusCode.ERROR
 
@@ -7265,7 +7528,7 @@ async def test_agent_streaming_execute_failure_closes_span_and_resets_contextvar
                 raise RuntimeError("execute failed")
             raise NotImplementedError
 
-    class FailingExecuteAgent(AgentTelemetryLayer, _FailingExecuteAgent):  # type: ignore[misc]  # ty: ignore[invalid-method-override]
+    class FailingExecuteAgent(AgentTelemetryLayer, _FailingExecuteAgent):  # type: ignore[misc]  # ty: ignore[incompatible-method-override]
         pass
 
     # Sentinel values to detect that contextvars were reset to their pre-call state.
@@ -7287,7 +7550,7 @@ async def test_agent_streaming_execute_failure_closes_span_and_resets_contextvar
         INNER_RESPONSE_TELEMETRY_CAPTURED_FIELDS.reset(fields_token)
 
     spans = span_exporter.get_finished_spans()
-    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code == StatusCode.ERROR
 
@@ -7338,7 +7601,7 @@ async def test_agent_run_contextvars_safe_when_awaited_in_different_context(
 
             return _inner()
 
-    class SimpleAgent(AgentTelemetryLayer, _SimpleAgent):  # type: ignore[misc]  # ty: ignore[invalid-method-override]
+    class SimpleAgent(AgentTelemetryLayer, _SimpleAgent):  # type: ignore[misc]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = SimpleAgent()
@@ -7355,7 +7618,7 @@ async def test_agent_run_contextvars_safe_when_awaited_in_different_context(
     assert isinstance(result, AgentResponse)
 
     spans = span_exporter.get_finished_spans()
-    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code != StatusCode.ERROR
 
@@ -7401,7 +7664,7 @@ async def test_agent_run_error_path_contextvars_safe_when_awaited_in_different_c
 
             return _inner()
 
-    class FailingRunAgent(AgentTelemetryLayer, _FailingRunAgent):  # type: ignore[misc]  # ty: ignore[invalid-method-override]
+    class FailingRunAgent(AgentTelemetryLayer, _FailingRunAgent):  # type: ignore[misc]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = FailingRunAgent()
@@ -7418,7 +7681,7 @@ async def test_agent_run_error_path_contextvars_safe_when_awaited_in_different_c
         await asyncio.create_task(_runner(awaitable))
 
     spans = span_exporter.get_finished_spans()
-    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code == StatusCode.ERROR
 
@@ -7472,7 +7735,7 @@ async def test_agent_streaming_contextvars_safe_when_consumed_in_different_conte
                 return ResponseStream(_stream(), finalizer=AgentResponse.from_updates)
             raise NotImplementedError
 
-    class StreamingAgent(AgentTelemetryLayer, _StreamingAgent):  # type: ignore[misc]  # ty: ignore[invalid-method-override]
+    class StreamingAgent(AgentTelemetryLayer, _StreamingAgent):  # type: ignore[misc]  # ty: ignore[incompatible-method-override]
         pass
 
     agent = StreamingAgent()
@@ -7493,7 +7756,7 @@ async def test_agent_streaming_contextvars_safe_when_consumed_in_different_conte
     assert len(updates) == 2
 
     spans = span_exporter.get_finished_spans()
-    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    agent_spans = [s for s in spans if s.attributes.get(OtelAttr.OPERATION.value) == OtelAttr.AGENT_INVOKE_OPERATION]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert len(agent_spans) == 1
     assert agent_spans[0].status.status_code != StatusCode.ERROR
 

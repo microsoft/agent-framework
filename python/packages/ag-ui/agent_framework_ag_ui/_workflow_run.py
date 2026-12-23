@@ -1498,9 +1498,8 @@ async def run_workflow_stream(
                         "message": _PUBLIC_WORKFLOW_ERROR_MESSAGE,
                         "error_type": _details_code(details),
                     }
-                else:
-                    executor_payload["data"] = make_json_safe(getattr(event, "data", None))
 
+                # Activity events report progress only; results are delivered through output events.
                 yield ActivitySnapshotEvent(
                     message_id=f"{len(run_id)}:{run_id}:executor:{executor_id}" if executor_id else generate_event_id(),
                     activity_type="executor",
@@ -1539,6 +1538,8 @@ async def run_workflow_stream(
                 # message. "output" keeps the terminal-message behavior.
                 is_intermediate = event_type in {"intermediate", "data"}
                 output_payload = getattr(event, "data", None)
+                if isinstance(output_payload, AgentResponseUpdate) and not output_payload.contents:
+                    continue
                 if isinstance(output_payload, BaseEvent):
                     yield output_payload
                     continue
