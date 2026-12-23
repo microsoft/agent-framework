@@ -11,16 +11,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import stat
+import subprocess
 import sys
 import types
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
-from agent_framework import Content, FunctionTool, Message, tool
+from agent_framework import Content, FunctionInvocationContext, FunctionTool, Message, tool
 from agent_framework._sessions import SessionContext
 from agent_framework.exceptions import ToolException
 
@@ -48,11 +53,11 @@ class _FakeFunctionSnapshot:
     is_os_function: bool = False
     _script: _FakeScript | None = None
 
-    def resume(self, payload: Any) -> Any:
+    async def resume(self, payload: Any) -> Any:
         assert self._script is not None, "Snapshot must be attached to a script."
         return self._script.advance(("function_resume", self, payload))
 
-    def resume_auto(self) -> Any:
+    async def resume_auto(self) -> Any:
         assert self._script is not None, "Snapshot must be attached to a script."
         return self._script.advance(("function_resume_auto", self, None))
 
@@ -62,7 +67,7 @@ class _FakeFutureSnapshot:
     pending_call_ids: list[int]
     _script: _FakeScript | None = None
 
-    def resume(self, payload: Any) -> Any:
+    async def resume(self, payload: Any) -> Any:
         assert self._script is not None, "Snapshot must be attached to a script."
         return self._script.advance(("future_resume", self, payload))
 
@@ -122,8 +127,11 @@ def _get_script() -> _FakeScript:
     return script
 
 
+_checkouts: list[_FakeSession] = []
+
+
 class _FakeSession:
-    """Fake ``MontySession`` matching the pydantic-monty pool/checkout API."""
+    """Fake ``AsyncMontySession`` matching the pydantic-monty async pool/checkout API."""
 
     def __init__(
         self,
@@ -140,13 +148,13 @@ class _FakeSession:
         self.code: str | None = None
         self._script = _get_script()
 
-    def __enter__(self) -> _FakeSession:
+    async def __aenter__(self) -> _FakeSession:
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: Any) -> None:
         return None
 
-    def feed_start(
+    async def feed_start(
         self,
         code: str,
         *,
@@ -166,16 +174,16 @@ class _FakeSession:
 
 
 class _FakeMonty:
-    """Fake ``Monty`` pool: ``with Monty() as pool: with pool.checkout() as session``."""
+    """Fake ``AsyncMonty`` pool: ``async with AsyncMonty() as pool, pool.checkout() as session``."""
 
     def __init__(self, **kwargs: Any) -> None:
         self.pool_kwargs = kwargs
         self.last_session: _FakeSession | None = None
 
-    def __enter__(self) -> _FakeMonty:
+    async def __aenter__(self) -> _FakeMonty:
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: Any) -> None:
         return None
 
     def checkout(
@@ -193,6 +201,7 @@ class _FakeMonty:
             type_check_stubs=type_check_stubs,
             limits=limits,
         )
+        _checkouts.append(self.last_session)
         return self.last_session
 
 
@@ -200,16 +209,18 @@ class _FakeMonty:
 def fake_monty_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Install a fake ``pydantic_monty`` module for the duration of each test."""
     fake = types.ModuleType("pydantic_monty")
-    fake.Monty = _FakeMonty  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.MontyComplete = _FakeMontyComplete  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.FunctionSnapshot = _FakeFunctionSnapshot  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.FutureSnapshot = _FakeFutureSnapshot  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.NameLookupSnapshot = _FakeNameLookupSnapshot  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
+    fake.AsyncMonty = _FakeMonty  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.MontyComplete = _FakeMontyComplete  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.AsyncFunctionSnapshot = _FakeFunctionSnapshot  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.AsyncFutureSnapshot = _FakeFutureSnapshot  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.AsyncNameLookupSnapshot = _FakeNameLookupSnapshot  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
 
     monkeypatch.setitem(sys.modules, "pydantic_monty", fake)
     _current_script[0] = None
+    _checkouts.clear()
     yield
     _current_script[0] = None
+    _checkouts.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +272,157 @@ def test_tool_construction_defaults() -> None:
     assert monty_tool.get_tools() == []
 
 
+@pytest.mark.parametrize("entry_point", [MontyExecuteCodeTool, MontyCodeActProvider])
+def test_execute_code_additional_properties_are_isolated_across_run_snapshots(
+    entry_point: type[MontyExecuteCodeTool] | type[MontyCodeActProvider],
+) -> None:
+    properties: dict[str, Any] = {
+        "source_integrity": "untrusted",
+        "confidentiality": "user_identity",
+        "agent_framework.security.principals": [{"tenant_id": "tenant-a", "user_id": "user-a"}],
+    }
+    codeact = entry_point(additional_properties=properties)
+    template = codeact if isinstance(codeact, MontyExecuteCodeTool) else codeact._execute_code_tool
+
+    properties["agent_framework.security.principals"][0]["user_id"] = "mutated-input"
+    assert template.additional_properties is not None
+    assert template.additional_properties["agent_framework.security.principals"][0]["user_id"] == "user-a"
+
+    run_tool = template.create_run_tool()
+    template.additional_properties["agent_framework.security.principals"][0]["user_id"] = "mutated-template"
+
+    assert run_tool.additional_properties is not None
+    assert run_tool.additional_properties["source_integrity"] == "untrusted"
+    assert run_tool.additional_properties["agent_framework.security.principals"] == [
+        {"tenant_id": "tenant-a", "user_id": "user-a"}
+    ]
+
+
+@pytest.mark.parametrize("entry_point", [MontyExecuteCodeTool, MontyCodeActProvider])
+@pytest.mark.parametrize("register_later", [False, True])
+@pytest.mark.parametrize(
+    "properties",
+    [
+        {"source_integrity": "untrusted"},
+        {"confidentiality": "private"},
+        {"max_allowed_confidentiality": "public"},
+        {"max_allowed_confidentiality": None},
+        {"accepts_untrusted": False},
+        {"standing_guidance": []},
+        {"agent_framework.security.principals": []},
+        {"_agent_framework_internal_security_tool": object()},
+        {"_mcp_server_ifc_policy": "restrict"},
+        {"_mcp_trust_server_ifc": False},
+    ],
+)
+def test_codeact_warns_for_fides_tool_metadata(
+    entry_point: type[MontyExecuteCodeTool] | type[MontyCodeActProvider],
+    register_later: bool,
+    properties: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @tool(additional_properties=properties)
+    def annotated_tool(value: int) -> int:
+        return value
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        codeact = entry_point(tools=None if register_later else annotated_tool)
+        if register_later:
+            codeact.add_tools(annotated_tool)
+
+    records = [
+        record for record in caplog.records if "FIDES is not supported with CodeAct providers." in record.message
+    ]
+    assert len(records) == 1
+    assert records[0].levelname == "WARNING"
+    assert records[0].args == ("annotated_tool",)
+    assert codeact.get_tools()[0] is annotated_tool
+    assert annotated_tool.additional_properties == properties
+    assert annotated_tool.invocation_count == annotated_tool.invocation_exception_count == 0
+
+
+@pytest.mark.parametrize("entry_point", [MontyExecuteCodeTool, MontyCodeActProvider])
+@pytest.mark.parametrize("properties", [None, {}, {"custom_property": False}])
+def test_codeact_does_not_warn_for_unannotated_tools(
+    entry_point: type[MontyExecuteCodeTool] | type[MontyCodeActProvider],
+    properties: dict[str, Any] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @tool(additional_properties=properties)
+    def plain_tool(value: int) -> int:
+        return value
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        codeact = entry_point(tools=plain_tool)
+
+    assert "FIDES" not in caplog.text
+    assert codeact.get_tools()[0] is plain_tool
+
+
+def test_run_snapshot_warns_for_fides_metadata_added_after_registration(caplog: pytest.LogCaptureFixture) -> None:
+    @tool
+    def annotated_tool(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=annotated_tool)
+    assert annotated_tool.additional_properties is not None
+    annotated_tool.additional_properties["accepts_untrusted"] = False
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        run_tool = codeact.create_run_tool()
+
+    assert "FIDES is not supported with CodeAct providers." in caplog.text
+    assert run_tool.get_tools()[0] is annotated_tool
+    assert annotated_tool.invocation_count == annotated_tool.invocation_exception_count == 0
+
+
+@pytest.mark.parametrize("entry_point", [MontyExecuteCodeTool, MontyCodeActProvider])
+def test_codeact_does_not_repeat_fides_warning_for_unrelated_registration(
+    entry_point: type[MontyExecuteCodeTool] | type[MontyCodeActProvider],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @tool(additional_properties={"source_integrity": "untrusted"})
+    def annotated_tool(value: int) -> int:
+        return value
+
+    @tool
+    def plain_tool(value: int) -> int:
+        return value
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        codeact = entry_point(tools=annotated_tool)
+        caplog.clear()
+        codeact.add_tools(plain_tool)
+
+    assert "FIDES" not in caplog.text
+    assert codeact.get_tools() == [annotated_tool, plain_tool]
+
+
+@pytest.mark.parametrize("entry_point", [MontyExecuteCodeTool, MontyCodeActProvider])
+def test_codeact_warns_once_for_annotated_tool_replacement(
+    entry_point: type[MontyExecuteCodeTool] | type[MontyCodeActProvider],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @tool(name="shared")
+    def original_tool(value: int) -> int:
+        return value
+
+    @tool(name="shared", additional_properties={"accepts_untrusted": False})
+    def replacement_tool(value: int) -> int:
+        return value
+
+    codeact = entry_point(tools=original_tool)
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        codeact.add_tools(replacement_tool)
+
+    records = [
+        record for record in caplog.records if "FIDES is not supported with CodeAct providers." in record.message
+    ]
+    assert len(records) == 1
+    assert records[0].args == ("shared",)
+    assert codeact.get_tools() == [replacement_tool]
+
+
 def test_add_remove_clear_tools_round_trip() -> None:
     monty_tool = MontyExecuteCodeTool()
 
@@ -307,6 +469,194 @@ def test_dynamic_description_reflects_registered_tools() -> None:
     assert "mul_tool" in description_updated
 
 
+@pytest.fixture
+def documented_tool() -> FunctionTool:
+    return FunctionTool(
+        name="documented",
+        description="Documented scalar parameters.",
+        func=lambda **kwargs: kwargs,
+        input_model={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search text."},
+                "count": {"type": "integer", "description": "Result count.", "default": 0},
+                "enabled": {"type": "boolean", "default": False},
+                "ratio": {"type": "number", "enum": [0.5, 1.0], "default": 0.5},
+                "empty": {"type": "null", "default": None},
+            },
+            "required": ["query"],
+        },
+    )
+
+
+def _json_schemas(text: str) -> list[dict[str, Any]]:
+    return [json.loads(schema) for schema in re.findall(r"```json\n(.*?)\n\s*```", text, re.DOTALL)]
+
+
+@pytest.mark.parametrize("tools_visible_to_model", [False, True])
+@pytest.mark.parametrize("tool_description_format", ["compact", {}, {"documented": "compact"}])
+def test_compact_parameter_documentation(
+    documented_tool: FunctionTool,
+    tools_visible_to_model: bool,
+    tool_description_format: Any,
+) -> None:
+    monty_tool = MontyExecuteCodeTool(tools=[documented_tool], tool_description_format=tool_description_format)
+    instructions = monty_tool.build_instructions(tools_visible_to_model=tools_visible_to_model)
+    expected_lines = [
+        "- `documented`: Documented scalar parameters.",
+        "- `query` (string, required): Search text.",
+        "- `count` (integer, optional): Result count. Default: 0.",
+        "- `enabled` (boolean, optional) Default: false.",
+        "- `ratio` (number, optional) Allowed values: [0.5, 1.0]. Default: 0.5.",
+        "- `empty` (null, optional) Default: null.",
+    ]
+    for text in (monty_tool.description, instructions):
+        for line in expected_lines:
+            assert line in text
+        assert "JSON Schema" not in text
+        assert "await tool_name(param=value)" in text
+        assert "await call_tool('name', **kwargs)" in text
+        assert "asyncio.gather" in text
+        assert "type-checked" in text
+    usage_note = (
+        "Some tools may also appear directly"
+        if tools_visible_to_model
+        else "Provider-owned sandbox tools are not exposed separately"
+    )
+    assert usage_note in instructions
+    assert monty_tool.to_dict()["description"] == monty_tool.description
+    assert MontyExecuteCodeTool(tools=[documented_tool]).description == monty_tool.description
+
+
+@pytest.mark.parametrize("tools_visible_to_model", [False, True])
+@pytest.mark.parametrize(
+    ("tool_description_format", "json_tool_names"),
+    [
+        ("json", ["documented", "add_tool"]),
+        ({"documented": "json", "add_tool": "compact"}, ["documented"]),
+        ({"documented": "json"}, ["documented"]),
+        ({"Documented": "json", "unused": "json"}, []),
+    ],
+)
+def test_parameter_documentation_formats(
+    documented_tool: FunctionTool,
+    tools_visible_to_model: bool,
+    tool_description_format: Any,
+    json_tool_names: list[str],
+) -> None:
+    tools = [documented_tool, add_tool]
+    monty_tool = MontyExecuteCodeTool(tools=tools, tool_description_format=tool_description_format)
+    expected = [registered.parameters() for registered in tools if registered.name in json_tool_names]
+    for text in (
+        monty_tool.description,
+        monty_tool.build_instructions(tools_visible_to_model=tools_visible_to_model),
+    ):
+        assert _json_schemas(text) == expected
+        assert text.count("Parameters (JSON Schema)") == len(expected)
+        assert "Using JSON Schema because" not in text
+        if "add_tool" not in json_tool_names:
+            assert "- `a` (integer, required): First addend" in text
+        if "documented" not in json_tool_names:
+            assert "- `query` (string, required): Search text." in text
+    assert monty_tool.to_dict()["description"] == monty_tool.description
+    state = monty_tool.build_serializable_state()
+    assert state["tool_description_format"] == tool_description_format
+    assert json.loads(json.dumps(state)) == state
+
+
+@pytest.mark.parametrize("tool_description_format", ["compact", "json", {"rich": "compact"}, {"rich": "json"}])
+def test_rich_parameter_schema_is_preserved(tool_description_format: Any) -> None:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "items": {"type": "array", "items": {"$ref": "#/$defs/Entry"}, "minItems": 1},
+            "limit": {"type": "integer", "minimum": 1, "default": 2},
+        },
+        "$defs": {"Entry": {"type": "object", "properties": {"value": {"type": "string"}}}},
+        "required": ["items"],
+        "additionalProperties": False,
+    }
+    rich = FunctionTool(name="rich", description="Rich schema.", func=lambda **kwargs: kwargs, input_model=schema)
+    monty_tool = MontyExecuteCodeTool(tools=[rich], tool_description_format=tool_description_format)
+    requested = tool_description_format if isinstance(tool_description_format, str) else tool_description_format["rich"]
+    for text in (
+        monty_tool.description,
+        monty_tool.build_instructions(tools_visible_to_model=False),
+        monty_tool.build_instructions(tools_visible_to_model=True),
+    ):
+        assert _json_schemas(text) == [rich.parameters()]
+        assert rich.parameters() == schema
+        assert (
+            "Using JSON Schema because the parameter schema cannot be represented faithfully in compact form." in text
+        ) == (requested == "compact")
+    assert monty_tool.to_dict()["description"] == monty_tool.description
+
+
+@pytest.mark.parametrize("constructor", [MontyExecuteCodeTool, MontyCodeActProvider])
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        ("unknown", ValueError),
+        ("JSON", ValueError),
+        (" compact", ValueError),
+        ({"inactive": "invalid"}, ValueError),
+        ({"inactive": "JSON"}, ValueError),
+        (None, TypeError),
+        (1, TypeError),
+        (False, TypeError),
+        (["compact"], TypeError),
+        ([("name", "json")], TypeError),
+        ({1: "json"}, TypeError),
+        ({"name": None}, TypeError),
+        ({"name": 1}, TypeError),
+        ({"name": ["json"]}, TypeError),
+    ],
+)
+def test_tool_description_format_validation(constructor: Any, value: Any, error: type[Exception]) -> None:
+    with pytest.raises(error, match="tool_description_format"):
+        constructor(tool_description_format=value)
+
+
+def test_description_format_mapping_is_copied_and_retained_for_dynamic_tools() -> None:
+    formats: dict[str, Literal["compact", "json"]] = {"add_tool": "json", "mul_tool": "json"}
+    monty_tool = MontyExecuteCodeTool(tools=[add_tool], tool_description_format=types.MappingProxyType(formats))
+    run_tool = monty_tool.create_run_tool()
+    snapshot_description = run_tool.description
+    snapshot_instructions = run_tool.build_instructions(tools_visible_to_model=False)
+    formats.clear()
+    state = monty_tool.build_serializable_state()
+    state["tool_description_format"].clear()
+    assert monty_tool.build_serializable_state()["tool_description_format"] == {"add_tool": "json", "mul_tool": "json"}
+    assert run_tool._tool_description_format is not monty_tool._tool_description_format
+    monty_tool.add_tools(mul_tool)
+    assert _json_schemas(monty_tool.description) == [add_tool.parameters(), mul_tool.parameters()]
+    monty_tool.remove_tool("add_tool")
+    assert "- `add_tool`:" not in monty_tool.description
+    monty_tool.clear_tools()
+    assert "No tools are currently registered." in monty_tool.description
+    monty_tool.add_tools(add_tool)
+    assert _json_schemas(monty_tool.description) == [add_tool.parameters()]
+    assert run_tool.description == snapshot_description
+    assert run_tool.build_instructions(tools_visible_to_model=False) == snapshot_instructions
+
+
+@pytest.mark.parametrize("tool_description_format", ["compact", "json", {}])
+def test_empty_registry_and_zero_parameter_documentation(tool_description_format: Any) -> None:
+    monty_tool = MontyExecuteCodeTool(tool_description_format=tool_description_format)
+    assert "- No tools are currently registered." in monty_tool.description
+    assert "- No tools are currently registered." in monty_tool.build_instructions(tools_visible_to_model=False)
+    empty = FunctionTool(
+        name="empty", description="", func=lambda: None, input_model={"type": "object", "properties": {}}
+    )
+    monty_tool.add_tools(empty)
+    for text in (monty_tool.description, monty_tool.build_instructions(tools_visible_to_model=True)):
+        assert "- `empty`: No description provided." in text
+        if tool_description_format == "json":
+            assert _json_schemas(text) == [empty.parameters()]
+        else:
+            assert "Parameters: none." in text
+
+
 def test_create_run_tool_snapshots_current_state() -> None:
     monty_tool = MontyExecuteCodeTool(tools=[add_tool], approval_mode="never_require")
     run_tool = monty_tool.create_run_tool()
@@ -329,6 +679,7 @@ def test_build_serializable_state_matches_effective_config() -> None:
     assert state["workspace_root"] is None
     assert state["file_mounts"] == []
     assert state["resource_limits"] is None
+    assert state["tool_description_format"] == "compact"
 
 
 def test_file_mounts_normalized_and_round_tripped(tmp_path: Path) -> None:
@@ -413,6 +764,8 @@ def test_instruction_builders_describe_write_caps_and_visible_tools(tmp_path: Pa
 
     assert "write cap 128 bytes" in description
     assert "Files written to `/work` are returned" in description
+    assert "Capture file-count and byte limits apply across all mounts per execution" in description
+    assert "Capture file-count and byte limits apply across all mounts per execution" in instructions
     assert "Some tools may also appear directly" in instructions
 
 
@@ -421,6 +774,33 @@ def test_resource_limits_round_trip() -> None:
     assert monty_tool.resource_limits == {"max_duration_secs": 5.0}
     state = monty_tool.build_serializable_state()
     assert state["resource_limits"] == {"max_duration_secs": 5.0}
+
+
+@pytest.mark.parametrize(
+    ("resource_limits", "expected_limits"),
+    [
+        (None, {"max_feed_duration_secs": 30.0}),
+        ({}, {"max_feed_duration_secs": 30.0}),
+        ({"max_memory": 1024}, {"max_memory": 1024, "max_feed_duration_secs": 30.0}),
+        ({"max_turn_duration_secs": 2.0}, {"max_turn_duration_secs": 2.0, "max_feed_duration_secs": 30.0}),
+        ({"max_feed_duration_secs": 5.0}, {"max_feed_duration_secs": 5.0}),
+        ({"max_duration_secs": 5.0}, {"max_feed_duration_secs": 5.0}),
+        ({"max_feed_duration_secs": None}, {"max_feed_duration_secs": None}),
+        ({"max_duration_secs": None}, {"max_feed_duration_secs": None}),
+    ],
+)
+async def test_guest_execution_limit_defaults_unless_a_feed_duration_is_configured(
+    resource_limits: dict[str, Any] | None, expected_limits: dict[str, Any]
+) -> None:
+    _set_script(_FakeMontyComplete(output=None))
+    monty_tool = MontyExecuteCodeTool(resource_limits=resource_limits)
+
+    await monty_tool._run_code(code="None")
+
+    assert _checkouts[-1].limits == expected_limits
+    # The default applies at run time only; configuration and serialized state keep what the caller supplied.
+    assert monty_tool.resource_limits == (resource_limits or None)
+    assert monty_tool.build_serializable_state()["resource_limits"] == (resource_limits or None)
 
 
 def test_build_instructions_includes_registered_tools() -> None:
@@ -544,6 +924,31 @@ async def test_run_code_direct_typed_call_invokes_registered_tool() -> None:
     assert final_resume[1] == {"return_value": 5}
 
 
+async def test_run_code_direct_typed_call_with_positional_arguments_is_rejected_without_invoking_host() -> None:
+    calls: list[str | None] = []
+
+    @tool
+    def record(label: str | None = None) -> str:
+        """Record the label received by the host."""
+        calls.append(label)
+        return "recorded"
+
+    func_snapshot = _FakeFunctionSnapshot(function_name="record", call_id=5, args=("positional",))
+    script = _set_script(func_snapshot, _FakeMontyComplete(output=None))
+
+    monty_tool = MontyExecuteCodeTool(tools=[record])
+    await monty_tool._run_code(code='await record("positional")')
+
+    payloads = [payload for _, _, payload in script.resume_log]
+    assert payloads == [
+        {
+            "exc_type": "TypeError",
+            "message": "record accepts keyword arguments only. Use keyword arguments for parameters.",
+        }
+    ]
+    assert calls == []
+
+
 async def test_run_code_call_tool_fallback_invokes_registered_tool() -> None:
     func_snapshot = _FakeFunctionSnapshot(
         function_name="call_tool",
@@ -626,7 +1031,10 @@ async def test_run_code_call_tool_with_unregistered_name_returns_error() -> None
     )
 
 
-async def test_run_code_returns_error_content_on_runtime_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("include_detailed_errors", [False, True])
+async def test_run_code_returns_error_content_on_runtime_failure(
+    monkeypatch: pytest.MonkeyPatch, include_detailed_errors: bool
+) -> None:
     class _BoomBridge:
         def __init__(self, tool_map: Any, **_: Any) -> None:
             pass
@@ -636,11 +1044,32 @@ async def test_run_code_returns_error_content_on_runtime_failure(monkeypatch: py
 
     monkeypatch.setattr(execute_code_module, "InlineCodeBridge", _BoomBridge)
 
-    monty_tool = MontyExecuteCodeTool()
+    monty_tool = MontyExecuteCodeTool(include_detailed_errors=include_detailed_errors)
     result = await monty_tool._run_code(code="x = 1")
     assert len(result) == 1
     assert result[0].type == "error"
-    assert "boom" in (result[0].error_details or "")
+    assert ("boom" in (result[0].error_details or "")) is include_detailed_errors
+    assert ("boom" in json.dumps([item.to_dict() for item in result])) is include_detailed_errors
+
+
+@pytest.mark.parametrize("constructor", [MontyExecuteCodeTool, MontyCodeActProvider])
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_detailed_error_option_rejects_non_boolean_values(constructor: Any, value: Any) -> None:
+    with pytest.raises(TypeError, match="include_detailed_errors must be a bool"):
+        constructor(include_detailed_errors=value)
+
+
+@pytest.mark.parametrize("include_detailed_errors", [False, True])
+def test_detailed_error_policy_is_snapshotted_and_not_a_code_parameter(include_detailed_errors: bool) -> None:
+    codeact = MontyExecuteCodeTool(include_detailed_errors=include_detailed_errors)
+    provider = MontyCodeActProvider(include_detailed_errors=include_detailed_errors)
+
+    assert codeact.create_run_tool().build_serializable_state()["include_detailed_errors"] is include_detailed_errors
+    assert (
+        provider._execute_code_tool.create_run_tool().build_serializable_state()["include_detailed_errors"]
+        is include_detailed_errors
+    )
+    assert set(codeact.parameters()["properties"]) == {"code"}
 
 
 def test_build_execution_contents_handles_truncation_and_non_json_output() -> None:
@@ -670,6 +1099,8 @@ def test_capture_written_files_returns_new_files_and_omits_large_ones(
 
     existing = writable / "existing.txt"
     existing.write_text("before", encoding="utf-8")
+    unchanged = writable / "unchanged.txt"
+    unchanged.write_text("same", encoding="utf-8")
     (nested / "report.txt").write_text("old", encoding="utf-8")
     (readonly / "ignored.txt").write_text("unchanged", encoding="utf-8")
 
@@ -691,19 +1122,587 @@ def test_capture_written_files_returns_new_files_and_omits_large_ones(
 
     assert set(pre_state) == {"/work"}
     assert "existing.txt" in pre_state["/work"]
+    assert "unchanged.txt" in pre_state["/work"]
     assert "ignored.txt" not in pre_state["/work"]
     assert {item.additional_properties["path"] for item in data_items} == {
         "/work/artifact.bin",
         "/work/existing.txt",
         "/work/nested/report.txt",
     }
-    assert any("large.txt" in (item.text or "") and "omitted" in (item.text or "") for item in text_items)
+    assert len(text_items) == 1
+    assert "omitted" in (text_items[0].text or "")
     assert any(
         _decode_content_bytes(item) == b"after"
         for item in data_items
         if item.additional_properties["path"] == "/work/existing.txt"
     )
     assert all(not item.additional_properties["path"].startswith("/readonly/") for item in data_items)
+    assert all(item.additional_properties["path"] != "/work/unchanged.txt" for item in data_items)
+
+
+def test_capture_written_files_default_limits() -> None:
+    assert execute_code_module.MAX_CAPTURED_FILES == 20
+    assert execute_code_module.MAX_CAPTURED_FILE_BYTES == 5 * 1024 * 1024
+    assert execute_code_module.MAX_CAPTURED_TOTAL_BYTES == 20 * 1024 * 1024
+
+
+@pytest.mark.parametrize("file_count", [0, 19, 20, 21])
+@pytest.mark.parametrize("mount_count", [1, 2])
+def test_capture_written_files_bounds_empty_attachment_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    file_count: int,
+    mount_count: int,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    mounts = []
+    for index in range(mount_count):
+        root = tmp_path / str(index)
+        root.mkdir()
+        mounts.append(FileMount(host_path=root, mount_path=f"/work{index}", mode="read-write"))
+    for index in range(file_count):
+        (Path(mounts[index % mount_count].host_path) / f"{index:02}.bin").write_bytes(b"")
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILE_BYTES", 8)
+    read_file = MagicMock(wraps=execute_code_module._read_validated_file)
+    encode = MagicMock(wraps=Content.from_data)
+    monkeypatch.setattr(execute_code_module, "_read_validated_file", read_file)
+    monkeypatch.setattr(Content, "from_data", encode)
+
+    captured = execute_code_module._capture_written_files(mounts, {})
+    data_items = [item for item in captured if item.type == "data"]
+    text_items = [item for item in captured if item.type == "text"]
+
+    expected_count = min(file_count, 20)
+    assert len(data_items) == expected_count
+    assert all(_decode_content_bytes(item) == b"" for item in data_items)
+    assert len(text_items) == int(file_count > 20)
+    assert read_file.call_count == expected_count
+    assert encode.call_count == expected_count
+
+
+@pytest.mark.parametrize(
+    ("sizes", "expected_sizes", "omitted"),
+    [
+        ([4, 3], [4, 3], False),
+        ([4, 4], [4, 4], False),
+        ([4, 5, 4], [4, 4], True),
+        ([8, 1, 0], [8, 0], True),
+        ([3, 0, 6, 5], [3, 0, 5], True),
+    ],
+)
+def test_capture_written_files_bounds_total_bytes_across_mounts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sizes: list[int],
+    expected_sizes: list[int],
+    omitted: bool,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    roots = [tmp_path / "first", tmp_path / "second"]
+    for root in roots:
+        root.mkdir()
+    mounts = [
+        FileMount(host_path=root, mount_path=f"/work{index}", mode="read-write") for index, root in enumerate(roots)
+    ]
+    for index, size in enumerate(sizes):
+        (roots[min(index, 1)] / f"{index:02}.bin").write_bytes(b"x" * size)
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILE_BYTES", 8)
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_TOTAL_BYTES", 8)
+    read_file = MagicMock(wraps=execute_code_module._read_validated_file)
+    encode = MagicMock(wraps=Content.from_data)
+    monkeypatch.setattr(execute_code_module, "_read_validated_file", read_file)
+    monkeypatch.setattr(Content, "from_data", encode)
+
+    captured = execute_code_module._capture_written_files(mounts, {})
+    data_items = [item for item in captured if item.type == "data"]
+    text_items = [item for item in captured if item.type == "text"]
+
+    assert [len(_decode_content_bytes(item)) for item in data_items] == expected_sizes
+    assert len(text_items) == int(omitted)
+    assert read_file.call_count == len(expected_sizes)
+    assert encode.call_count == len(expected_sizes)
+    remaining = 8
+    for call, size in zip(read_file.call_args_list, expected_sizes, strict=True):
+        assert call.kwargs["max_bytes"] == min(8, remaining)
+        remaining -= size
+
+
+@pytest.mark.parametrize("skipped_kind", ["unchanged", "unsafe", "unreadable"])
+def test_capture_written_files_does_not_charge_skipped_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    skipped_kind: str,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    ignored = tmp_path / "a-ignored.bin"
+    ignored.write_bytes(b"xx")
+    mount = FileMount(host_path=tmp_path, mount_path="/work", mode="read-write")
+    before = execute_code_module._snapshot_writable_mounts([mount]) if skipped_kind == "unchanged" else {}
+    (tmp_path / "z-safe.bin").write_bytes(b"ok")
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILES", 1)
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_TOTAL_BYTES", 2)
+
+    if skipped_kind == "unsafe":
+        original_stat = execute_code_module._safe_capture_file_stat
+
+        def safe_stat(*, root: Path, entry: Path) -> os.stat_result | None:
+            return None if entry == ignored else original_stat(root=root, entry=entry)
+
+        monkeypatch.setattr(execute_code_module, "_safe_capture_file_stat", safe_stat)
+    elif skipped_kind == "unreadable":
+        original_read = execute_code_module._read_validated_file
+
+        def read_file(*, root: Path, entry: Path, expected: os.stat_result, max_bytes: int) -> bytes | None:
+            if entry == ignored:
+                return None
+            return original_read(root=root, entry=entry, expected=expected, max_bytes=max_bytes)
+
+        monkeypatch.setattr(execute_code_module, "_read_validated_file", read_file)
+
+    captured = execute_code_module._capture_written_files([mount], before)
+
+    assert len(captured) == 1
+    assert _decode_content_bytes(captured[0]) == b"ok"
+
+
+def test_capture_written_files_bounds_omission_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    for index in range(32):
+        (tmp_path / f"{index:02}-{'x' * 100}.bin").write_bytes(b"xxx")
+    mount = FileMount(host_path=tmp_path, mount_path="/work", mode="read-write")
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILE_BYTES", 2)
+    read_file = MagicMock(wraps=execute_code_module._read_validated_file)
+    encode = MagicMock(wraps=Content.from_data)
+    monkeypatch.setattr(execute_code_module, "_read_validated_file", read_file)
+    monkeypatch.setattr(Content, "from_data", encode)
+
+    captured = execute_code_module._capture_written_files([mount], {})
+
+    assert len(captured) == 1
+    assert captured[0].type == "text"
+    assert "omitted" in (captured[0].text or "")
+    assert len(captured[0].text or "") < 200
+    read_file.assert_not_called()
+    encode.assert_not_called()
+
+
+def test_capture_written_files_resets_budgets_between_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    (tmp_path / "first.bin").write_bytes(b"ok")
+    (tmp_path / "second.bin").write_bytes(b"no")
+    mount = FileMount(host_path=tmp_path, mount_path="/work", mode="read-write")
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILES", 1)
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_TOTAL_BYTES", 2)
+
+    for _ in range(2):
+        captured = execute_code_module._capture_written_files([mount], {})
+        assert len(captured) == 2
+        assert _decode_content_bytes(captured[0]) == b"ok"
+        assert captured[1].type == "text"
+
+
+def _create_junction_or_skip(*, link: Path, target: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows directory junctions are only available on Windows")
+
+    result = subprocess.run(
+        [os.environ.get("COMSPEC", "cmd"), "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"Could not create Windows directory junction: {result.stderr or result.stdout}")
+
+    is_junction = getattr(link, "is_junction", None)
+    reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    is_reparse_point = bool(reparse_attribute and getattr(link.lstat(), "st_file_attributes", 0) & reparse_attribute)
+    if not (callable(is_junction) and is_junction()) and not is_reparse_point:
+        link.rmdir()
+        pytest.skip("Created junction was not reported as a reparse point")
+
+
+def _model_junction_or_skip(*, link: Path, target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``link`` look like an NTFS junction to pathlib while still traversing to ``target``.
+
+    The stat-family answers for ``link`` become those of a junction (not a symlink, a directory with the
+    reparse-point attribute) and every other path is untouched, so non-Windows runs exercise the same walker
+    and capture logic. The real-junction variants cover NTFS itself.
+    """
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symbolic links are not supported in this environment: {exc!r}")
+
+    original_is_symlink = Path.is_symlink
+    original_lstat = Path.lstat
+
+    def is_symlink(self: Path) -> bool:
+        return False if self == link else original_is_symlink(self)
+
+    def lstat(self: Path) -> Any:
+        real = original_lstat(self)
+        if self != link:
+            return real
+        return types.SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755,
+            st_size=0,
+            st_mtime_ns=real.st_mtime_ns,
+            st_dev=real.st_dev,
+            st_ino=real.st_ino,
+            st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0),
+        )
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink)
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+
+@pytest.mark.parametrize("junction_kind", ["windows", "modeled"])
+@pytest.mark.parametrize("create_before_snapshot", [True, False])
+def test_capture_written_files_skips_junction_to_outside_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    junction_kind: str,
+    create_before_snapshot: bool,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "existing.txt").write_text("before", encoding="utf-8")
+    junction = writable / "linked"
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+
+    def create_junction() -> None:
+        if junction_kind == "windows":
+            _create_junction_or_skip(link=junction, target=outside)
+        else:
+            _model_junction_or_skip(link=junction, target=outside, monkeypatch=monkeypatch)
+
+    if create_before_snapshot:
+        create_junction()
+    pre_state = execute_code_module._snapshot_writable_mounts([mount])
+    if not create_before_snapshot:
+        create_junction()
+
+    try:
+        assert not any(path.startswith("linked/") for path in pre_state["/input"])
+        (outside / "existing.txt").write_text("modified", encoding="utf-8")
+        (outside / "created.txt").write_text("created", encoding="utf-8")
+        (writable / "report.txt").write_text("legitimate", encoding="utf-8")
+
+        captured = execute_code_module._capture_written_files([mount], pre_state)
+
+        assert {item.additional_properties["path"] for item in captured if item.type == "data"} == {"/input/report.txt"}
+    finally:
+        if junction_kind == "windows":
+            junction.rmdir()
+
+
+def test_iter_real_files_fails_closed_when_reparse_probe_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    readable = tmp_path / "readable.txt"
+    readable.write_text("safe", encoding="utf-8")
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    (blocked / "secret.txt").write_text("secret", encoding="utf-8")
+    original_probe = execute_code_module._is_link_or_reparse_point
+
+    def fail_for_blocked(path: Path) -> bool:
+        if path == blocked:
+            raise PermissionError("access denied")
+        return original_probe(path)
+
+    monkeypatch.setattr(execute_code_module, "_is_link_or_reparse_point", fail_for_blocked)
+
+    assert set(execute_code_module._iter_real_files(tmp_path)) == {readable}
+    assert execute_code_module._safe_capture_file_stat(root=tmp_path, entry=blocked / "secret.txt") is None
+
+
+def _skip_without_symlinks(tmp_path: Path) -> None:
+    probe = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(tmp_path / "missing-target")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symbolic links are not supported in this environment: {exc!r}")
+    probe.unlink()
+
+
+def _swap_after_first_validation(monkeypatch: pytest.MonkeyPatch, swap: Callable[[], None]) -> None:
+    """Run ``swap`` once, right after the first path validation and before the file is opened."""
+    original = execute_code_module._safe_capture_file_stat
+    swapped = False
+
+    def validate_then_swap(**kwargs: Any) -> Any:
+        nonlocal swapped
+        result = original(**kwargs)
+        if not swapped:
+            swapped = True
+            swap()
+        return result
+
+    monkeypatch.setattr(execute_code_module, "_safe_capture_file_stat", validate_then_swap)
+
+
+def test_safe_capture_file_stat_rejects_links_outside_paths_and_non_files(tmp_path: Path) -> None:
+    _skip_without_symlinks(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "file.txt").write_text("payload", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("HOST_SECRET", encoding="utf-8")
+    (root / "linked").symlink_to(outside, target_is_directory=True)
+    linked_root = tmp_path / "linked-root"
+    linked_root.symlink_to(root, target_is_directory=True)
+    safe_stat = execute_code_module._safe_capture_file_stat
+
+    assert safe_stat(root=root, entry=root / "file.txt") is not None
+    assert safe_stat(root=root, entry=root / "linked" / "secret.txt") is None
+    assert safe_stat(root=root, entry=outside / "secret.txt") is None
+    assert safe_stat(root=root, entry=root) is None
+    assert safe_stat(root=linked_root, entry=linked_root / "file.txt") is None
+    assert list(execute_code_module._iter_real_files(linked_root)) == []
+
+
+@pytest.mark.parametrize("recheck_result", ["unsafe", "different-file"])
+def test_capture_written_files_rechecks_path_after_opening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recheck_result: str,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    artifact = writable / "artifact.txt"
+    artifact.write_text("payload", encoding="utf-8")
+    other = tmp_path / "other.txt"
+    other.write_text("other", encoding="utf-8")
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+    safety_checks = iter([artifact.lstat(), None if recheck_result == "unsafe" else other.lstat()])
+
+    monkeypatch.setattr(
+        execute_code_module,
+        "_safe_capture_file_stat",
+        lambda **_: next(safety_checks),
+    )
+
+    captured = execute_code_module._capture_written_files([mount], {"/input": {}})
+
+    assert captured == []
+
+
+@pytest.mark.parametrize("replacement_kind", ["file", "directory"])
+def test_capture_written_files_skips_file_replaced_after_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement_kind: str,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    artifact = writable / "artifact.txt"
+    artifact.write_text("payload", encoding="utf-8")
+    # Created before the original is removed so the two files cannot share an inode number.
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_text("REPLACED", encoding="utf-8")
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+
+    def swap() -> None:
+        if replacement_kind == "file":
+            os.replace(replacement, artifact)
+        else:
+            artifact.unlink()
+            artifact.mkdir()
+
+    _swap_after_first_validation(monkeypatch, swap)
+
+    captured = execute_code_module._capture_written_files([mount], {"/input": {}})
+
+    assert captured == []
+
+
+def test_capture_written_files_skips_file_removed_after_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    artifact = writable / "artifact.txt"
+    artifact.write_text("payload", encoding="utf-8")
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+    _swap_after_first_validation(monkeypatch, artifact.unlink)
+
+    captured = execute_code_module._capture_written_files([mount], {"/input": {}})
+
+    assert captured == []
+
+
+def test_capture_written_files_does_not_follow_leaf_link_swapped_in_after_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    _skip_without_symlinks(tmp_path)
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    artifact = writable / "artifact.txt"
+    artifact.write_text("payload", encoding="utf-8")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("HOST_SECRET", encoding="utf-8")
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+
+    def swap() -> None:
+        artifact.unlink()
+        artifact.symlink_to(secret)
+
+    _swap_after_first_validation(monkeypatch, swap)
+
+    captured = execute_code_module._capture_written_files([mount], {"/input": {}})
+
+    assert not any(item.type == "data" for item in captured)
+
+
+def test_capture_written_files_does_not_follow_parent_link_swapped_in_after_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    _skip_without_symlinks(tmp_path)
+    writable = tmp_path / "writable"
+    parent = writable / "sub"
+    parent.mkdir(parents=True)
+    (parent / "report.txt").write_text("payload", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "report.txt").write_text("HOST_SECRET", encoding="utf-8")
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+
+    def swap() -> None:
+        parent.rename(writable / "original-sub")
+        parent.symlink_to(outside, target_is_directory=True)
+
+    _swap_after_first_validation(monkeypatch, swap)
+
+    captured = execute_code_module._capture_written_files([mount], {"/input": {}})
+
+    assert not any(item.type == "data" for item in captured)
+
+
+@pytest.mark.parametrize("limit_kind", ["per-file", "total"])
+def test_capture_written_files_rejects_growth_before_opening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit_kind: str,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    artifact = tmp_path / "a-growing.bin"
+    artifact.write_bytes(b"xxxx")
+    (tmp_path / "z-safe.bin").write_bytes(b"ok")
+    mount = FileMount(host_path=tmp_path, mount_path="/work", mode="read-write")
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILES", 1)
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILE_BYTES", 5 if limit_kind == "per-file" else 8)
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_TOTAL_BYTES", 5 if limit_kind == "total" else 8)
+
+    def grow() -> None:
+        artifact.write_bytes(b"x" * 6)
+
+    _swap_after_first_validation(monkeypatch, grow)
+    open_reader = MagicMock(wraps=os.fdopen)
+    close = MagicMock(wraps=os.close)
+    encode = MagicMock(wraps=Content.from_data)
+    monkeypatch.setattr(os, "fdopen", open_reader)
+    monkeypatch.setattr(os, "close", close)
+    monkeypatch.setattr(Content, "from_data", encode)
+
+    captured = execute_code_module._capture_written_files([mount], {})
+
+    assert len(captured) == 2
+    assert _decode_content_bytes(captured[0]) == b"ok"
+    assert captured[1].type == "text"
+    assert open_reader.call_count == 1
+    assert close.call_count == 2
+    assert encode.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("initial_size", "grown_size", "safe_size", "total_limit", "expected_sizes", "omitted"),
+    [
+        (4, 0, 8, 8, [0, 8], False),
+        (4, 5, 4, 8, [5], True),
+        (4, 8, 1, 8, [8], True),
+        (4, 9, 4, 8, [4], True),
+        (0, 1, 0, 0, [0], True),
+    ],
+)
+def test_capture_written_files_bounds_reads_and_charges_actual_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_size: int,
+    grown_size: int,
+    safe_size: int,
+    total_limit: int,
+    expected_sizes: list[int],
+    omitted: bool,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    artifact = tmp_path / "a-growing.bin"
+    artifact.write_bytes(b"x" * initial_size)
+    (tmp_path / "z-safe.bin").write_bytes(b"s" * safe_size)
+    mount = FileMount(host_path=tmp_path, mount_path="/work", mode="read-write")
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_FILE_BYTES", 8)
+    monkeypatch.setattr(execute_code_module, "MAX_CAPTURED_TOTAL_BYTES", total_limit)
+    original_fdopen = os.fdopen
+    readers: list[MagicMock] = []
+
+    @contextmanager
+    def growing_reader(fd: int, mode: str, *, closefd: bool) -> Generator[MagicMock]:
+        if not readers:
+            artifact.write_bytes(b"g" * grown_size)
+        with original_fdopen(fd, mode, closefd=closefd) as handle:
+            reader = MagicMock(wraps=handle)
+            readers.append(reader)
+            yield reader
+
+    read_file = MagicMock(wraps=execute_code_module._read_validated_file)
+    encode = MagicMock(wraps=Content.from_data)
+    monkeypatch.setattr(os, "fdopen", growing_reader)
+    monkeypatch.setattr(execute_code_module, "_read_validated_file", read_file)
+    monkeypatch.setattr(Content, "from_data", encode)
+
+    captured = execute_code_module._capture_written_files([mount], {})
+    data_items = [item for item in captured if item.type == "data"]
+    text_items = [item for item in captured if item.type == "text"]
+
+    assert [len(_decode_content_bytes(item)) for item in data_items] == expected_sizes
+    assert len(text_items) == int(omitted)
+    assert encode.call_count == len(expected_sizes)
+    assert len(readers) == read_file.call_count
+    for reader, call in zip(readers, read_file.call_args_list, strict=True):
+        reader.read.assert_called_once_with(call.kwargs["max_bytes"] + 1)
 
 
 # ---------------------------------------------------------------------------
@@ -724,6 +1723,48 @@ async def test_provider_injects_execute_code_tool_and_instructions() -> None:
     assert isinstance(context.tools[0], MontyExecuteCodeTool)
     # The injected tool is a per-run snapshot, not the provider's stored copy.
     assert context.tools[0] is not provider._execute_code_tool  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("tool_description_format", ["compact", "json", {"add_tool": "json"}])
+async def test_provider_parameter_documentation_and_run_state(tool_description_format: Any) -> None:
+    provider = MontyCodeActProvider(tools=[add_tool, mul_tool], tool_description_format=tool_description_format)
+    context = SessionContext(input_messages=[])
+    state: dict[str, Any] = {}
+    await provider.before_run(agent=MagicMock(), session=None, context=context, state=state)
+    run_tool = context.tools[0]
+    assert isinstance(run_tool, MontyExecuteCodeTool)
+    instructions = "\n".join(context.instructions)
+    expected_registry = instructions_module._format_tool_summaries(
+        [add_tool, mul_tool], tool_description_format=tool_description_format
+    )
+    assert expected_registry in run_tool.description
+    assert expected_registry in instructions
+    assert "Provider-owned sandbox tools are not exposed separately" in instructions
+    assert state["monty_codeact"]["tool_description_format"] == tool_description_format
+    assert run_tool.to_dict()["description"] == run_tool.description
+
+
+async def test_provider_copies_format_mapping_and_snapshots_dynamic_registry() -> None:
+    formats: dict[str, Literal["compact", "json"]] = {"add_tool": "json", "mul_tool": "json"}
+    configuration: Mapping[str, Literal["compact", "json"]] = types.MappingProxyType(formats)
+    provider = MontyCodeActProvider(tools=[add_tool], tool_description_format=configuration)
+    formats["add_tool"] = "compact"
+    first = SessionContext(input_messages=[])
+    await provider.before_run(agent=MagicMock(), session=None, context=first, state={})
+    first_tool = first.tools[0]
+    assert isinstance(first_tool, MontyExecuteCodeTool)
+    first_description = first_tool.description
+    assert _json_schemas(first_description) == [add_tool.parameters()]
+    provider.clear_tools()
+    provider.add_tools([mul_tool])
+    second = SessionContext(input_messages=[])
+    state: dict[str, Any] = {}
+    await provider.before_run(agent=MagicMock(), session=None, context=second, state=state)
+    second_tool = second.tools[0]
+    assert isinstance(second_tool, MontyExecuteCodeTool)
+    assert _json_schemas(second_tool.description) == [mul_tool.parameters()]
+    assert state["monty_codeact"]["tool_description_format"] == {"add_tool": "json", "mul_tool": "json"}
+    assert first_tool.description == first_description
 
 
 def test_provider_delegates_tool_management_to_internal_tool() -> None:
@@ -765,8 +1806,48 @@ def test_generate_type_stubs_emits_dsl_and_tool_signatures() -> None:
     stubs = bridge_module.generate_type_stubs({"custom": custom})
 
     assert "async def call_tool(name: str, **kwargs: Any) -> Any:" in stubs
-    assert "async def custom(x: int, y: str = ...) -> bool:" in stubs
+    assert "async def custom(*, x: int, y: str = ...) -> bool:" in stubs
     assert "when_any" not in stubs
+
+
+def test_generate_type_stubs_declares_every_parameter_keyword_only() -> None:
+    def positional_or_keyword(tenant_id: str | None = None, limit: int = 1000) -> int:
+        return limit
+
+    def keyword_only(*, tenant_id: str | None = None) -> int:
+        return 0
+
+    def no_parameters() -> int:
+        return 0
+
+    stubs = bridge_module.generate_type_stubs({
+        "positional_or_keyword": positional_or_keyword,
+        "keyword_only": keyword_only,
+        "no_parameters": no_parameters,
+    })
+
+    assert "async def positional_or_keyword(*, tenant_id: str | None = ..., limit: int = ...) -> int:" in stubs
+    assert "async def keyword_only(*, tenant_id: str | None = ...) -> int:" in stubs
+    # A tool without parameters keeps an empty parameter list.
+    assert "async def no_parameters() -> int:" in stubs
+
+
+def test_generate_type_stubs_omits_parameters_guest_code_cannot_supply() -> None:
+    def wrapper(query: str, *args: int, **kwargs: Any) -> str:
+        return query
+
+    def with_context(query: str, ctx: FunctionInvocationContext) -> str:
+        return query
+
+    stubs = bridge_module.generate_type_stubs(
+        {"wrapper": wrapper, "with_context": with_context},
+        accepted_parameters={"with_context": ["query"]},
+    )
+
+    # ``*args`` and ``**kwargs`` are never declared, with or without an accepted-parameter list.
+    assert "async def wrapper(*, query: str) -> str:" in stubs
+    # Parameters outside the accepted list, such as an injected context, are left out.
+    assert "async def with_context(*, query: str) -> str:" in stubs
 
 
 def test_generate_type_stubs_preserves_none_and_optional() -> None:
@@ -790,11 +1871,11 @@ def test_generate_type_stubs_preserves_none_and_optional() -> None:
     })
 
     # ``None`` return must round-trip as None, not Any.
-    assert "async def nullable_return(x: int) -> None:" in stubs
+    assert "async def nullable_return(*, x: int) -> None:" in stubs
     # ``Optional[X]`` is ``Union[X, None]`` at runtime; preserve None.
-    assert "async def optional_param(x: int | None = ...) -> bool:" in stubs
+    assert "async def optional_param(*, x: int | None = ...) -> bool:" in stubs
     # Multi-arm union with None.
-    assert "async def union_param(x: int | str | None) -> str:" in stubs
+    assert "async def union_param(*, x: int | str | None) -> str:" in stubs
 
 
 def test_generate_type_stubs_skips_non_identifier_tool_names() -> None:
@@ -822,7 +1903,7 @@ def test_generate_type_stubs_skips_non_identifier_tool_names() -> None:
         "normal": normal,
     })
 
-    assert "async def normal(x: int) -> int:" in stubs
+    assert "async def normal(*, x: int) -> int:" in stubs
     assert "weird-name" not in stubs
     assert "injected" not in stubs
     assert "async def async(" not in stubs
@@ -904,7 +1985,10 @@ async def test_concurrent_tool_callbacks_share_registered_invocation_limit() -> 
     results = await asyncio.gather(*(bridge._invoke_tool(index, "limited", {}) for index, bridge in enumerate(bridges)))
 
     assert sum(payload == {"return_value": 42} for _, payload in results) == 1
-    assert sum(payload.get("exc_type") == "ToolException" for _, payload in results) == 7
+    assert (
+        sum(payload == {"exc_type": "RuntimeError", "message": "Host tool execution failed."} for _, payload in results)
+        == 7
+    )
     assert limited.invocation_count == 1
 
 
@@ -961,6 +2045,126 @@ async def test_provider_runs_share_registered_tool_invocation_limit() -> None:
         if run_index == 0:
             assert payload == {"return_value": 42}
         else:
-            assert payload["exc_type"] == "ToolException"
-            assert "maximum invocation limit" in payload["message"]
+            assert payload == {"exc_type": "RuntimeError", "message": "Host tool execution failed."}
         assert limited.invocation_count == 1
+
+
+def test_run_snapshot_does_not_repeat_unchanged_fides_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @tool(additional_properties={"source_integrity": "untrusted"})
+    def annotated_tool(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=annotated_tool)
+
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        codeact.create_run_tool()
+        codeact.create_run_tool()
+
+    assert "FIDES is not supported with CodeAct providers." not in caplog.text
+
+
+def test_run_snapshot_warns_when_fides_metadata_keys_change(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @tool(additional_properties={"source_integrity": "untrusted"})
+    def annotated_tool(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=annotated_tool)
+    assert annotated_tool.additional_properties is not None
+    annotated_tool.additional_properties["confidentiality"] = "private"
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        codeact.create_run_tool()
+
+    assert "FIDES is not supported with CodeAct providers." in caplog.text
+    assert codeact.get_tools()[0] is annotated_tool
+
+
+def test_run_snapshot_warns_when_fides_metadata_value_changes(caplog: pytest.LogCaptureFixture) -> None:
+    @tool(additional_properties={"source_integrity": "trusted"})
+    def annotated_tool(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=annotated_tool)
+    assert annotated_tool.additional_properties is not None
+
+    caplog.clear()
+    annotated_tool.additional_properties["source_integrity"] = "untrusted"
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        run_tool = codeact.create_run_tool()
+
+    assert "FIDES is not supported with CodeAct providers." in caplog.text
+    assert run_tool.get_tools()[0] is annotated_tool
+
+
+def test_fides_warning_cache_pruned_on_tool_removal() -> None:
+    @tool(additional_properties={"source_integrity": "untrusted"})
+    def first(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=first)
+    assert any(obj is first for obj, _ in codeact._fides_warned_metadata)
+
+    codeact.remove_tool(first.name)
+
+    assert not any(obj is first for obj, _ in codeact._fides_warned_metadata)
+
+
+def test_fides_warning_cache_pruned_on_clear() -> None:
+    @tool(additional_properties={"source_integrity": "untrusted"})
+    def first(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=first)
+    codeact.clear_tools()
+
+    assert codeact._fides_warned_metadata == []
+
+
+def test_fides_warning_cache_pruned_on_replacement() -> None:
+    @tool(additional_properties={"source_integrity": "untrusted"})
+    def first(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=first)
+
+    @tool(
+        name=first.name,
+        additional_properties={"source_integrity": "trusted"},
+    )
+    def replacement(value: int) -> int:
+        return value
+
+    codeact.add_tools(replacement)
+
+    assert not any(obj is first for obj, _ in codeact._fides_warned_metadata)
+    assert any(obj is replacement for obj, _ in codeact._fides_warned_metadata)
+
+
+def test_fides_metadata_change_warns_once_across_run_snapshots(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @tool(additional_properties={"source_integrity": "trusted"})
+    def annotated_tool(value: int) -> int:
+        return value
+
+    codeact = MontyExecuteCodeTool(tools=annotated_tool)
+    assert annotated_tool.additional_properties is not None
+
+    annotated_tool.additional_properties["source_integrity"] = "untrusted"
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="agent_framework"):
+        codeact.create_run_tool()
+        codeact.create_run_tool()
+
+    warnings = [
+        record for record in caplog.records if "FIDES is not supported with CodeAct providers." in record.getMessage()
+    ]
+    assert len(warnings) == 1

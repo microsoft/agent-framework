@@ -12,7 +12,6 @@ Aligned with .NET's InvokeAzureAgentExecutor behavior including:
 - AutoSend behavior control
 """
 
-import contextlib
 import json
 import logging
 import uuid
@@ -373,8 +372,14 @@ def _validate_conversation_history(messages: list[Message], agent_name: str) -> 
 # Keys for agent-related state
 AGENT_REGISTRY_KEY = "_agent_registry"
 TOOL_REGISTRY_KEY = "_tool_registry"
-# Key to store external loop state for resumption
+# Prefix for per-request external loop state used for resumption. Older versions stored a single
+# continuation under this exact key; it has no request association, so resuming from it fails.
 EXTERNAL_LOOP_STATE_KEY = "_external_loop_state"
+
+
+def _external_loop_state_key(request_id: str) -> str:
+    """Return the state key holding the continuation for one pending external input request."""
+    return f"{EXTERNAL_LOOP_STATE_KEY}:{request_id}"
 
 
 @dataclass
@@ -469,8 +474,8 @@ class AgentExternalInputResponse:
 class ExternalLoopState:
     """State saved for external loop resumption.
 
-    Stored in workflow state to allow the response_handler to
-    continue the loop with the same configuration.
+    Stored in workflow state under a key derived from the pending request's ID so
+    that the response_handler continues only the loop that issued that request.
     """
 
     agent_name: str
@@ -505,6 +510,13 @@ def _normalize_variable_path(variable: str) -> str:
 
 class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
     """Executor that invokes a Microsoft Foundry agent.
+
+    ``output.autoSend`` defaults to true and accepts a Boolean or a
+    ``=``-prefixed PowerFx Boolean expression, such as ``=Local.publishResult``.
+    Expressions use current state before each invocation, including resumed
+    external-loop turns. False suppresses automatic output, not invocation,
+    result storage or conversation history; later actions can explicitly emit
+    the stored results.
 
     This executor supports both Python-style and .NET-style YAML schemas:
 
@@ -615,8 +627,8 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
 
         return arguments, messages, external_loop_when, max_iterations
 
-    def _get_output_config(self) -> tuple[str | None, str | None, str | None, bool]:
-        """Parse output configuration.
+    def _get_output_config(self, state: DeclarativeWorkflowState) -> tuple[str | None, str | None, str | None, bool]:
+        """Parse output bindings and evaluate autoSend against the current state.
 
         Returns:
             Tuple of (messages var, responseObject var, resultProperty, autoSend)
@@ -637,7 +649,7 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         property_val: Any = output_dict.get("property")
         property_var: str | None = str(property_val) if property_val is not None else None
         auto_send_val: Any = output_dict.get("autoSend", True)
-        auto_send: bool = bool(auto_send_val)
+        auto_send: bool = bool(state.eval_if_expression(auto_send_val))
 
         return messages_var, response_obj_var, property_var or result_property, auto_send
 
@@ -675,6 +687,12 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
     async def _build_input_text(self, state: Any, arguments: dict[str, Any], messages_expr: Any) -> str:
         """Build input text from arguments and messages.
 
+        ``input.arguments`` are formatted as ``key: value`` lines (same shape as the
+        multi-value ``Workflow.Inputs`` fallback) and included in the text sent to
+        ``agent.run()``. Python's agent ``run()`` has no separate structured-inputs
+        channel, so arguments must be folded into this text rather than discarded
+        (#7902).
+
         Args:
             state: Workflow state for expression evaluation
             arguments: Input arguments to evaluate
@@ -683,55 +701,61 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         Returns:
             Input text for the agent
         """
-        # Evaluate arguments
         evaluated_args: dict[str, Any] = {}
         for key, value in arguments.items():
             evaluated_args[key] = state.eval_if_expression(value)
+        args_text = "\n".join(f"{k}: {v}" for k, v in evaluated_args.items()) if evaluated_args else ""
 
-        # Evaluate messages/input
+        messages_text = ""
         if messages_expr:
             evaluated_input: Any = state.eval_if_expression(messages_expr)
             if isinstance(evaluated_input, str):
-                return evaluated_input
-            if isinstance(evaluated_input, list) and evaluated_input:
+                messages_text = evaluated_input
+            elif isinstance(evaluated_input, list) and evaluated_input:
                 # Extract text from last message
                 last: Any = evaluated_input[-1]  # type: ignore
                 if isinstance(last, str):
-                    return last
-                if isinstance(last, dict):
+                    messages_text = last
+                elif isinstance(last, dict):
                     last_dict = cast(dict[str, Any], last)
                     content_val: Any = last_dict.get("content", last_dict.get("text", ""))
-                    return str(content_val) if content_val else ""
-                if last is not None and hasattr(last, "text"):  # type: ignore
-                    return str(getattr(last, "text", ""))  # type: ignore
-            if evaluated_input:
-                return str(cast(Any, evaluated_input))
-            return ""
+                    messages_text = str(content_val) if content_val else ""
+                elif last is not None and hasattr(last, "text"):  # type: ignore
+                    messages_text = str(getattr(last, "text", ""))  # type: ignore
+            elif evaluated_input:
+                messages_text = str(cast(Any, evaluated_input))
+        elif not evaluated_args:
+            # Fallback chain for implicit input (like .NET conversationId pattern):
+            # Only when neither explicit messages nor explicit arguments are present.
+            # Otherwise arguments-only actions (e.g. customer-support TicketingAgent)
+            # would append System.LastMessage (prior agent's response) or
+            # Workflow.Inputs to their structured fields in chained workflows.
+            # 1. Local.input / Local.userInput (explicit turn state)
+            # 2. System.LastMessage.Text (previous agent's response)
+            # 3. Workflow.Inputs (first agent gets workflow inputs)
+            messages_text = str(state.get("Local.input") or state.get("Local.userInput") or "")
+            if not messages_text:
+                # Try System.LastMessage.Text (used by external loop and agent chaining)
+                last_message: Any = state.get("System.LastMessage")
+                if isinstance(last_message, dict):
+                    last_msg_dict = cast(dict[str, Any], last_message)
+                    text_val: Any = last_msg_dict.get("Text", "")
+                    messages_text = str(text_val) if text_val else ""
+            if not messages_text:
+                # Fall back to workflow inputs (for first agent in chain)
+                inputs: Any = state.get("Workflow.Inputs")
+                if isinstance(inputs, dict):
+                    inputs_dict = cast(dict[str, Any], inputs)
+                    # If single input, use its value directly
+                    if len(inputs_dict) == 1:
+                        messages_text = str(next(iter(inputs_dict.values())))
+                    else:
+                        # Multiple inputs - format as key: value pairs
+                        messages_text = "\n".join(f"{k}: {v}" for k, v in inputs_dict.items())
 
-        # Fallback chain for implicit input (like .NET conversationId pattern):
-        # 1. Local.input / Local.userInput (explicit turn state)
-        # 2. System.LastMessage.Text (previous agent's response)
-        # 3. Workflow.Inputs (first agent gets workflow inputs)
-        input_text: str = str(state.get("Local.input") or state.get("Local.userInput") or "")
-        if not input_text:
-            # Try System.LastMessage.Text (used by external loop and agent chaining)
-            last_message: Any = state.get("System.LastMessage")
-            if isinstance(last_message, dict):
-                last_msg_dict = cast(dict[str, Any], last_message)
-                text_val: Any = last_msg_dict.get("Text", "")
-                input_text = str(text_val) if text_val else ""
-        if not input_text:
-            # Fall back to workflow inputs (for first agent in chain)
-            inputs: Any = state.get("Workflow.Inputs")
-            if isinstance(inputs, dict):
-                inputs_dict = cast(dict[str, Any], inputs)
-                # If single input, use its value directly
-                if len(inputs_dict) == 1:
-                    input_text = str(next(iter(inputs_dict.values())))
-                else:
-                    # Multiple inputs - format as key: value pairs
-                    input_text = "\n".join(f"{k}: {v}" for k, v in inputs_dict.items())
-        return input_text if input_text else ""
+        if args_text and messages_text:
+            return f"{args_text}\n{messages_text}"
+        return args_text or messages_text or ""
 
     def _get_agent(self, agent_name: str, ctx: WorkflowContext[Any, Any]) -> Any:
         """Get agent from registry (sync helper for response handler)."""
@@ -788,28 +812,16 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
             _validate_conversation_history(messages_for_agent, agent_name)
 
         # Retrieve kwargs passed to workflow.run() so they propagate to agent tools
-        from agent_framework._workflows import _agent_utils as workflow_agent_utils
-        from agent_framework._workflows import _const as workflow_const
+        from agent_framework._workflows._agent_utils import prepare_executor_run_kwargs
+        from agent_framework._workflows._const import RESOLVED_WORKFLOW_RUN_KWARGS_KEY, WORKFLOW_RUN_KWARGS_KEY
 
-        run_kwargs: dict[str, Any] = ctx.get_state(workflow_const.WORKFLOW_RUN_KWARGS_KEY, {})
-        prepare_run_kwargs = getattr(workflow_agent_utils, "prepare_executor_run_kwargs", None)
-        resolved_state_key = getattr(workflow_const, "RESOLVED_WORKFLOW_RUN_KWARGS_KEY", None)
-        if callable(prepare_run_kwargs) and isinstance(resolved_state_key, str):
-            missing_resolved_state = object()
-            resolved_run_kwargs: Any = ctx.get_state(resolved_state_key, missing_resolved_state)
-            if resolved_run_kwargs is not missing_resolved_state:
-                if not isinstance(resolved_run_kwargs, dict):
-                    raise TypeError("Resolved workflow run kwargs state must be a dict.")
-                run_kwargs = cast(Any, prepare_run_kwargs)(self.id, run_kwargs, resolved_run_kwargs)
-        options: dict[str, Any] | None = None
-        if run_kwargs:
-            # Merge caller-provided options to avoid duplicate keyword argument
-            options = dict(run_kwargs.get("options") or {})
-            options["additional_function_arguments"] = run_kwargs
-            # Exclude 'options' from splat to avoid TypeError on duplicate keyword,
-            # and keep internal workflow-routing copies (stored under underscore
-            # keys for nested executors) out of the public Agent.run signature
-            run_kwargs = {k: v for k, v in run_kwargs.items() if k != "options" and not k.startswith("_")}
+        run_kwargs = prepare_executor_run_kwargs(
+            self.id,
+            ctx.get_state(WORKFLOW_RUN_KWARGS_KEY, {}),
+            ctx.get_state(RESOLVED_WORKFLOW_RUN_KWARGS_KEY),
+        )
+        options = run_kwargs.pop("options", None)
+        run_kwargs = {k: v for k, v in run_kwargs.items() if not k.startswith("_")}
 
         # Use run() method to get properly structured messages (including tool calls and results)
         # This is critical for multi-turn conversations where tool calls must be followed
@@ -925,7 +937,7 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         logger.debug("handle_action: starting agent '%s'", agent_name)
 
         arguments, messages_expr, external_loop_when, max_iterations = self._get_input_config()
-        messages_var, response_obj_var, result_property, auto_send = self._get_output_config()
+        messages_var, response_obj_var, result_property, auto_send = self._get_output_config(state)
 
         # Get conversation-specific messages path if conversationId is specified
         conversation_id_expr = self._get_conversation_id()
@@ -999,7 +1011,6 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                     messages_path=messages_path,
                     max_iterations=max_iterations,
                 )
-                ctx.state.set(EXTERNAL_LOOP_STATE_KEY, loop_state)
 
                 # Emit request for external input - workflow will yield here
                 request = AgentExternalInputRequest(
@@ -1010,6 +1021,7 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                     messages=all_messages,
                     function_calls=tool_calls,
                 )
+                ctx.state.set(_external_loop_state_key(request.request_id), loop_state)
                 logger.info(f"InvokeAzureAgent: yielding for external input (iteration {iteration})")
                 await ctx.request_info(request, AgentExternalInputResponse)
                 # Return without sending ActionComplete - workflow yields
@@ -1036,12 +1048,23 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         )
         state = self._get_state(ctx.state)
 
-        # Retrieve saved loop state
-        loop_state: ExternalLoopState | None = ctx.state.get(EXTERNAL_LOOP_STATE_KEY)
+        # Retrieve the loop state saved for this specific request
+        loop_state_key = _external_loop_state_key(original_request.request_id)
+        loop_state: ExternalLoopState | None = ctx.state.get(loop_state_key)
         if loop_state is None:
+            if ctx.state.get(EXTERNAL_LOOP_STATE_KEY) is not None:
+                # State saved by older versions does not record which request it belongs to, so it
+                # cannot be resumed safely. Fail instead of completing, so downstream actions do not
+                # proceed without this input, and leave the state in place.
+                raise AgentInvalidRequestException(
+                    f"Agent '{original_request.agent_name}' external loop cannot be resumed: its state was "
+                    "saved by an older version and cannot be associated with this request. Restart the "
+                    "workflow run."
+                )
             logger.error("InvokeAzureAgent: external loop state not found, cannot resume")
             await ctx.send_message(ActionComplete())
             return
+        ctx.state.delete(loop_state_key)
 
         agent_name = loop_state.agent_name
         iteration = loop_state.iteration
@@ -1074,9 +1097,7 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         )
 
         if not should_continue:
-            # User input caused loop to exit - clean up and complete
-            with contextlib.suppress(KeyError):
-                ctx.state.delete(EXTERNAL_LOOP_STATE_KEY)
+            # User input caused loop to exit - complete
             await ctx.send_message(ActionComplete())
             return
 
@@ -1095,6 +1116,9 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                 f"Agent '{agent_name}' invocation failed: not found during loop resumption"
             )
 
+        _, _, _, auto_send = self._get_output_config(state)
+        loop_state.auto_send = auto_send
+
         try:
             accumulated_response, all_messages, tool_calls = await self._invoke_agent_and_store_results(
                 agent=agent,
@@ -1105,7 +1129,7 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                 messages_var=loop_state.messages_var,
                 response_obj_var=loop_state.response_obj_var,
                 result_property=loop_state.result_property,
-                auto_send=loop_state.auto_send,
+                auto_send=auto_send,
                 messages_path=loop_state.messages_path,
             )
         except (AgentInvalidRequestException, AgentInvalidResponseException):
@@ -1131,8 +1155,6 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                 "InvokeAzureAgent: external loop exited due to condition=false "
                 "(sending ActionComplete to continue workflow)"
             )
-            with contextlib.suppress(KeyError):
-                ctx.state.delete(EXTERNAL_LOOP_STATE_KEY)
             await ctx.send_message(ActionComplete())
             return
 
@@ -1140,7 +1162,6 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         if iteration < max_iterations:
             # Update loop state for next iteration
             loop_state.iteration = iteration + 1
-            ctx.state.set(EXTERNAL_LOOP_STATE_KEY, loop_state)
 
             # Emit another request for external input
             request = AgentExternalInputRequest(
@@ -1151,15 +1172,12 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                 messages=all_messages,
                 function_calls=tool_calls,
             )
+            ctx.state.set(_external_loop_state_key(request.request_id), loop_state)
             logger.info(f"InvokeAzureAgent: yielding for external input (iteration {iteration})")
             await ctx.request_info(request, AgentExternalInputResponse)
             return
 
         logger.warning(f"InvokeAzureAgent: external loop exceeded max iterations ({max_iterations})")
-
-        # Loop complete - clean up and send completion
-        with contextlib.suppress(KeyError):
-            ctx.state.delete(EXTERNAL_LOOP_STATE_KEY)
 
         await ctx.send_message(ActionComplete())
 

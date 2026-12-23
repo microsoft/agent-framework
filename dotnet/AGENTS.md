@@ -2,9 +2,22 @@
 
 Instructions for AI coding agents working in the .NET codebase.
 
+## Public Consumer Skills
+
+The installable skills under `/skills/` guide high-level application-development choices. They are not documentation
+or a checklist of framework behavior. Follow the
+[consumer skill maintenance contract](../skills/README.md#repository-maintenance-contract). Do not update them merely
+because a public API, package, sample, or implementation changed.
+
+This restriction concerns public consumer skills, not repository task skills under `.github/skills/`.
+
 ## Build, Test, and Lint Commands
 
 See `./.github/skills/build-and-test/SKILL.md` for detailed instructions on building, testing, and linting projects.
+
+Before submitting a pull request that changes .NET implementation code, use the
+[.NET change coverage skill](../.github/skills/dotnet-change-coverage/SKILL.md) to verify that changed-line
+coverage meets or exceeds global .NET line coverage.
 
 ## Project Structure
 
@@ -12,6 +25,7 @@ See `./.github/skills/project-structure/SKILL.md` for an overview of the project
 
 ## Pull Requests
 
+Use a Conventional Commits PR title such as `fix(dotnet:workflows-declarative): handle empty input`; see `../CONTRIBUTING.md#pull-request-titles`.
 See `./.github/skills/pull-requests/SKILL.md` for guidance on writing PR descriptions and handling/resolving PR review comments.
 
 ### Core types
@@ -40,6 +54,7 @@ using types like `IChatClient`, `FunctionInvokingChatClient`, `AITool`, `AIFunct
 - **Async**: Use `Async` suffix for methods returning `Task`/`ValueTask`
 - **Private classes**: Should be `sealed` unless subclassed
 - **Config**: Read from environment variables with `UPPER_SNAKE_CASE` naming
+- **String comparisons**: Use `string.Equals` with an explicit `StringComparison` (typically `Ordinal`) rather than `==`.
 - **Tests**: Add Arrange/Act/Assert comments; use Moq for mocking; test methods returning `Task`/`ValueTask` must use the `Async` suffix.
 
 ## Key Design Principles

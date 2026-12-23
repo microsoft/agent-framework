@@ -28,18 +28,28 @@ long-running service. Your app remains fully responsible for:
 - `telegram_session_id(update, bot_id=...)` -- a bot-scoped `AgentState`
   session id. Private chats use `telegram:<bot_id>:<user_id>`; other chats use
   `telegram:<bot_id>:<chat_id>`.
-- `telegram_command(update)` -- a leading slash command, with `/name@bot args`
-  normalized to `/name args`. Returns `None` if there is none.
+- `telegram_command(update, bot_username=None)` -- a leading slash command in
+  message text, callback data, or a media caption,
+  with `/name@bot args` normalized to `/name args`. Pass your bot's username to
+  return `None` for commands addressed to another bot. Without it, parsing
+  keeps the original behavior.
 - `telegram_callback_query_id(update)` -- a callback query's id, so you can
   call `answerCallbackQuery` yourself.
 - `telegram_media_file_id(update_or_message)` -- the `(file_id, mime_type)`
   of inbound media (largest photo size, document, voice, audio, or video).
 - `telegram_to_run(update, *, resolve_file_url=None, stream=False)` -- convert
   a `message`, `edited_message`, or `callback_query` update into
-  `Agent.run` arguments. Provide `resolve_file_url` (typically backed by
-  `getFile`) to turn inbound media into content; without it (or when it
-  returns `None`), text/caption is preserved and media is otherwise dropped.
-  Media-only input with no resolvable URL raises `ValueError`.
+  `Agent.run` arguments. Provide `resolve_file_url` to turn inbound media
+  into content; without it (or when it returns `None`), text/caption is
+  preserved and media is otherwise dropped. Media-only input with no
+  resolvable URL raises `ValueError`. The resolved value becomes message
+  content, so it reaches the model provider and the session store. Download
+  the file with `getFile` and return a `data:` URI, or return a
+  credential-free URL. Do not return the Bot API file URL
+  (`https://api.telegram.org/file/bot<token>/...`): it carries the bot token,
+  and `telegram_to_run` raises `RuntimeError` for it. The same applies to any
+  other URL that contains the token, such as a proxy URL with the token in a
+  query value.
 - `telegram_from_run(result, *, chat_id, parse_mode=None)` -- render a
   finished run as one `TelegramOperation` (`sendPhoto` when the response has
   an image, otherwise `sendMessage`, falling back to `"(no response)"`).

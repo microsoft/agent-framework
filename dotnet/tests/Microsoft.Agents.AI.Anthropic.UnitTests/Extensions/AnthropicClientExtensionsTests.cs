@@ -85,6 +85,8 @@ public sealed class AnthropicClientExtensionsTests
 
         public ISkillService Skills => throw new NotImplementedException();
 
+        public IOrganizationService Organization => throw new NotImplementedException();
+
         public IBetaService Beta => throw new NotImplementedException();
 
         public IAnthropicClient WithOptions(Func<ClientOptions, ClientOptions> modifier)
@@ -284,11 +286,11 @@ public sealed class AnthropicClientExtensionsTests
         // When tools are provided, ChatOptions is created but instructions remain null
         Assert.Null(agent.Instructions);
 
-        // Verify that tools are registered in the FunctionInvokingChatClient
-        var functionInvokingClient = agent.GetService<FunctionInvokingChatClient>();
-        Assert.NotNull(functionInvokingClient);
-        Assert.NotNull(functionInvokingClient.AdditionalTools);
-        Assert.Contains(functionInvokingClient.AdditionalTools, t => t is AIFunction func && func.Name == "TestFunction");
+        // Verify that tools are registered on the agent's ChatOptions, which are merged into the
+        // invocation-scoped ChatOptions on every call (see ChatClientAgent.CreateConfiguredChatOptions).
+        var agentTools = agent.GetService<ChatOptions>()?.Tools;
+        Assert.NotNull(agentTools);
+        Assert.Contains(agentTools, t => t is AIFunction func && func.Name == "TestFunction");
     }
 
     /// <summary>
@@ -299,13 +301,12 @@ public sealed class AnthropicClientExtensionsTests
     {
         // Arrange
         int capturedMaxTokens = 0;
-        var handler = new CapturingHttpHandler(request =>
+        var handler = new CapturingHttpHandler(async request =>
         {
             // Parse the request body to capture max_tokens
-            var content = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
-            if (content is not null)
+            if (request.Content is not null)
             {
-                var json = System.Text.Json.JsonDocument.Parse(content);
+                using var json = System.Text.Json.JsonDocument.Parse(await request.Content.ReadAsStringAsync());
                 if (json.RootElement.TryGetProperty("max_tokens", out var maxTokens))
                 {
                     capturedMaxTokens = maxTokens.GetInt32();
@@ -345,20 +346,20 @@ public sealed class AnthropicClientExtensionsTests
     /// </summary>
     private sealed class CapturingHttpHandler : HttpMessageHandler
     {
-        private readonly Action<HttpRequestMessage> _captureRequest;
+        private readonly Func<HttpRequestMessage, Task> _captureRequestAsync;
 
-        public CapturingHttpHandler(Action<HttpRequestMessage> captureRequest)
+        public CapturingHttpHandler(Func<HttpRequestMessage, Task> captureRequestAsync)
         {
-            this._captureRequest = captureRequest;
+            this._captureRequestAsync = captureRequestAsync;
         }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            this._captureRequest(request);
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            await this._captureRequestAsync(request);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
             {
                 Content = new StringContent("{\"error\": \"test\"}")
-            });
+            };
         }
     }
 
@@ -384,11 +385,11 @@ public sealed class AnthropicClientExtensionsTests
         Assert.Equal("Test Agent", agent.Name);
         Assert.Equal("Test instructions", agent.Instructions);
 
-        // Verify that tools are registered in the FunctionInvokingChatClient
-        var functionInvokingClient = agent.GetService<FunctionInvokingChatClient>();
-        Assert.NotNull(functionInvokingClient);
-        Assert.NotNull(functionInvokingClient.AdditionalTools);
-        Assert.Contains(functionInvokingClient.AdditionalTools, t => t is AIFunction func && func.Name == "TestFunction");
+        // Verify that tools are registered on the agent's ChatOptions, which are merged into the
+        // invocation-scoped ChatOptions on every call (see ChatClientAgent.CreateConfiguredChatOptions).
+        var agentTools = agent.GetService<ChatOptions>()?.Tools;
+        Assert.NotNull(agentTools);
+        Assert.Contains(agentTools, t => t is AIFunction func && func.Name == "TestFunction");
     }
 
     /// <summary>
@@ -413,7 +414,7 @@ public sealed class AnthropicClientExtensionsTests
         // With empty tools and no instructions, agent instructions remain null
         Assert.Null(agent.Instructions);
 
-        // Verify that FunctionInvokingChatClient has no additional tools assigned
+        // Verify that the FunctionInvokingChatClient is not used as a fallback tool store.
         var functionInvokingClient = agent.GetService<FunctionInvokingChatClient>();
         Assert.NotNull(functionInvokingClient);
         Assert.True(functionInvokingClient.AdditionalTools is null or { Count: 0 });

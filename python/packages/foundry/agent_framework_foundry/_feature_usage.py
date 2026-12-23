@@ -28,10 +28,12 @@ class FeatureIndex(IntEnum):
     FOUNDRY_MEMORY = 50
     FOUNDRY_EMBEDDING = 51
     FOUNDRY_EVALS = 52
+    FOUNDRY_TOOLBOX = 53
 
 
 _FOUNDRY_ORIGIN_SUFFIXES = (
     "inference.ai.azure.com",
+    "openai.azure.com",
     "services.ai.azure.com",
 )
 

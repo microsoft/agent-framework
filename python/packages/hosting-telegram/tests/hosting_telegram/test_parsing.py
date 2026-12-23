@@ -97,9 +97,28 @@ class TestTelegramCommand:
     def test_bot_suffixed_command_with_args_normalizes(self) -> None:
         assert telegram_command(_message_update(text="/echo@mybot hello")) == "/echo hello"
 
+    def test_bot_suffixed_command_only_matches_its_target(self) -> None:
+        update = _message_update(text="/new@OtherBot")
+        assert telegram_command(update, bot_username="mybot") is None
+        assert telegram_command(update, bot_username="otherbot") == "/new"
+        assert telegram_command(_message_update(text="/new"), bot_username="mybot") == "/new"
+
     def test_edited_message_text(self) -> None:
         update = {"update_id": 1, "edited_message": {"chat": {"id": 1}, "text": "/help"}}
         assert telegram_command(update) == "/help"
+
+    @pytest.mark.parametrize("message_type", ["message", "edited_message"])
+    def test_media_caption_command_matches_target(self, message_type: str) -> None:
+        update = {"update_id": 1, message_type: {"chat": {"id": -1}, "caption": "/new@OtherBot", "photo": []}}
+        assert telegram_command(update, bot_username="mybot") is None
+        assert telegram_command(update, bot_username="otherbot") == "/new"
+
+    def test_callback_data_takes_precedence_over_media_caption(self) -> None:
+        update = {
+            "message": {"caption": "/new@otherbot"},
+            "callback_query": {"data": "/help@mybot"},
+        }
+        assert telegram_command(update, bot_username="mybot") == "/help"
 
     def test_callback_query_data(self) -> None:
         update = {"update_id": 1, "callback_query": {"id": "cb1", "data": "/confirm@mybot yes"}}
@@ -226,6 +245,36 @@ class TestTelegramToRun:
         uris = [c.uri for c in messages[0].contents if c.type == "uri"]
         assert uris == ["https://example.com/p1.jpg"]
         assert messages[0].text == "a cute cat"
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f"https://api.telegram.org/file/bot123456:{'x' * 35}/photos/p1.jpg",
+            f"https://proxy.example/fetch?u=https%3A%2F%2Fapi.telegram.org%2Ffile%2Fbot123456%3A{'x' * 35}%2Fp1.jpg",
+            f"https://proxy.example/fetch?u=https%253A%252F%252Fapi.telegram.org%252Ffile%252Fbot123456%253A{'x' * 35}",
+            f"https://proxy.example/file?token=123456:{'x' * 35}&path=p1.jpg",
+            f"https://proxy.example/file?token=123456%3A{'x' * 35}&path=p1.jpg",
+        ],
+    )
+    async def test_media_resolver_rejects_bot_token_url(self, url: str) -> None:
+        update = _message_update(caption="a cute cat", photo=[{"file_id": "p1", "file_size": 10}])
+
+        async def resolve_file_url(file_id: str) -> str | None:
+            return url
+
+        with pytest.raises(RuntimeError, match="bot token") as exc_info:
+            await telegram_to_run(update, resolve_file_url=resolve_file_url)
+        assert "x" * 35 not in str(exc_info.value)
+
+    async def test_media_resolver_accepts_data_uri(self) -> None:
+        update = _message_update(photo=[{"file_id": "p1", "file_size": 10}])
+
+        async def resolve_file_url(file_id: str) -> str | None:
+            return "data:image/jpeg;base64,/9j/4AAQ"
+
+        run = await telegram_to_run(update, resolve_file_url=resolve_file_url)
+        messages = cast("list[Message]", run["messages"])
+        assert [c.type for c in messages[0].contents] == ["data"]
 
     async def test_media_without_resolver_preserves_text(self) -> None:
         update = _message_update(caption="a cute cat", photo=[{"file_id": "p1", "file_size": 10}])

@@ -13,7 +13,7 @@ namespace Microsoft.Agents.AI.Hosting;
 public static class ServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers an <see cref="AgentIsolationKeyProvider"/> that uses claims from the current user's identity
+    /// Registers an <see cref="IsolationKeyProvider"/> that uses claims from the current user's identity
     /// to generate isolation keys for agent-owned resources.
     /// </summary>
     /// <param name="services">The <see cref="IServiceCollection"/> to add services to.</param>
@@ -23,6 +23,17 @@ public static class ServiceCollectionExtensions
     /// <para>
     /// This method requires <see cref="IHttpContextAccessor"/> to be registered in the service collection.
     /// Ensure that <c>services.AddHttpContextAccessor()</c> has been called before using this method.
+    /// </para>
+    /// <para>
+    /// This method does not configure authentication or require authorization on endpoints. Hosts must
+    /// separately configure an ASP.NET Core authentication scheme and authorization, and protect the
+    /// mapped endpoints, for example with <c>RequireAuthorization()</c>. The provider reads the configured
+    /// claim only from the caller's authenticated identities and ignores claims on unauthenticated identities
+    /// attached to the same principal. Code that adds claims to an authenticated identity, such as claims
+    /// transformation, must not copy client-supplied values into the configured claim type.
+    /// An unauthenticated caller or a caller without the configured claim
+    /// produces no isolation key, which causes strict-mode stores to fail rather than use shared storage.
+    /// AG-UI, A2A, and OpenAI hosting consume the registered provider to scope their stored resources.
     /// </para>
     /// <para>
     /// When <paramref name="options"/> is not supplied, the isolation key is derived from the
@@ -48,7 +59,7 @@ public static class ServiceCollectionExtensions
         ClaimsIdentityAgentIsolationKeyProviderOptions? options = null)
     {
         options ??= new();
-        ServiceDescriptor descriptor = new(typeof(AgentIsolationKeyProvider), CreateIsolationKeyProvider, ServiceLifetime.Singleton);
+        ServiceDescriptor descriptor = new(typeof(IsolationKeyProvider), CreateIsolationKeyProvider, ServiceLifetime.Singleton);
         services.Add(descriptor);
 
         return services;

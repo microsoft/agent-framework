@@ -329,6 +329,8 @@ public sealed class ForwardedPropertiesTests : IAsyncDisposable
 [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated in tests")]
 internal sealed class FakeForwardedPropsAgent : AIAgent
 {
+    public override string? Name => "FakeForwardedPropsAgent";
+
     public FakeForwardedPropsAgent()
     {
     }

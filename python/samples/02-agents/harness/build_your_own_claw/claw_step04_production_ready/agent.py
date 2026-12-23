@@ -1,9 +1,9 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-core",
 #     "agent-framework-foundry",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "agent-framework-purview",
 #     "agent-framework-tools",
 #     "agent-framework-monty",
@@ -187,7 +187,7 @@ def _build_skills_provider(credential: TokenCredential) -> tuple[SkillsProvider,
     platform's per-request ``x-agent-foundry-call-id``.
 
     Note that reading a skill's body requires the caller identity to hold the ``Foundry User`` role
-    on the Foundry account. Discovery does not, so a missing grant shows up as skills that load and
+    on the Foundry project. Discovery does not, so a missing grant shows up as skills that load and
     advertise fine but fail on first use — see the README.
     """
     sources: list[SkillsSource] = [FileSkillsSource(str(_SKILLS_DIR), script_runner=subprocess_script_runner)]
@@ -211,10 +211,9 @@ def _build_skills_provider(credential: TokenCredential) -> tuple[SkillsProvider,
         # (for example a literal ``{{TOOLBOX_MCP_SERVER_URL}}``). Silently skipping it makes a
         # deployment error look identical to a deliberate opt-out, so warn instead.
         logger.warning(
-            "Foundry skills disabled: TOOLBOX_MCP_SERVER_URL is set but is not an http(s) URL (got %r). "
+            "Foundry skills disabled: TOOLBOX_MCP_SERVER_URL is set but is not an http(s) URL. "
             "If this looks like an unsubstituted placeholder, check the environment variable wiring "
-            "in azure.yaml / agent.manifest.yaml.",
-            toolbox_url,
+            "in azure.yaml.",
         )
     else:
         logger.info("Foundry skills disabled. Set TOOLBOX_MCP_SERVER_URL to enable them.")
@@ -250,11 +249,15 @@ def _build_research_agent(client: FoundryChatClient) -> Any:
 
 # <shell>
 def _build_shell() -> LocalShellTool:
-    """Build a sandboxed shell confined to the trade-confirmation vault."""
+    """Build a local shell that starts each command in the trade-confirmation vault.
+
+    The shell is not sandboxed: a command can still reach files outside the vault (for example
+    with ``cd ..`` or an absolute path). Each command needs approval, which is the actual check.
+    For hard isolation use DockerShellTool.
+    """
     return LocalShellTool(
         mode="persistent",
         workdir=str(_VAULT_DIR),
-        confine_workdir=True,
         policy=ShellPolicy(
             denylist=[
                 r"\brm\s+-rf\b",
@@ -293,6 +296,7 @@ def _build_purview_middleware(credential: TokenCredential | None = None) -> list
 async def build_claw_agent(
     *,
     credential: TokenCredential | None = None,
+    client: FoundryChatClient | None = None,
     project_endpoint: str | None = None,
     model: str | None = None,
     default_options: Mapping[str, Any] | None = None,
@@ -308,6 +312,7 @@ async def build_claw_agent(
 
     Args:
         credential: Azure credential for the Foundry chat client. Defaults to AzureCliCredential.
+        client: Optional preconfigured client. The caller owns its resources and middleware.
         project_endpoint: Optional Foundry project endpoint override.
         model: Optional model deployment override.
         default_options: Optional per-agent default chat options, such as ``{"store": False}`` for hosting.
@@ -341,12 +346,13 @@ async def build_claw_agent(
 
     # <create_client>
     resolved_credential = credential or AzureCliCredential()
-    client = FoundryChatClient(
-        project_endpoint=project_endpoint,
-        model=model,
-        credential=resolved_credential,
-        middleware=_build_purview_middleware(purview_credential),
-    )
+    if client is None:
+        client = FoundryChatClient(
+            project_endpoint=project_endpoint,
+            model=model,
+            credential=resolved_credential,
+            middleware=_build_purview_middleware(purview_credential),
+        )
     # </create_client>
 
     skills_provider, skills_tools = _build_skills_provider(resolved_credential)
@@ -357,7 +363,7 @@ async def build_claw_agent(
         # outside the deployed package on a hosted container, where shell is off.
         _VAULT_DIR.mkdir(parents=True, exist_ok=True)
         shell = _build_shell()
-        logger.info("Shell enabled (confined to the confirmations vault).")
+        logger.info("Shell enabled (commands start in the confirmations vault and require approval).")
     else:
         shell = None
         logger.info("Shell disabled.")

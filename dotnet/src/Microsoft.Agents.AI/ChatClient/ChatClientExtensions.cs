@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -69,7 +68,8 @@ public static class ChatClientExtensions
         // it sits above FICC in the pipeline. ChatClientBuilder.Build applies factories in reverse order,
         // making the first Use() call outermost. By adding this decorator here, the resulting pipeline is:
         //   [ApprovalResponseBindingChatClient] → ApprovalNotRequiredFunctionBypassingChatClient → [InvocableFunctionBypassingChatClient] → FunctionInvokingChatClient
-        //     → [MessageInjectingChatClient] → [PerServiceCallChatHistoryPersistingChatClient] → DeferredOpenTelemetryChatClient → leaf IChatClient
+        //     → [MessageInjectingChatClient] → [PerServiceCallChatHistoryPersistingChatClient] → [PromptCachePreservingChatClient]
+        //     → DeferredOpenTelemetryChatClient → leaf IChatClient
         // This allows the decorator to intercept FICC's responses and remove approval requests for tools
         // that don't actually require approval, storing them for automatic re-injection on the next request.
         if (options?.DisableApprovalNotRequiredFunctionBypassing is not true)
@@ -128,22 +128,22 @@ public static class ChatClientExtensions
             chatBuilder.Use(innerClient => new PerServiceCallChatHistoryPersistingChatClient(innerClient));
         }
 
+        // PromptCachePreservingChatClient sits below FunctionInvokingChatClient and PerServiceCallChatHistoryPersistingChatClient
+        // (and above DeferredOpenTelemetryChatClient) so response-level normalizations such as setting AuthorName happen as each
+        // service response arrives. Without this, FICC resends unnamed intermediate tool-call messages inside the loop while chat
+        // history replays them named on the next turn, breaking provider prompt-cache prefixes; per-service-call persistence also
+        // clones or stores responses before end-of-run stamping runs. Skip wrapping when already present to avoid redundant layers.
+        if (options?.Name is not null && chatClient.GetService<PromptCachePreservingChatClient>() is null)
+        {
+            chatBuilder.Use(innerClient => new PromptCachePreservingChatClient(innerClient));
+        }
+
         // DeferredOpenTelemetryChatClient is registered last so it sits as the innermost decorator, directly
         // above the leaf client and below FunctionInvokingChatClient. It is inert until an OpenTelemetryAgent
         // activates it. Placing OpenTelemetry below FICC ensures the chat span closes before tools are invoked,
         // so FICC emits execute_tool spans on the agent source.
         chatBuilder.Use(innerClient => new DeferredOpenTelemetryChatClient(innerClient));
 
-        var agentChatClient = chatBuilder.Build(services);
-
-        if (options?.ChatOptions?.Tools is { Count: > 0 })
-        {
-            // When tools are provided in the constructor, set the tools for the whole lifecycle of the chat client
-            var functionService = agentChatClient.GetService<FunctionInvokingChatClient>();
-            Debug.Assert(functionService is not null, "FunctionInvokingChatClient should be registered in the chat client.");
-            functionService!.AdditionalTools = options.ChatOptions.Tools;
-        }
-
-        return agentChatClient;
+        return chatBuilder.Build(services);
     }
 }

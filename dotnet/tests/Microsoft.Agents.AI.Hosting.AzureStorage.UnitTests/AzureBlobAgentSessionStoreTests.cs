@@ -2,12 +2,16 @@
 
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
-#if NET8_0_OR_GREATER
+using Microsoft.Extensions.Logging;
+using Shared.UnitTests;
+#if NET10_0_OR_GREATER
 using Microsoft.Agents.AI.Hosting.AzureStorage.Tests;
 #endif
 
@@ -74,9 +78,11 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
         AgentSession session = await savingAgent.CreateSessionAsync();
         session.StateBag.SetValue("marker", "saved");
 
-        var savingStore = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
-        var loadingStore = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
-        var key = new AgentSessionStoreKey("session-1").WithPartition("user", "user-1");
+        var savingStore = new AzureBlobAgentSessionStore(this._containerClient);
+        var loadingStore = new AzureBlobAgentSessionStore(this._containerClient);
+        var key = new AgentSessionStoreKey("session-1")
+            .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "assistant")
+            .WithPartition("user", "user-1");
 
         // Act
         await savingStore.SaveSessionAsync(savingAgent, key, session);
@@ -92,12 +98,12 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     {
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
-        var store = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
         string commonPrefix = new('s', 2048);
         string firstId = commonPrefix + "\0:first";
         string secondId = commonPrefix + "\u0001/second";
-        var firstKey = new AgentSessionStoreKey(firstId);
-        var secondKey = new AgentSessionStoreKey(secondId);
+        var firstKey = CreateKey(firstId);
+        var secondKey = CreateKey(secondId);
 
         AgentSession firstSession = await agent.CreateSessionAsync();
         firstSession.StateBag.SetValue("marker", "first");
@@ -129,12 +135,12 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     {
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
-        var store = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
 
         // Act
         AgentSession? restored = await store.GetSessionAsync(
             agent,
-            new AgentSessionStoreKey("missing").WithPartition("user", "user-1"));
+            CreateKey("missing").WithPartition("user", "user-1"));
 
         // Assert
         Assert.Null(restored);
@@ -145,9 +151,9 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     {
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
-        var store = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
-        var user1Key = new AgentSessionStoreKey("session-1").WithPartition("user", "user-1");
-        var user2Key = new AgentSessionStoreKey("session-1").WithPartition("user", "user-2");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var user1Key = CreateKey("session-1").WithPartition("user", "user-1");
+        var user2Key = CreateKey("session-1").WithPartition("user", "user-2");
         AgentSession first = await agent.CreateSessionAsync();
         first.StateBag.SetValue("marker", "first");
         AgentSession second = await agent.CreateSessionAsync();
@@ -171,9 +177,9 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     {
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
-        var store = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
-        var partitionedKey = new AgentSessionStoreKey("conversation").WithPartition("tenant", "tenant");
-        var unpartitionedKey = new AgentSessionStoreKey("tenant::conversation");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var partitionedKey = CreateKey("conversation").WithPartition("tenant", "tenant");
+        var unpartitionedKey = CreateKey("tenant::conversation");
         AgentSession scoped = await agent.CreateSessionAsync();
         scoped.StateBag.SetValue("marker", "scoped");
         AgentSession unscoped = await agent.CreateSessionAsync();
@@ -193,12 +199,58 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SaveAndGetSessionAsync_IsolatesAgentIdsAsync()
+    {
+        // Arrange
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var firstKey = new AgentSessionStoreKey("session-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "agent-a");
+        var secondKey = new AgentSessionStoreKey("session-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "agent-b");
+        AgentSession first = await agent.CreateSessionAsync();
+        first.StateBag.SetValue("marker", "first");
+
+        // Act
+        await store.SaveSessionAsync(agent, firstKey, first);
+        AgentSession? restoredFirst = await store.GetSessionAsync(agent, firstKey);
+        AgentSession? restoredSecond = await store.GetSessionAsync(agent, secondKey);
+
+        // Assert
+        Assert.NotNull(restoredFirst);
+        Assert.Null(restoredSecond);
+    }
+
+    [Fact]
+    public async Task SaveSessionAsync_AgentIdPartition_UsesSameBlobPathAsAgentNamespaceAsync()
+    {
+        // Arrange
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var key = new AgentSessionStoreKey("session-1")
+            .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "assistant")
+            .WithPartition("user", "user-1");
+
+        // Earlier releases used v2/{hash(agentNamespace)}/{hash(session + partitions)}.json.
+        string expectedName = $"v2/{Sha256Hex("assistant")}/{Sha256Hex("s9:session-1|n4:user|v6:user-1|")}.json";
+
+        // Act
+        await store.SaveSessionAsync(agent, key, await agent.CreateSessionAsync());
+        List<string> blobNames = [];
+        await foreach (BlobItem blob in this._containerClient.GetBlobsAsync())
+        {
+            blobNames.Add(blob.Name);
+        }
+
+        // Assert
+        Assert.Equal(expectedName, Assert.Single(blobNames));
+    }
+
+    [Fact]
     public async Task SaveSessionAsync_OverwritesExistingSessionAsJsonAsync()
     {
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
-        var store = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
-        var key = new AgentSessionStoreKey("session-1");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var key = CreateKey("session-1");
         AgentSession first = await agent.CreateSessionAsync();
         first.StateBag.SetValue("marker", "first");
         AgentSession second = await agent.CreateSessionAsync();
@@ -222,6 +274,66 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DeleteSessionAsync_RemovesStoredSessionAndIgnoresMissingSessionAsync()
+    {
+        // Arrange
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var key = CreateKey("session-to-delete").WithPartition("user", "user-1");
+        var otherKey = CreateKey("session-to-delete").WithPartition("user", "user-2");
+        await store.SaveSessionAsync(agent, key, await agent.CreateSessionAsync());
+        await store.SaveSessionAsync(agent, otherKey, await agent.CreateSessionAsync());
+
+        // Act
+        await store.DeleteSessionAsync(agent, key);
+        AgentSession? deleted = await store.GetSessionAsync(agent, key);
+        AgentSession? retained = await store.GetSessionAsync(agent, otherKey);
+        await store.DeleteSessionAsync(agent, key);
+
+        // Assert
+        Assert.Null(deleted);
+        Assert.NotNull(retained);
+    }
+
+    [Fact]
+    public async Task DeleteSessionAsync_MissingContainer_DoesNotThrowAndLogsAtDebugAsync()
+    {
+        // Arrange
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
+        BlobContainerClient missingContainer = s_blobServiceClient.GetBlobContainerClient($"missing-{Guid.NewGuid():N}");
+        var logs = new CapturingLoggerFactory();
+        var store = new AzureBlobAgentSessionStore(
+            missingContainer,
+            new AzureBlobAgentSessionStoreOptions { CreateContainerIfNotExists = false },
+            logs);
+
+        // Act
+        await store.DeleteSessionAsync(agent, CreateKey("session-1"));
+
+        // Assert
+        var entry = Assert.Single(logs.Entries);
+        Assert.Equal(LogLevel.Debug, entry.Level);
+        Assert.Contains("session-1", entry.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DeleteSessionAsync_StoredSession_DoesNotLogAsync()
+    {
+        // Arrange
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
+        var logs = new CapturingLoggerFactory();
+        var store = new AzureBlobAgentSessionStore(this._containerClient, loggerFactory: logs);
+        var key = CreateKey("session-1");
+        await store.SaveSessionAsync(agent, key, await agent.CreateSessionAsync());
+
+        // Act
+        await store.DeleteSessionAsync(agent, key);
+
+        // Assert
+        Assert.Empty(logs.Entries);
+    }
+
+    [Fact]
     public async Task GetSessionAsync_MissingContainerWithoutAutoCreatePropagatesErrorAsync()
     {
         // Arrange
@@ -229,12 +341,11 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
         BlobContainerClient missingContainer = s_blobServiceClient.GetBlobContainerClient($"missing-{Guid.NewGuid():N}");
         var store = new AzureBlobAgentSessionStore(
             missingContainer,
-            "assistant",
             new AzureBlobAgentSessionStoreOptions { CreateContainerIfNotExists = false });
 
         // Act
         RequestFailedException exception = await Assert.ThrowsAsync<RequestFailedException>(
-            () => store.GetSessionAsync(agent, new AgentSessionStoreKey("session-1")).AsTask());
+            () => store.GetSessionAsync(agent, CreateKey("session-1")).AsTask());
 
         // Assert
         Assert.Equal(BlobErrorCode.ContainerNotFound.ToString(), exception.ErrorCode);
@@ -245,8 +356,8 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     {
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
-        var store = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
-        var key = new AgentSessionStoreKey("session-1");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var key = CreateKey("session-1");
         AgentSession original = await agent.CreateSessionAsync();
         original.StateBag.SetValue("marker", "saved");
         await store.SaveSessionAsync(agent, key, original);
@@ -271,7 +382,7 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
     {
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
-        var store = new AzureBlobAgentSessionStore(this._containerClient, "assistant");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
         List<Task> writes = [];
 
         for (int index = 0; index < 16; index++)
@@ -280,7 +391,7 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
             session.StateBag.SetValue("marker", index.ToString());
             writes.Add(store.SaveSessionAsync(
                 agent,
-                new AgentSessionStoreKey($"session-{index}"),
+                CreateKey($"session-{index}"),
                 session).AsTask());
         }
 
@@ -296,7 +407,7 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
         Assert.Equal(16, blobs.Count);
     }
 
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
     [Fact]
     public async Task HostedAgentThroughTestServer_PersistsSessionInAzuriteAsync()
     {
@@ -338,18 +449,32 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
 
         // Act & Assert
         Assert.Throws<ArgumentException>(
-            () => new AzureBlobAgentSessionStore(this._containerClient, "assistant", options));
+            () => new AzureBlobAgentSessionStore(this._containerClient, options));
     }
 
     [Fact]
-    public void Constructor_InvalidUtf16AgentNamespace_Throws()
+    public async Task SaveSessionAsync_InvalidUtf16AgentId_ThrowsAsync()
     {
         // Arrange
-        string invalid = new((char)0xD800, 1);
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
+        var store = new AzureBlobAgentSessionStore(this._containerClient);
+        var key = new AgentSessionStoreKey("session-1")
+            .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, new string((char)0xD800, 1));
+        AgentSession session = await agent.CreateSessionAsync();
 
         // Act and assert
-        Assert.Throws<ArgumentException>(
-            () => new AzureBlobAgentSessionStore(this._containerClient, invalid));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => store.SaveSessionAsync(agent, key, session).AsTask());
+    }
+
+    private static string Sha256Hex(string value)
+    {
+#if NET
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+#else
+        using SHA256 sha256 = SHA256.Create();
+        return BitConverter.ToString(sha256.ComputeHash(Encoding.UTF8.GetBytes(value))).Replace("-", string.Empty);
+#endif
     }
 
     private static async Task<bool> IsAzuriteAvailableAsync()
@@ -370,4 +495,7 @@ public sealed class AzureBlobAgentSessionStoreTests : IAsyncLifetime
             return false;
         }
     }
+
+    private static AgentSessionStoreKey CreateKey(string sessionId)
+        => new AgentSessionStoreKey(sessionId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "assistant");
 }

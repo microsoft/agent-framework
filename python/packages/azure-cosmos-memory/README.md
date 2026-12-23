@@ -24,7 +24,7 @@ from agent_framework.foundry import FoundryChatClient
 from agent_framework_azure_cosmos_memory import CosmosMemoryContextProvider
 
 # A single AI Foundry endpoint powers both memory and the chat agent
-foundry_endpoint = "https://<project>.services.ai.azure.com"
+foundry_endpoint = "https://<account>.services.ai.azure.com/api/projects/<project>"
 
 # Create the memory provider
 memory_provider = CosmosMemoryContextProvider(
@@ -56,7 +56,17 @@ The provider supports the same authentication modes as other Azure integrations:
 
 - **Managed identity / RBAC** (recommended): Pass `DefaultAzureCredential()`
 - **Connection string**: Set environment variables
-- **Environment variables**: `COSMOS_ENDPOINT`, `COSMOS_DATABASE`, `FOUNDRY_ENDPOINT`
+- **Environment variables**: `COSMOS_ENDPOINT`, `COSMOS_DATABASE`, `FOUNDRY_PROJECT_ENDPOINT`
+
+Existing configurations can continue using `FOUNDRY_ENDPOINT`; the provider treats it as a legacy fallback.
+
+### User-Agent Identification
+
+When the provider creates its memory client, Cosmos DB requests include
+`agent-framework-azure-cosmos-memory/<provider-package-version>` alongside the
+Agent Framework and Agent Memory Toolkit identifiers. This dedicated token
+distinguishes the provider from direct toolkit usage. Caller-supplied
+`memory_client` instances retain their existing User-Agent configuration.
 
 ### Development Setup
 
@@ -148,14 +158,14 @@ Ensure your virtual environment is activated, then:
 ```bash
 # Bash/Linux/macOS
 export COSMOS_ENDPOINT="https://<your-account>.documents.azure.com:443/"
-export FOUNDRY_ENDPOINT="https://<your-project>.services.ai.azure.com"
+export FOUNDRY_PROJECT_ENDPOINT="https://<your-account>.services.ai.azure.com/api/projects/<your-project>"
 python samples/basic_usage.py
 ```
 
 ```powershell
 # PowerShell
 $env:COSMOS_ENDPOINT="https://<your-account>.documents.azure.com:443/"
-$env:FOUNDRY_ENDPOINT="https://<your-project>.services.ai.azure.com"
+$env:FOUNDRY_PROJECT_ENDPOINT="https://<your-account>.services.ai.azure.com/api/projects/<your-project>"
 python samples/basic_usage.py
 ```
 
@@ -188,7 +198,7 @@ This sample shows **real-world usage** with Agent Framework. It demonstrates:
 
 3. **Configure environment variables** - Set these in your activated virtual environment.
 
-   > **Note:** A **single** `FOUNDRY_ENDPOINT` powers everything:
+   > **Note:** A **single** `FOUNDRY_PROJECT_ENDPOINT` powers everything:
    > - The **memory provider** uses it internally for embeddings + memory extraction.
    > - The **chat agent** you talk to uses it via `FoundryChatClient`.
    >
@@ -201,7 +211,7 @@ This sample shows **real-world usage** with Agent Framework. It demonstrates:
    export COSMOS_DATABASE="ai_memory"
 
    # AI Foundry - used by BOTH the memory provider and the chat agent
-   export FOUNDRY_ENDPOINT="https://<your-project>.services.ai.azure.com"
+   export FOUNDRY_PROJECT_ENDPOINT="https://<your-account>.services.ai.azure.com/api/projects/<your-project>"
    export EMBEDDING_MODEL="text-embedding-3-large"
    export CHAT_MODEL="gpt-4o-mini"
    ```
@@ -213,7 +223,7 @@ This sample shows **real-world usage** with Agent Framework. It demonstrates:
    $env:COSMOS_DATABASE="ai_memory"
 
    # AI Foundry - used by BOTH the memory provider and the chat agent
-   $env:FOUNDRY_ENDPOINT="https://<your-project>.services.ai.azure.com"
+   $env:FOUNDRY_PROJECT_ENDPOINT="https://<your-account>.services.ai.azure.com/api/projects/<your-project>"
    $env:EMBEDDING_MODEL="text-embedding-3-large"
    $env:CHAT_MODEL="gpt-4o-mini"
    ```
@@ -298,6 +308,12 @@ memory_provider = CosmosMemoryContextProvider(
 )
 ```
 
+`prompts_dir` applies only when the provider builds the client. It is ignored, with a `UserWarning`, when you
+pass a pre-built `memory_client`: the provider no longer changes the prompt templates of a caller-owned client. The
+Agent Memory Toolkit has no public option for a custom prompts directory on `AsyncCosmosMemoryClient`, so there is no
+direct replacement for an injected client; to use custom templates, omit `memory_client` and let the provider build
+the client.
+
 The directory must contain the complete template set, since the loader resolves each template by name with no fallback to the bundled copies. The simplest way to customize just the extraction rubric is to copy the toolkit's bundled templates and edit `extract_memories.prompty` (keeping its inputs and JSON output schema intact). See `samples/interactive_chat_custom_extraction.py` for a working example that builds this directory at runtime, so the custom prompt stays compatible with the installed toolkit's schema.
 
 ### Configuration
@@ -311,7 +327,7 @@ memory_provider = CosmosMemoryContextProvider(
     credential=DefaultAzureCredential(),          # Azure credential
 
     # Memory retrieval options
-    top_k=5,                                      # Number of memories to retrieve
+    top_k=5,                                      # Shared fact/episode result limit
     min_confidence=0.7,                           # Minimum confidence score (0.0-1.0)
     memory_types=["fact", "procedural"],          # Types to retrieve
 
@@ -326,16 +342,19 @@ memory_provider = CosmosMemoryContextProvider(
 
 ### Memory Types
 
-The provider retrieves four types of memories:
+The provider retrieves three types of memories:
 
 | Type | Description | Default TTL |
 |------|-------------|-------------|
 | **fact** | Declarative knowledge ("user prefers dark mode") | None |
 | **procedural** | Behavioral rules ("always confirm before deleting") | None |
 | **episodic** | Past experiences with context and outcomes | 90 days |
-| **unclassified** | Memories that couldn't be confidently classified | None |
 
 Each memory has a confidence score (0.0-1.0). Use `min_confidence` to filter low-quality extractions.
+With Agent Memory Toolkit 0.3.0b2 or later, facts and selected episodes are ranked together under
+the single `top_k` limit. Selected procedures are compiled separately for the current task and do
+not consume that ranking budget. Older supported Toolkit versions retain their generic retrieval
+behavior.
 
 ### Processing Pipeline
 
@@ -407,8 +426,10 @@ For fine-grained control over memory processing:
 from azure.cosmos.agent_memory.aio import AsyncCosmosMemoryClient
 
 # Create a custom memory client. To disable automatic extraction, zero the cadence thresholds
-# on the client you build - the provider cannot reconfigure a client you pass in, so supplying
-# a memory_client together with auto_extract=False or processor_config raises ValueError.
+# on the client you build. When memory_client is supplied, the provider ignores its connection,
+# credential, auto_extract, processor_config and prompts_dir options (warning when auto_extract=False,
+# processor_config or prompts_dir is set) and preserves the client's configuration. Retrieval options (top_k, min_confidence, memory_types and context_prompt) still apply.
+# The caller owns the supplied client: initialize it before entering the provider and close it afterwards.
 memory_client = AsyncCosmosMemoryClient(
     cosmos_endpoint=cosmos_endpoint,
     cosmos_database="ai_memory",
@@ -421,7 +442,13 @@ memory_client = AsyncCosmosMemoryClient(
     },
 )
 
-# Pass to the provider
+# Provision the database and containers and connect the client. If the containers already exist
+# (for example, deployed with infrastructure as code), call `await memory_client.connect_cosmos()` instead.
+await memory_client.create_memory_store()
+
+# Pass to the provider. On entry, the provider checks the client with the read-only
+# `validate_topology()` and raises a RuntimeError if it is not connected to existing containers.
+# It never calls create_memory_store() on a supplied client, which would replace its Cosmos connection.
 memory_provider = CosmosMemoryContextProvider(
     memory_client=memory_client,
 )
@@ -442,7 +469,7 @@ All configuration can be provided via environment variables:
 ```bash
 COSMOS_ENDPOINT=https://<account>.documents.azure.com:443/
 COSMOS_DATABASE=ai_memory
-FOUNDRY_ENDPOINT=https://<project>.services.ai.azure.com
+FOUNDRY_PROJECT_ENDPOINT=https://<account>.services.ai.azure.com/api/projects/<project>
 EMBEDDING_MODEL=text-embedding-3-large
 CHAT_MODEL=gpt-4o-mini
 
@@ -459,14 +486,14 @@ Bash/Linux/macOS:
 ```bash
 export COSMOS_ENDPOINT=https://<account>.documents.azure.com:443/
 export COSMOS_DATABASE=ai_memory
-export FOUNDRY_ENDPOINT=https://<project>.services.ai.azure.com
+export FOUNDRY_PROJECT_ENDPOINT=https://<account>.services.ai.azure.com/api/projects/<project>
 ```
 
 PowerShell:
 ```powershell
 $env:COSMOS_ENDPOINT="https://<account>.documents.azure.com:443/"
 $env:COSMOS_DATABASE="ai_memory"
-$env:FOUNDRY_ENDPOINT="https://<project>.services.ai.azure.com"
+$env:FOUNDRY_PROJECT_ENDPOINT="https://<account>.services.ai.azure.com/api/projects/<project>"
 ```
 
 ## See Also
