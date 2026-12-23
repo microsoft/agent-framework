@@ -34,7 +34,7 @@ from agent_framework import (
     WorkflowExecutor,
 )
 from agent_framework.a2a import A2AExecutor
-from pytest import fixture, mark
+from pytest import fixture, mark, raises
 
 from agent_framework_a2a._a2a_executor import CONTEXT_CONFLICT_MESSAGE
 from agent_framework_a2a._workflow_ownership import IdentityOwners, claim_workflow_agent
@@ -110,6 +110,47 @@ def send() -> SendMessage:
         return result
 
     return send_message
+
+
+@mark.parametrize("location", ["direct", "nested-agent", "workflow", "run-options", "run-tools"])
+def test_executor_rejects_configured_workflow_tools(make_client: Callable[[], Any], location: str) -> None:
+    workflow = WorkflowBuilder(start_executor=Agent(client=make_client(), name="inner")).build().as_agent("workflow")
+    workflow_tool = workflow.as_tool(name="workflow_tool")
+    agent = Agent(client=make_client(), tools=[workflow_tool])
+    host: SupportsAgentRun = agent
+    run_kwargs: dict[str, Any] = {}
+    if location == "nested-agent":
+        host = Agent(client=make_client(), tools=[agent.as_tool(name="delegate")])
+    elif location == "workflow":
+        host = WorkflowBuilder(start_executor=agent).build().as_agent("host")
+    elif location == "run-options":
+        host = Agent(client=make_client())
+        run_kwargs = {"options": {"tools": [workflow_tool]}}
+    elif location == "run-tools":
+        host = Agent(client=make_client())
+        run_kwargs = {"tools": workflow_tool}
+
+    with raises(ValueError, match="WorkflowAgent exposed as a tool.*workflow_tool"):
+        A2AExecutor(host, run_kwargs=run_kwargs)
+
+
+async def test_executor_rejects_workflow_tool_added_after_construction(
+    make_client: Callable[[], Any], make_handler: Callable[..., DefaultRequestHandler], send: SendMessage
+) -> None:
+    client = make_client()
+    delegate = Agent(client=make_client(), name="delegate")
+    host = Agent(client=client, tools=[delegate.as_tool(name="delegate_tool")])
+    handler = make_handler(host)
+    workflow = WorkflowBuilder(start_executor=Agent(client=make_client(), name="inner")).build().as_agent("workflow")
+    delegate.default_options["tools"] = [workflow.as_tool(name="internal_workflow_tool")]
+
+    result = await send(handler, "one-context", "hello")
+
+    assert result.status.state == TaskState.TASK_STATE_FAILED
+    assert [part.text for part in result.status.message.parts] == [
+        "A2AExecutor does not support a WorkflowAgent exposed as a tool."
+    ]
+    assert client.calls == []
 
 
 @mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])

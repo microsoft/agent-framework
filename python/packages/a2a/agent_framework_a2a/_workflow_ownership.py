@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import threading
 import weakref
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any, cast
 
 from agent_framework import AgentExecutor, AgentSession, Workflow, WorkflowAgent, WorkflowExecutor
 
@@ -124,3 +124,41 @@ def claim_workflow_agent(agent: object, context_id: str) -> bool:
         for holder in holders:
             _OWNERS.bind(holder, context_id)
     return True
+
+
+def workflow_agent_tools(agent: object, run_kwargs: Mapping[str, Any]) -> list[str]:
+    """Find configured tools backed by a WorkflowAgent, including tools on nested agents."""
+    found: dict[str, None] = {}
+    seen: set[int] = set()
+
+    def visit_tools(tools: object) -> None:
+        configured_tools = (
+            cast("Sequence[object]", tools)
+            if isinstance(tools, Sequence) and not isinstance(tools, (str, bytes, bytearray))
+            else (tools,)
+        )
+        for tool in configured_tools:
+            delegate = getattr(tool, "_wrapped_agent", None)
+            if isinstance(delegate, WorkflowAgent):
+                found[str(getattr(tool, "name", ""))] = None
+            elif delegate is not None:
+                visit_agent(delegate)
+
+    def visit_options(options: object) -> None:
+        if isinstance(options, Mapping):
+            visit_tools(cast("Mapping[object, object]", options).get("tools"))
+
+    def visit_agent(subject: object) -> None:
+        if id(subject) in seen:
+            return
+        seen.add(id(subject))
+        visit_options(getattr(subject, "default_options", None))
+        workflow = _workflow_behind(subject)
+        if workflow is not None:
+            for executor in _agent_executors(workflow):
+                visit_agent(executor.agent)
+
+    visit_agent(agent)
+    visit_options(run_kwargs.get("options"))
+    visit_tools(run_kwargs.get("tools"))
+    return list(found)
