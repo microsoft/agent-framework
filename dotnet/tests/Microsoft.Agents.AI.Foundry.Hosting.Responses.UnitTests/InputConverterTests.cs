@@ -2114,6 +2114,71 @@ public class InputConverterTests
         Assert.Contains("\"actions\":[{\"type\":\"click\"", json);
     }
 
+    [Fact]
+    public void ConvertInputAndOutputFunctionCalls_DeserializesArgumentsWithoutReflection()
+    {
+        // Arrange
+        var validRequest = new CreateResponse
+        {
+            Input = BinaryData.FromString(
+                """[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"search","arguments":"{\"query\":\"Ереван\",\"limit\":5,\"filters\":{\"active\":true}}"}]"""),
+        };
+        var malformedRequest = new CreateResponse
+        {
+            Input = BinaryData.FromString(
+                """[{"type":"function_call","id":"fc_2","call_id":"call_2","name":"search","arguments":"{bad-json"}]"""),
+        };
+        var validOutputCall = new OutputItemFunctionToolCall("call_3", "search", """{"query":"Seattle","count":3}""");
+        var malformedOutputCall = new OutputItemFunctionToolCall("call_4", "search", "not-json");
+        var mcpCallValid = new OutputItemMcpToolCall("mcp_1", "srv", "lookup", """{"id":42,"nested":{"ok":true}}""")
+        {
+            Output = "done",
+            Status = MCPToolCallStatus.Completed,
+        };
+        var mcpCallBlank = new OutputItemMcpToolCall("mcp_2", "srv", "ping", "   ")
+        {
+            Output = "pong",
+            Status = MCPToolCallStatus.Completed,
+        };
+        var mcpCallMalformed = new OutputItemMcpToolCall("mcp_3", "srv", "broken", "{invalid")
+        {
+            Output = "err",
+            Status = MCPToolCallStatus.Completed,
+        };
+
+        // Act
+        var validInputMessages = InputConverter.ConvertInputToMessages(validRequest);
+        var malformedInputMessages = InputConverter.ConvertInputToMessages(malformedRequest);
+        var outputMessages = InputConverter.ConvertOutputItemsToMessages(
+            [validOutputCall, malformedOutputCall, mcpCallValid, mcpCallBlank, mcpCallMalformed]);
+
+        // Assert
+        var fc1 = Assert.IsType<FunctionCallContent>(Assert.Single(Assert.Single(validInputMessages).Contents));
+        Assert.Equal("Ереван", ((JsonElement)fc1.Arguments!["query"]!).GetString());
+        Assert.Equal(5, ((JsonElement)fc1.Arguments["limit"]!).GetInt32());
+        Assert.True(((JsonElement)fc1.Arguments["filters"]!).GetProperty("active").GetBoolean());
+
+        var fc2 = Assert.IsType<FunctionCallContent>(Assert.Single(Assert.Single(malformedInputMessages).Contents));
+        Assert.Equal("{bad-json", fc2.Arguments!["_raw"]);
+
+        var fc3 = Assert.IsType<FunctionCallContent>(Assert.Single(outputMessages[0].Contents));
+        Assert.Equal("Seattle", ((JsonElement)fc3.Arguments!["query"]!).GetString());
+        Assert.Equal(3, ((JsonElement)fc3.Arguments["count"]!).GetInt32());
+
+        var fc4 = Assert.IsType<FunctionCallContent>(Assert.Single(outputMessages[1].Contents));
+        Assert.Equal("not-json", fc4.Arguments!["_raw"]);
+
+        var mcp1 = Assert.IsType<McpServerToolCallContent>(Assert.Single(outputMessages[2].Contents));
+        Assert.Equal(42, ((JsonElement)mcp1.Arguments!["id"]!).GetInt32());
+        Assert.True(((JsonElement)mcp1.Arguments["nested"]!).GetProperty("ok").GetBoolean());
+
+        var mcp2 = Assert.IsType<McpServerToolCallContent>(Assert.Single(outputMessages[4].Contents));
+        Assert.Null(mcp2.Arguments);
+
+        var mcp3 = Assert.IsType<McpServerToolCallContent>(Assert.Single(outputMessages[6].Contents));
+        Assert.Equal("{invalid", mcp3.Arguments!["_raw"]);
+    }
+
     private static OutputItem ReadOutputItem(string json) =>
         ModelReaderWriter.Read<OutputItem>(BinaryData.FromString(json), ModelReaderWriterOptions.Json, AzureAIAgentServerResponsesContext.Default)!;
 }

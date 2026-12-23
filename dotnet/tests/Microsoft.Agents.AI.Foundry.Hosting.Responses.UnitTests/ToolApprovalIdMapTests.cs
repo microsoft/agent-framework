@@ -55,7 +55,8 @@ public class ToolApprovalIdMapTests
             var legacyBag = new AgentSessionStateBag();
             legacyBag.SetValue(
                 ToolApprovalIdMap.StateBagKey,
-                stateBag.GetValue<Dictionary<string, ToolApprovalIdMap.ApprovalEntry>>(ToolApprovalIdMap.StateBagKey));
+                stateBag.GetValue<Dictionary<string, ToolApprovalIdMap.ApprovalEntry>>(ToolApprovalIdMap.StateBagKey, FoundryResponsesJsonUtilities.StateBagOptions),
+                FoundryResponsesJsonUtilities.StateBagOptions);
             stateBag = legacyBag;
         }
 

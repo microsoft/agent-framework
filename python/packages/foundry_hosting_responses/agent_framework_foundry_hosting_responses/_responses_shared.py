@@ -860,6 +860,14 @@ def _mcp_approval_request_id(content: Content) -> str | None:
     return native_id if isinstance(native_id, str) and native_id else None
 
 
+@dataclass
+class _IndexedMessagePart:
+    builder: TextContentBuilder | RefusalContentBuilder
+    text: list[str]
+    annotations: list[ResponsesAnnotation]
+    attach_sources: bool = False
+
+
 class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     """Converts a stream of agent ``Content`` into ``ResponseStreamEvent``s for one response.
 
@@ -905,8 +913,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._message_item: OutputItemMessageBuilder | None = None
         self._text_content: TextContentBuilder | None = None
         self._refusal_content: RefusalContentBuilder | None = None
+        self._indexed_message_parts: dict[int, _IndexedMessagePart] = {}
         self._reasoning_item: OutputItemBuilder | None = None
-        self._summary_part: ReasoningSummaryPartBuilder | None = None
+        self._summary_parts: dict[tuple[str, int] | None, tuple[ReasoningSummaryPartBuilder, list[str]]] = {}
         self._reasoning_encrypted_content: str | None = None
         self._fc_builder: OutputItemFunctionCallBuilder | None = None
         self._mcp_builder: OutputItemMcpCallBuilder | None = None
@@ -1107,19 +1116,19 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             return
         _hosted_internal_metadata(self._stream)[_INCOMPLETE_REASON_KEY] = self._incomplete_reason.value
 
-    def _consume_text_update(self, text: str, merge_mode: Literal["append", "replace"] | None) -> str:
+    def _consume_text_update(
+        self, text: str, merge_mode: Literal["append", "replace"] | None, buffer: list[str] | None = None
+    ) -> str:
         """Update the authoritative text buffer and return the wire delta still needed."""
+        accumulated = self._accumulated if buffer is None else buffer
         if merge_mode != "replace":
-            self._accumulated.append(text)
+            accumulated.append(text)
             return text
 
-        previous = "".join(self._accumulated)
+        previous = "".join(accumulated)
         if text.startswith(previous):
-            self._accumulated[:] = [text]
+            accumulated[:] = [text]
             return text[len(previous) :]
-        if not previous:
-            self._accumulated[:] = [text]
-            return text
         raise _PublicResponseFailure(
             RuntimeError("Cannot project a divergent replacement text snapshot onto an append-only Responses stream.")
         )
@@ -1159,7 +1168,11 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             ):
                 yield event
             if index == final_answer_content_index:
-                self._attach_sources_on_text_close = True
+                part_index = _openai_value(content, "content_index")
+                if self._active_type == "indexed_message" and type(part_index) is int:
+                    self._indexed_message_parts[part_index].attach_sources = True
+                else:
+                    self._attach_sources_on_text_close = True
 
     async def handle(
         self,
@@ -1186,7 +1199,22 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             usage_source: The producer of ``content``. Search results match calls from the same
                 producer. A ``replace`` usage snapshot replaces only its producer's open usage.
         """
-        if _is_refusal_text_content(content) and content.text is not None:
+        part_index = _openai_value(content, "content_index")
+        provider_item_id = _openai_value(content, "item_id")
+        if (
+            not start_new_content_part
+            and content.type == "text"
+            and content.text is not None
+            and type(part_index) is int
+            and isinstance(provider_item_id, str)
+            and provider_item_id
+        ):
+            for event in self._handle_indexed_message_part(
+                content, content.text, provider_item_id, message_id, part_index
+            ):
+                yield event
+
+        elif _is_refusal_text_content(content) and content.text is not None:
             for event in self._ensure_message_content("refusal", message_id, start_new_part=start_new_content_part):
                 yield event
             self._active_message_id = message_id
@@ -1213,10 +1241,30 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                     yield event
             if encrypted_content := _reasoning_encrypted_content(content):
                 self._reasoning_encrypted_content = encrypted_content
-            if content.text:
-                delta = self._consume_text_update(content.text, content.merge_mode)
-                if delta and self._summary_part is not None:
-                    yield self._summary_part.emit_text_delta(delta)
+            if content.text is not None and (content.text or content.merge_mode == "replace"):
+                if self._reasoning_item is None:
+                    raise RuntimeError("Cannot open a reasoning part without an active reasoning item.")
+                summary_index = _openai_value(content, "summary_index")
+                key = None
+                if type(summary_index) is int:
+                    key = ("summary", summary_index)
+                elif type(part_index) is int:
+                    key = ("reasoning", part_index)
+                part = self._summary_parts.get(key)
+                if part is None:
+                    builder = ReasoningSummaryPartBuilder(
+                        self._stream,
+                        self._reasoning_item.output_index,
+                        len(self._summary_parts),
+                        self._reasoning_item.item_id,
+                    )
+                    part_buffer: list[str] = []
+                    part = (builder, part_buffer)
+                    self._summary_parts[key] = part
+                    yield builder.emit_added()
+                builder, buffer = part
+                if delta := self._consume_text_update(content.text, content.merge_mode, buffer):
+                    yield builder.emit_text_delta(delta)
 
         elif content.type == "function_call" and content.call_id is not None:
             # Declaration-only calls replay request metadata after the streamed call. Scope suppression to the
@@ -1687,6 +1735,40 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         yield from self._close()
         yield from self._open_message(content_type)
 
+    def _handle_indexed_message_part(
+        self, content: Content, text: str, provider_item_id: str, message_id: str | None, part_index: int
+    ) -> Generator[ResponseStreamEvent]:
+        message_changed = (
+            self._active_message_id is not None and message_id is not None and self._active_message_id != message_id
+        )
+        if self._active_type != "indexed_message" or self._active_id != provider_item_id or message_changed:
+            yield from self._close()
+            self._message_item = self._stream.add_output_item_message()
+            self._active_type = "indexed_message"
+            self._active_id = provider_item_id
+            yield self._message_item.emit_added()
+        if message_id is not None:
+            self._active_message_id = message_id
+        if self._message_item is None:
+            raise RuntimeError("Cannot open a message part without an active message.")
+        part = self._indexed_message_parts.get(part_index)
+        if part is None:
+            builder = (
+                self._message_item.add_refusal_content()
+                if _is_refusal_text_content(content)
+                else self._message_item.add_text_content()
+            )
+            part = _IndexedMessagePart(builder, [], [])
+            self._indexed_message_parts[part_index] = part
+            yield builder.emit_added()
+        delta = self._consume_text_update(text, content.merge_mode, part.text)
+        if isinstance(part.builder, TextContentBuilder):
+            for annotation in _annotations_to_output_text(content.annotations):
+                if annotation not in part.annotations:
+                    part.annotations.append(annotation)
+        if delta:
+            yield part.builder.emit_delta(delta)
+
     def _open_message(self, content_type: Literal["text", "refusal"]) -> Generator[ResponseStreamEvent]:
         self._message_text_annotations.clear()
         self._message_item = self._stream.add_output_item_message()
@@ -1714,15 +1796,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         if not item_id or not IdGenerator.is_valid(item_id)[0]:
             item_id = IdGenerator.new_id("rs")
         self._reasoning_item = self._stream.add_output_item(item_id)
-        self._summary_part = ReasoningSummaryPartBuilder(
-            self._stream,
-            self._reasoning_item.output_index,
-            0,
-            item_id,
-        )
         self._reasoning_encrypted_content = _reasoning_encrypted_content(content)
         self._active_type = "text_reasoning"
-        self._active_id = item_id
+        self._active_id = content.id
         yield self._reasoning_item.emit_added(
             _reasoning_output_item(
                 item_id=item_id,
@@ -1731,7 +1807,6 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 status="in_progress",
             )
         )
-        yield self._summary_part.emit_added()
 
     def _open_function_call(self, content: Content) -> Generator[ResponseStreamEvent]:
         self._fc_builder = self._stream.add_output_item_function_call(
@@ -1787,18 +1862,34 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         return event
 
     def _close(self, *, attach_sources: bool = False) -> Generator[ResponseStreamEvent]:
-        if self._active_type in {"text", "refusal"}:
-            yield from self._close_message_content(attach_sources=attach_sources)
+        if self._active_type in {"text", "refusal", "indexed_message"}:
+            if self._active_type == "indexed_message":
+                last_part = next(reversed(self._indexed_message_parts.values()), None)
+                for part in self._indexed_message_parts.values():
+                    text = "".join(part.text)
+                    if isinstance(part.builder, TextContentBuilder):
+                        yield from self._close_text_part(
+                            part.builder,
+                            text,
+                            part.annotations,
+                            attach_sources=part.attach_sources or (attach_sources and part is last_part),
+                        )
+                    else:
+                        yield part.builder.emit_refusal_done(text)
+                        yield part.builder.emit_done()
+                self._indexed_message_parts.clear()
+            else:
+                yield from self._close_message_content(attach_sources=attach_sources)
             if self._message_item is not None:
                 message_done = self._message_item.emit_done()
                 if self._message_text_annotations:
                     message_done_dict = cast(dict[str, Any], message_done)
                     item = cast(dict[str, Any], message_done_dict["item"])
                     content_parts = cast(list[dict[str, Any]], item["content"])
-                    for content_index, annotations in self._message_text_annotations.items():
+                    for content_index, content_annotations in self._message_text_annotations.items():
                         if content_index >= len(content_parts):
                             raise RuntimeError("Container file citation content index is out of range.")
-                        content_parts[content_index]["annotations"] = annotations
+                        content_parts[content_index]["annotations"] = content_annotations
 
                     response_output = self._stream.response.get("output")
                     output_index = self._message_item.output_index
@@ -1812,19 +1903,22 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             self._message_item = None
             self._message_text_annotations.clear()
 
-        elif self._active_type == "text_reasoning" and self._summary_part and self._reasoning_item:
-            accumulated = "".join(self._accumulated)
-            yield self._summary_part.emit_text_done(accumulated)
-            yield self._summary_part.emit_done()
+        elif self._active_type == "text_reasoning" and self._reasoning_item:
+            summaries: list[str] = []
+            for builder, buffer in self._summary_parts.values():
+                accumulated = "".join(buffer)
+                summaries.append(accumulated)
+                yield builder.emit_text_done(accumulated)
+                yield builder.emit_done()
             yield self._reasoning_item.emit_done(
                 _reasoning_output_item(
                     item_id=self._reasoning_item.item_id,
-                    summary_texts=[accumulated],
+                    summary_texts=summaries,
                     encrypted_content=self._reasoning_encrypted_content,
                     status="completed",
                 )
             )
-            self._summary_part = None
+            self._summary_parts.clear()
             self._reasoning_item = None
             self._reasoning_encrypted_content = None
 
@@ -1850,25 +1944,12 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     def _close_message_content(self, *, attach_sources: bool = False) -> Generator[ResponseStreamEvent]:
         accumulated = "".join(self._accumulated)
         if self._active_type == "text" and self._text_content is not None:
-            annotations = list(self._text_annotations)
-            for annotation in self._container_file_annotations_for_text(accumulated):
-                if annotation not in annotations:
-                    annotations.append(annotation)
-            if attach_sources or self._attach_sources_on_text_close:
-                earlier_annotations = chain.from_iterable(self._message_text_annotations.values())
-                annotations.extend(
-                    self._source_url_annotations_for_text(accumulated, [*earlier_annotations, *annotations])
-                )
-            yield self._text_content.emit_text_done(accumulated)
-            for annotation in annotations:
-                yield self._text_content.emit_annotation_added(annotation)
-            content_done = self._text_content.emit_done()
-            if annotations:
-                content_done_dict = cast(dict[str, Any], content_done)
-                part = cast(dict[str, Any], content_done_dict["part"])
-                part["annotations"] = annotations
-                self._message_text_annotations[self._text_content.content_index] = annotations
-            yield content_done
+            yield from self._close_text_part(
+                self._text_content,
+                accumulated,
+                self._text_annotations,
+                attach_sources=attach_sources or self._attach_sources_on_text_close,
+            )
             self._text_content = None
             self._text_annotations.clear()
         elif self._active_type == "refusal" and self._refusal_content is not None:
@@ -1879,6 +1960,32 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._active_id = None
         self._accumulated.clear()
         self._attach_sources_on_text_close = False
+
+    def _close_text_part(
+        self,
+        builder: TextContentBuilder,
+        text: str,
+        provider_annotations: Sequence[ResponsesAnnotation],
+        *,
+        attach_sources: bool,
+    ) -> Generator[ResponseStreamEvent]:
+        annotations = list(provider_annotations)
+        for annotation in self._container_file_annotations_for_text(text):
+            if annotation not in annotations:
+                annotations.append(annotation)
+        if attach_sources:
+            earlier_annotations = chain.from_iterable(self._message_text_annotations.values())
+            annotations.extend(self._source_url_annotations_for_text(text, [*earlier_annotations, *annotations]))
+        yield builder.emit_text_done(text)
+        for annotation in annotations:
+            yield builder.emit_annotation_added(annotation)
+        content_done = builder.emit_done()
+        if annotations:
+            content_done_dict = cast(dict[str, Any], content_done)
+            part = cast(dict[str, Any], content_done_dict["part"])
+            part["annotations"] = annotations
+            self._message_text_annotations[builder.content_index] = annotations
+        yield content_done
 
     def _container_file_annotations_for_text(self, text: str) -> list[ContainerFileCitationBody]:
         candidates: list[tuple[int, int, str, _ContainerFileCitation]] = []

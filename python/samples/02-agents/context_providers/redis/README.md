@@ -33,10 +33,10 @@ pip install "agent-framework-redis" "agent-framework-foundry"
 
 Pick one option:
 
-### Option A: Docker (local Redis Stack)
+### Option A: Docker (local Redis)
 
 ```bash
-docker run --name redis -p 6379:6379 -d redis:8.0.3
+docker run --name redis -p 127.0.0.1:6379:6379 -d docker.io/library/redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0
 ```
 
 ### Option B: Redis Cloud
