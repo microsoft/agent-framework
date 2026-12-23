@@ -63,16 +63,16 @@ AIAgent agent = chatClient.AsAIAgent()
     .Build();
 ```
 
-Configure the host's existing OpenTelemetry tracing pipeline to subscribe to
-`MyCompany.BusinessAgent` with `AddSource`. For the underlying chat-client metrics,
-configure the metrics pipeline with `AddMeter("Experimental.Microsoft.Extensions.AI")`.
-The tracing `sourceName` does not rename this meter. This demo also creates an
-application meter named `SourceName`; its `AddMeter(SourceName)` registration
-collects those custom application metrics, not the chat-client metrics.
-Keep provider/exporter
-creation, lifetime, and disposal in the host or its distribution. Calling
-`UseOpenTelemetry` instruments the agent; it does not install an exporter or
-replace an existing `TracerProvider`.
+Subscribe the host's existing OpenTelemetry pipelines to the same name: call
+`AddSource("MyCompany.BusinessAgent")` for traces and
+`AddMeter("MyCompany.BusinessAgent")` for metrics. The agent and its automatically
+instrumented inner chat client use `sourceName` for both. In this demo,
+`AddMeter(SourceName)` therefore collects the chat-client metrics as well as the
+demo's own application metrics.
+
+Keep provider/exporter creation, lifetime, and disposal in the host or its
+distribution. Calling `UseOpenTelemetry` instruments the agent; it does not install
+an exporter or replace an existing `TracerProvider`.
 
 Setting `EnableSensitiveData = false` explicitly overrides the
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` environment-variable default.
