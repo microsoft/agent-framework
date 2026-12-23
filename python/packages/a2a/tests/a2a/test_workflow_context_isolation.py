@@ -20,6 +20,7 @@ from a2a.types import (
     TaskState,
 )
 from a2a.types import Message as A2AMessage
+from a2a_test_helpers import agent_texts  # pyright: ignore[reportMissingImports]  # ty: ignore[import-not-found]
 from agent_framework import (
     Agent,
     AgentExecutor,
@@ -111,16 +112,6 @@ def send() -> SendMessage:
     return send_message
 
 
-def _agent_texts(task: Task) -> list[str]:
-    return [
-        part.text
-        for message in task.history
-        if message.role == Role.ROLE_AGENT
-        for part in message.parts
-        if part.WhichOneof("content") == "text"
-    ]
-
-
 @mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 async def test_shared_workflow_agent_refuses_second_context(
     make_client: Callable[[], Any], make_handler: Callable[..., DefaultRequestHandler], send: SendMessage, stream: bool
@@ -137,7 +128,7 @@ async def test_shared_workflow_agent_refuses_second_context(
     assert second.status.state == TaskState.TASK_STATE_FAILED
     assert [part.text for part in second.status.message.parts] == [CONTEXT_CONFLICT_MESSAGE]
     assert len(client.calls) == 1
-    assert all(SECRET not in text for text in _agent_texts(second))
+    assert all(SECRET not in text for text in agent_texts(second))
 
 
 async def test_shared_workflow_agent_keeps_history_within_one_context(
