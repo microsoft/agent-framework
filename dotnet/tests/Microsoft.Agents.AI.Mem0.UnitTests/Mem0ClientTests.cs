@@ -81,17 +81,15 @@ public sealed class Mem0ClientTests : IDisposable
         Assert.Contains($"user_id={Uri.EscapeDataString("user=3")}", queryParts);
     }
 
-    [Fact]
-    public async Task ClearMemoryAsync_ProducesNoQueryParameters_WhenNoScopeValuesProvidedAsync()
+    [Theory]
+    [InlineData(null, null, null, null)]
+    [InlineData("", null, " ", "\t")]
+    public async Task ClearMemoryAsync_Throws_WhenAllScopeValuesBlankAsync(string? applicationId, string? agentId, string? threadId, string? userId)
     {
-        // Act
-        await this._client.ClearMemoryAsync(null, null, null, null, CancellationToken.None);
-
-        // Assert
-        Assert.Single(this._handler.Requests);
-        var requestUri = this._handler.Requests[0].RequestMessage.RequestUri!;
-        Assert.Equal("/v1/memories/", requestUri.AbsolutePath);
-        Assert.Equal("?", requestUri.Query);
+        // Act & Assert
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => this._client.ClearMemoryAsync(applicationId, agentId, threadId, userId, CancellationToken.None));
+        Assert.StartsWith("At least one of applicationId, agentId, threadId, or userId must be provided.", ex.Message);
+        Assert.Empty(this._handler.Requests);
     }
 
     [Fact]
@@ -171,6 +169,22 @@ public sealed class Mem0ClientTests : IDisposable
 
         // Assert
         Assert.Equal(["likes tea", "likes coffee"], results);
+    }
+
+    /// <summary>
+    /// Verifies that an absent result list is treated as zero matching memories.
+    /// </summary>
+    [Fact]
+    public async Task SearchAsync_WhenResponseIsJsonNull_ReturnsNoMemoriesAsync()
+    {
+        // Arrange
+        this._handler.EnqueueJsonResponse("null");
+
+        // Act
+        var results = await this._client.SearchAsync("myapp", null, null, null, "beverages", TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Empty(results);
     }
 
     [Fact]

@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure;
 using Azure.AI.AgentServer.Core.Storage;
 using Azure.Core;
 using Microsoft.Agents.AI.Foundry.Hosting;
@@ -424,6 +425,31 @@ public sealed class FoundryJsonCheckpointStoreTests
         Assert.DoesNotContain(logs.Entries, entry => entry.Level >= LogLevel.Warning);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("{}")]
+    [InlineData("""[null, {}, {"id":null}, {"id":""}]""")]
+    public async Task CreateCheckpointAsync_UnusableStoredIndex_IndexesNewCheckpointAsync(string entries)
+    {
+        // Arrange
+        const string SessionId = "session-with-unusable-index";
+        var backing = new FakeCheckpointStateStore();
+        var store = NewStore(backing);
+        await backing.CreateItemAsync(FoundryJsonCheckpointStore.BuildIndexKey(SessionId), new Dictionary<string, BinaryData>
+        {
+            ["entries"] = BinaryData.FromString(entries),
+        });
+
+        // Act
+        var checkpoint = await store.CreateCheckpointAsync(SessionId, Json("""{"step":1}"""));
+        var index = await store.RetrieveIndexAsync(SessionId);
+        var payload = await store.RetrieveCheckpointAsync(SessionId, checkpoint);
+
+        // Assert
+        Assert.Equal(checkpoint, Assert.Single(index));
+        Assert.Equal(1, payload.GetProperty("step").GetInt32());
+    }
+
     [Fact]
     public void BuildCheckpointKey_DifferentSessionsNeverShareAKey()
     {
@@ -497,15 +523,15 @@ public sealed class FoundryJsonCheckpointStoreTests
             string key,
             IDictionary<string, BinaryData> value,
             IReadOnlyDictionary<string, string>? tags = null,
-            string? ifMatch = null,
+            ETag ifMatch = default,
             bool requireExists = false,
             CancellationToken cancellationToken = default)
         {
             if (key.StartsWith("wi-", StringComparison.Ordinal))
             {
-                if (ifMatch is not null)
+                if (ifMatch != default)
                 {
-                    this.ObservedIndexIfMatch.Add(ifMatch);
+                    this.ObservedIndexIfMatch.Add(ifMatch.ToString());
                 }
 
                 if (this.FailNextIndexWrites > 0)
@@ -521,7 +547,7 @@ public sealed class FoundryJsonCheckpointStoreTests
                 }
             }
 
-            if (ifMatch is not null && (!this.Items.TryGetValue(key, out var existing) || existing.Etag != ifMatch))
+            if (ifMatch != default && (!this.Items.TryGetValue(key, out var existing) || existing.Etag != ifMatch))
             {
                 throw new FoundryStoragePreconditionException("precondition failed");
             }
@@ -534,7 +560,7 @@ public sealed class FoundryJsonCheckpointStoreTests
                 ? AzureAIAgentServerCoreStorageModelFactory.StateStoreItem(id: key, key: key, value: entry.Value, etag: entry.Etag)
                 : null);
 
-        public override Task<DeletedStateStoreItem> DeleteItemAsync(string key, string? ifMatch = null, CancellationToken cancellationToken = default)
+        public override Task<DeletedStateStoreItem> DeleteItemAsync(string key, ETag ifMatch = default, CancellationToken cancellationToken = default)
         {
             if (!this.Items.TryRemove(key, out _))
             {
@@ -545,7 +571,7 @@ public sealed class FoundryJsonCheckpointStoreTests
         }
 
         /// <summary>The item bodies currently held, so a test can assert what was deleted.</summary>
-        public ConcurrentDictionary<string, (IDictionary<string, BinaryData> Value, string Etag)> Items { get; } = new(StringComparer.Ordinal);
+        public ConcurrentDictionary<string, (IDictionary<string, BinaryData> Value, ETag Etag)> Items { get; } = new(StringComparer.Ordinal);
 
         public void ReplaceIndexWithLegacyEntries(string sessionId, params CheckpointInfo[] checkpoints)
         {
@@ -567,8 +593,9 @@ public sealed class FoundryJsonCheckpointStoreTests
         private StateStoreItemRef Write(string key, IDictionary<string, BinaryData> value)
         {
             string etag = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"etag-{++this._etagCounter}");
-            this.Items[key] = (value, etag);
-            return AzureAIAgentServerCoreStorageModelFactory.StateStoreItemRef(id: key, key: key, etag: etag);
+            ETag typedEtag = new(etag);
+            this.Items[key] = (value, typedEtag);
+            return AzureAIAgentServerCoreStorageModelFactory.StateStoreItemRef(id: key, key: key, etag: typedEtag);
         }
     }
 }

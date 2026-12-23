@@ -21,6 +21,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
+from copy import copy as shallow_copy
 from copy import deepcopy
 from datetime import datetime
 from inspect import isawaitable, ismethod
@@ -33,13 +34,14 @@ from typing import (
     Literal,
     NamedTuple,
     NewType,
+    Required,
     TypeAlias,
     cast,
     get_args,
     overload,
 )
 
-from typing_extensions import Required, TypedDict
+from typing_extensions import TypedDict
 
 from ._feature_stage import ExperimentalFeature, experimental
 from ._serialization import SerializationMixin, get_pickle_state, restore_pickle_state
@@ -55,11 +57,43 @@ logger = logging.getLogger("agent_framework")
 _SERIALIZED_EXCEPTION_MARKER: Final[str] = "FunctionInvocationError"
 _OperationState: TypeAlias = Literal["in_progress", "terminal"]
 _OPERATION_STATE_SERIALIZATION_KEY: Final[str] = "_operation_state"
+_EVALUATION_TOOLS_METADATA_KEY: Final[str] = "agent_framework.evaluation"
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from ._tools import ToolTypes
+
+
+def _capture_evaluation_tools(  # pyright: ignore[reportUnusedFunction]
+    captured: dict[str, dict[str, Any]], tools: Any
+) -> None:
+    """Retain exposed declarations and flag same-name schema changes."""
+    from ._tools import FunctionTool, normalize_tools
+
+    for tool in normalize_tools(tools or []):
+        if not isinstance(tool, FunctionTool):
+            continue
+        captured[tool.name] = _merge_evaluation_tool_definition(
+            captured.get(tool.name),
+            {
+                "description": tool.description,
+                "input_schema": json.loads(json.dumps(tool.parameters(), allow_nan=False)),
+            },
+        )
+
+
+def _merge_evaluation_tool_definition(
+    previous: Mapping[str, Any] | None, incoming: Mapping[str, Any]
+) -> dict[str, Any]:
+    definition = dict(incoming)
+    if previous is not None and (
+        previous.get("schema_changed") is True
+        or json.dumps(previous.get("input_schema"), sort_keys=True, allow_nan=False)
+        != json.dumps(incoming.get("input_schema"), sort_keys=True, allow_nan=False)
+    ):
+        definition["schema_changed"] = True
+    return definition
 
 
 # region Content Parsing Utilities
@@ -392,8 +426,6 @@ else:
 
 CreatedAtT = str  # Use a datetimeoffset type? Or a more specific type like datetime.datetime?
 
-URI_PATTERN = re.compile(r"^data:(?P<media_type>[^;]+);base64,(?P<base64_data>[A-Za-z0-9+/=]+)$")
-
 KNOWN_MEDIA_TYPES = [
     "application/json",
     "application/octet-stream",
@@ -459,6 +491,8 @@ _MERGEABLE_CONTENT_TYPES: Final[frozenset[str]] = frozenset({
     "code_interpreter_tool_call",
     "code_interpreter_tool_result",
 })
+_APPROVAL_REJECTION_RESULT_KEY = "_approval_rejection_result"
+SKILL_CONTEXT_NAME_KEY = "_skill_context_name"
 
 _CONTENT_TYPES: Final[frozenset[str]] = frozenset(get_args(ContentType))
 
@@ -481,8 +515,54 @@ class Annotation(TypedDict, total=False):
     tool_name: str
     snippet: str
     annotated_regions: Sequence[TextSpanRegion]
+    annotated_regions_coordinate_space: Literal["content", "source"]
     additional_properties: dict[str, Any]
     raw_representation: Any
+
+
+class _ValidatedTextSpanRegion(TypedDict):
+    type: Literal["text_span"]
+    start_index: int
+    end_index: int
+
+
+def _get_annotation_text_span_regions(  # pyright: ignore[reportUnusedFunction]
+    annotation: Mapping[str, Any],
+    *,
+    coordinate_space: Literal["content", "source"] = "content",
+) -> list[_ValidatedTextSpanRegion]:
+    """Return validated text spans in the requested coordinate space.
+
+    An absent coordinate space retains the legacy meaning that regions refer to the
+    annotated ``Content.text``. Source-coordinate regions refer to the cited source
+    and must not be interpreted as generated-content offsets.
+    """
+    if annotation.get("annotated_regions_coordinate_space", "content") != coordinate_space:
+        return []
+
+    raw_regions = annotation.get("annotated_regions")
+    if not isinstance(raw_regions, Sequence) or isinstance(raw_regions, (str, bytes, bytearray)):
+        return []
+
+    regions: list[_ValidatedTextSpanRegion] = []
+    for raw_region in cast(Sequence[Any], raw_regions):
+        if not isinstance(raw_region, Mapping):
+            continue
+        region = cast(Mapping[str, Any], raw_region)
+        if region.get("type") != "text_span":
+            continue
+        start_index = region.get("start_index")
+        end_index = region.get("end_index")
+        if type(start_index) is not int or type(end_index) is not int or start_index < 0 or end_index < start_index:
+            continue
+        regions.append(
+            _ValidatedTextSpanRegion(
+                type="text_span",
+                start_index=start_index,
+                end_index=end_index,
+            )
+        )
+    return regions
 
 
 @experimental(feature_id=ExperimentalFeature.COMPUTER_USE)
@@ -570,7 +650,17 @@ def merge_additional_properties(
     for key, value in (second or {}).items():
         current = merged.get(key)
         if isinstance(current, Mapping) and isinstance(value, Mapping):
-            merged[key] = {**current, **value}
+            current = cast("Mapping[str, Any]", current)
+            value = cast("Mapping[str, Any]", value)
+            namespace = {**current, **value}
+            if key == _EVALUATION_TOOLS_METADATA_KEY:
+                for name, definition in value.items():
+                    previous = current.get(name)
+                    if isinstance(previous, Mapping) and isinstance(definition, Mapping):
+                        namespace[name] = _merge_evaluation_tool_definition(
+                            cast("Mapping[str, Any]", previous), cast("Mapping[str, Any]", definition)
+                        )
+            merged[key] = namespace
         else:
             merged[key] = dict(cast("Mapping[str, Any]", value)) if isinstance(value, Mapping) else value
     return merged
@@ -606,8 +696,9 @@ def _has_reasoning_text_marker(additional_properties: Mapping[str, Any]) -> bool
 def add_usage_details(usage1: UsageDetails | None, usage2: UsageDetails | None) -> UsageDetails:
     """Add two UsageDetails dictionaries by summing all numeric values.
 
-    If any of the two usage details contains a key with a non-int value, it will be skipped,
-    even if the other contains a int-value on that key.
+    Missing keys and ``None`` values contribute zero. If either dictionary contains
+    a non-integer value other than ``None`` for a key, that key is skipped even if
+    the other value is an integer. Boolean values are also skipped.
 
     Args:
         usage1: First usage details dictionary.
@@ -984,7 +1075,7 @@ class Content:
                 content = Content.from_data(data=image_bytes, media_type="image/png")
 
                 # If you have a base64 string and need to detect media type
-                base64_string = "iVBORw0KGgo..."
+                base64_string = "iVBORw0KGgo="
                 media_type = detect_media_type_from_base64(data_str=base64_string)
                 if media_type is None:
                     raise ValueError("Unknown media type")
@@ -1023,7 +1114,7 @@ class Content:
         """Create content from a URI, can be both data URI or external URI.
 
         Use this when you already have a properly formed data URI
-        (e.g., "data:image/png;base64,iVBORw0KGgo...").
+        (e.g., "data:image/png;base64,iVBORw0KGgo=").
         Or when you receive a link to a online resource (e.g., "https://example.com/image.png").
 
         Args:
@@ -1049,10 +1140,10 @@ class Content:
         Examples:
             .. code-block:: python
 
-                from agent_framework import Content
+                from agent_framework import Content, detect_media_type_from_base64
 
                 # Create from a data URI
-                content = Content.from_uri(uri="data:image/png;base64,iVBORw0KGgo...", media_type="image/png")
+                content = Content.from_uri(uri="data:image/png;base64,iVBORw0KGgo=", media_type="image/png")
                 assert content.type == "data"
 
                 # Create from an external URI
@@ -1060,12 +1151,9 @@ class Content:
                 assert content.type == "uri"
 
                 # When receiving a raw already encode data string, you can do this:
-                raw_base64_string = "iVBORw0KGgo..."
-                content = Content.from_uri(
-                    uri=f"data:{(detect_media_type_from_base64(data_str=raw_base64_string) or 'image/png')};base64,{
-                        raw_base64_string
-                    }"
-                )
+                raw_base64_string = "iVBORw0KGgo="
+                media_type = detect_media_type_from_base64(data_str=raw_base64_string) or "image/png"
+                content = Content.from_uri(uri=f"data:{media_type};base64,{raw_base64_string}")
         """
         return cls(
             **_validate_uri(uri, media_type),
@@ -2197,6 +2285,39 @@ class Content:
         return self.arguments  # type: ignore[return-value]
 
 
+def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails:
+    """Return ``usage`` with the never-reported counts in ``unmeasured`` restored to ``None``."""
+    if not unmeasured.intersection(usage):
+        return usage
+    return cast(UsageDetails, {key: None if key in unmeasured else value for key, value in usage.items()})
+
+
+def _add_usage_with_provenance(
+    previous: UsageDetails | None,
+    unmeasured: set[str],
+    incoming: UsageDetails | None,
+) -> UsageDetails:
+    """Add usage like ``add_usage_details`` and update which counts were never reported.
+
+    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps keys
+    whose combined value is incomplete because at least one addend explicitly reported ``None``, so
+    metering can fall back to input and output counts rather than treating a partial total as complete.
+    """
+    previous_usage = previous or UsageDetails()
+    incoming_usage = incoming or UsageDetails()
+    combined = add_usage_details(previous_usage, incoming_usage)
+    unmeasured.intersection_update(combined)
+    for key in combined:
+        if key in unmeasured or (
+            (key in previous_usage and previous_usage.get(key) is None)
+            or (key in incoming_usage and incoming_usage.get(key) is None)
+        ):
+            unmeasured.add(key)
+        else:
+            unmeasured.discard(key)
+    return combined
+
+
 def _combine_additional_props(
     self_additional_properties: dict[str, Any], other_additional_properties: dict[str, Any]
 ) -> dict[str, Any]:
@@ -2378,6 +2499,16 @@ class Message(SerializationMixin):
         )
         self.raw_representation = raw_representation
 
+    def __copy__(self) -> Message:
+        """Shallow-copy all runtime fields without scanning for slots on plain messages."""
+        # Message stores all fields in __dict__, but subclasses can add slots that the mixin must copy.
+        # Keep provider objects by reference; callers detach the mutable containers they modify.
+        if type(self) is not Message:
+            return cast(Message, super().__copy__())
+        result = Message.__new__(Message)
+        result.__dict__ = self.__dict__.copy()
+        return result
+
     @property
     def text(self) -> str:
         """Returns the text content of the message.
@@ -2501,68 +2632,79 @@ def prepend_instructions_to_messages(
 
 
 def _process_update(response: ChatResponse | AgentResponse, update: ChatResponseUpdate | AgentResponseUpdate) -> None:
-    """Processes a single update and modifies the response in place."""
-    is_new_message = False
+    """Merge an update, creating a message only when it carries message-level data."""
     if (
-        not response.messages
-        or (
-            update.message_id
-            and response.messages[-1].message_id
-            and response.messages[-1].message_id != update.message_id
-        )
-        or (
-            update.author_name
-            and response.messages[-1].author_name
-            and response.messages[-1].author_name != update.author_name
-        )
-        or (update.role and response.messages[-1].role != update.role)
+        update.contents
+        or update.role is not None
+        or update.author_name is not None
+        or update.message_id is not None
+        or update.merge_mode == "replace"
     ):
-        is_new_message = True
+        is_new_message = False
+        if (
+            not response.messages
+            or (
+                update.message_id
+                and response.messages[-1].message_id
+                and response.messages[-1].message_id != update.message_id
+            )
+            or (
+                update.author_name
+                and response.messages[-1].author_name
+                and response.messages[-1].author_name != update.author_name
+            )
+            or (update.role and response.messages[-1].role != update.role)
+        ):
+            is_new_message = True
 
-    if is_new_message:
-        message = Message("assistant", [])
-        response.messages.append(message)
-    else:
-        message = response.messages[-1]
-    if getattr(update, "merge_mode", None) == "replace":
-        message.contents.clear()
-    # Incorporate the update's properties into the message.
-    if update.author_name is not None:
-        message.author_name = update.author_name
-    if update.role is not None:
-        message.role = update.role
-    if update.message_id:
-        message.message_id = update.message_id
-    for content in update.contents:
-        # Fast path: get type attribute (most content will have it)
-        content_type = getattr(content, "type", None)
-        # Slow path: only check for dict if type is None
-        if content_type is None and isinstance(content, (dict, MutableMapping)):
-            try:
-                content = Content.from_dict(content)
-                content_type = content.type
-            except ContentError as exc:
-                logger.warning(f"Skipping unknown content type or invalid content: {exc}")
-                continue
-        match content_type:
-            case "function_call":
-                _merge_function_call_content(message, content)
-            case "usage":
-                if content.merge_mode == "replace":
-                    response.usage_details = deepcopy(content.usage_details)
-                elif response.usage_details is None:
-                    response.usage_details = UsageDetails()
-                    response.usage_details = add_usage_details(response.usage_details, content.usage_details)
-                else:
-                    # mypy doesn't narrow type based on match/case, but we know this is UsageContent
-                    response.usage_details = add_usage_details(response.usage_details, content.usage_details)
-            case _:
-                message.contents.append(content)
+        if is_new_message:
+            message = Message("assistant", [])
+            response.messages.append(message)
+        else:
+            message = response.messages[-1]
+        if update.merge_mode == "replace":
+            message.contents.clear()
+        # Incorporate the update's properties into the message.
+        if update.author_name is not None:
+            message.author_name = update.author_name
+        if update.role is not None:
+            message.role = update.role
+        if update.message_id:
+            message.message_id = update.message_id
+        for content in update.contents:
+            # Fast path: get type attribute (most content will have it)
+            content_type = getattr(content, "type", None)
+            # Slow path: only check for dict if type is None
+            if content_type is None and isinstance(content, (dict, MutableMapping)):
+                try:
+                    content = Content.from_dict(content)
+                    content_type = content.type
+                except ContentError as exc:
+                    logger.warning(f"Skipping unknown content type or invalid content: {exc}")
+                    continue
+            match content_type:
+                case "function_call":
+                    _merge_function_call_content(message, content)
+                case "usage":
+                    if content.merge_mode == "replace":
+                        response.usage_details = deepcopy(content.usage_details)
+                        response._unmeasured_usage_counts.clear()  # pyright: ignore[reportPrivateUsage]
+                    else:
+                        # Keep metering provenance without changing the public usage totals.
+                        response.usage_details = _add_usage_with_provenance(
+                            response.usage_details,
+                            response._unmeasured_usage_counts,  # pyright: ignore[reportPrivateUsage]
+                            content.usage_details,
+                        )
+                case _:
+                    message.contents.append(content)
     # Incorporate the update's properties into the response.
     if update.response_id:
         response.response_id = update.response_id
     if update.created_at is not None:
         response.created_at = update.created_at
+    if update.model is not None:
+        response.model = update.model
     if update.additional_properties is not None:
         response.additional_properties = merge_additional_properties(
             response.additional_properties,
@@ -2581,8 +2723,6 @@ def _process_update(response: ChatResponse | AgentResponse, update: ChatResponse
             response.conversation_id = update.conversation_id
         if update.finish_reason is not None:
             response.finish_reason = update.finish_reason
-        if update.model is not None:
-            response.model = update.model
     if isinstance(response, AgentResponse) and isinstance(update, AgentResponseUpdate) and update.agent_id is not None:
         response.agent_id = update.agent_id
     if (
@@ -2792,49 +2932,80 @@ def _coalesce_text_content(contents: list[Content], type_str: Literal["text", "t
     """
     if not contents:
         return
-    coalesced_contents: list[Content] = []
+    coalesced_contents: list[Content | list[Content]] = []
+    part_runs: dict[str, list[Content]] = {}
+    last_reasoning_part: dict[str, list[Content]] = {}
     run: list[Content] = []
     run_id: str | None = None
     run_has_text = False
     run_has_reasoning_text = False
 
     def flush() -> None:
-        nonlocal run_id, run_has_text, run_has_reasoning_text
+        nonlocal run, run_id, run_has_text, run_has_reasoning_text
         if run:
-            coalesced_contents.append(deepcopy(run[0]) if len(run) == 1 else _merge_content_run(run, type_str))
-            run.clear()
+            coalesced_contents.append(run)
+            run = []
         run_id = None
         run_has_text = run_has_reasoning_text = False
 
     for content in contents:
         if content.type != type_str:
             flush()
+            part_runs.clear()
+            last_reasoning_part.clear()
             coalesced_contents.append(content)
             continue
-        if run:
-            if type_str == "text":
-                # A folded run keeps the first chunk's value for this key, so the
-                # run head alone decides whether the next chunk joins or splits.
-                if _model_output_kind(run[0].additional_properties) != _model_output_kind(
-                    content.additional_properties
-                ):
-                    flush()
+        props = content.additional_properties
+        part_id = get_namespaced_value(props, "core", "stream_part_id")
+        if isinstance(part_id, str) and part_id:
+            reasoning_id = content.id if type_str == "text_reasoning" else None
+            marker_updates: list[Content] = []
+            if reasoning_id and run_id == reasoning_id and not run_has_text:
+                marker_updates, run = run, []
+            flush()
+            if part_id not in part_runs:
+                part_runs[part_id] = marker_updates
+                coalesced_contents.append(part_runs[part_id])
             else:
-                other_id: str | None = getattr(content, "id", None)
-                if (run_id and other_id and run_id != other_id) or (
-                    run_has_text
-                    and getattr(content, "text", None)
-                    and (run_has_reasoning_text != _has_reasoning_text_marker(content.additional_properties))
-                ):
-                    flush()
-        run.append(content)
-        if type_str == "text_reasoning":
-            run_id = run_id or getattr(content, "id", None)
-            run_has_text = run_has_text or bool(getattr(content, "text", None))
-            run_has_reasoning_text = run_has_reasoning_text or _has_reasoning_text_marker(content.additional_properties)
+                part_runs[part_id].extend(marker_updates)
+            part_runs[part_id].append(content)
+            if reasoning_id:
+                last_reasoning_part[reasoning_id] = part_runs[part_id]
+        else:
+            if (
+                type_str == "text_reasoning"
+                and content.id
+                and not content.text
+                and content.merge_mode != "replace"
+                and (reasoning_part := last_reasoning_part.get(content.id)) is not None
+            ):
+                # Preserve the item-level marker on existing reasoning content, not as a blank part.
+                reasoning_part.append(content)
+                continue
+            if run:
+                if type_str == "text":
+                    if _model_output_kind(run[0].additional_properties) != _model_output_kind(props):
+                        flush()
+                else:
+                    other_id: str | None = getattr(content, "id", None)
+                    if (run_id and other_id and run_id != other_id) or (
+                        run_has_text
+                        and getattr(content, "text", None)
+                        and (run_has_reasoning_text != _has_reasoning_text_marker(props))
+                    ):
+                        flush()
+            run.append(content)
+            if type_str == "text_reasoning":
+                run_id = run_id or getattr(content, "id", None)
+                run_has_text = run_has_text or bool(getattr(content, "text", None))
+                run_has_reasoning_text = run_has_reasoning_text or _has_reasoning_text_marker(props)
     flush()
     contents.clear()
-    contents.extend(coalesced_contents)
+    for entry in coalesced_contents:
+        if isinstance(entry, Content):
+            contents.append(entry)
+        else:
+            contents.append(deepcopy(entry[0]) if len(entry) == 1 else _merge_content_run(entry, type_str))
 
 
 def _content_items_text(items: Any) -> str | None:
@@ -3022,6 +3193,21 @@ class ContinuationToken(TypedDict):
 # endregion
 
 
+def _validate_structured_json(model: Any, text: str) -> Any:
+    """Validate JSON against ``model`` with alias validation enabled.
+
+    Providers are asked for alias-keyed output (the model's JSON schema uses aliases), so aliases are
+    always accepted, even for a model configured with ``validate_by_alias=False``. The model's own
+    ``validate_by_name`` / ``populate_by_name`` setting is preserved. Overriding ``by_alias`` needs
+    pydantic 2.11; earlier versions use the model's own settings.
+    """
+    from pydantic import VERSION
+
+    if tuple(int(part) for part in VERSION.split(".")[:2]) >= (2, 11):
+        return model.model_validate_json(text, by_alias=True)
+    return model.model_validate_json(text)
+
+
 def _parse_structured_response_value(text: str, response_format: Any | None) -> Any | None:
     if response_format is None:
         return None
@@ -3031,7 +3217,7 @@ def _parse_structured_response_value(text: str, response_format: Any | None) -> 
         from pydantic import BaseModel
 
         if issubclass(response_format, BaseModel):
-            return response_format.model_validate_json(text)
+            return _validate_structured_json(response_format, text)
     if isinstance(response_format, Mapping):
         try:
             return json.loads(text)
@@ -3087,7 +3273,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
     Examples:
         .. code-block:: python
 
-            from agent_framework import ChatResponse, Message
+            from agent_framework import ChatResponse, ChatResponseUpdate, Content, Message
 
             # Create a response with messages
             msg = Message("assistant", ["The weather is sunny."])
@@ -3099,7 +3285,14 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
             print(response.text)  # "The weather is sunny."
 
             # Combine streaming updates
-            updates = [...]  # List of ChatResponseUpdate objects
+            updates = [
+                ChatResponseUpdate(
+                    contents=[Content.from_text("The weather is sunny.")],
+                    role="assistant",
+                    finish_reason="stop",
+                    model="gpt-4",
+                )
+            ]
             response = ChatResponse.from_updates(updates)
 
             # Serialization - to_dict and from_dict
@@ -3173,6 +3366,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         self.finish_reason = finish_reason
         self.usage_details = usage_details
         self._value: ResponseModelT | None = value
+        self._unmeasured_usage_counts: set[str] = set()
         self._response_format: StructuredResponseFormat = response_format
         self._value_parsed: bool = value is not None
         self.additional_properties = (
@@ -3297,13 +3491,16 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         Example:
             .. code-block:: python
 
-                from agent_framework import ChatResponse, ChatResponseUpdate, ChatClient
+                from agent_framework import ChatResponse, ChatResponseUpdate, Content
 
-                client = ChatClient()  # should be a concrete implementation
-                response = await ChatResponse.from_update_generator(
-                    client.get_streaming_response("Hello, how are you?")
-                )
-                print(response.text)
+
+                async def updates():
+                    yield ChatResponseUpdate(contents=[Content.from_text(text="Hello")], role="assistant")
+                    yield ChatResponseUpdate(contents=[Content.from_text(text=" How can I help you?")])
+
+
+                response = await ChatResponse.from_update_generator(updates())
+                print(response.text)  # "Hello How can I help you?"
 
         Args:
             updates: An async iterable of ChatResponseUpdate objects to combine.
@@ -3335,9 +3532,9 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         Example:
             .. code-block:: python
 
-                from agent_framework import ChatResponse
+                from agent_framework import ChatResponse, Message
 
-                response = ChatResponse.from_updates(updates)
+                response = ChatResponse(messages=[Message("assistant", ["Hello"])])
                 assert response.text == ChatResponse.from_updates(response.to_updates()).text
         """
         updates = [
@@ -3569,10 +3766,14 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
         not on the `AgentResponse` itself. Use `response.messages[0].author_name` to access
         the author name of individual messages.
 
+        Agent runs retain schema-only tool snapshots, keyed by tool name, under
+        ``additional_properties["agent_framework.evaluation"]``. These snapshots survive
+        JSON and pickle serialization and contain no executable implementations.
+
     Examples:
         .. code-block:: python
 
-            from agent_framework import AgentResponse, Message
+            from agent_framework import AgentResponse, AgentResponseUpdate, Content, Message
 
             # Create agent response
             msg = Message("assistant", ["Task completed successfully."])
@@ -3584,7 +3785,13 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             print(len(user_requests))  # 0
 
             # Combine streaming updates
-            updates = [...]  # List of AgentResponseUpdate objects
+            updates = [
+                AgentResponseUpdate(
+                    contents=[Content.from_text("Task completed successfully.")],
+                    role="assistant",
+                    response_id="run_123",
+                )
+            ]
             response = AgentResponse.from_updates(updates)
 
             # Serialization - to_dict and from_dict
@@ -3609,6 +3816,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
         messages: Message | Sequence[Message] | None = None,
         response_id: str | None = None,
         agent_id: str | None = None,
+        model: str | None = None,
         created_at: CreatedAtT | None = None,
         finish_reason: FinishReasonLiteral | FinishReason | None = None,
         usage_details: UsageDetails | None = None,
@@ -3625,6 +3833,8 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             response_id: The ID of the chat response.
             agent_id: The identifier of the agent that produced this response. Useful in multi-agent
                 scenarios to track which agent generated the response.
+            model: The provider-reported model, if available. It does not attribute usage
+                to individual models when the response aggregates several model requests.
             created_at: A timestamp for the chat response.
             finish_reason: The reason the model stopped generating. Common values include
                 ``"stop"`` (natural completion), ``"length"`` (token limit), and
@@ -3654,10 +3864,12 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             self.messages = processed_messages
         self.response_id = response_id
         self.agent_id = agent_id
+        self.model = model
         self.created_at = created_at
         self.finish_reason = finish_reason
         self.usage_details = usage_details
         self._value: ResponseModelT | None = value
+        self._unmeasured_usage_counts: set[str] = set()
         self._response_format: type[BaseModel] | Mapping[str, Any] | None = response_format
         self._value_parsed: bool = value is not None
         self.additional_properties = (
@@ -3669,8 +3881,8 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
 
     @property
     def text(self) -> str:
-        """Get the concatenated text of all messages."""
-        return "".join(msg.text for msg in self.messages) if self.messages else ""
+        """Get the concatenated text of all messages, with a newline between non-empty message texts."""
+        return "\n".join(text for msg in self.messages if (text := msg.text))
 
     @property
     def value(self) -> ResponseModelT | None:
@@ -3826,9 +4038,9 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
         Example:
             .. code-block:: python
 
-                from agent_framework import AgentResponse
+                from agent_framework import AgentResponse, Message
 
-                response = AgentResponse.from_updates(updates)
+                response = AgentResponse(messages=[Message("assistant", ["Hello"])])
                 assert response.text == AgentResponse.from_updates(response.to_updates()).text
         """
         updates = [
@@ -3839,6 +4051,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
                 message_id=message.message_id,
                 response_id=self.response_id,
                 agent_id=self.agent_id,
+                model=self.model,
                 created_at=self.created_at,
             )
             for message in self.messages
@@ -3849,6 +4062,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
                     role="assistant",
                     response_id=self.response_id,
                     agent_id=self.agent_id,
+                    model=self.model,
                     created_at=self.created_at,
                 )
             ]
@@ -3869,6 +4083,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
     agent_response = AgentResponse(
         messages=response.messages,
         response_id=None if suppress_response_id else response.response_id,
+        model=response.model,
         created_at=response.created_at,
         finish_reason=cast(FinishReasonLiteral | FinishReason | None, response.finish_reason),
         usage_details=response.usage_details,
@@ -3880,6 +4095,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
     if response._value_parsed:  # pyright: ignore[reportPrivateUsage]
         agent_response._value = response._value  # pyright: ignore[reportPrivateUsage]
         agent_response._value_parsed = True  # pyright: ignore[reportPrivateUsage]
+    agent_response._unmeasured_usage_counts = set(response._unmeasured_usage_counts)  # pyright: ignore[reportPrivateUsage]
     _copy_operation_state(response, agent_response)
     return agent_response
 
@@ -3899,6 +4115,7 @@ class AgentResponseUpdate(SerializationMixin):
         agent_id: The identifier of the agent that produced this update. Useful in multi-agent
             scenarios to track which agent generated specific parts of the response.
         response_id: The ID of the response of which this update is a part.
+        model: The provider-reported model, if available.
         message_id: The ID of the message of which this update is a part.
         merge_mode: Whether this update appends to or replaces the current logical message contents.
         created_at: A timestamp for the response update.
@@ -3945,6 +4162,7 @@ class AgentResponseUpdate(SerializationMixin):
         author_name: str | None = None,
         agent_id: str | None = None,
         response_id: str | None = None,
+        model: str | None = None,
         message_id: str | None = None,
         merge_mode: Literal["append", "replace"] | None = None,
         created_at: CreatedAtT | None = None,
@@ -3962,6 +4180,7 @@ class AgentResponseUpdate(SerializationMixin):
                 scenarios to identify which agent generated this update.
             agent_id: Optional identifier of the agent that produced this update.
             response_id: Optional ID of the response of which this update is a part.
+            model: The provider-reported model, if available.
             message_id: Optional ID of the message of which this update is a part.
             merge_mode: Whether this update appends to or replaces the current logical message contents.
             created_at: Optional timestamp for the chat response update.
@@ -3995,6 +4214,7 @@ class AgentResponseUpdate(SerializationMixin):
         self.author_name = author_name
         self.agent_id = agent_id
         self.response_id = response_id
+        self.model = model
         self.message_id = message_id
         self.merge_mode: Literal["append", "replace"] | None = merge_mode
         self.created_at = created_at
@@ -4052,6 +4272,7 @@ def map_chat_to_agent_update(update: ChatResponseUpdate, agent_name: str | None)
         role=update.role,
         author_name=update.author_name or agent_name,
         response_id=update.response_id,
+        model=update.model,
         message_id=update.message_id,
         merge_mode=getattr(update, "merge_mode", None),
         created_at=update.created_at,
@@ -4062,6 +4283,142 @@ def map_chat_to_agent_update(update: ChatResponseUpdate, agent_name: str | None)
     )
     _copy_operation_state(update, agent_update)
     return agent_update
+
+
+_UsageUpdateT = TypeVar("_UsageUpdateT", AgentResponseUpdate, ChatResponseUpdate)
+
+
+class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
+    """Project usage of consecutive inner streams as cumulative usage of one outer stream.
+
+    Each inner stream (for example one agent run) restarts its cumulative ``replace`` usage snapshots. Once an
+    inner stream completes, later ``replace`` snapshots are rebased onto the usage of the completed inner streams,
+    so a consumer that honors ``replace`` keeps that earlier usage. Append usage is converted to cumulative
+    ``replace`` usage after earlier inner streams have completed, while the first inner stream is unchanged.
+
+    Call ``project`` for every update the outer stream yields and ``complete_inner_stream`` after each inner stream.
+    """
+
+    def __init__(self) -> None:
+        self._completed_usage: UsageDetails | None = None
+        self._completed_unmeasured_counts: set[str] = set()
+        self._inner_replace_usage: UsageDetails | None = None
+        self._inner_replace_unmeasured_counts: set[str] = set()
+        self._inner_append_usage: UsageDetails | None = None
+        self._inner_append_unmeasured_counts: set[str] = set()
+
+    def project(self, update: _UsageUpdateT) -> _UsageUpdateT:
+        """Return ``update`` with its ``replace`` usage rebased onto completed inner streams, without mutating it."""
+        projected_contents: list[Content] | None = None
+        for index, content in enumerate(update.contents):
+            if content.type != "usage":
+                continue
+            if content.merge_mode == "replace":
+                self._inner_replace_usage = deepcopy(content.usage_details)
+                self._inner_replace_unmeasured_counts = {
+                    key for key, value in (content.usage_details or {}).items() if value is None
+                }
+                self._inner_append_usage = None
+                self._inner_append_unmeasured_counts.clear()
+            else:
+                previous_append_usage = (
+                    _with_unreported_counts(
+                        self._inner_append_usage,
+                        self._inner_append_unmeasured_counts,
+                    )
+                    if self._inner_append_usage is not None
+                    else None
+                )
+                self._inner_append_usage = _add_usage_with_provenance(
+                    previous_append_usage, self._inner_append_unmeasured_counts, content.usage_details
+                )
+            if self._completed_usage is None:
+                continue
+            completed_usage = _with_unreported_counts(self._completed_usage, set(self._completed_unmeasured_counts))
+            if content.merge_mode == "replace":
+                if projected_contents is None:
+                    projected_contents = list(update.contents)
+                projected_content = shallow_copy(content)
+                projected_unmeasured_counts = set(self._completed_unmeasured_counts)
+                projected_usage = _add_usage_with_provenance(
+                    completed_usage, projected_unmeasured_counts, content.usage_details
+                )
+                projected_content.usage_details = _with_unreported_counts(projected_usage, projected_unmeasured_counts)
+                projected_contents[index] = projected_content
+            else:
+                if self._inner_replace_usage is None:
+                    cumulative_inner_usage = (
+                        _with_unreported_counts(
+                            self._inner_append_usage,
+                            set(self._inner_append_unmeasured_counts),
+                        )
+                        if self._inner_append_usage is not None
+                        else None
+                    )
+                else:
+                    cumulative_inner_unmeasured_counts = set(self._inner_replace_unmeasured_counts)
+                    append_usage = (
+                        _with_unreported_counts(
+                            self._inner_append_usage,
+                            set(self._inner_append_unmeasured_counts),
+                        )
+                        if self._inner_append_usage is not None
+                        else None
+                    )
+                    cumulative_inner_usage = _add_usage_with_provenance(
+                        self._inner_replace_usage,
+                        cumulative_inner_unmeasured_counts,
+                        append_usage,
+                    )
+                    cumulative_inner_usage = _with_unreported_counts(
+                        cumulative_inner_usage, cumulative_inner_unmeasured_counts
+                    )
+                projected_unmeasured_counts = set(self._completed_unmeasured_counts)
+                projected_usage = _add_usage_with_provenance(
+                    completed_usage, projected_unmeasured_counts, cumulative_inner_usage
+                )
+                if projected_contents is None:
+                    projected_contents = list(update.contents)
+                projected_content = shallow_copy(content)
+                projected_content.merge_mode = "replace"
+                projected_content.usage_details = _with_unreported_counts(projected_usage, projected_unmeasured_counts)
+                projected_contents[index] = projected_content
+        if projected_contents is None:
+            return update
+        projected_update = shallow_copy(update)
+        projected_update.contents = projected_contents
+        return projected_update
+
+    def complete_inner_stream(self) -> None:
+        """Fold the usage of the current inner stream into the completed usage."""
+        if self._inner_replace_usage is None:
+            inner_usage = self._inner_append_usage
+            inner_unmeasured_counts = set(self._inner_append_unmeasured_counts)
+        else:
+            inner_unmeasured_counts = set(self._inner_replace_unmeasured_counts)
+            append_usage = (
+                _with_unreported_counts(
+                    self._inner_append_usage,
+                    set(self._inner_append_unmeasured_counts),
+                )
+                if self._inner_append_usage is not None
+                else None
+            )
+            inner_usage = _add_usage_with_provenance(self._inner_replace_usage, inner_unmeasured_counts, append_usage)
+        if inner_usage is not None:
+            completed_usage = (
+                _with_unreported_counts(self._completed_usage, set(self._completed_unmeasured_counts))
+                if self._completed_usage is not None
+                else None
+            )
+            inner_usage = _with_unreported_counts(inner_usage, inner_unmeasured_counts)
+            self._completed_usage = _add_usage_with_provenance(
+                completed_usage, self._completed_unmeasured_counts, inner_usage
+            )
+        self._inner_replace_usage = None
+        self._inner_replace_unmeasured_counts.clear()
+        self._inner_append_usage = None
+        self._inner_append_unmeasured_counts.clear()
 
 
 # Type variables for ResponseStream
@@ -4167,6 +4524,7 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
         self._cleanup_hooks: list[Callable[[], Awaitable[None] | None]] = list(cleanup_hooks or ())
         self._cleanup_run: bool = False
         self._stream_error: BaseException | None = None
+        self._closing_error: BaseException | None = None
         self._stream_updates = stream_updates
         self._result_to_updates = result_to_updates
         self._terminal_result_to_updates: Callable[[FinalT], Sequence[UpdateT]] | None = None
@@ -4594,7 +4952,7 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
         self._stream_error = exc
         try:
             # close() also runs the hooks if releasing the iterator fails.
-            await self.close()
+            await self.close(exc)
         finally:
             self._stream_error = None
 
@@ -4780,33 +5138,42 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
                 logger.warning("Stream cleanup hook failed while handling an existing exception.", exc_info=True)
             finally:
                 try:
-                    await self.close()
+                    await self.close(exc)
                 except Exception:
                     logger.warning("Stream cleanup failed while handling an existing exception.", exc_info=True)
             raise
 
-    async def close(self) -> None:
+    async def close(self, exc: BaseException | None = None) -> None:
         """Close the active iterator and run cleanup hooks.
 
         This method is idempotent and also closes nested ``ResponseStream`` wrappers.
+
+        Args:
+            exc: The error that ended the stream, recorded on this and nested streams while cleanup hooks run.
         """
         iterator_failed = False
+        # A source that owns nested streams reads this while it closes, so it can forward the failure.
+        self._closing_error = exc
         try:
-            iterator: AsyncIterator[UpdateT] | None = self._iterator
-            if iterator is not None:
-                if isinstance(iterator, ResponseStream):
-                    await cast(ResponseStream[UpdateT, Any], iterator).close()
+            source = self._iterator if self._iterator is not None else self._stream
+            if source is not None:
+                if isinstance(source, ResponseStream):
+                    await cast(ResponseStream[UpdateT, Any], source).close(exc)
                 else:
-                    close = getattr(iterator, "aclose", None)
+                    close = getattr(source, "aclose", None)
                     if close is not None:
                         await close()
         except BaseException:
             iterator_failed = True
             raise
         finally:
+            self._closing_error = None
             self._consumed = True
             try:
-                await self._run_cleanup_hooks()
+                if exc is None:
+                    await self._run_cleanup_hooks()
+                else:
+                    await self._handle_stream_error(exc)
             except Exception:
                 if not iterator_failed:
                     raise

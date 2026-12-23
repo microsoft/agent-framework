@@ -81,7 +81,7 @@ class StubManagerAgent(Agent):
         super().__init__(client=cast(Any, MockChatClient()), name="manager_agent", description="Stub manager")
         self._call_count = 0
 
-    async def run(  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    async def run(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self,
         messages: str | Content | Message | Sequence[str | Content | Message] | None = None,
         *,
@@ -141,7 +141,7 @@ class ConcatenatedJsonManagerAgent(Agent):
         )
         self._call_count = 0
 
-    async def run(  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    async def run(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self,
         messages: str | Content | Message | Sequence[str | Content | Message] | None = None,
         *,
@@ -190,7 +190,7 @@ class FencedJsonManagerAgent(Agent):
         super().__init__(client=cast(Any, MockChatClient()), name="fenced_manager", description="Fenced JSON manager")
         self._call_count = 0
 
-    async def run(  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    async def run(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self,
         messages: str | Content | Message | Sequence[str | Content | Message] | None = None,
         *,
@@ -225,7 +225,7 @@ class ScriptedManagerAgent(Agent):
         self._speakers = list(speakers)
         self.received: list[list[Message]] = []
 
-    async def run(  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    async def run(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self,
         messages: str | Content | Message | Sequence[str | Content | Message] | None = None,
         *,
@@ -364,7 +364,7 @@ class KwargsRecordingManagerAgent(StubManagerAgent):
         super().__init__()
         self.seen_kwargs: list[dict[str, Any]] = []
 
-    async def run(  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    async def run(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self,
         messages: str | Content | Message | Sequence[str | Content | Message] | None = None,
         *,
@@ -1246,7 +1246,7 @@ async def test_group_chat_with_orchestrator_factory_returning_chat_agent():
             super().__init__(client=cast(Any, MockChatClient()), name="dynamic_manager", description="Dynamic manager")
             self._call_count = 0
 
-        async def run(  # type: ignore[override]  # ty: ignore[invalid-method-override]
+        async def run(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
             self,
             messages: str | Content | Message | Sequence[str | Content | Message] | None = None,
             *,

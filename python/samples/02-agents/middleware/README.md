@@ -7,6 +7,7 @@ This folder contains focused middleware samples for `Agent`, chat clients, tools
 | File | Description |
 |------|-------------|
 | [`agent_and_run_level_middleware.py`](./agent_and_run_level_middleware.py) | Demonstrates combining agent-level and run-level middleware. |
+| [`agent_loop_middleware_budget.py`](./agent_loop_middleware_budget.py) | Limits a parent agent loop, prices each pass with a `cost_for_usage` callback, and measures child-agent spend separately in a custom tool. |
 | [`agent_loop_middleware_refinement.py`](./agent_loop_middleware_refinement.py) | Demonstrates `AgentLoopMiddleware` with a `should_continue` predicate: a completion-marker refinement loop with feedback tracking and `fresh_context`. |
 | [`agent_loop_middleware_todos.py`](./agent_loop_middleware_todos.py) | Demonstrates `AgentLoopMiddleware` with a `should_continue` predicate built from a `TodoProvider` via `todos_remaining`, so the agent keeps working while open todos remain. |
 | [`agent_loop_middleware_judge.py`](./agent_loop_middleware_judge.py) | Demonstrates `AgentLoopMiddleware.with_judge`: a ChatClient judge re-runs the agent until it decides the original request was answered, with `criteria` shared between the agent and the judge. |
@@ -23,7 +24,34 @@ This folder contains focused middleware samples for `Agent`, chat clients, tools
 | [`runtime_context_delegation.py`](./runtime_context_delegation.py) | Demonstrates delegating arguments with runtime context data. |
 | [`session_behavior_middleware.py`](./session_behavior_middleware.py) | Shows how middleware interacts with session-backed runs. |
 | [`shared_state_middleware.py`](./shared_state_middleware.py) | Demonstrates sharing mutable state across middleware invocations. |
+| [`task_scoped_authority_middleware.py`](./task_scoped_authority_middleware.py) | Demonstrates giving a delegated sub-agent only the authority its task needs: a coordinator hands a billing agent a grant for one invoice and a refund ceiling, and a `FunctionMiddleware` checks each tool call's arguments against it, setting `context.result` to the denial without calling `call_next()` when a call falls outside. Grants are signed tokens that can only narrow on delegation, checked in-process with the open, Apache-2.0 Tenuo library (`pip install tenuo`). |
 | [`usage_tracking_middleware.py`](./usage_tracking_middleware.py) | Demonstrates one chat middleware function that registers stream transforms on `ChatContext` before execution to track per-call usage in non-streaming and streaming tool-loop runs. |
+
+## Loop budgets
+
+Pass `AgentBudget` to `AgentLoopMiddleware` or `AgentLoopMiddleware.with_judge`. Token and cost caps apply to reported
+usage at the end of each iteration. A single iteration can exceed a cap. A completed approval request takes
+precedence over a budget stop. The duration limit does not cancel an in-flight non-streaming call. With streaming, a
+deadline that interrupts work raises `AgentLoopBudgetTimeoutError`; do not consume its partial output as a successful
+response. Cancellation is cooperative, cleanup can delay the error, and work that already ran is not undone.
+
+Read `result.additional_properties["loop_budget"]` for `current_tokens` and `current_cost` (the seeds) and
+`run_tokens` and `run_cost` (the new spend, `None` when incomplete or unknown). If some spend is known when a total is
+incomplete, `known_run_tokens` and `known_run_cost` can report the observed subtotals. The caller can add known deltas
+to its own ledger and supply the next seeds. Use one run-level loop for variable seeds: run-level middleware appends
+to existing middleware and does not replace an agent-level loop. Judge and child-agent usage are not part of this meter.
+
+Supply your own rates or a `cost_for_usage` callback when you want cost estimates. A callback can use the
+provider-reported `response.model`, if present. Providers may report a versioned name, such as
+`gpt-6-astra-2026-09-03`, so match rates by prefix, as the budget sample does. One iteration can contain several model requests, and aggregated
+usage may omit some rounds without indicating this. Use per-request chat middleware for distinct rates within one
+iteration. An enabled token or cost cap raises an error if it cannot be evaluated, except when returning a completed
+approval. Estimates use the caller's currency, can differ from provider invoices, and are subject to float rounding.
+
+Set `inject_status_message=True` on `AgentBudget` to add one user message with cumulative spend and configured
+limits to the next outer iteration. The message uses the same meter as enforcement; no separate provider is
+needed. By default, the budget does not change the conversation. The option does not add status to tool results
+within an iteration. A `next_message` callback that requests verbatim reuse still receives no status injection.
 
 ## Running the usage tracking sample
 

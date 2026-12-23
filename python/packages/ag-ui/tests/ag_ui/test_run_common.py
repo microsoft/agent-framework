@@ -13,6 +13,7 @@ from ag_ui.core.events import (
     ReasoningMessageContentEvent,
     ReasoningMessageStartEvent,
     ReasoningStartEvent,
+    ToolCallStartEvent,
 )
 from agent_framework import Content, Message
 
@@ -28,6 +29,7 @@ from agent_framework_ag_ui._run_common import (
     FlowState,
     _build_run_finished_event,
     _close_reasoning_block,
+    _emit_content,
     _emit_mcp_tool_result,
     _emit_text_reasoning,
     _emit_tool_result,
@@ -465,7 +467,7 @@ class TestEmitToolResultWithState:
         assert event_types[1] == EventType.TOOL_CALL_RESULT
         state_idx = event_types.index(EventType.STATE_SNAPSHOT)
         assert state_idx == 2
-        assert events[state_idx].snapshot == {"weather": {"temp": 14, "conditions": "foggy"}}  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[state_idx].snapshot == {"weather": {"temp": 14, "conditions": "foggy"}}  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_updates_flow_current_state(self):
         tool_return = state_update(text="", state={"a": 1})
@@ -535,8 +537,8 @@ class TestEmitToolResultWithState:
         events = _emit_tool_result(content, flow)
         result_events = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
         assert len(result_events) == 1
-        assert result_events[0].content == "Weather: 14°C"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert TOOL_RESULT_STATE_KEY not in result_events[0].content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert result_events[0].content == "Weather: 14°C"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert TOOL_RESULT_STATE_KEY not in result_events[0].content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_display_payload_routes_to_ui_only(self):
         """A display marker overrides only the UI event, not the LLM-bound tool result."""
@@ -551,9 +553,9 @@ class TestEmitToolResultWithState:
         result_events = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
 
         assert len(result_events) == 1
-        assert result_events[0].content == '{"temp": 14, "conditions": "foggy"}'  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert result_events[0].content == '{"temp": 14, "conditions": "foggy"}'  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert flow.tool_results[-1]["content"] == "Weather: 14°C"
-        assert TOOL_RESULT_DISPLAY_KEY not in result_events[0].content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert TOOL_RESULT_DISPLAY_KEY not in result_events[0].content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert TOOL_RESULT_DISPLAY_KEY not in flow.tool_results[-1]["content"]
 
     def test_plain_tool_result_uses_existing_content_for_both_channels(self):
@@ -565,7 +567,7 @@ class TestEmitToolResultWithState:
         result_events = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
 
         assert len(result_events) == 1
-        assert result_events[0].content == "plain result"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert result_events[0].content == "plain result"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert flow.tool_results[-1]["content"] == "plain result"
 
     def test_plain_tool_result_bypasses_replay_serialization(self):
@@ -579,7 +581,7 @@ class TestEmitToolResultWithState:
         events = _emit_tool_result(content, flow)
 
         result_event = next(event for event in events if event.type == EventType.TOOL_CALL_RESULT)
-        assert result_event.content == "plain result"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert result_event.content == "plain result"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert flow.tool_results[-1]["content"] == "plain result"
         assert _AGUI_TOOL_RESULT_MODEL_CONTENT_KEY not in flow.tool_results[-1]
 
@@ -610,7 +612,7 @@ class TestEmitToolResultWithState:
         snapshot_message = snapshot.messages[-1].model_dump(by_alias=True, exclude_none=True)
 
         assert content.result == "Summary"
-        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert json.loads(snapshot_message["content"]) == host_payload
         assert snapshot_message[_AGUI_MCP_TOOL_RESULT_KEY] is True
         assert snapshot_message[_AGUI_TOOL_RESULT_MODEL_CONTENT_KEY] == [{"type": "text", "text": "Summary"}]
@@ -621,6 +623,7 @@ class TestEmitToolResultWithState:
         approval_snapshot = _resolved_tool_result_snapshot_messages(
             [Message(role="tool", contents=[content], message_id="approval-result")]
         )[("mcp-1", 1)][0]
+        assert isinstance(approval_event.content, str)
         assert json.loads(approval_event.content) == host_payload
         assert approval_snapshot["content"] == "Summary"
         assert json.loads(approval_snapshot[_AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY]) == host_payload
@@ -686,9 +689,10 @@ class TestEmitToolResultWithState:
             ("mcp-display", 1)
         ][0]
 
-        assert json.loads(result_event.content) == display_payload  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert json.loads(result_event.content) == display_payload  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert flow.tool_results[-1]["content"] == "Summary"
         assert json.loads(flow.tool_results[-1][_AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY]) == display_payload
+        assert isinstance(approval_event.content, str)
         assert json.loads(approval_event.content) == display_payload
         assert approval_snapshot["content"] == "Summary"
         assert json.loads(approval_snapshot[_AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY]) == display_payload
@@ -794,7 +798,7 @@ class TestEmitToolResultWithState:
         events = _emit_tool_result(content, FlowState())
         result_event = next(event for event in events if event.type == EventType.TOOL_CALL_RESULT)
 
-        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert getattr(result_event, _AGUI_TOOL_RESULT_MODEL_CONTENT_KEY) == [{"type": "text", "text": "Summary"}]
 
     def test_mcp_replay_serialization_makes_provider_metadata_json_safe(self):
@@ -842,7 +846,7 @@ class TestEmitToolResultWithState:
             event for event in _emit_tool_result(content, FlowState()) if event.type == EventType.TOOL_CALL_RESULT
         )
 
-        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_approval_merge_preserves_earlier_marked_mcp_snapshot_result(self):
         """Resolving a later approval cannot replace an earlier Host result with model-only replay."""
@@ -902,7 +906,7 @@ class TestEmitToolResultWithState:
         events = _emit_tool_result(content, flow)
         result_events = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
 
-        assert result_events[0].content == '{"temp": 14}'  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert result_events[0].content == '{"temp": 14}'  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert flow.tool_results[-1]["content"] == '{"temp": 14}'
 
     def test_pre_serialized_display_string_routes_verbatim(self):
@@ -914,7 +918,7 @@ class TestEmitToolResultWithState:
         events = _emit_tool_result(content, flow)
         result_events = [e for e in events if e.type == EventType.TOOL_CALL_RESULT]
 
-        assert result_events[0].content == '{"temp":14}'  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert result_events[0].content == '{"temp":14}'  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert flow.tool_results[-1]["content"] == "Weather summary"
 
     def test_coexists_with_active_predictive_state_handler(self):
@@ -939,8 +943,8 @@ class TestEmitToolResultWithState:
         # Exactly one coalesced snapshot must be emitted containing all merged keys.
         snapshots = [e for e in events if e.type == EventType.STATE_SNAPSHOT]
         assert len(snapshots) == 1
-        assert snapshots[0].snapshot["draft_final"] is True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert snapshots[0].snapshot["preexisting"] == "value"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert snapshots[0].snapshot["draft_final"] is True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert snapshots[0].snapshot["preexisting"] == "value"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert flow.current_state["draft_final"] is True
         assert flow.current_state["preexisting"] == "value"
 
@@ -959,7 +963,7 @@ class TestEmitToolResultWithState:
 
         snapshots = [e for e in events if e.type == EventType.STATE_SNAPSHOT]
         assert len(snapshots) == 1, f"Expected 1 coalesced snapshot, got {len(snapshots)}"
-        assert snapshots[0].snapshot == {"existing": "yes", "new_key": 42}  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert snapshots[0].snapshot == {"existing": "yes", "new_key": 42}  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 class TestEmitMcpToolResultWithState:
@@ -1024,7 +1028,7 @@ class TestEmitMcpToolResultWithDisplay:
 
         assert len(result_events) == 1
         # UI event carries the structured display payload.
-        assert _json.loads(result_events[0].content) == display_payload  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert _json.loads(result_events[0].content) == display_payload  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         # LLM-side accumulator keeps the short text.
         assert flow.tool_results[-1]["content"] == "2 rows returned"
 
@@ -1052,8 +1056,8 @@ class TestEmitMcpToolResultWithDisplay:
             event for event in _emit_mcp_tool_result(content, flow) if event.type == EventType.TOOL_CALL_RESULT
         )
 
-        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert flow.tool_results[-1]["content"] != result_event.content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert json.loads(result_event.content) == host_payload  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert flow.tool_results[-1]["content"] != result_event.content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert json.loads(flow.tool_results[-1][_AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY]) == host_payload
         model_items = flow.tool_results[-1][_AGUI_TOOL_RESULT_MODEL_CONTENT_KEY]
         assert [item["type"] for item in model_items] == ["text", "data"]
@@ -1108,3 +1112,49 @@ class TestReasoningCoalescing:
         assert id1 is not None
         assert id2 is not None
         assert id1 != id2, "New turn should get a new reasoning message_id"
+
+
+def test_replayed_declaration_only_calls_start_each_tool_call_once() -> None:
+    """Two declaration-only calls replayed after streaming must not re-emit START (#9638)."""
+    flow = FlowState()
+    streamed = [
+        Content.from_function_call(call_id="call_a", name="get_weather", arguments='{"city": "NYC"}'),
+        Content.from_function_call(call_id="call_b", name="get_time", arguments='{"zone": "UTC"}'),
+    ]
+    replayed = [
+        Content.from_function_call(call_id="call_a", name="get_weather"),
+        Content.from_function_call(call_id="call_b", name="get_time"),
+    ]
+    events = []
+    for content in [*streamed, *replayed]:
+        events.extend(_emit_content(content, flow))
+
+    starts = [e for e in events if isinstance(e, ToolCallStartEvent)]
+    assert sorted(e.tool_call_id for e in starts) == ["call_a", "call_b"]
+    ids = [entry["id"] for entry in flow.pending_tool_calls]
+    assert sorted(ids) == ["call_a", "call_b"]
+
+
+def test_reused_provider_call_id_starts_a_new_occurrence() -> None:
+    """A later distinct call reusing a completed provider call_id must START again (#9638)."""
+    flow = FlowState()
+    streamed = [
+        Content.from_function_call(call_id="call_x", name="get_weather", arguments='{"city": "NYC"}'),
+    ]
+    for content in streamed:
+        _emit_content(content, flow)
+    _emit_content(Content.from_function_result(call_id="call_x", result="72F"), flow)
+    second = [
+        Content.from_function_call(call_id="call_x", name="get_weather", arguments='{"city": "LA"}'),
+    ]
+    events = []
+    for content in second:
+        events.extend(_emit_content(content, flow))
+
+    starts = [e for e in events if isinstance(e, ToolCallStartEvent)]
+    assert [e.tool_call_id for e in starts] == ["call_x"]
+    assert flow.tool_calls_by_id["call_x"]["function"]["arguments"] == '{"city": "LA"}'
+    assert "call_x" not in flow.tool_calls_ended
+    # The first occurrence already ended; only the reused, still-open one may
+    # receive an END from the end-of-run loop.
+    assert [tc["id"] for tc in flow.get_pending_without_end()] == ["call_x"]
