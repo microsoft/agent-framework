@@ -133,7 +133,7 @@ async for event in stream_widget(thread_id=thread.id, widget=widget):
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.11–3.15
 - Node.js 18.18+ and npm 9+
 - A Microsoft Foundry project with a deployed model
 - Azure CLI for authentication (`az login`)
@@ -169,10 +169,12 @@ For **production deployment**:
 
 ```bash
 cd python/samples/05-end-to-end/chatkit-integration
-pip install agent-framework-chatkit fastapi uvicorn azure-identity
+pip install agent-framework-chatkit agent-framework-foundry fastapi uvicorn azure-identity --pre
 ```
 
 2. **Configure Microsoft Foundry:**
+
+The backend creates its agent with `FoundryChatClient`, which reads these settings:
 
 ```bash
 export FOUNDRY_PROJECT_ENDPOINT="https://your-account.services.ai.azure.com/api/projects/your-project"

@@ -56,7 +56,11 @@ from typing import (
 
 from ._feature_stage import ExperimentalFeature, experimental
 from ._tools import FunctionTool, normalize_tools
-from ._types import AgentResponse, Message
+from ._types import (
+    _EVALUATION_TOOLS_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    AgentResponse,
+    Message,
+)
 
 if TYPE_CHECKING:
     from ._agents import SupportsAgentRun
@@ -520,21 +524,33 @@ class EvalResults:
             msg: Optional custom failure message.
 
         Raises:
-            EvalNotPassedError: When any matching score is below the threshold.
+            EvalNotPassedError: When any matching score is below the threshold,
+                or when ``evaluator`` is specified but matches no scores.
         """
         offenders: list[str] = []
+        matching_scores_count = 0
+        seen_evaluators: set[str] = set()
 
         def _check(results: EvalResults) -> None:
+            nonlocal matching_scores_count
             for item in results.items:
                 for score in item.scores:
+                    seen_evaluators.add(score.name)
                     if evaluator is not None and score.name != evaluator:
                         continue
-                    if score.score < min_score:
+                    matching_scores_count += 1
+                    # ``not >=`` (rather than ``<``) so that NaN scores count as offenders.
+                    if not score.score >= min_score:
                         offenders.append(f"{item.item_id}/{score.name}={score.score:.3f}")
             for sub in results.sub_results.values():
                 _check(sub)
 
         _check(self)
+        if evaluator is not None and matching_scores_count == 0:
+            available = f": {', '.join(sorted(seen_evaluators))}" if seen_evaluators else ": none"
+            detail = msg or f"No scores found for evaluator '{evaluator}'. Available evaluator(s){available}"
+            raise EvalNotPassedError(detail)
+
         if offenders:
             detail = msg or (
                 f"{len(offenders)} score(s) below threshold {min_score}"
@@ -872,8 +888,44 @@ def _to_eval_item(
     all_msgs = list(input_msgs) + list(response.messages or [])
 
     typed_tools: list[FunctionTool] = []
-    if tools:
+    if tools is not None:
         typed_tools = [tool for tool in normalize_tools(tools) if isinstance(tool, FunctionTool)]
+    elif _EVALUATION_TOOLS_METADATA_KEY in response.additional_properties:
+        called_tools = {
+            content.name for message in all_msgs for content in message.contents if content.type == "function_call"
+        }
+        definitions = response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY]
+        if not isinstance(definitions, dict):
+            raise ValueError("Invalid agent_framework.evaluation metadata: expected tool definitions keyed by name.")
+        for name, definition in cast(dict[str, Any], definitions).items():
+            if not isinstance(name, str) or not name or not isinstance(definition, dict):
+                raise ValueError("Invalid agent_framework.evaluation metadata: expected named tool definition objects.")
+            definition = cast(dict[str, Any], definition)
+            description = definition.get("description")
+            schema = definition.get("input_schema")
+            if not isinstance(description, str) or not isinstance(schema, dict):
+                raise ValueError(
+                    f"Invalid agent_framework.evaluation definition for {name!r}: "
+                    "expected a string description and an input_schema object."
+                )
+            schema_changed = definition.get("schema_changed", False)
+            if not isinstance(schema_changed, bool):
+                raise ValueError(
+                    f"Invalid agent_framework.evaluation definition for {name!r}: schema_changed must be bool."
+                )
+            if schema_changed and name in called_tools:
+                raise ValueError(
+                    f"Tool {name!r} changed input schema during the captured conversation; "
+                    "automatic evaluation cannot represent multiple schemas for the same called tool. "
+                    "Use distinct tool names or supply an explicit tools= override."
+                )
+            try:
+                schema = json.loads(json.dumps(schema, allow_nan=False))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid agent_framework.evaluation input_schema for {name!r}: expected JSON-serializable data."
+                ) from exc
+            typed_tools.append(FunctionTool(name=name, description=description, input_model=schema))
     elif agent:
         raw_tools = getattr(agent, "default_options", {}).get("tools", [])
         typed_tools = [tool for tool in normalize_tools(raw_tools) if isinstance(tool, FunctionTool)]
@@ -1005,11 +1057,17 @@ class CheckResult:
         passed: Whether the check passed.
         reason: Human-readable explanation.
         check_name: Name of the check that produced this result.
+        score: Optional numeric score produced by the check (for example,
+            from a function evaluator that returns a number).  When ``None``,
+            ``LocalEvaluator`` records ``1.0`` for a pass and ``0.0`` for a
+            failure.  Keyword-only, so subclasses can still add required
+            fields.
     """
 
     passed: bool
     reason: str
     check_name: str
+    score: float | None = field(default=None, kw_only=True)
 
 
 EvalCheck = Callable[[EvalItem], CheckResult | Awaitable[CheckResult]]
@@ -1337,11 +1395,18 @@ def _coerce_result(value: Any, check_name: str) -> CheckResult:
         return CheckResult(passed=value, reason="passed" if value else "failed", check_name=check_name)
 
     if isinstance(value, (int, float)):
-        passed = value >= 0.5
-        return CheckResult(passed=passed, reason=f"score={value:.3f}", check_name=check_name)
+        score = float(value)
+        passed = score >= 0.5
+        return CheckResult(passed=passed, reason=f"score={score:.3f}", check_name=check_name, score=score)
 
     if isinstance(value, dict):
         d = cast(dict[str, Any], value)
+        if "passed" in d:
+            passed_val = d["passed"]
+            if not isinstance(passed_val, (bool, int)):
+                raise TypeError(
+                    f"Function evaluator '{check_name}' returned dict with non-boolean 'passed' value: {passed_val!r}"
+                )
         if "score" in d:
             try:
                 score = float(d["score"])
@@ -1352,13 +1417,9 @@ def _coerce_result(value: Any, check_name: str) -> CheckResult:
             # Honour an explicit 'passed' override; otherwise threshold-based.
             passed = bool(d["passed"]) if "passed" in d else score >= float(d.get("threshold", 0.5))
             reason = str(d.get("reason", f"score={score:.3f}"))
-            return CheckResult(passed=passed, reason=reason, check_name=check_name)
+            return CheckResult(passed=passed, reason=reason, check_name=check_name, score=score)
         if "passed" in d:
             passed_val = d["passed"]
-            if not isinstance(passed_val, (bool, int)):
-                raise TypeError(
-                    f"Function evaluator '{check_name}' returned dict with non-boolean 'passed' value: {passed_val!r}"
-                )
             return CheckResult(
                 passed=bool(passed_val),
                 reason=str(d.get("reason", "passed" if passed_val else "failed")),
@@ -1558,7 +1619,7 @@ class LocalEvaluator:
                 item_scores.append(
                     EvalScoreResult(
                         name=result.check_name,
-                        score=1.0 if result.passed else 0.0,
+                        score=result.score if result.score is not None else (1.0 if result.passed else 0.0),
                         passed=result.passed,
                         sample={"reason": result.reason} if result.reason else None,
                     )
@@ -1604,6 +1665,7 @@ async def evaluate_agent(
     expected_output: str | Sequence[str] | None = None,
     expected_tool_calls: Sequence[ExpectedToolCall] | Sequence[Sequence[ExpectedToolCall]] | None = None,
     responses: AgentResponse[Any] | Sequence[AgentResponse[Any]] | None = None,
+    tools: FunctionTool | Callable[..., Any] | Sequence[FunctionTool | Callable[..., Any]] | None = None,
     evaluators: Evaluator | Callable[..., Any] | Sequence[Evaluator | Callable[..., Any]],
     eval_name: str | None = None,
     context: str | None = None,
@@ -1621,8 +1683,16 @@ async def evaluate_agent(
     or a list for convenience.
 
     If ``responses`` is provided, skips running the agent and evaluates those
-    responses directly — but still extracts tool definitions from the agent.
-    In this mode ``queries`` is required to construct the conversation.
+    responses directly. Tool definitions come from the original run when
+    available, including schema-only snapshots retained through JSON or pickle
+    serialization. Responses without captured definitions fall back to the
+    agent's configured tools; supply ``tools`` when those definitions are
+    unavailable or need to be overridden. In this mode ``queries`` is required
+    to construct the conversation.
+
+    Automatic discovery rejects a called tool whose captured input schema changed
+    under the same name, even if the schemas might be compatible. Use distinct
+    names for different schemas or supply an explicit ``tools`` override.
 
     Args:
         agent: An agent-framework agent instance.
@@ -1642,6 +1712,9 @@ async def evaluate_agent(
             running the agent. A single response is wrapped into a one-element
             list. When provided, ``queries`` must also be provided to
             construct the conversation for evaluation.
+        tools: Tool definitions for evaluation, overriding automatic discovery
+            for every item. These are not passed to ``agent.run``. An empty
+            sequence disables tool definitions.
         evaluators: One or more ``Evaluator`` instances.
         eval_name: Display name (defaults to agent name).
         context: Optional context for groundedness evaluation.
@@ -1746,6 +1819,7 @@ async def evaluate_agent(
                         query=q,
                         response=r,
                         agent=agent,
+                        tools=tools,
                         context=context,
                     )
                 )
@@ -1766,6 +1840,7 @@ async def evaluate_agent(
                         query=query,
                         response=response,
                         agent=agent,
+                        tools=tools,
                         context=context,
                     )
                 )

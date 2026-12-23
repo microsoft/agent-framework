@@ -39,10 +39,17 @@ long-running service. Your app remains fully responsible for:
   of inbound media (largest photo size, document, voice, audio, or video).
 - `telegram_to_run(update, *, resolve_file_url=None, stream=False)` -- convert
   a `message`, `edited_message`, or `callback_query` update into
-  `Agent.run` arguments. Provide `resolve_file_url` (typically backed by
-  `getFile`) to turn inbound media into content; without it (or when it
-  returns `None`), text/caption is preserved and media is otherwise dropped.
-  Media-only input with no resolvable URL raises `ValueError`.
+  `Agent.run` arguments. Provide `resolve_file_url` to turn inbound media
+  into content; without it (or when it returns `None`), text/caption is
+  preserved and media is otherwise dropped. Media-only input with no
+  resolvable URL raises `ValueError`. The resolved value becomes message
+  content, so it reaches the model provider and the session store. Download
+  the file with `getFile` and return a `data:` URI, or return a
+  credential-free URL. Do not return the Bot API file URL
+  (`https://api.telegram.org/file/bot<token>/...`): it carries the bot token,
+  and `telegram_to_run` raises `RuntimeError` for it. The same applies to any
+  other URL that contains the token, such as a proxy URL with the token in a
+  query value.
 - `telegram_from_run(result, *, chat_id, parse_mode=None)` -- render a
   finished run as one `TelegramOperation` (`sendPhoto` when the response has
   an image, otherwise `sendMessage`, falling back to `"(no response)"`).
