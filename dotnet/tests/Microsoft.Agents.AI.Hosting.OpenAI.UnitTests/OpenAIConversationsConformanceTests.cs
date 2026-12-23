@@ -101,7 +101,7 @@ public sealed class OpenAIConversationsConformanceTests : IAsyncDisposable
 
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient(responseText);
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: "chat-client");
         builder.AddOpenAIConversations();
         builder.AddOpenAIResponses();
 
@@ -129,7 +129,7 @@ public sealed class OpenAIConversationsConformanceTests : IAsyncDisposable
 
         IChatClient mockChatClient = new TestHelpers.StatefulMockChatClient(responseTexts);
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: "chat-client");
         builder.AddOpenAIConversations();
         builder.AddOpenAIResponses();
 
@@ -158,7 +158,7 @@ public sealed class OpenAIConversationsConformanceTests : IAsyncDisposable
 
         IChatClient mockChatClient = new TestHelpers.ToolCallMockChatClient(functionName, arguments);
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: "chat-client");
         builder.AddOpenAIConversations();
         builder.AddOpenAIResponses();
 
@@ -473,6 +473,57 @@ public sealed class OpenAIConversationsConformanceTests : IAsyncDisposable
 
         var data = response.GetProperty("data");
         Assert.Equal(JsonValueKind.Array, data.ValueKind);
+    }
+
+    /// <summary>Conversation item cursors follow the requested order across page boundaries.</summary>
+    [Theory]
+    [InlineData("ASC", false)]
+    [InlineData("desc", true)]
+    public async Task ListItemsInConversation_RespectsOrderAndCursorAsync(string order, bool reverse)
+    {
+        // Arrange
+        var client = await this.CreateTestServerAsync("paged-items-agent", "Help with messages.", "Hello.");
+        using var created = await SendPostRequestAsync(client, "/v1/conversations", "{}");
+        created.EnsureSuccessStatusCode();
+        using var conversation = await ParseResponseAsync(created);
+        var id = conversation.RootElement.GetProperty("id").GetString();
+        Assert.NotNull(id);
+        string path = $"/v1/conversations/{id}/items";
+        const string Items = """
+            {"items":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"First"}]},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Second"}]},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Third"}]}
+            ]}
+            """;
+        using var added = await SendPostRequestAsync(client, path, Items);
+        added.EnsureSuccessStatusCode();
+        using var expected = await ParseResponseAsync(added);
+        var ids = ItemIds(expected);
+        Assert.Equal(3, ids.Length);
+        if (reverse)
+        {
+            Array.Reverse(ids);
+        }
+
+        // Act
+        using var firstResponse = await SendGetRequestAsync(client, $"{path}?order={order}&limit=2");
+        firstResponse.EnsureSuccessStatusCode();
+        using var first = await ParseResponseAsync(firstResponse);
+        var cursor = first.RootElement.GetProperty("last_id").GetString();
+        using var secondResponse = await SendGetRequestAsync(client, $"{path}?order={order}&limit=2&after={cursor}");
+        secondResponse.EnsureSuccessStatusCode();
+        using var second = await ParseResponseAsync(secondResponse);
+
+        // Assert
+        Assert.Equal(ids[..2], ItemIds(first));
+        Assert.Equal(ids[1], cursor);
+        Assert.True(first.RootElement.GetProperty("has_more").GetBoolean());
+        Assert.Equal(ids[2..], ItemIds(second));
+        Assert.False(second.RootElement.GetProperty("has_more").GetBoolean());
+
+        static string?[] ItemIds(JsonDocument page) =>
+            [.. page.RootElement.GetProperty("data").EnumerateArray().Select(item => item.GetProperty("id").GetString())];
     }
 
     [Fact]

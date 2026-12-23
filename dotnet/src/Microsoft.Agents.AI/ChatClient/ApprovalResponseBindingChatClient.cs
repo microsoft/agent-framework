@@ -33,7 +33,7 @@ namespace Microsoft.Agents.AI;
 /// <list type="bullet">
 /// <item>If a recorded pending request exists for the response's request id, the response's tool call is rebound to
 /// the recorded (model-originated) tool call, so the approved call always matches the surfaced request's tool name
-/// and arguments. The pending entry is then consumed so an approval is honored only once.</item>
+/// and arguments. The pending entry is then consumed, so an approval is honored only once per session branch.</item>
 /// <item>If no recorded pending request exists, the response is ignored, so only approvals tied to a genuine,
 /// framework-issued request take effect.</item>
 /// <item>Any recorded request left unanswered on the next run is automatically rejected, allowing the
@@ -606,6 +606,29 @@ internal sealed partial class ApprovalResponseBindingChatClient : DelegatingChat
         }
 
         if (changed)
+        {
+            SavePendingApprovalRequests(pendingRequests, session);
+        }
+    }
+
+    /// <summary>
+    /// Removes from the recorded pending approval requests those whose tool call already has a result in the chat
+    /// history, keeping the requests whose calls are still unfinished.
+    /// </summary>
+    /// <remarks>
+    /// The records are normally consumed only when a run completes, so that a failed run can be retried with the same
+    /// approval response. When a cancelled streaming run still persists its partial interaction (see
+    /// <see cref="ChatClientAgentOptions.PersistPartialMessagesOnCancellation"/>), the results of the approved or
+    /// rejected calls are stored even though the run did not complete. Their records must then be consumed: with
+    /// per-service-call persistence the next run does not see the stored history before this decorator, so a leftover
+    /// record would be rejected again and produce a second result for a call that is already settled.
+    /// </remarks>
+    /// <param name="session">The session holding the recorded pending approval requests.</param>
+    /// <param name="settledCallIds">The call ids whose results have been persisted.</param>
+    internal static void RemoveSettledPendingApprovalRequests(AgentSession session, HashSet<string> settledCallIds)
+    {
+        var pendingRequests = LoadPendingApprovalRequests(session);
+        if (pendingRequests.RemoveAll(request => settledCallIds.Contains(request.ToolCall.CallId)) > 0)
         {
             SavePendingApprovalRequests(pendingRequests, session);
         }

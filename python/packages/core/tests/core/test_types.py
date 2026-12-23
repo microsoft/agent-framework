@@ -51,9 +51,11 @@ from agent_framework._compaction import (
     GROUP_ID_KEY,
     GROUP_TOKEN_COUNT_KEY,
 )
+from agent_framework._harness._loop_budget import _tokens  # pyright: ignore[reportPrivateUsage]
 from agent_framework._types import (
     _MODEL_OUTPUT_KIND_KEY,
     _append_instructions,
+    _CumulativeUsageProjector,
     _get_annotation_text_span_regions,
     _get_data_bytes,
     _get_data_bytes_as_str,
@@ -253,8 +255,8 @@ def test_data_content_bytes():
     # Check the type and content
     assert content.type == "data"
     assert content.uri == "data:application/octet-stream;base64,dGVzdA=="
-    assert content.media_type.startswith("application/") is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert content.media_type.startswith("image/") is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert content.media_type.startswith("application/") is True  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert content.media_type.startswith("image/") is False  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert content.additional_properties["version"] == 1
 
     # Ensure the instance is of type BaseContent
@@ -1240,9 +1242,9 @@ def test_function_approval_serialization_roundtrip():
     # Test that the basic properties match
     assert loaded.id == req.id
     assert loaded.additional_properties == req.additional_properties
-    assert loaded.function_call.call_id == req.function_call.call_id  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert loaded.function_call.name == req.function_call.name  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert loaded.function_call.arguments == req.function_call.arguments  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert loaded.function_call.call_id == req.function_call.call_id  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert loaded.function_call.name == req.function_call.name  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert loaded.function_call.arguments == req.function_call.arguments  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     # Skip the BaseModel validation test since we're no longer using Pydantic
     # The Content union will need to be handled differently when we fully migrate
@@ -1545,7 +1547,7 @@ def test_agent_response_value_parses_final_message_with_response_format() -> Non
         response_format=OutputModel,
     )
 
-    assert response.text == '{"skill_name": "building-permit-compliance"}{"response": "Hello"}'
+    assert response.text == '{"skill_name": "building-permit-compliance"}\n{"response": "Hello"}'
     assert response.value is not None
     assert response.value.response == "Hello"
 
@@ -2254,7 +2256,19 @@ def test_agent_run_response_init_none_messages() -> None:
 
 def test_agent_run_response_text_property(chat_message: Message) -> None:
     response = AgentResponse(messages=[chat_message, chat_message])
-    assert response.text == "HelloHello"
+    assert response.text == "Hello\nHello"
+
+
+def test_agent_run_response_text_separates_messages_around_tool_calls() -> None:
+    # A preamble before a tool call and the final answer are separate messages and must not run together
+    response = AgentResponse(
+        messages=[
+            Message("assistant", [Content.from_text("Let me check."), Content.from_function_call("c1", "get_weather")]),
+            Message("tool", [Content.from_function_result("c1", result="sunny")]),
+            Message("assistant", ["It is sunny."]),
+        ]
+    )
+    assert response.text == "Let me check.\nIt is sunny."
 
 
 def test_agent_run_response_text_property_empty() -> None:
@@ -2798,6 +2812,22 @@ def test_response_update_propagates_fields_and_metadata():
     assert resp.messages[0].role == "assistant"
     assert resp.messages[0].author_name == "bot"
     assert resp.messages[0].message_id == "mid"
+
+
+def test_text_coalescing_routes_late_updates_by_opaque_part_id() -> None:
+    parts: list[tuple[str, str, Literal["append", "replace"]]] = [
+        ("a", "Fir", "append"),
+        ("b", "Second", "append"),
+        ("a", "First", "replace"),
+    ]
+    response = ChatResponse.from_updates([
+        ChatResponseUpdate(
+            contents=[Content.from_text(text, merge_mode=mode, additional_properties={"core": {"stream_part_id": key}})]
+        )
+        for key, text, mode in parts
+    ])
+
+    assert [content.text for content in response.messages[0].contents] == ["First", "Second"]
 
 
 def test_text_coalescing_preserves_first_serializable_properties():
@@ -3864,8 +3894,8 @@ def test_function_approval_response_content_serialization():
         },
     }
     response_content = Content.from_dict(response_data)
-    assert response_content.function_call.type == "function_call"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert response_content.function_call.call_id == "call123"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert response_content.function_call.type == "function_call"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert response_content.function_call.call_id == "call123"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     # Test to_dict with FunctionCallContent object
     response_dict = response_content.to_dict()
@@ -4094,6 +4124,43 @@ def test_content_shallow_copy_preserves_raw_representation() -> None:
     cloned = copy.copy(Content.from_text("hello", raw_representation=raw))
 
     assert cloned.raw_representation is raw
+
+
+def test_message_shallow_copy_preserves_runtime_references_and_extra_attributes() -> None:
+    raw = _NonCopyableRaw()
+    message = Message("assistant", ["hello"], raw_representation=raw)
+    vars(message)["extra"] = object()
+
+    cloned = copy(message)
+
+    assert cloned.contents is message.contents
+    assert cloned.additional_properties is message.additional_properties
+    assert cloned.raw_representation is raw
+    assert vars(cloned)["extra"] is vars(message)["extra"]
+    cloned.author_name = "copy"
+    assert message.author_name is None
+
+
+def test_message_shallow_copy_preserves_subclass_slots_and_copy_override() -> None:
+    class ProviderMessage(Message):
+        __slots__ = ("provider_data",)
+        provider_data: object
+
+        def __copy__(self) -> Message:
+            cloned = super().__copy__()
+            cloned.author_name = "provider"
+            return cloned
+
+    message = ProviderMessage("assistant", ["hello"])
+    message.provider_data = object()
+
+    cloned = copy(message)
+
+    assert isinstance(cloned, ProviderMessage)
+    assert cloned.provider_data is message.provider_data
+    assert cloned.text == "hello"
+    assert cloned.author_name == "provider"
+    assert message.author_name is None
 
 
 def test_message_deepcopy_preserves_raw_representation():
@@ -4490,7 +4557,7 @@ def test_content_roundtrip_serialization(content_class: type[Content], init_kwar
             assert hasattr(reconstructed, "media_type")
             assert reconstructed.media_type == init_kwargs.get("media_type")
             # Verify the uri contains the encoded data
-            assert reconstructed.uri.startswith(f"data:{init_kwargs.get('media_type')};base64,")  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            assert reconstructed.uri.startswith(f"data:{init_kwargs.get('media_type')};base64,")  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
             continue
 
         reconstructed_value = getattr(reconstructed, key)
@@ -4506,16 +4573,16 @@ def test_content_roundtrip_serialization(content_class: type[Content], init_kwar
                 # Compare each item by serializing the reconstructed object
                 assert len(reconstructed_value) == len(value)
                 for orig_dict, recon_obj in zip(value, reconstructed_value):
-                    recon_dict = recon_obj.to_dict()  # ty: ignore[unresolved-attribute]
+                    recon_dict = recon_obj.to_dict()  # ty: ignore[missing-attribute]
                     # Compare all keys from original dict (reconstructed may have extra default fields)
-                    for k, v in orig_dict.items():  # ty: ignore[unresolved-attribute]
+                    for k, v in orig_dict.items():  # ty: ignore[missing-attribute]
                         assert k in recon_dict, f"Key '{k}' missing from reconstructed dict"
                         # For nested lists, recursively compare
                         if isinstance(v, list) and v and isinstance(v[0], dict):
                             assert len(recon_dict[k]) == len(v)
                             for orig_item, recon_item in zip(v, recon_dict[k]):
                                 # Compare essential keys, ignoring fields like additional_properties
-                                for item_key, item_val in orig_item.items():  # ty: ignore[unresolved-attribute]
+                                for item_key, item_val in orig_item.items():  # ty: ignore[missing-attribute]
                                     assert item_key in recon_item
                                     assert recon_item[item_key] == item_val
                         else:
@@ -4640,7 +4707,7 @@ def test_parse_result_pydantic_model_in_list():
     assert isinstance(parsed, list)
     assert len(parsed) == 1
     assert parsed[0].type == "text"
-    assert parsed[0].text.startswith("[")  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert parsed[0].text.startswith("[")  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert "cloudy" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
     assert "sunny" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
 
@@ -4703,6 +4770,232 @@ def test_parse_result_nested_pydantic_model():
     assert "Seattle" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
     assert "rainy" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
     assert "18.0" in parsed[0].text or "18" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
+
+
+def test_parse_result_pydantic_model_uses_json_mode():
+    """Enum and datetime fields are serialized the way Pydantic writes them to JSON."""
+    from enum import Enum
+
+    class Status(Enum):
+        OPEN = "open"
+
+    class Ticket(BaseModel):
+        status: Status
+        created: datetime
+
+    parsed = FunctionTool.parse_result(Ticket(status=Status.OPEN, created=datetime(2024, 1, 1, 12)))
+
+    assert json.loads(parsed[0].text) == {"status": "open", "created": "2024-01-01T12:00:00"}  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
+
+
+class _UnknownValue:
+    """A value Pydantic JSON mode doesn't know how to encode."""
+
+    def __str__(self) -> str:
+        return "unknown-1"
+
+
+@fixture(params=["model_dump", "to_jsonable_python"])
+def pydantic_json_dump(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run a test with model_dump(fallback=str) and with the path for Pydantic versions without it."""
+    from agent_framework import _tools
+
+    if request.param == "model_dump" and not _tools._MODEL_DUMP_HAS_FALLBACK:
+        pytest.skip("model_dump has no fallback parameter on this Pydantic version")
+    monkeypatch.setattr(_tools, "_MODEL_DUMP_HAS_FALLBACK", request.param == "model_dump")
+
+
+def _parse_result_json(result: Any) -> Any:
+    text = FunctionTool.parse_result(result)[0].text
+    assert text is not None
+    return json.loads(text)
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_pydantic_model_with_arbitrary_type():
+    """Only the value Pydantic cannot serialize to JSON becomes str; the rest stays in JSON mode."""
+    from pydantic import field_serializer
+
+    class Result(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+
+        handle: _UnknownValue
+        created: datetime
+        token: str
+        api_key: str = Field(exclude=True)
+
+        @field_serializer("token", when_used="json")
+        def _redact(self, value: str) -> str:
+            return "***"
+
+    result = Result(handle=_UnknownValue(), created=datetime(2024, 1, 1, 12), token="secret", api_key="key")
+
+    assert _parse_result_json(result) == {"handle": "unknown-1", "created": "2024-01-01T12:00:00", "token": "***"}
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_pydantic_model_serializer_output_is_kept():
+    """A wrapping model serializer keeps its structure when a field needs the str fallback."""
+    from pydantic import model_serializer
+
+    class Result(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+
+        count: int
+        handle: _UnknownValue
+
+        @model_serializer(mode="wrap")
+        def _wrap(self, handler: Any) -> dict[str, Any]:
+            return {"payload": handler(self)}
+
+    assert _parse_result_json(Result(count=1, handle=_UnknownValue())) == {
+        "payload": {"count": 1, "handle": "unknown-1"}
+    }
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_nested_pydantic_computed_field_uses_original_values():
+    """A nested computed field reads the original value, not its str() fallback."""
+    from pydantic import computed_field
+
+    class Inner(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+
+        handle: _UnknownValue
+
+        @computed_field  # type: ignore[prop-decorator]
+        @property
+        def handle_type(self) -> str:
+            return type(self.handle).__name__
+
+    class Outer(BaseModel):
+        inner: Inner
+
+    assert _parse_result_json(Outer(inner=Inner(handle=_UnknownValue()))) == {
+        "inner": {"handle": "unknown-1", "handle_type": "_UnknownValue"}
+    }
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_pydantic_bytes_field_serializer_gets_original_bytes():
+    """A bytes field serializer receives the original bytes when a sibling needs the str fallback."""
+    from pydantic import field_serializer
+
+    class Result(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+
+        raw: bytes
+        handle: _UnknownValue
+
+        @field_serializer("raw")
+        def _hex(self, value: bytes) -> str:
+            return value.hex()
+
+    assert _parse_result_json(Result(raw=b"\x01\xff", handle=_UnknownValue())) == {
+        "raw": "01ff",
+        "handle": "unknown-1",
+    }
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_pydantic_excluded_cyclic_field_is_not_visited():
+    """Excluded fields, including one holding a reference cycle, stay out of the tool result."""
+
+    class Result(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+
+        handle: _UnknownValue
+        cache: Any = Field(default=None, exclude=True)
+        api_key: str = Field(exclude=True)
+
+    result = Result(handle=_UnknownValue(), api_key="key")
+    result.cache = result
+
+    assert _parse_result_json(result) == {"handle": "unknown-1"}
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_nested_pydantic_dataclass_keeps_exclusions():
+    """A nested Pydantic dataclass keeps its exclusions; only the unknown value becomes str."""
+    from pydantic.dataclasses import dataclass as pydantic_dataclass
+
+    @pydantic_dataclass(config={"arbitrary_types_allowed": True})
+    class Inner:
+        handle: _UnknownValue
+        api_key: str = Field(default="key", exclude=True)
+
+    class Outer(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+
+        inner: Inner
+
+    assert _parse_result_json(Outer(inner=Inner(handle=_UnknownValue()))) == {"inner": {"handle": "unknown-1"}}
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_pydantic_declared_field_types_are_kept():
+    """A subclass in a field declared as its base keeps its subclass-only fields out."""
+
+    class Public(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+
+        handle: _UnknownValue
+
+    class Secret(Public):
+        api_key: str
+
+    class Envelope(BaseModel):
+        item: Public
+        items: list[Public]
+        by_name: dict[str, Public]
+
+    secret = Secret(handle=_UnknownValue(), api_key="key")
+    expected_item = {"handle": "unknown-1"}
+
+    assert _parse_result_json(Envelope(item=secret, items=[secret], by_name={"a": secret})) == {
+        "item": expected_item,
+        "items": [expected_item],
+        "by_name": {"a": expected_item},
+    }
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_pydantic_model_with_non_utf8_bytes_is_replaced():
+    """A model with bytes that aren't valid UTF-8 is replaced by a placeholder, so nothing in it leaks."""
+    from pydantic import field_serializer
+
+    class Inner(BaseModel):
+        data: bytes
+        token: str
+        api_key: str = Field(exclude=True)
+
+        @field_serializer("token", when_used="json")
+        def _redact(self, value: str) -> str:
+            return "***"
+
+    class Outer(BaseModel):
+        inner: Inner
+
+    inner = Inner(data=b"\xff\xfe", token="secret", api_key="key")
+    placeholder = "[Outer could not be serialized as JSON]"
+
+    assert FunctionTool.parse_result(Outer(inner=inner))[0].text == placeholder
+    assert _parse_result_json([Outer(inner=inner), {"ok": 1}]) == [placeholder, {"ok": 1}]
+
+
+@mark.usefixtures("pydantic_json_dump")
+def test_parse_result_pydantic_model_with_reference_cycle_is_replaced():
+    """A model with a reference cycle in a serialized field is replaced by a placeholder."""
+
+    class Node(BaseModel):
+        name: str
+        next: Any = None
+        api_key: str = Field(default="key", exclude=True)
+
+    node = Node(name="a")
+    node.next = node
+
+    assert FunctionTool.parse_result(node)[0].text == "[Node could not be serialized as JSON]"
 
 
 # region FunctionTool.parse_result with MCP TextContent-like objects
@@ -5077,6 +5370,205 @@ def test_response_usage_replace_snapshot() -> None:
     ])
 
     assert response.usage_details == {"input_token_count": 20}
+
+
+def test_cumulative_usage_projector_replace_and_append_mixed_stream() -> None:
+    projector = _CumulativeUsageProjector()
+
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 10}, merge_mode="replace"),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 3}, merge_mode="append"),
+            ]
+        )
+    )
+
+    assert first.contents[0].usage_details == {"input_token_count": 10}
+    assert replace.contents[0].usage_details == {"input_token_count": 30}
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {"input_token_count": 33}
+
+    projector.complete_inner_stream()
+
+    next_replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 7}, merge_mode="replace"),
+            ]
+        )
+    )
+    assert next_replace.contents[0].usage_details == {"input_token_count": 40}
+
+
+def test_cumulative_usage_projector_append_then_replace_preserves_replace_snapshot() -> None:
+    projector = _CumulativeUsageProjector()
+
+    projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 10}, merge_mode="replace"),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 5}, merge_mode="append"),
+            ]
+        )
+    )
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {"input_token_count": 15}
+    assert replace.contents[0].usage_details == {"input_token_count": 30}
+
+
+def test_cumulative_usage_projector_append_only_completion_then_replace() -> None:
+    projector = _CumulativeUsageProjector()
+
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 5}, merge_mode="append"),
+            ]
+        )
+    )
+    assert append.contents[0].merge_mode == "append"
+    assert append.contents[0].usage_details == {"input_token_count": 5}
+    projector.complete_inner_stream()
+
+    replace = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage({"input_token_count": 20}, merge_mode="replace"),
+            ]
+        )
+    )
+    assert replace.contents[0].usage_details == {"input_token_count": 25}
+
+
+@pytest.mark.parametrize(
+    ("first_total", "second_total", "second_merge_mode"),
+    [(None, None, "append"), (None, 22, "append"), (11, None, "append"), (11, None, "replace")],
+)
+def test_cumulative_usage_projector_preserves_unreported_totals(
+    first_total: int | None, second_total: int | None, second_merge_mode: Literal["append", "replace"]
+) -> None:
+    projector = _CumulativeUsageProjector()
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 10, "output_token_count": 1, "total_token_count": first_total},
+                    merge_mode="append",
+                ),
+            ]
+        )
+    )
+    projector.complete_inner_stream()
+
+    second = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": second_total},
+                    merge_mode=second_merge_mode,
+                ),
+            ]
+        )
+    )
+    response = ChatResponse.from_updates([first, second])
+
+    assert second.contents[0].merge_mode == "replace"
+    assert response.usage_details is not None
+    assert response.usage_details == {
+        "input_token_count": 30,
+        "output_token_count": 3,
+        "total_token_count": None,
+    }
+    usage = {
+        "input_token_count": response.usage_details.get("input_token_count"),
+        "output_token_count": response.usage_details.get("output_token_count"),
+        "total_token_count": response.usage_details.get("total_token_count"),
+    }
+    assert _tokens(usage) == 33
+
+
+def test_cumulative_usage_projector_preserves_unknown_total_after_replace_append() -> None:
+    projector = _CumulativeUsageProjector()
+    first = projector.project(
+        ChatResponseUpdate(
+            contents=[Content.from_usage({"input_token_count": 10, "output_token_count": 1, "total_token_count": 11})]
+        )
+    )
+    projector.complete_inner_stream()
+
+    replacement = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 20, "output_token_count": 2, "total_token_count": 22},
+                    merge_mode="replace",
+                ),
+            ]
+        )
+    )
+    append = projector.project(
+        ChatResponseUpdate(
+            contents=[
+                Content.from_usage(
+                    {"input_token_count": 1, "output_token_count": 1, "total_token_count": None},
+                    merge_mode="append",
+                ),
+            ]
+        )
+    )
+    response = ChatResponse.from_updates([first, replacement, append])
+
+    assert replacement.contents[0].usage_details == {
+        "input_token_count": 30,
+        "output_token_count": 3,
+        "total_token_count": 33,
+    }
+    assert append.contents[0].merge_mode == "replace"
+    assert append.contents[0].usage_details == {
+        "input_token_count": 31,
+        "output_token_count": 4,
+        "total_token_count": None,
+    }
+    assert response.usage_details == append.contents[0].usage_details
+    assert response.usage_details is not None
+    usage = {
+        "input_token_count": response.usage_details.get("input_token_count"),
+        "output_token_count": response.usage_details.get("output_token_count"),
+        "total_token_count": response.usage_details.get("total_token_count"),
+    }
+    assert _tokens(usage) == 35
 
 
 def test_response_metadata_merges_namespaces_with_incoming_values_winning() -> None:
@@ -5522,7 +6014,7 @@ class TestResponseStreamTransformHooks:
 
         collected: list[str] = []
         async for update in stream:
-            collected.append(update.text or "")  # ty: ignore[unresolved-attribute]
+            collected.append(update.text or "")  # ty: ignore[missing-attribute]
 
         assert collected == ["UPDATE_0", "UPDATE_1"]
 
@@ -5563,7 +6055,7 @@ class TestResponseStreamTransformHooks:
 
         collected: list[str] = []
         async for update in stream:
-            collected.append(update.text or "")  # ty: ignore[unresolved-attribute]
+            collected.append(update.text or "")  # ty: ignore[missing-attribute]
 
         assert collected == ["update_0", "update_1"]
 
@@ -5599,7 +6091,7 @@ class TestResponseStreamTransformHooks:
 
         collected: list[str] = []
         async for update in stream:
-            collected.append(update.text or "")  # ty: ignore[unresolved-attribute]
+            collected.append(update.text or "")  # ty: ignore[missing-attribute]
 
         assert collected == ["async_update_0", "async_update_1"]
 
@@ -6235,7 +6727,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.additional_properties["processed"] is True  # ty: ignore[unresolved-attribute]
+        assert final.additional_properties["processed"] is True  # ty: ignore[missing-attribute]
 
     async def test_result_hook_can_transform_result(self) -> None:
         """Result hook can transform the final result."""
@@ -6251,7 +6743,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.text == "[update_0update_1]"  # ty: ignore[unresolved-attribute]
+        assert final.text == "[update_0update_1]"  # ty: ignore[missing-attribute]
 
     async def test_multiple_result_hooks_chained(self) -> None:
         """Multiple result hooks are called in order."""
@@ -6270,7 +6762,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.text == "prefix_update_0_suffix"  # ty: ignore[unresolved-attribute]
+        assert final.text == "prefix_update_0_suffix"  # ty: ignore[missing-attribute]
 
     async def test_result_hook_returning_none_keeps_previous(self) -> None:
         """Result hook returning None keeps the previous value."""
@@ -6318,7 +6810,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.text == "async_update_0update_1"  # ty: ignore[unresolved-attribute]
+        assert final.text == "async_update_0update_1"  # ty: ignore[missing-attribute]
 
 
 class TestResponseStreamGatesAndBuffering:
@@ -6798,7 +7290,7 @@ class TestResponseStreamFinalizer:
 
         final = await stream.get_final_response()
 
-        assert final.text == "async_update_0update_1"  # ty: ignore[unresolved-attribute]
+        assert final.text == "async_update_0update_1"  # ty: ignore[missing-attribute]
 
     async def test_finalized_only_once(self) -> None:
         """Finalizer is only called once even with multiple get_final_response calls."""
@@ -7531,6 +8023,20 @@ def test_agent_response_update_serialization_includes_finish_reason() -> None:
     assert data["finish_reason"] == "tool_calls"
 
 
+def test_agent_response_model_survives_updates_and_serialization() -> None:
+    updates = [
+        AgentResponseUpdate(model="first-model", contents=[Content.from_text("first")]),
+        AgentResponseUpdate(model="final-model", contents=[Content.from_text("final")]),
+        AgentResponseUpdate(),
+    ]
+    response = AgentResponse.from_updates([AgentResponseUpdate.from_json(update.to_json()) for update in updates])
+    restored = AgentResponse.from_json(response.to_json())
+
+    assert restored.model == "final-model"
+    assert AgentResponse.from_updates(restored.to_updates()).model == "final-model"
+    assert "model" not in AgentResponse().to_dict()
+
+
 def test_chat_response_preserves_continuation_token_for_explicitly_in_progress_updates() -> None:
     """Chat response aggregation should preserve an in-progress continuation token."""
     token_update = ChatResponseUpdate(
@@ -7902,3 +8408,72 @@ def test_data_uri_readers_agree_on_the_base64_marker():
     payload_marker = f"data:image/png,x;base64,{png_b64}"
     with pytest.raises(ValueError, match="Data URI must use base64 encoding."):
         detect_media_type_from_base64(data_uri=payload_marker)
+
+
+def test_agent_response_value_validates_by_alias_only() -> None:
+    """Structured output is validated with aliases only, matching the schema sent to providers."""
+    from pydantic import VERSION, ConfigDict
+
+    if tuple(int(part) for part in VERSION.split(".")[:2]) < (2, 11):
+        pytest.skip("validate_by_alias/validate_by_name require pydantic 2.11")
+
+    class Aliased(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+        item_count: int = Field(alias="itemCount")
+
+    response = AgentResponse(
+        messages=[Message(role="assistant", contents=['{"itemCount": 3}'])],
+        response_format=Aliased,
+    )
+
+    assert response.value is not None
+    assert response.value.item_count == 3
+
+
+def test_agent_response_value_accepts_field_names_when_model_allows_it() -> None:
+    """A model configured to validate by field name keeps accepting name-keyed output."""
+    from pydantic import ConfigDict
+
+    class Named(BaseModel):
+        model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
+        item_count: int = Field(alias="itemCount")
+
+    for text in ('{"item_count": 3}', '{"itemCount": 3}'):
+        response = AgentResponse(
+            messages=[Message(role="assistant", contents=[text])],
+            response_format=Named,
+        )
+        assert response.value is not None
+        assert response.value.item_count == 3
+
+
+def test_agent_response_value_raises_original_error_for_invalid_output() -> None:
+    class Strict(BaseModel):
+        count: int
+
+    response = AgentResponse(
+        messages=[Message(role="assistant", contents=['{"count": "x"}'])],
+        response_format=Strict,
+    )
+    with pytest.raises(ValidationError):
+        _ = response.value
+
+
+def test_agent_response_value_keeps_provider_value_for_defaulted_aliased_field() -> None:
+    """A defaulted aliased field must not silently fall back to its default for alias-keyed output."""
+    from pydantic import VERSION, ConfigDict
+
+    if tuple(int(part) for part in VERSION.split(".")[:2]) < (2, 11):
+        pytest.skip("validate_by_alias/validate_by_name require pydantic 2.11")
+
+    class Defaulted(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+        item_count: int = Field(default=0, alias="itemCount")
+
+    response = AgentResponse(
+        messages=[Message(role="assistant", contents=['{"itemCount": 3}'])],
+        response_format=Defaulted,
+    )
+
+    assert response.value is not None
+    assert response.value.item_count == 3

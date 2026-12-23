@@ -18,8 +18,8 @@ records. Import them from `agent_framework.redis` or `agent_framework_redis`.
 
 ## Install
 
-Supports Python 3.11–3.14. RedisVL currently declares `Requires-Python <3.15`,
-so pip cannot install this connector on Python 3.15 yet:
+Supports Python 3.11–3.15. Python 3.15 requires RedisVL 0.31; earlier Python
+versions can use older compatible RedisVL releases:
 
 ```bash
 pip install agent-framework-redis --pre
@@ -34,10 +34,11 @@ Choose a managed service or run Redis locally:
   to create an instance.
 - **Redis Cloud**: Use [Redis Cloud](https://redis.io/cloud/) for a fully managed
   Redis database.
-- **Local Docker**: Start Redis on your machine with:
+- **Local Docker**: Start Redis on your machine using the same digest-pinned
+  [Docker Official Image](https://hub.docker.com/_/redis) as the integration tests:
 
   ```bash
-  docker run --rm --name agent-framework-redis -p 127.0.0.1:6379:6379 redis:8.0.3
+  docker run --rm --name agent-framework-redis -p 127.0.0.1:6379:6379 docker.io/library/redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0
   ```
 
 For managed services, choose a configuration with the Search/JSON capabilities
@@ -79,7 +80,8 @@ Retry behavior also remains caller-controlled; transcript appends are not
 idempotent if a client replays a write after an ambiguous connection loss.
 
 For vector storage, you may supply a standalone `redis.asyncio.Redis` client using
-`decode_responses=False` and RESP2. Both URL-created and supplied clients must use
+`decode_responses=False` and `protocol=2`. Redis 8 defaults to RESP3, so set
+`protocol=2` explicitly on supplied clients. Both URL-created and supplied clients must use
 strict UTF-8 encoding (`encoding="utf-8"`, `encoding_errors="strict"`, the defaults)
 so Unicode keys and string fields round-trip without lossy conversions.
 Incompatible encoding or database settings are rejected before connecting.

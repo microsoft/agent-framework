@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, cast
@@ -24,6 +25,7 @@ from agent_framework import (
 )
 
 from agent_framework_ag_ui import AgentFrameworkWorkflow
+from agent_framework_ag_ui._message_adapters import agui_messages_to_snapshot_format
 from agent_framework_ag_ui._snapshots import _SNAPSHOT_SCOPE_INPUT_KEY
 from agent_framework_ag_ui._workflow import _CHECKPOINT_REQUEST_OWNER_KEY
 
@@ -335,6 +337,225 @@ async def test_workflow_wrapper_factory_runs_requests_without_responses_when_thr
 
     assert factory_thread_ids == first + second
     assert first != second
+    assert handled == []
+
+
+_RUN_OWNER = {"thread_id": "thread-a", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"}
+_START_RUN = {"messages": [{"role": "user", "content": "start"}], **_RUN_OWNER}
+
+
+def _same_workflow_factory_agent(handled: list[str]) -> AgentFrameworkWorkflow:
+    """Build a wrapper whose factory returns the same workflow for every call."""
+    shared = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    return AgentFrameworkWorkflow(workflow_factory=lambda _thread_id: shared)
+
+
+_NON_OWNING_CALLERS: dict[str, dict[str, Any]] = {
+    "scope-b-thread-a": {"thread_id": "thread-a", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"},
+    "scope-b-thread-b": {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"},
+    "scope-a-thread-b": {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"},
+}
+
+_NON_OWNING_CONTINUATIONS: dict[str, dict[str, Any]] = {
+    "resume-entry": _choice_resume(),
+    "tool-message": _FACTORY_CONTINUATIONS["tool-message"],
+    "cancelled-entry": {"messages": [], "resume": [{"interruptId": "choice", "status": "cancelled"}]},
+}
+
+
+@pytest.mark.parametrize("continuation", list(_NON_OWNING_CONTINUATIONS.values()), ids=list(_NON_OWNING_CONTINUATIONS))
+@pytest.mark.parametrize("caller", list(_NON_OWNING_CALLERS.values()), ids=list(_NON_OWNING_CALLERS))
+async def test_workflow_wrapper_factory_resume_requires_owning_thread(
+    caller: dict[str, Any], continuation: dict[str, Any]
+) -> None:
+    """A pending interrupt is answered only by the scope and thread that raised it."""
+    handled: list[str] = []
+    agent = _same_workflow_factory_agent(handled)
+
+    first = await _run(agent, deepcopy(_START_RUN))
+    assert _interrupts_from_finished([event for event in first if event.type == "RUN_FINISHED"][0])[0]["id"] == "choice"
+
+    refused = await _run(agent, {**deepcopy(continuation), **caller})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    assert not [event for event in refused if event.type.startswith("TEXT_MESSAGE")]
+    assert handled == []
+
+    resumed = await _run(agent, {**_choice_resume(), **_RUN_OWNER})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+@pytest.mark.parametrize("caller", list(_NON_OWNING_CALLERS.values()), ids=list(_NON_OWNING_CALLERS))
+async def test_workflow_wrapper_factory_new_run_leaves_pending_interrupt_unchanged(
+    caller: dict[str, Any],
+) -> None:
+    """A new run on another scope or thread does not change the pending interrupt."""
+    handled: list[str] = []
+    agent = _same_workflow_factory_agent(handled)
+    await _run(agent, deepcopy(_START_RUN))
+
+    events = await _run(agent, {"messages": [{"role": "user", "content": "start"}], **caller})
+    assert not [event for event in events if event.type == "RUN_FINISHED" and "outcome" in event.model_dump()]
+    assert [event.code for event in events if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+
+    resumed = await _run(agent, {**_choice_resume(), **_RUN_OWNER})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+class _GatedRequester(Executor):
+    """Holds a run open until released, then pauses on the stable request id."""
+
+    def __init__(self, started: asyncio.Event, release: asyncio.Event, handled: list[str]) -> None:
+        super().__init__(id="gated_requester")
+        self._started = started
+        self._release = release
+        self._handled = handled
+
+    @handler
+    async def start(self, message: Any, ctx: WorkflowContext[Any, str]) -> None:
+        del message
+        self._started.set()
+        await self._release.wait()
+        await ctx.request_info({"message": "Choose an option"}, dict, request_id="choice")
+
+    @response_handler
+    async def handle_choice(
+        self, original_request: dict[str, Any], response: dict[str, Any], ctx: WorkflowContext[Any, str]
+    ) -> None:
+        del original_request
+        self._handled.append(response["selection"])
+        await ctx.yield_output(f"Chose {response['selection']}")
+
+
+async def test_workflow_wrapper_factory_concurrent_run_is_refused() -> None:
+    """A second request while a run is in progress ends in an error and leaves the pending interrupt unchanged."""
+    handled: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    shared = WorkflowBuilder(start_executor=_GatedRequester(started, release, handled)).build()
+    agent = AgentFrameworkWorkflow(workflow_factory=lambda _thread_id: shared)
+
+    first_task = asyncio.create_task(_run(agent, deepcopy(_START_RUN)))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    second = {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"}
+    for payload in ({**_choice_resume(), **second}, {"messages": [{"role": "user", "content": "start"}], **second}):
+        concurrent = await _run(agent, payload)
+        assert "RUN_ERROR" in [event.type for event in concurrent]
+        assert not [event for event in concurrent if event.type == "RUN_FINISHED"]
+    assert handled == []
+
+    release.set()
+    first = await asyncio.wait_for(first_task, timeout=5)
+    assert _interrupts_from_finished([event for event in first if event.type == "RUN_FINISHED"][0])[0]["id"] == "choice"
+
+    refused = await _run(agent, {**_choice_resume(), **second})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    resumed = await _run(agent, {**_choice_resume(), **_RUN_OWNER})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+async def test_workflow_wrapper_factory_new_workflows_pause_and_resume_per_thread() -> None:
+    """A factory that builds a new workflow per call pauses and resumes for each scope and thread."""
+    handled: list[str] = []
+    agent = AgentFrameworkWorkflow(
+        workflow_factory=lambda _thread_id: WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    )
+    run_owners = [_RUN_OWNER, {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"}]
+
+    for run_owner in run_owners:
+        first = await _run(agent, {"messages": [{"role": "user", "content": "start"}], **run_owner})
+        assert "RUN_ERROR" not in [event.type for event in first]
+    for run_owner in run_owners:
+        resumed = await _run(agent, {**_choice_resume(), **run_owner})
+        assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a", "a"]
+
+
+async def test_workflow_wrapper_factory_restore_then_continue_with_reported_thread_id() -> None:
+    """A continuation that echoes the id reported by a restore without threadId is answered."""
+    storage = InMemoryCheckpointStorage()
+    handled: list[str] = []
+    workflows: list[Workflow] = []
+
+    def build(_thread_id: str) -> Workflow:
+        workflows.append(WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build())
+        return workflows[-1]
+
+    agent = AgentFrameworkWorkflow(workflow_factory=build, checkpoint_storage=storage)
+    scope = {_SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"}
+    await _run(agent, {"messages": [{"role": "user", "content": "start"}], **scope})
+    checkpoint = await _newest_pending_checkpoint(storage, workflows[0])
+    forwarded = {"forwarded_props": {"checkpoint_id": checkpoint.checkpoint_id}}
+
+    restored = await _run(agent, {"messages": [], **forwarded, **scope})
+    reported = _reported_thread_ids(restored)[0]
+
+    refused = await _run(agent, {**_choice_resume(reported), _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    refused = await _run(agent, {**_choice_resume("thread-b"), **scope})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    assert handled == []
+
+    resumed = await _run(agent, {**_choice_resume(reported), **scope})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+async def test_workflow_wrapper_workflow_restore_then_continue_with_reported_thread_id() -> None:
+    """The same restore-then-continue sequence works with workflow=."""
+    storage = InMemoryCheckpointStorage()
+    handled: list[str] = []
+
+    def restart() -> AgentFrameworkWorkflow:
+        workflow = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+        return AgentFrameworkWorkflow(workflow=workflow, checkpoint_storage=storage)
+
+    first = restart()
+    scope = {_SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"}
+    await _run(first, {"messages": [{"role": "user", "content": "start"}], **scope})
+    assert first.workflow is not None
+    checkpoint = await _newest_pending_checkpoint(storage, first.workflow)
+
+    second = restart()
+    restored = await _run(
+        second, {"messages": [], "forwarded_props": {"checkpoint_id": checkpoint.checkpoint_id}, **scope}
+    )
+    reported = _reported_thread_ids(restored)[0]
+
+    refused = await _run(second, {**_choice_resume(reported), _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    assert handled == []
+
+    resumed = await _run(second, {**_choice_resume(reported), **scope})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+async def test_workflow_wrapper_factory_restore_and_continuation_require_owning_thread() -> None:
+    """With one workflow for every call, a continuation or a restore without a resume entry needs the owner."""
+    storage = InMemoryCheckpointStorage()
+    handled: list[str] = []
+    shared = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    agent = AgentFrameworkWorkflow(workflow_factory=lambda _thread_id: shared, checkpoint_storage=storage)
+    other_run = {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"}
+
+    other_workflow = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    await _run(
+        AgentFrameworkWorkflow(workflow=other_workflow, checkpoint_storage=storage),
+        {"messages": [{"role": "user", "content": "start"}], **other_run},
+    )
+    other_checkpoint = await _newest_pending_checkpoint(storage, other_workflow)
+    await _run(agent, deepcopy(_START_RUN))
+
+    continued = await _run(agent, {**_choice_resume("thread-b"), _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"})
+    assert [event.code for event in continued if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    restored = await _run(
+        agent, {"messages": [], "forwarded_props": {"checkpoint_id": other_checkpoint.checkpoint_id}, **other_run}
+    )
+    assert [event.code for event in restored if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_REQUIRED"]
     assert handled == []
 
 
@@ -701,7 +922,7 @@ async def test_workflow_snapshot_preserves_streamed_reasoning() -> None:
 
     # The reasoning really did stream ...
     reasoning_deltas = [
-        event.delta  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        event.delta  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         for event in events
         if event.type == "REASONING_MESSAGE_CONTENT"
     ]
@@ -1043,7 +1264,8 @@ async def test_workflow_hitl_content_reply_survives_snapshot_hydration(workflow_
     hydrated = await _run(agent, {"thread_id": "content-thread", "messages": [], _SNAPSHOT_SCOPE_INPUT_KEY: "scope"})
     replay = next(event for event in hydrated if event.type == "MESSAGES_SNAPSHOT")
     replay_replies = [message for message in replay.messages if message.role == "user" and message.id != "start"]
-    assert [message.model_dump(by_alias=True, exclude_none=True) for message in replay_replies] == user_replies
+    replay_messages = [message.model_dump(by_alias=True, exclude_none=True) for message in replay_replies]
+    assert agui_messages_to_snapshot_format(replay_messages) == user_replies
     assert len(handled) == 1
 
 
@@ -1163,11 +1385,11 @@ async def test_workflow_hitl_resume_dedupes_normalized_current_turn_content(
     hydrated = await _run(agent, {"thread_id": "overlap-thread", "messages": [], _SNAPSHOT_SCOPE_INPUT_KEY: "tenant-a"})
     replay = next(event for event in hydrated if event.type == "MESSAGES_SNAPSHOT")
     replay_users = [
-        message.model_dump(by_alias=True, exclude_none=True)["content"]
-        for message in replay.messages
-        if message.role == "user"
+        message.model_dump(by_alias=True, exclude_none=True) for message in replay.messages if message.role == "user"
     ]
-    assert replay_users == [message["content"] for message in user_messages]
+    assert [message["content"] for message in agui_messages_to_snapshot_format(replay_users)] == [
+        message["content"] for message in user_messages
+    ]
     assert handled == [resume_replies]
 
 

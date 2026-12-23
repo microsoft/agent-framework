@@ -22,7 +22,7 @@ from ag_ui.core import (
     StateSnapshotEvent,
 )
 
-from ._message_adapters import sanitize_legacy_snapshot_media
+from ._message_adapters import _normalize_snapshot_content, sanitize_legacy_snapshot_media
 from ._run_common import _build_run_finished_event
 from ._snapshots import (
     AGUIThreadSnapshot,
@@ -39,7 +39,11 @@ def _event_messages_to_snapshot_dicts(messages: list[Any]) -> list[dict[str, Any
     safe_messages = make_json_safe(messages)
     if not isinstance(safe_messages, list):
         return []
-    return [cast(dict[str, Any], message) for message in safe_messages if isinstance(message, dict)]
+    snapshots = [cast(dict[str, Any], message) for message in safe_messages if isinstance(message, dict)]
+    for message in snapshots:
+        if message.get("role") == "user" and isinstance(message.get("content"), list):
+            message["content"] = _normalize_snapshot_content(message["content"])
+    return snapshots
 
 
 class ThreadSnapshotSession:
