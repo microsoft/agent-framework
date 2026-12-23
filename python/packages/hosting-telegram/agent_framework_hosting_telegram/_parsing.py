@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, cast
+from urllib.parse import unquote
 
 from agent_framework import ChatOptions, Content, Message
 from agent_framework._telemetry import mark_feature_used
@@ -39,8 +40,13 @@ _MEDIA_DEFAULT_MIME_TYPES: dict[str, str] = {
 # Bot API's `bot_command` entity rules.
 _COMMAND_PATTERN = re.compile(r"^/(?P<name>[A-Za-z0-9_]+)(?:@(?P<bot>[A-Za-z0-9_]+))?(?P<rest>.*)$", re.DOTALL)
 
+# Matches the `bot<id>:<secret>` token in Bot API file URLs such as
+# `https://api.telegram.org/file/bot<token>/<file_path>`.
+_BOT_TOKEN_PATTERN = re.compile(r"(?<![A-Za-z0-9])(?:bot)?\d+:[A-Za-z0-9_-]{30,}", re.IGNORECASE)
+_MAX_URL_DECODE_ROUNDS = 5
+
 ResolveFileUrl = Callable[[str], Awaitable[str | None]]
-"""Async callable resolving a Telegram ``file_id`` to a fetchable URL, or ``None``."""
+"""Async callable resolving a Telegram ``file_id`` to a ``data:`` URI or credential-free URL, or ``None``."""
 
 
 def _inner_message(update: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -150,7 +156,7 @@ def telegram_callback_query_id(update: Mapping[str, Any]) -> str | None:
 
 
 def _command_source_text(update: Mapping[str, Any]) -> str | None:
-    """Return the text a leading command should be parsed from."""
+    """Return message text, callback data, or a top-level media caption for command parsing."""
     message = _inner_message(update)
     if message is not None:
         text = message.get("text")
@@ -161,20 +167,28 @@ def _command_source_text(update: Mapping[str, Any]) -> str | None:
         data = callback_query.get("data")
         if isinstance(data, str):
             return data
+    if message is not None:
+        caption = message.get("caption")
+        if isinstance(caption, str):
+            return caption
     return None
 
 
-def telegram_command(update: Mapping[str, Any]) -> str | None:
+def telegram_command(update: Mapping[str, Any], *, bot_username: str | None = None) -> str | None:
     """Parse a leading slash command out of an update, without dispatching it.
 
     Looks at ``message.text`` / ``edited_message.text`` first, then
-    ``callback_query.data``. A bot-suffixed command (``/name@bot args``) is
-    normalized to ``/name args`` since a single Bot API integration only ever
-    serves one bot username. Callers are responsible for matching the
-    returned command name and acting on it.
+    ``callback_query.data``, then ``message.caption`` / ``edited_message.caption``.
+    A bot-suffixed command (``/name@bot args``) is
+    normalized to ``/name args``. When ``bot_username`` is provided, commands
+    addressed to another bot return ``None``. Callers are responsible for
+    matching the returned command name and acting on it.
 
     Args:
         update: A Telegram Bot API ``Update`` object.
+        bot_username: This bot's username, without the leading ``@``. Telegram
+            usernames are matched case-insensitively. Omit to preserve the
+            original parsing behavior.
 
     Returns:
         The normalized command (e.g. ``"/start"`` or ``"/start hello"``), or
@@ -185,6 +199,9 @@ def telegram_command(update: Mapping[str, Any]) -> str | None:
         return None
     match = _COMMAND_PATTERN.match(text)
     if not match:
+        return None
+    command_bot = match.group("bot")
+    if bot_username is not None and command_bot and command_bot.casefold() != bot_username.lstrip("@").casefold():
         return None
     return f"/{match.group('name')}{match.group('rest')}".rstrip()
 
@@ -259,6 +276,34 @@ def telegram_media_file_id(update_or_message: Mapping[str, Any]) -> tuple[str, s
     return None
 
 
+def _contains_bot_token(url: str) -> bool:
+    """Return whether ``url``, or one of its percent-decoded forms, contains a bot token."""
+    candidate = url
+    # Decode repeatedly so a token nested in a percent-encoded query value is still found.
+    for _ in range(_MAX_URL_DECODE_ROUNDS):
+        if _BOT_TOKEN_PATTERN.search(candidate):
+            return True
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            return False
+        candidate = decoded
+    return _BOT_TOKEN_PATTERN.search(candidate) is not None
+
+
+def _reject_bot_token_url(url: str) -> None:
+    """Raise when a resolved media URL carries a Telegram bot token.
+
+    The URL becomes message content, so the model provider, the session store,
+    and telemetry would receive the token. ``data:`` URIs are not checked
+    because their payload is file content, not a credential.
+    """
+    if url[:5].lower() != "data:" and _contains_bot_token(url):
+        raise RuntimeError(
+            "resolve_file_url returned a URL that contains a Telegram bot token. Download the file and return a "
+            "data: URI, or return a URL that does not carry credentials."
+        )
+
+
 async def _contents_from_message(
     message: Mapping[str, Any],
     resolve_file_url: ResolveFileUrl | None,
@@ -278,6 +323,7 @@ async def _contents_from_message(
         file_id, mime_type = media
         resolved_url = await resolve_file_url(file_id) if resolve_file_url is not None else None
         if resolved_url:
+            _reject_bot_token_url(resolved_url)
             contents.append(Content.from_uri(uri=resolved_url, media_type=mime_type))
         elif text_value is None:
             raise ValueError(
@@ -312,9 +358,13 @@ async def telegram_to_run(
 
     Keyword Args:
         resolve_file_url: Optional async callable that resolves a Telegram
-            ``file_id`` (typically via the Bot API's ``getFile``) to a
-            fetchable URL, or ``None`` if it cannot. When omitted, media is
-            ignored and only text/caption is used.
+            ``file_id`` to a ``data:`` URI or a credential-free URL, or
+            ``None`` if it cannot. The value becomes message content, so it
+            reaches the model provider and the session store. Do not return
+            the Bot API file URL (``https://api.telegram.org/file/bot<token>/...``):
+            it carries the bot token. Download the file with ``getFile`` and
+            return a ``data:`` URI instead. When omitted, media is ignored and
+            only text/caption is used.
         stream: Whether the caller intends to run the agent in streaming mode.
 
     Returns:
@@ -323,6 +373,8 @@ async def telegram_to_run(
     Raises:
         ValueError: If the update has no actionable message/callback data, or
             a message has no text, caption, or resolvable media.
+        RuntimeError: If ``resolve_file_url`` returns a URL that contains a
+            Telegram bot token.
     """
     mark_feature_used(FeatureIndex.HOSTING_TELEGRAM)
     message = _inner_message(update)

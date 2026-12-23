@@ -9,6 +9,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.VectorData;
 using Moq;
+using Moq.Protected;
 
 namespace Microsoft.Agents.AI.Memory.UnitTests;
 
@@ -53,6 +54,27 @@ public class ChatHistoryMemoryProviderTests
                 It.IsAny<string>(),
                 It.IsAny<VectorStoreCollectionDefinition>()))
             .Returns(this._vectorStoreCollectionMock.Object);
+    }
+
+    /// <summary>The provider releases the collection once, even if its owner disposes it repeatedly.</summary>
+    [Fact]
+    public void Dispose_ReleasesCollectionExactlyOnceWithoutInitializingIt()
+    {
+        // Arrange
+        this._vectorStoreCollectionMock.Protected().Setup("Dispose", args: [true]);
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "reader" }));
+
+        // Act
+        provider.Dispose();
+        provider.Dispose();
+
+        // Assert
+        this._vectorStoreCollectionMock.Protected().Verify("Dispose", Times.Once(), args: [true]);
+        this._vectorStoreCollectionMock.Verify(collection => collection.EnsureCollectionExistsAsync(It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -136,6 +158,44 @@ public class ChatHistoryMemoryProviderTests
     }
 
     #region InvokedAsync Tests
+
+    /// <summary>Overlapping writes share one collection initialization and neither write is lost.</summary>
+    [Fact]
+    public async Task InvokedAsync_ConcurrentWritesShareCollectionInitializationAsync()
+    {
+        // Arrange
+        var initialize = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        this._vectorStoreCollectionMock
+            .Setup(collection => collection.EnsureCollectionExistsAsync(It.IsAny<CancellationToken>()))
+            .Returns(initialize.Task);
+        this._vectorStoreCollectionMock
+            .Setup(collection => collection.UpsertAsync(It.IsAny<IEnumerable<Dictionary<string, object?>>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "reader" }));
+        var firstContext = new AIContextProvider.InvokedContext(s_mockAgent, new TestAgentSession(), [new ChatMessage(ChatRole.User, "First page")], []);
+        var secondContext = new AIContextProvider.InvokedContext(s_mockAgent, new TestAgentSession(), [new ChatMessage(ChatRole.User, "Second page")], []);
+
+        // Act
+        var first = provider.InvokedAsync(firstContext).AsTask();
+        var second = provider.InvokedAsync(secondContext).AsTask();
+        bool bothWaited = !first.IsCompleted && !second.IsCompleted;
+        initialize.SetResult(true);
+        await Task.WhenAll(first, second);
+
+        // Assert
+        Assert.True(bothWaited, "Neither write should complete before the collection is initialized.");
+        this._vectorStoreCollectionMock.Verify(collection => collection.EnsureCollectionExistsAsync(It.IsAny<CancellationToken>()), Times.Once);
+        this._vectorStoreCollectionMock.Verify(
+            collection => collection.UpsertAsync(It.Is<IEnumerable<Dictionary<string, object?>>>(items => Equals(items.Single()["Content"], "First page")), It.IsAny<CancellationToken>()),
+            Times.Once);
+        this._vectorStoreCollectionMock.Verify(
+            collection => collection.UpsertAsync(It.Is<IEnumerable<Dictionary<string, object?>>>(items => Equals(items.Single()["Content"], "Second page")), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
 
     [Fact]
     public async Task InvokedAsync_UpsertsMessages_ToCollectionAsync()
@@ -253,6 +313,66 @@ public class ChatHistoryMemoryProviderTests
             _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "UID" }),
             loggerFactory: this._loggerFactoryMock.Object);
         var requestMsg = new ChatMessage(ChatRole.User, "request text") { MessageId = "req-1" };
+        var invokedContext = new AIContextProvider.InvokedContext(s_mockAgent, new TestAgentSession(), [requestMsg], []);
+
+        // Act
+        await provider.InvokedAsync(invokedContext, CancellationToken.None);
+
+        // Assert
+        this._loggerMock.Verify(
+            l => l.Log(
+                LogLevel.Error,
+                It.IsAny<EventId>(),
+                It.Is<It.IsAnyType>((v, t) => v.ToString()!.Contains("ChatHistoryMemoryProvider: Failed to add messages to chat history vector store due to error")),
+                It.IsAny<Exception?>(),
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task InvokedAsync_WhenCallerCancels_PropagatesCancellationAsync()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource();
+
+        this._vectorStoreCollectionMock
+            .Setup(c => c.UpsertAsync(It.IsAny<IEnumerable<Dictionary<string, object?>>>(), cts.Token))
+            .Callback(() => cts.Cancel())
+            .ThrowsAsync(new OperationCanceledException(cts.Token));
+
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "UID" }),
+            loggerFactory: this._loggerFactoryMock.Object);
+        var requestMsg = new ChatMessage(ChatRole.User, "request text");
+        var invokedContext = new AIContextProvider.InvokedContext(s_mockAgent, new TestAgentSession(), [requestMsg], []);
+
+        // Act & Assert
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.InvokedAsync(invokedContext, cts.Token).AsTask());
+        Assert.Equal(cts.Token, exception.CancellationToken);
+        this._vectorStoreCollectionMock.Verify(
+            c => c.UpsertAsync(It.IsAny<IEnumerable<Dictionary<string, object?>>>(), cts.Token),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task InvokedAsync_WhenProviderCancelsWithoutCallerCancellation_DoesNotThrowAsync()
+    {
+        // Arrange
+        this._vectorStoreCollectionMock
+            .Setup(c => c.UpsertAsync(It.IsAny<IEnumerable<Dictionary<string, object?>>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new OperationCanceledException("Provider cancelled"));
+
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "UID" }),
+            loggerFactory: this._loggerFactoryMock.Object);
+        var requestMsg = new ChatMessage(ChatRole.User, "request text");
         var invokedContext = new AIContextProvider.InvokedContext(s_mockAgent, new TestAgentSession(), [requestMsg], []);
 
         // Act
@@ -791,6 +911,87 @@ public class ChatHistoryMemoryProviderTests
         Assert.Equal("External message", stored[0]["Content"]);
         Assert.Equal("From history", stored[1]["Content"]);
         Assert.Equal("Response", stored[2]["Content"]);
+    }
+
+    [Fact]
+    public async Task InvokingAsync_WhenCallerCancels_PropagatesCancellationAsync()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource();
+
+        this._vectorStoreCollectionMock
+            .Setup(c => c.SearchAsync(
+                It.IsAny<string>(),
+                It.IsAny<int>(),
+                It.IsAny<VectorSearchOptions<Dictionary<string, object?>>>(),
+                cts.Token))
+            .Callback(() => cts.Cancel())
+            .Throws(new OperationCanceledException(cts.Token));
+
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "UID" }),
+            options: new ChatHistoryMemoryProviderOptions
+            {
+                SearchTime = ChatHistoryMemoryProviderOptions.SearchBehavior.BeforeAIInvoke
+            },
+            loggerFactory: this._loggerFactoryMock.Object);
+
+        var invokingContext = new AIContextProvider.InvokingContext(
+            s_mockAgent,
+            new TestAgentSession(),
+            new AIContext { Messages = [new ChatMessage(ChatRole.User, "What was discussed?")] });
+
+        // Act & Assert
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.InvokingAsync(invokingContext, cts.Token).AsTask());
+        Assert.Equal(cts.Token, exception.CancellationToken);
+        this._vectorStoreCollectionMock.Verify(
+            c => c.SearchAsync(
+                It.IsAny<string>(),
+                It.IsAny<int>(),
+                It.IsAny<VectorSearchOptions<Dictionary<string, object?>>>(),
+                cts.Token),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task InvokingAsync_WhenProviderCancelsWithoutCallerCancellation_DoesNotThrowAsync()
+    {
+        // Arrange
+        this._vectorStoreCollectionMock
+            .Setup(c => c.SearchAsync(
+                It.IsAny<string>(),
+                It.IsAny<int>(),
+                It.IsAny<VectorSearchOptions<Dictionary<string, object?>>>(),
+                It.IsAny<CancellationToken>()))
+            .Throws(new OperationCanceledException("Provider cancelled"));
+
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "UID" }),
+            options: new ChatHistoryMemoryProviderOptions
+            {
+                SearchTime = ChatHistoryMemoryProviderOptions.SearchBehavior.BeforeAIInvoke
+            },
+            loggerFactory: this._loggerFactoryMock.Object);
+
+        var invokingContext = new AIContextProvider.InvokingContext(
+            s_mockAgent,
+            new TestAgentSession(),
+            new AIContext { Messages = [new ChatMessage(ChatRole.User, "What was discussed?")] });
+
+        // Act
+        var aiContext = await provider.InvokingAsync(invokingContext, CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(aiContext.Messages);
+        Assert.Single(aiContext.Messages);
+        Assert.Equal("What was discussed?", aiContext.Messages.Single().Text);
     }
 
     #endregion

@@ -1,23 +1,36 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+"""Share Foundry hosting state, identity, consent, and request contracts across protocol hosts."""
+
+from __future__ import annotations
+
+import importlib
 import importlib.metadata
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
-    from ._invocations import InvocationsHostServer
-    from ._responses import ResponsesHostServer
-    from ._state_store import (
+    from ._agents_shared import (
         AgentSessionStoreProvider,
-        CheckpointStoreProvider,
-        ContextScopedStoreProvider,
         FoundryAgentSessionStore,
-        FoundryCheckpointStore,
-        FoundryFunctionApprovalStore,
-        FunctionApprovalStore,
-        FunctionApprovalStoreProvider,
+        ParsedHostedAgentRequest,
+    )
+    from ._consent import (
+        DEFAULT_OAUTH_CONSENT_ORIGINS,
+    )
+    from ._shared import (
+        DEFAULT_ALLOWED_URI_SCHEMES,
+        AgentSessionConflictError,
+        ContextScopedStoreProvider,
+        FoundryRequestScope,
+        InvalidHostedRequest,
         StoreProvider,
     )
-    from ._toolbox import FoundryToolbox
+    from ._workflows_shared import (
+        CheckpointStoreProvider,
+        FoundryCheckpointStore,
+        WorkflowSource,
+        WorkflowTurn,
+    )
 
 try:
     __version__ = importlib.metadata.version(__name__)
@@ -25,33 +38,37 @@ except importlib.metadata.PackageNotFoundError:
     __version__ = "0.0.0"
 
 _LAZY_EXPORTS: Final[dict[str, str]] = {
-    "AgentSessionStoreProvider": "._state_store",
-    "CheckpointStoreProvider": "._state_store",
-    "ContextScopedStoreProvider": "._state_store",
-    "FoundryAgentSessionStore": "._state_store",
-    "FoundryCheckpointStore": "._state_store",
-    "FoundryFunctionApprovalStore": "._state_store",
-    "FoundryToolbox": "._toolbox",
-    "FunctionApprovalStore": "._state_store",
-    "FunctionApprovalStoreProvider": "._state_store",
-    "InvocationsHostServer": "._invocations",
-    "ResponsesHostServer": "._responses",
-    "StoreProvider": "._state_store",
+    "AgentSessionConflictError": "._shared",
+    "AgentSessionStoreProvider": "._agents_shared",
+    "CheckpointStoreProvider": "._workflows_shared",
+    "ContextScopedStoreProvider": "._shared",
+    "DEFAULT_ALLOWED_URI_SCHEMES": "._shared",
+    "DEFAULT_OAUTH_CONSENT_ORIGINS": "._consent",
+    "FoundryAgentSessionStore": "._agents_shared",
+    "FoundryCheckpointStore": "._workflows_shared",
+    "FoundryRequestScope": "._shared",
+    "InvalidHostedRequest": "._shared",
+    "ParsedHostedAgentRequest": "._agents_shared",
+    "StoreProvider": "._shared",
+    "WorkflowSource": "._workflows_shared",
+    "WorkflowTurn": "._workflows_shared",
 }
 
 __all__ = [
+    "DEFAULT_ALLOWED_URI_SCHEMES",
+    "DEFAULT_OAUTH_CONSENT_ORIGINS",
+    "AgentSessionConflictError",
     "AgentSessionStoreProvider",
     "CheckpointStoreProvider",
     "ContextScopedStoreProvider",
     "FoundryAgentSessionStore",
     "FoundryCheckpointStore",
-    "FoundryFunctionApprovalStore",
-    "FoundryToolbox",
-    "FunctionApprovalStore",
-    "FunctionApprovalStoreProvider",
-    "InvocationsHostServer",
-    "ResponsesHostServer",
+    "FoundryRequestScope",
+    "InvalidHostedRequest",
+    "ParsedHostedAgentRequest",
     "StoreProvider",
+    "WorkflowSource",
+    "WorkflowTurn",
 ]
 
 

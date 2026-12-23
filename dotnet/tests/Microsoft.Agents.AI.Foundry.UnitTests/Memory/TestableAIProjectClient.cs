@@ -2,6 +2,7 @@
 
 using System;
 using System.ClientModel.Primitives;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -88,20 +89,23 @@ internal sealed class MockHttpMessageHandler : HttpMessageHandler
         this._searchMemoriesResponse = searchMemoriesResponse ?? """{"memories":[]}""";
         this._updateMemoriesResponse = updateMemoriesResponse ?? """{"update_id":"test-update-id","status":"queued"}""";
         this._searchStatusCode = searchStatusCode ?? HttpStatusCode.OK;
-        this._updateStatusCode = updateStatusCode ?? HttpStatusCode.OK;
-        this._deleteStatusCode = deleteStatusCode ?? HttpStatusCode.NoContent;
-        this._createStoreStatusCode = createStoreStatusCode ?? HttpStatusCode.Created;
+        this._updateStatusCode = updateStatusCode ?? HttpStatusCode.Accepted;
+        this._deleteStatusCode = deleteStatusCode ?? HttpStatusCode.OK;
+        this._createStoreStatusCode = createStoreStatusCode ?? HttpStatusCode.OK;
         this._getStoreStatusCode = getStoreStatusCode ?? HttpStatusCode.NotFound;
     }
 
     public string? LastRequestUri { get; private set; }
     public string? LastRequestBody { get; private set; }
     public HttpMethod? LastRequestMethod { get; private set; }
+    public Action<CancellationToken>? OnSend { get; set; }
+    public Queue<string> UpdateResultResponses { get; } = new();
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         this.LastRequestUri = request.RequestUri?.ToString();
         this.LastRequestMethod = request.Method;
+        this.OnSend?.Invoke(cancellationToken);
 
         if (request.Content != null)
         {
@@ -115,27 +119,34 @@ internal sealed class MockHttpMessageHandler : HttpMessageHandler
         string path = request.RequestUri?.AbsolutePath ?? "";
 
         // Route based on path and method
-        if (path.Contains("/memory-stores/") && path.Contains("/search") && request.Method == HttpMethod.Post)
+        if (path.Contains("/memory_stores/") && path.Contains(":search_memories") && request.Method == HttpMethod.Post)
         {
             return CreateResponse(this._searchStatusCode, this._searchMemoriesResponse);
         }
 
-        if (path.Contains("/memory-stores/") && path.Contains("/memories") && request.Method == HttpMethod.Post)
+        if (path.Contains("/memory_stores/") && path.EndsWith(":update_memories", StringComparison.Ordinal) && request.Method == HttpMethod.Post)
         {
             return CreateResponse(this._updateStatusCode, this._updateMemoriesResponse);
         }
 
-        if (path.Contains("/memory-stores/") && path.Contains("/scopes") && request.Method == HttpMethod.Delete)
+        if (path.Contains("/memory_stores/") && path.EndsWith(":delete_scope", StringComparison.Ordinal) && request.Method == HttpMethod.Post)
         {
-            return CreateResponse(this._deleteStatusCode, "");
+            return CreateResponse(this._deleteStatusCode, """{"object":"memory_store.scope.deleted","name":"test-store","scope":"test-scope","deleted":true}""");
         }
 
-        if (path.Contains("/memory-stores") && request.Method == HttpMethod.Post)
+        if (path.EndsWith("/memory_stores", StringComparison.Ordinal) && request.Method == HttpMethod.Post)
         {
             return CreateResponse(this._createStoreStatusCode, """{"name":"test-store","status":"active"}""");
         }
 
-        if (path.Contains("/memory-stores/") && request.Method == HttpMethod.Get)
+        if (path.Contains("/memory_stores/") && path.Contains("/updates/") && request.Method == HttpMethod.Get)
+        {
+            return this.UpdateResultResponses.Count > 0
+                ? CreateResponse(HttpStatusCode.OK, this.UpdateResultResponses.Dequeue())
+                : CreateResponse(HttpStatusCode.NotFound, "{}");
+        }
+
+        if (path.Contains("/memory_stores/") && request.Method == HttpMethod.Get)
         {
             return CreateResponse(this._getStoreStatusCode, """{"name":"test-store","status":"active"}""");
         }

@@ -7,7 +7,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// <summary>
 /// Options for configuring <see cref="ClaimsIdentityAgentIsolationKeyProvider"/>.
 /// </summary>
-public class ClaimsIdentityAgentIsolationKeyProviderOptions
+public sealed class ClaimsIdentityAgentIsolationKeyProviderOptions
 {
     /// <summary>
     /// Gets or sets the claim type to extract from the user's identity to isolate agent-owned resources.

@@ -4,6 +4,7 @@ using System.ClientModel.Primitives;
 using System.ComponentModel;
 using AGUIServer;
 using Azure.Identity;
+using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Hosting;
 using Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
 using Microsoft.Extensions.AI;
@@ -32,35 +33,69 @@ IChatClient chatClient = new OpenAIClient(
     .GetResponsesClient()
     .AsIChatClientWithStoredOutputDisabled(model: deploymentName);
 
+builder.Services.AddChatClient(chatClient);
+
 // WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
+// make sure to also register an IsolationKeyProvider to scope sessions by principal in multi-user
 // deployments, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
+//
+// This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication
+// and enforce endpoint authorization, for example with MapAGUIServer(...).RequireAuthorization().
+// For claims-based isolation of persisted sessions, call builder.Services.AddHttpContextAccessor()
+// and builder.Services.UseClaimsBasedAgentIsolation(), using a claim that uniquely identifies each caller.
+// See the AG-UI samples README's "Security considerations" for configuration and client requirements.
+
+// Server tools that the agent can execute.
+[Description("Get the current UTC time.")]
+static DateTimeOffset GetCurrentTime()
+{
+    return DateTimeOffset.UtcNow;
+}
+
+[Description("Gets the forecast for a specific location and date")]
+static ServerWeatherForecastResponse GetServerWeatherForecast(ServerWeatherForecastRequest request)
+{
+    return new ServerWeatherForecastResponse
+    {
+        Summary = "Sunny",
+        TemperatureC = 25,
+        Date = request.Date,
+    };
+}
 
 // Register the agent with the host and configure it to use an in-memory session store
 // so that conversation state is maintained across requests. In production, you may want to use a persistent session store.
 builder
-    .AddAIAgent(AgentName, "You are a helpful assistant.", chatClient)
-    .WithAITools(
-        new HostedWebSearchTool(),
-        AIFunctionFactory.Create(
-            () => DateTimeOffset.UtcNow,
-            name: "get_current_time",
-            description: "Get the current UTC time."),
-        AIFunctionFactory.Create(
-            ([Description("The weather forecast request")] ServerWeatherForecastRequest request) =>
-            {
-                return new ServerWeatherForecastResponse()
-                {
-                    Summary = "Sunny",
-                    TemperatureC = 25,
-                    Date = request.Date
-                };
-            },
-            name: "get_server_weather_forecast",
-            description: "Gets the forecast for a specific location and date",
-            AGUIServerSerializerContext.Default.Options))
-    .WithInMemorySessionStore();
+    .AddChatClientAgent(AgentName, new ChatClientAgentOptions
+    {
+        // Client tools are declarations on the server. If the model requests client and server tools
+        // in the same response, the function-invocation loop returns both calls without executing them.
+        // Bypassing keeps the non-approval-required server calls in the server session and initially
+        // exposes only the client calls. The client executes them and sends each result with its
+        // original call ID in a continuation request for the same thread. On that next request,
+        // the server executes the stored calls rather than trusting calls replayed in client-supplied history.
+        // The executed server calls and their matching results then appear in the continuation stream
+        // as completed history, not as requests for the client to execute those server tools.
+        // WithInMemorySessionStore below is required to retain those calls between HTTP requests;
+        // without a session store, the deferred calls are lost when the client continues the run.
+        EnableInvocableFunctionBypassing = true,
+        ChatOptions = new ChatOptions
+        {
+            Instructions = "You are a helpful assistant.",
+            Tools =
+            [
+                new HostedWebSearchTool(),
+                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time"),
+                AIFunctionFactory.Create(GetServerWeatherForecast, name: "get_server_weather_forecast", serializerOptions: AGUIServerSerializerContext.Default.Options),
+            ],
+        },
+    })
+    // By default, the session store requires an isolation key and rejects every request without one. This sample is a
+    // single-user local demo with no IsolationKeyProvider, so it allows requests without a key. Once a provider is
+    // registered (see the warning above), its keys still keep each caller's sessions separate. For multi-user hosting,
+    // remove AllowMissingIsolationKey so requests without a key are rejected.
+    .WithInMemorySessionStore(configureIsolation: o => o.AllowMissingIsolationKey = true);
 
 WebApplication app = builder.Build();
 

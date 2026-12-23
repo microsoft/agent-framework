@@ -1,8 +1,9 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import asyncio
+import logging
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterator
 from typing import Any, cast
 
 import pytest
@@ -11,7 +12,9 @@ from agent_framework import (
     Agent,
     AgentContext,
     AgentMiddleware,
+    AgentResponse,
     AgentResponseUpdate,
+    AgentSession,
     ChatContext,
     ChatMiddleware,
     ChatResponse,
@@ -26,6 +29,7 @@ from agent_framework import (
     MiddlewareFailure,
     MiddlewareTermination,
     MiddlewareType,
+    ResponseStream,
     SupportsChatGetResponse,
     agent_middleware,
     chat_middleware,
@@ -49,6 +53,44 @@ class _IterableAgentMiddleware(AgentMiddleware):
 
 class TestChatAgentClassBasedMiddleware:
     """Test cases for class-based middleware integration with Agent."""
+
+    async def test_agent_run_returns_termination_result(self) -> None:
+        client = MockBaseChatClient()
+        expected = AgentResponse(messages=[Message(role="assistant", contents=["terminated response"])])
+
+        class TerminatingMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                raise MiddlewareTermination(result=expected)
+
+        agent = Agent(client=client, middleware=[TerminatingMiddleware()])
+        response = await agent.run("hi")
+
+        assert isinstance(response, AgentResponse)
+        assert response.text == "terminated response"
+        assert client.call_count == 0
+
+    async def test_agent_run_returns_termination_stream(self) -> None:
+        client = MockBaseChatClient()
+
+        async def updates() -> AsyncIterable[AgentResponseUpdate]:
+            yield AgentResponseUpdate(contents=[Content.from_text("terminated stream")])
+
+        expected = ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        class TerminatingMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                raise MiddlewareTermination(result=expected)
+
+        agent = Agent(client=client, middleware=[TerminatingMiddleware()])
+        stream = agent.run("hi", stream=True)
+        streamed_updates = [update async for update in stream]
+        final_response = await stream.get_final_response()
+
+        assert [update.text for update in streamed_updates] == ["terminated stream"]
+        assert all(isinstance(update, AgentResponseUpdate) for update in streamed_updates)
+        assert isinstance(final_response, AgentResponse)
+        assert final_response.text == "terminated stream"
+        assert client.call_count == 0
 
     async def test_class_based_agent_middleware_with_chat_agent(self, client: SupportsChatGetResponse) -> None:
         """Test class-based agent middleware with Agent."""
@@ -194,7 +236,7 @@ class TestChatAgentFunctionBasedMiddleware:
                 execution_order.append("middleware_before")
                 await call_next()
                 execution_order.append("middleware_after")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Create Agent with terminating middleware
         middleware = PostTerminationMiddleware()
@@ -231,7 +273,7 @@ class TestChatAgentFunctionBasedMiddleware:
                 call_next: Callable[[], Awaitable[None]],
             ) -> None:
                 execution_order.append("middleware_before")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
                 # We call next() but since terminate=True, subsequent middleware and handler should not execute
                 await call_next()
                 execution_order.append("middleware_after")
@@ -251,7 +293,7 @@ class TestChatAgentFunctionBasedMiddleware:
                 execution_order.append("middleware_before")
                 await call_next()
                 execution_order.append("middleware_after")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         Agent(client=client, middleware=[PostTerminationFunctionMiddleware()], tools=[])  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
 
@@ -348,7 +390,7 @@ class TestChatAgentStreamingMiddleware:
             updates.append(update)
 
         # Verify streaming response
-        assert len(updates) == 2
+        assert len([update for update in updates if update.contents]) == 2
         assert updates[0].text == "Streaming"
         assert updates[1].text == " response"
         assert client.call_count == 1
@@ -384,6 +426,115 @@ class TestChatAgentStreamingMiddleware:
 
         # Verify flags: [non-streaming, streaming]
         assert streaming_flags == [False, True]
+
+    async def test_result_gate_without_buffer_logs_warning(
+        self, client: "MockChatClient", caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A result gate on an unbuffered streamed run logs a fail-open warning."""
+
+        class ResultGateMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                if context.stream:
+                    context.stream_result_gates_after.append(lambda result: None)
+                await call_next()
+
+        agent = Agent(client=client, middleware=[ResultGateMiddleware()])  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
+        client.streaming_responses = [
+            [ChatResponseUpdate(contents=[Content.from_text(text="chunk")], role="assistant")]
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="agent_framework._middleware"):
+            async for _ in agent.run([Message(role="user", contents=["test message"])], stream=True):
+                pass
+
+        assert any("stream_buffer_updates" in record.message for record in caplog.records)
+
+    async def test_result_gate_with_buffer_logs_no_warning(
+        self, client: "MockChatClient", caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A result gate on a buffered streamed run blocks as documented, so no warning."""
+
+        class BufferedResultGateMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                if context.stream:
+                    context.stream_buffer_updates = True
+                    context.stream_result_gates_after.append(lambda result: None)
+                await call_next()
+
+        agent = Agent(client=client, middleware=[BufferedResultGateMiddleware()])  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
+        client.streaming_responses = [
+            [ChatResponseUpdate(contents=[Content.from_text(text="chunk")], role="assistant")]
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="agent_framework._middleware"):
+            updates = [
+                update async for update in agent.run([Message(role="user", contents=["test message"])], stream=True)
+            ]
+
+        assert not any("stream_buffer_updates" in record.message for record in caplog.records)
+        assert updates
+
+    async def test_result_gate_attached_directly_to_stream_logs_warning(
+        self, client: "MockChatClient", caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A gate a middleware attaches straight to the final stream is detected too."""
+
+        class DirectGateMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                await call_next()
+                if isinstance(context.result, ResponseStream):
+                    context.result.with_result_gate(lambda result: None)
+
+        agent = Agent(client=client, middleware=[DirectGateMiddleware()])  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
+        client.streaming_responses = [
+            [ChatResponseUpdate(contents=[Content.from_text(text="chunk")], role="assistant")]
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="agent_framework._middleware"):
+            async for _ in agent.run([Message(role="user", contents=["test message"])], stream=True):
+                pass
+
+        assert any("stream_buffer_updates" in record.message for record in caplog.records)
+
+    async def test_direct_stream_gate_with_direct_buffer_logs_no_warning(
+        self, client: "MockChatClient", caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Buffering enabled directly on the stream satisfies the gates, so no warning."""
+
+        class DirectBufferedGateMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                await call_next()
+                if isinstance(context.result, ResponseStream):
+                    context.result.with_result_gate(lambda result: None)
+                    context.result.buffer_updates()
+
+        agent = Agent(client=client, middleware=[DirectBufferedGateMiddleware()])  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
+        client.streaming_responses = [
+            [ChatResponseUpdate(contents=[Content.from_text(text="chunk")], role="assistant")]
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="agent_framework._middleware"):
+            updates = [
+                update async for update in agent.run([Message(role="user", contents=["test message"])], stream=True)
+            ]
+
+        assert not any("stream_buffer_updates" in record.message for record in caplog.records)
+        assert updates
+
+    async def test_no_result_gate_logs_no_warning(
+        self, client: "MockChatClient", caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A plain streamed run without gates stays quiet."""
+        agent = Agent(client=client)  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
+        client.streaming_responses = [
+            [ChatResponseUpdate(contents=[Content.from_text(text="chunk")], role="assistant")]
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="agent_framework._middleware"):
+            async for _ in agent.run([Message(role="user", contents=["test message"])], stream=True):
+                pass
+
+        assert not any("stream_buffer_updates" in record.message for record in caplog.records)
 
 
 class TestChatAgentMultipleMiddlewareOrdering:
@@ -835,7 +986,7 @@ class TestChatAgentFunctionMiddlewareWithTools:
 
         # Execute the agent with custom parameters passed as kwargs
         messages = [Message(role="user", contents=["test message"])]
-        response = await agent.run(messages, options={"additional_function_arguments": {"custom_param": "test_value"}})  # type: ignore[call-overload, typeddict-unknown-key, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-key, no-matching-overload]
+        response = await agent.run(messages, options={"additional_function_arguments": {"custom_param": "test_value"}})  # type: ignore[call-overload, typeddict-unknown-key, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[unknown-typed-dict-constructor-key, no-matching-overload]
 
         # Verify response
         assert response is not None
@@ -936,7 +1087,7 @@ class TestChatAgentFunctionMiddlewareWithTools:
                 "tenant_id": "from-kwargs",
             },
             options={  # type: ignore[typeddict-unknown-key]
-                "additional_function_arguments": {  # ty: ignore[invalid-key]
+                "additional_function_arguments": {  # ty: ignore[unknown-typed-dict-constructor-key]
                     "user_id": "from-options",
                     "extra_key": "only-in-options",
                 }
@@ -1314,7 +1465,7 @@ class TestRunLevelMiddleware:
             updates.append(update)
 
         # Verify streaming responsecod
-        assert len(updates) == 2
+        assert len([update for update in updates if update.contents]) == 2
         assert updates[0].text == "Stream"
         assert updates[1].text == " response"
 
@@ -1486,7 +1637,7 @@ class TestMiddlewareDecoratorLogic:
             ]
         )
         final_response = ChatResponse(messages=[Message(role="assistant", contents=["Final response"])])
-        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Should work without errors
         agent = Agent(
@@ -1557,7 +1708,7 @@ class TestMiddlewareDecoratorLogic:
             ]
         )
         final_response = ChatResponse(messages=[Message(role="assistant", contents=["Final response"])])
-        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Should work - relies on decorator
         agent = Agent(
@@ -1613,7 +1764,7 @@ class TestMiddlewareDecoratorLogic:
             ]
         )
         final_response = ChatResponse(messages=[Message(role="assistant", contents=["Final response"])])
-        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Should work - relies on type annotations
         agent = Agent(
@@ -1772,14 +1923,15 @@ class TestChatAgentSessionBehavior:
         second_after = thread_states[3]
         assert second_after["before_next"] is False
         assert second_after["messages_count"] == 1  # Input messages unchanged
-        assert second_after["thread_count"] == 3  # Previous history (2) + current input (1)
+        assert second_after["thread_count"] == 4  # Both runs persist their input and response.
         assert second_after["messages_text"] == ["second message"]
-        # Thread should contain: first input + first response + second input
-        assert "first message" in second_after["thread_messages_text"]
-        assert "second message" in second_after["thread_messages_text"]
-        # "test response" should only appear once since the duplicate was correctly filtered
-        response_count = sum(1 for text in second_after["thread_messages_text"] if "test response" in text)
-        assert response_count == 1
+        # Repeated response text remains attached to each run, in conversation order.
+        assert second_after["thread_messages_text"] == [
+            "first message",
+            "test response",
+            "second message",
+            "test response",
+        ]
 
 
 class TestChatAgentChatMiddleware:
@@ -1878,7 +2030,7 @@ class TestChatAgentChatMiddleware:
                 messages=[Message(role="assistant", contents=["MiddlewareTypes overridden response"])],
                 response_id="middleware-response-123",
             )
-            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Create Agent with response-overriding middleware
         client = MockBaseChatClient()
@@ -2007,7 +2159,7 @@ class TestChatAgentChatMiddleware:
                 execution_order.append("middleware_before")
                 await call_next()
                 execution_order.append("middleware_after")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Create Agent with terminating middleware
         client = MockBaseChatClient()
@@ -2274,7 +2426,7 @@ class TestChatAgentChatMiddleware:
         messages = [Message(role="user", contents=["test message"])]
         response = await agent.run(  # type: ignore[call-overload, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
             messages,
-            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-key]
+            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[unknown-typed-dict-constructor-key]
         )
 
         # Verify response
@@ -2475,6 +2627,114 @@ class TestMiddlewareFailure:
         # The tool ran once, but its result never fed another model iteration.
         assert executed == ["Seattle"]
         assert chat_client_base.call_count == 1
+
+    async def test_retry_uses_recorded_result_without_reexecuting_tool(
+        self, chat_client_base: "MockBaseChatClient"
+    ) -> None:
+        calls: list[str] = []
+
+        def tool_impl(location: str) -> str:
+            calls.append(location)
+            return "ran"
+
+        tracked_tool = FunctionTool(func=tool_impl, name="sample_tool_function", approval_mode="never_require")
+
+        class FailAfterToolResult(ChatMiddleware):
+            provider_calls = 0
+            fail_once = True
+
+            async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                self.provider_calls += 1
+                if self.provider_calls == 2 and self.fail_once:
+                    self.fail_once = False
+                    raise MiddlewareFailure("model failed after tool execution")
+                await call_next()
+
+        provider = InMemoryHistoryProvider()
+        session = AgentSession()
+        chat_client_base.run_responses = [
+            _tool_call_response(),
+            ChatResponse(messages=[Message(role="assistant", contents=["Recovered"])]),
+        ]
+        agent = Agent(
+            client=chat_client_base,
+            context_providers=[provider],
+            middleware=[FailAfterToolResult()],
+            tools=[tracked_tool],
+        )
+
+        with pytest.raises(MiddlewareFailure, match="model failed after tool execution"):
+            await agent.run("get the weather", session=session)
+
+        assert calls == ["Seattle"]
+        assert session.state[provider.source_id].get("messages") is None
+        assert "_pending_function_settlement" in session.state
+
+        response = await agent.run(session=session)
+
+        assert response.text == "Recovered"
+        assert calls == ["Seattle"]
+        assert "_pending_function_settlement" not in session.state
+        history = session.state[provider.source_id]["messages"]
+        assert [message.role for message in history] == ["user", "assistant", "tool", "assistant"]
+        assert any(
+            content.type == "function_result" and content.result == "ran"
+            for message in history
+            for content in message.contents
+        )
+
+    async def test_sequential_failure_keeps_prior_tool_result(self, chat_client_base: "MockBaseChatClient") -> None:
+        calls: list[str] = []
+
+        @tool(name="completed_tool", approval_mode="never_require")
+        def completed_tool() -> str:
+            calls.append("completed")
+            return "real result"
+
+        @tool(name="failing_tool", approval_mode="never_require")
+        def failing_tool() -> str:
+            calls.append("failed")
+            raise MiddlewareFailure("stop after first tool")
+
+        chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        chat_client_base.run_responses = [
+            ChatResponse(
+                messages=Message(
+                    role="assistant",
+                    contents=[
+                        Content.from_function_call(call_id="call_completed", name="completed_tool", arguments="{}"),
+                        Content.from_function_call(call_id="call_failed", name="failing_tool", arguments="{}"),
+                    ],
+                )
+            )
+        ]
+        session = AgentSession()
+        agent = Agent(
+            client=chat_client_base,
+            context_providers=[InMemoryHistoryProvider()],
+            tools=[completed_tool, failing_tool],
+        )
+
+        with pytest.raises(MiddlewareFailure, match="stop after first tool"):
+            await agent.run("run both tools", session=session)
+
+        assert calls == ["completed", "failed"]
+        record = session.state["_pending_function_settlement"]
+        results = [
+            content
+            for run in record["runs"]
+            for raw_message in run["messages"]
+            for content in Message.from_dict(raw_message).contents
+            if content.type == "function_result"
+        ]
+        assert [(result.call_id, result.result, result.exception) for result in results] == [
+            ("call_completed", "real result", None),
+            (
+                "call_failed",
+                "Error: Tool execution was aborted by middleware before a result was produced.",
+                "FunctionInvocationError",
+            ),
+        ]
 
     async def test_failure_cause_chain_reaches_caller(self, chat_client_base: "MockBaseChatClient") -> None:
         class Enforcement(FunctionMiddleware):
@@ -2711,8 +2971,6 @@ class TestMiddlewareFailure:
         error ``function_result`` per dangling call (``tool_choice="none"``) and
         discards the settlement response; the run still fails.
         """
-        from agent_framework import AgentSession
-
         requests: list[dict[str, Any]] = []
 
         class Recorder(ChatMiddleware):
@@ -2755,6 +3013,83 @@ class TestMiddlewareFailure:
         ]
         assert [result.call_id for result in settlement_results] == ["call_1"]
         assert settlement_results[0].exception == "MiddlewareFailure"
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+    async def test_failure_settles_completed_real_result_on_service_conversation(
+        self, chat_client_base: "MockBaseChatClient", streaming: bool
+    ) -> None:
+        """A result produced before a fatal middleware signal is sent to service history unchanged."""
+        from agent_framework import AgentSession
+
+        requests: list[dict[str, Any]] = []
+        executions: list[str] = []
+
+        class Recorder(ChatMiddleware):
+            async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                requests.append({
+                    "messages": list(context.messages),
+                    "tool_choice": (context.options or {}).get("tool_choice"),
+                })
+                await call_next()
+
+        class FailAfterTool(FunctionMiddleware):
+            async def process(
+                self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]
+            ) -> None:
+                await call_next()
+                raise MiddlewareFailure("result rejected")
+
+        def successful_tool(location: str) -> str:
+            executions.append(location)
+            return "real result"
+
+        tool = FunctionTool(func=successful_tool, name="sample_tool_function", approval_mode="never_require")
+        tool_turn = _tool_call_response()
+        tool_turn.conversation_id = "conv_456"
+        if streaming:
+            chat_client_base.streaming_responses = [
+                [
+                    ChatResponseUpdate(
+                        role="assistant",
+                        contents=[
+                            Content.from_function_call(
+                                call_id="call_1",
+                                name="sample_tool_function",
+                                arguments='{"location": "Seattle"}',
+                            )
+                        ],
+                        conversation_id="conv_456",
+                    )
+                ]
+            ]
+        else:
+            chat_client_base.run_responses = [tool_turn]
+        chat_client_base.run_responses.append(
+            ChatResponse(messages=[Message(role="assistant", contents=["settled"])], conversation_id="conv_456")
+        )
+        session = AgentSession()
+        agent = Agent(client=chat_client_base, middleware=[FailAfterTool(), Recorder()], tools=[tool])
+
+        with pytest.raises(MiddlewareFailure, match="result rejected"):
+            if streaming:
+                async for _ in agent.run("get the weather", session=session, stream=True):
+                    pass
+            else:
+                await agent.run("get the weather", session=session)
+
+        assert executions == ["Seattle"]
+        assert len(requests) == 2
+        settlement = requests[1]
+        assert settlement["tool_choice"] == "none"
+        results = [
+            content
+            for message in settlement["messages"]
+            for content in message.contents
+            if content.type == "function_result"
+        ]
+        assert [(result.call_id, result.result, result.exception) for result in results] == [
+            ("call_1", "real result", None)
+        ]
 
     async def test_failure_settles_service_conversation_streaming(self, chat_client_base: "MockBaseChatClient") -> None:
         """The streaming loop settles a service-managed conversation the same way."""
