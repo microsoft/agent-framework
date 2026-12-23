@@ -57,7 +57,8 @@ class AppAgentExecutor(AgentExecutor):
             await updater.start_work()
             run = self.adapter.a2a_to_run(context.message, stream=True)
             agent = await self.adapter.state.get_target()
-            # Demo-only key: the outer server must authenticate and authorize these protocol IDs for multi-user use.
+            # Demo-only key: the client chooses these protocol IDs. For multi-user use, authenticate the caller in
+            # the outer server and use agent_framework_hosting.scoped_session_key(principal, ...) as the key.
             session_id = f"a2a:{context.tenant}:{context.context_id}"
             session = await self.adapter.state.get_or_create_session(session_id)
             if not run["stream"]:

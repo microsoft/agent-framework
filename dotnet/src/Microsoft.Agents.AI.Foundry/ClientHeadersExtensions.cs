@@ -130,7 +130,7 @@ public static class ClientHeadersExtensions
             // Silent no-op when the service is unavailable (non-OpenAI providers).
             if (innerAgent.GetService<OpenAIRequestPolicies>() is { } policies)
             {
-                OpenAIRequestPoliciesReflection.AddPolicyIfMissing(
+                OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
                     policies,
                     ClientHeadersPolicy.Instance,
                     System.ClientModel.Primitives.PipelinePosition.PerCall);
