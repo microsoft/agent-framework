@@ -521,5 +521,26 @@ public sealed class ChatMessageExtensionsTests
         Assert.Equal("Test content", result.Text);
     }
 
+    [Fact]
+    public void WithAgentRequestMessageSource_DoesNotMutateOriginalAdditionalProperties()
+    {
+        // Arrange
+        ChatMessage message = new(ChatRole.User, "Hello")
+        {
+            AdditionalProperties = new AdditionalPropertiesDictionary { ["traceId"] = "trace-1" },
+        };
+
+        // Act
+        ChatMessage result = message.WithAgentRequestMessageSource(AgentRequestMessageSourceType.ChatHistory, "HistoryId");
+
+        // Assert
+        Assert.NotSame(message, result);
+        Assert.NotSame(message.AdditionalProperties, result.AdditionalProperties);
+        Assert.Equal(AgentRequestMessageSourceType.External, message.GetAgentRequestMessageSourceType());
+        Assert.False(message.AdditionalProperties.ContainsKey(AgentRequestMessageSourceAttribution.AdditionalPropertiesKey));
+        Assert.Equal(AgentRequestMessageSourceType.ChatHistory, result.GetAgentRequestMessageSourceType());
+        Assert.Equal("trace-1", result.AdditionalProperties?["traceId"]);
+    }
+
     #endregion
 }
