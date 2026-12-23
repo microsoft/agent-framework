@@ -24,10 +24,11 @@ dotnet run
 ```
 
 The agent asks the tool to calculate an order total with tax. The tool returns
-the execution status and result, including standard output and errors. HTTP
-failures are surfaced to the agent's function invocation pipeline. Each execution
-is limited to 30 seconds with a bounded output stream; the HTTP client allows
-additional time for transport and pool startup.
+the execution status and result, including standard output and errors. If the pool
+rejects the request or can't be reached, the status says so. Session and operation
+identifiers are never returned to the model. Each execution is limited to 30 seconds
+with a bounded output stream; the HTTP client allows additional time for transport
+and pool startup.
 
 ## Session ownership and lifecycle
 
@@ -37,7 +38,8 @@ model supplies only code, not the endpoint or session identifier. For a multi-us
 host, bind a separate tool/session identifier to each authorized conversation.
 Do not share a session across unrelated users.
 
-Use only a trusted pool management endpoint. Configure the pool's network access
+The sample sends an access token to the pool endpoint, so it accepts only hosts
+under `dynamicsessions.io`. Configure the pool's network access
 for your workload and do not pass application credentials or confidential data
 into generated code. This example uses interactive developer authentication;
 deployed applications should use an identity configured for their host.
