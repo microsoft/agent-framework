@@ -3133,6 +3133,34 @@ async def test_executor_activity_ids_are_scoped_to_run(terminal_type: str) -> No
     )
 
 
+async def test_executor_activity_content_is_id_and_status() -> None:
+    """Executor activity content carries the executor id and status, not event data."""
+
+    class ActivityWorkflow:
+        def run(self, **kwargs: Any) -> AsyncIterator[Any]:
+            async def stream() -> AsyncIterator[Any]:
+                for executor_id in ("first", "second"):
+                    yield SimpleNamespace(type="executor_invoked", executor_id=executor_id, data=["message for second"])
+                    yield SimpleNamespace(type="executor_completed", executor_id=executor_id, data=["first result"])
+
+            return stream()
+
+    events = [
+        event
+        async for event in run_workflow_stream(
+            {"messages": [{"role": "user", "content": "go"}]}, cast(Any, ActivityWorkflow())
+        )
+    ]
+
+    activities = [event for event in events if isinstance(event, ActivitySnapshotEvent)]
+    assert [event.content for event in activities] == [
+        {"executor_id": "first", "status": "in_progress"},
+        {"executor_id": "first", "status": "completed"},
+        {"executor_id": "second", "status": "in_progress"},
+        {"executor_id": "second", "status": "completed"},
+    ]
+
+
 async def test_executor_activity_ids_do_not_collide_with_delimiters() -> None:
     """Unrestricted run and executor IDs must not alias another pair."""
 
