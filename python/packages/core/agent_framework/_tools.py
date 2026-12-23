@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -115,6 +116,399 @@ _TOOL_APPROVAL_STATE_KEY: Final[str] = "tool_approval"
 _APPROVAL_SESSION_IS_AUTHORITATIVE_KEY: Final[str] = "_approval_session_is_authoritative"
 _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY: Final[str] = "_parent_tool_approval_source_ids"
 _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY: Final[str] = "_parent_service_session_state_keys"
+_PENDING_FUNCTION_SETTLEMENT_STATE_KEY: Final[str] = "_pending_function_settlement"
+_FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY: Final[str] = "_function_run_input_messages"
+_FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY: Final[str] = "_function_recovery_enabled"
+
+
+def _load_pending_function_settlement(session: AgentSession | None) -> dict[str, Any] | None:
+    """Return a validated pending function-settlement record from the session."""
+    if session is None:
+        return None
+    raw_record = session.state.get(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
+    if raw_record is None:
+        return None
+    record = cast(dict[str, Any], raw_record) if isinstance(raw_record, dict) else {}
+    runs = record.get("runs")
+    if (
+        not isinstance(runs, list)
+        or not runs
+        or not all(
+            isinstance(run, dict)
+            and isinstance(cast(dict[str, Any], run).get("input_messages"), list)
+            and isinstance(cast(dict[str, Any], run).get("messages"), list)
+            and isinstance(request_keys := cast(dict[str, Any], run).get("request_keys"), list)
+            and all(isinstance(key, str) for key in cast(list[Any], request_keys))
+            for run in cast(list[Any], runs)
+        )
+    ):
+        raise RuntimeError("The session contains an invalid pending function-settlement record.")
+    return record
+
+
+def _message_from_state(value: Any) -> Message:
+    """Restore a Message from session state, whether it is still serialized or the session codec already rebuilt it."""
+    from ._types import Message
+
+    if isinstance(value, Message):
+        value = value.to_dict()
+    if isinstance(value, Mapping):
+        return Message.from_dict(dict(cast(Mapping[str, Any], value)))
+    raise RuntimeError("The session contains an invalid message in its pending function-settlement record.")
+
+
+_TOOL_CONTROL_CONTENT_TYPES: Final[tuple[str, ...]] = ("function_approval_response", "function_result")
+
+
+def _repeatable_input_key(message: Message, content: Content) -> str | None:
+    """Return a comparable digest for plain input content, or ``None`` for content a retry is not matched on.
+
+    A digest keeps user text and payloads out of a second place in the session state.
+    """
+    if content.type not in ("text", "data", "uri"):
+        return None
+    fields = {name: value for name, value in content.to_dict().items() if name != "additional_properties"}
+    payload = json.dumps([message.role, message.author_name, fields], sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _repeatable_input_keys(messages: Iterable[Message]) -> list[str]:
+    """Return the digests of the plain content that a retry of ``messages`` would repeat."""
+    return [
+        key
+        for message in messages
+        for content in message.contents
+        if (key := _repeatable_input_key(message, content)) is not None
+    ]
+
+
+class _ReplacedRunInput(list["Message"]):
+    """Keep provider-processed messages for replay, but match retries against the caller's original input."""
+
+    def __init__(self, messages: Sequence[Message], request_keys: list[str]) -> None:
+        super().__init__(messages)
+        self.request_keys = request_keys
+
+
+def _restore_pending_function_settlement_messages(
+    record: Mapping[str, Any],
+) -> list[Message]:
+    """Restore the record's messages in chronological order: each failed run's input, then its transcript.
+
+    A replay phase answers calls that an earlier run already stored, so its transcript starts with their results.
+    Providers reject any other message between a call and its result, so input that carries only tool controls
+    (approval decisions, Host results) stays ahead of those results and the rest of the input follows them.
+    """
+    restored: list[Message] = []
+    for run in cast(list[Mapping[str, Any]], record["runs"]):
+        inputs = [_message_from_state(raw_message) for raw_message in cast(list[Any], run["input_messages"])]
+        transcript = [_message_from_state(raw_message) for raw_message in cast(list[Any], run["messages"])]
+        replayed = 0
+        while replayed < len(transcript) and transcript[replayed].role == "tool":
+            replayed += 1
+        if not replayed:
+            restored.extend([*inputs, *transcript])
+            continue
+        controls_only = [
+            all(content.type in _TOOL_CONTROL_CONTENT_TYPES for content in message.contents) for message in inputs
+        ]
+        restored.extend(message for message, only in zip(inputs, controls_only, strict=True) if only)
+        restored.extend(transcript[:replayed])
+        restored.extend(message for message, only in zip(inputs, controls_only, strict=True) if not only)
+        restored.extend(transcript[replayed:])
+    return restored
+
+
+def _pending_function_settlement_results_are_present(
+    session: AgentSession | None,
+    messages: Sequence[Message],
+) -> bool:
+    """Return whether every retained result is present in the history just persisted."""
+    record = _load_pending_function_settlement(session)
+    if record is None:
+        return False
+    expected = [
+        content.to_dict()
+        for message in _restore_pending_function_settlement_messages(record)
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    if not expected:
+        return False
+    available = [
+        content.to_dict() for message in messages for content in message.contents if content.type == "function_result"
+    ]
+    for result in expected:
+        try:
+            available.remove(result)
+        except ValueError:
+            return False
+    return True
+
+
+def _clear_pending_function_settlement(session: AgentSession | None) -> None:
+    """Clear recovery only after its results have reached their history owner."""
+    if session is not None:
+        session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+
+
+def _commit_pending_function_settlement(session: AgentSession | None) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Mark everything recorded so far, and the running request's input, as saved by a per-service-call write.
+
+    The run continues after the write, so a later tool batch can record new results. Those must not bring the input
+    back, or a retry would repeat messages that history already holds. The record keeps one empty segment with the
+    running request's keys: later results join it without input, and a retry still drops the repeated request. The
+    run's end removes the record if no later result joined it.
+    """
+    record = _load_pending_function_settlement(session)
+    if session is None or record is None:
+        return
+    request_keys = record.get("next_request_keys")
+    if request_keys is None:
+        request_keys = cast(list[Mapping[str, Any]], record["runs"])[-1]["request_keys"]
+    session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = {
+        "runs": [{"input_messages": [], "request_keys": list(request_keys), "messages": []}],
+        "run_inputs_added": True,
+    }
+
+
+def _drop_committed_function_settlement(session: AgentSession | None) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Remove a record that holds no results when its run ends; history already holds everything it covered."""
+    record = _load_pending_function_settlement(session)
+    if session is None or record is None:
+        return
+    if not any(
+        content.type == "function_result"
+        for message in _restore_pending_function_settlement_messages(record)
+        for content in message.contents
+    ):
+        _clear_pending_function_settlement(session)
+
+
+def _filter_pending_settlement_replays(  # pyright: ignore[reportUnusedFunction]
+    messages: Sequence[Message], record: Mapping[str, Any]
+) -> list[Message]:
+    """Remove input that the record already holds, so retrying an interrupted run does not apply it twice.
+
+    A record represents the results it produced and the interrupted run's own input. A verbatim retry therefore
+    drops its tool outputs and approval decisions, and each plain message content (text, data, uri) that the most
+    recent failed run's request held. Without the second part, a model that sees the request twice may repeat the
+    tool call. Only the most recent request is matched: text from an older run that the caller sends again on
+    purpose is new input. A caller that replays the whole exchange also sends the calls of the recorded results.
+    Those calls are dropped with their results, because the record or the stored history already holds them, and a
+    call kept without its result is one the provider rejects.
+    """
+    recovered_results = [
+        content
+        for message in _restore_pending_function_settlement_messages(record)
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    recovered_ids = {content.id for content in recovered_results if content.id is not None}
+    recovered_call_ids = {content.call_id for content in recovered_results if content.call_id is not None}
+    recorded_input = Counter(cast(list[str], cast(list[Mapping[str, Any]], record["runs"])[-1]["request_keys"]))
+    filtered: list[Message] = []
+    dropped = False
+    for message in messages:
+        contents: list[Content] = []
+        for content in message.contents:
+            response_call = content.function_call if content.type == "function_approval_response" else None
+            call_id = response_call.call_id if response_call is not None else content.call_id
+            occurrence_id = response_call.id if response_call is not None else content.id
+            is_replay = content.type in ("function_result", "function_approval_response", "function_call") and (
+                occurrence_id in recovered_ids or call_id in recovered_call_ids
+            )
+            repeat_key = _repeatable_input_key(message, content)
+            is_repeat = repeat_key is not None and recorded_input[repeat_key] > 0
+            if is_repeat and repeat_key is not None:
+                recorded_input[repeat_key] -= 1
+            if is_replay or is_repeat:
+                dropped = True
+            else:
+                contents.append(content)
+        if contents:
+            filtered.append(message if len(contents) == len(message.contents) else copy.copy(message))
+            if filtered[-1] is not message:
+                filtered[-1].contents = contents
+    if dropped:
+        logger.info("Ignored replayed input already held by the session's pending function-settlement record.")
+    return filtered
+
+
+def _completed_results_of(failure: BaseException) -> list[tuple[Content, Sequence[Content]]]:
+    """Return the completed ``(call, results)`` pairs a fail-closed abort carries; other exceptions carry none."""
+    from ._middleware import MiddlewareFailure
+
+    if isinstance(failure, MiddlewareFailure):
+        # A subclass may skip MiddlewareFailure.__init__, so the list may not exist yet.
+        return getattr(failure, "_completed_function_results", [])
+    return []
+
+
+def _retain_completed_results(failure: BaseException, completed: Iterable[tuple[Content, Sequence[Content]]]) -> None:
+    """Attach completed ``(call, results)`` pairs to a fail-closed abort so recovery keeps their real results."""
+    from ._middleware import MiddlewareFailure
+
+    if isinstance(failure, MiddlewareFailure):
+        vars(failure).setdefault("_completed_function_results", []).extend(completed)
+
+
+def _record_pending_function_settlement(
+    session: AgentSession | None,
+    *,
+    input_messages: Sequence[Message],
+    transcript_messages: Sequence[Message],
+) -> None:
+    """Persist completed local function results until the enclosing run commits."""
+    if session is None or not any(
+        content.type == "function_result" for message in transcript_messages for content in message.contents
+    ):
+        return
+    record = _load_pending_function_settlement(session)
+    if record is None:
+        record = cast(dict[str, Any], {"runs": [], "run_inputs_added": False})
+    if not record.get("run_inputs_added") or not record["runs"]:
+        # One segment per failed run keeps its input ahead of its own transcript, so a second failure does not
+        # reorder the first run's tool exchange behind the second run's input. The segment also remembers the
+        # run's whole request, including the part a retry filter dropped, so the next retry matches it in full.
+        stashed_keys = record.pop("next_request_keys", None)
+        if stashed_keys is None and isinstance(input_messages, _ReplacedRunInput):
+            stashed_keys = input_messages.request_keys
+        record["runs"].append({
+            "input_messages": [message.to_dict() for message in input_messages],
+            "request_keys": _repeatable_input_keys(input_messages) if stashed_keys is None else stashed_keys,
+            "messages": [],
+        })
+        record["run_inputs_added"] = True
+    record["runs"][-1]["messages"].extend(message.to_dict() for message in transcript_messages)
+    # Attached last, so the session never holds a record without a run.
+    session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = record
+
+
+def _pair_calls_with_results(
+    function_calls: Sequence[Content],
+    completed_function_results: Sequence[tuple[Content, Sequence[Content]]],
+    *,
+    error_result: str,
+    error_exception: str,
+) -> tuple[list[Content], list[Content]]:
+    """Pair every call of an aborted batch with the results that its tool already produced.
+
+    A completed result group belongs to the call it ran for. Match by occurrence id first, then by ``call_id``, so
+    repeated call ids stay apart. One group serves one call. A call without a group gets one error result.
+    Approval-response wrappers are unwrapped to their underlying call.
+
+    Returns:
+        The underlying calls and their results, both in call order.
+    """
+    from ._types import Content
+
+    unused = [
+        (completed_call, results)
+        for completed_call, group in completed_function_results
+        if (results := [copy.copy(content) for content in group if content.type == "function_result"])
+    ]
+    calls_with_ids: list[tuple[Content, str]] = []
+    for function_call in function_calls:
+        call = _underlying_function_call(function_call)
+        if call.type == "function_call" and call.call_id is not None:
+            calls_with_ids.append((call, call.call_id))
+    result_groups: list[list[Content] | None] = [None] * len(calls_with_ids)
+
+    # Reserve every exact occurrence match before the call_id fallback. Otherwise an earlier id-less call could
+    # consume a result that belongs to a later call with a known occurrence id.
+    for call_index, (call, _) in enumerate(calls_with_ids):
+        if call.id is None:
+            continue
+        slot = next((i for i, (done, _) in enumerate(unused) if done.id == call.id), None)
+        if slot is not None:
+            result_groups[call_index] = unused.pop(slot)[1]
+
+    for call_index, (call, call_id) in enumerate(calls_with_ids):
+        if result_groups[call_index] is not None:
+            continue
+        slot = next(
+            (
+                i
+                for i, (done, _) in enumerate(unused)
+                if done.call_id == call_id and (call.id is None or done.id is None)
+            ),
+            None,
+        )
+        if slot is not None:
+            result_groups[call_index] = unused.pop(slot)[1]
+
+    results: list[Content] = []
+    for (call, call_id), group in zip(calls_with_ids, result_groups, strict=True):
+        if group is not None:
+            results.extend(group)
+        else:
+            results.append(
+                Content.from_function_result(
+                    call_id=call_id,
+                    id=call.id,
+                    result=error_result,
+                    exception=error_exception,
+                    additional_properties=call.additional_properties,
+                )
+            )
+    return [call for call, _ in calls_with_ids], results
+
+
+async def _abort_function_batch(
+    failure: BaseException,
+    function_calls: Sequence[Content],
+    *,
+    session: AgentSession | None,
+    recovery_input_messages: Sequence[Message],
+    recovery_enabled: bool,
+    settle: Callable[[Sequence[Content]], Awaitable[None]] | None,
+    replay: bool,
+    assistant_messages: Sequence[Message] = (),
+) -> None:
+    """Keep what a fail-closed abort leaves behind, so the session stays usable and the caller can retry.
+
+    Every call of the batch gets the real result that its tool already produced, or one error result. With local
+    history, the results go into the session's settlement record. On a service-managed conversation, ``settle`` sends
+    them to the service. The caller re-raises ``failure`` afterwards.
+
+    ``replay`` marks the phases that re-run calls from an earlier turn. Their assistant message is already stored,
+    and no model request has carried this run's input to the service. Results in that input, such as a Host's answers
+    to the other half of a mixed batch, go to the service with the rest, or those calls stay open.
+    """
+    from ._types import Message
+
+    is_unknown_call = isinstance(failure, _UnknownFunctionCallError)
+    calls, results = _pair_calls_with_results(
+        function_calls,
+        _completed_results_of(failure),
+        error_result=(
+            f"Error: Tool execution was aborted before a result was produced. {failure.args[0]}"
+            if is_unknown_call
+            else "Error: Tool execution was aborted by middleware before a result was produced."
+        ),
+        error_exception="KeyError" if is_unknown_call else "MiddlewareFailure",
+    )
+    if not calls:
+        return
+    if recovery_enabled:
+        record = [Message(role="tool", contents=results)]
+        if not replay:
+            assistant_transcript = [copy.copy(message) for message in assistant_messages if message.role == "assistant"]
+            if assistant_transcript:
+                record[:0] = assistant_transcript
+            else:
+                record.insert(0, Message(role="assistant", contents=[copy.copy(call) for call in calls]))
+        _record_pending_function_settlement(session, input_messages=recovery_input_messages, transcript_messages=record)
+    if settle is not None:
+        answered = {result.call_id for result in results}
+        input_results = [
+            content
+            for message in (recovery_input_messages if replay else ())
+            for content in message.contents
+            if content.type == "function_result" and content.call_id not in answered
+        ]
+        await settle([*input_results, *results])
 
 
 def _has_authoritative_approval_session(invocation_session: AgentSession | None) -> bool:
@@ -2424,6 +2818,23 @@ def _finalize_function_result(
     return function_result
 
 
+def _termination_result(call: Content, result: Any, context: FunctionInvocationContext | None = None) -> Content:
+    """Keep terminal results and pause controls intact; ordinary content is the payload of this call's result."""
+    from ._types import Content
+
+    if isinstance(result, Content):
+        if result.type in ("function_result", "function_approval_request") or result.user_input_request:
+            return result
+        result = [result]
+    return _finalize_function_result(
+        call_id=call.call_id,  # type: ignore[arg-type]
+        id=call.id,
+        result=result,
+        base_additional_properties=call.additional_properties,
+        context=context,
+    )
+
+
 async def _auto_invoke_function(
     function_call_content: Content,
     custom_args: dict[str, Any] | None = None,
@@ -2539,7 +2950,7 @@ async def _auto_invoke_function(
         or bool((approval_response.additional_properties or {}).get("_approval_exemption_only"))
     )
 
-    from ._middleware import FunctionInvocationContext, MiddlewareFailure
+    from ._middleware import FunctionInvocationContext, MiddlewareFailure, MiddlewareTermination
 
     if middleware_pipeline is None or not middleware_pipeline.has_middlewares:
         # No middleware - execute directly
@@ -2582,9 +2993,9 @@ async def _auto_invoke_function(
                 base_additional_properties=function_call_content.additional_properties,
                 context=direct_context,
             )
-        except (MiddlewareFailure, UserInputRequiredException):
-            # Explicit control-flow signals escape the loop; only ordinary exceptions
-            # are absorbed into tool-error results below.
+        except (MiddlewareFailure, MiddlewareTermination, UserInputRequiredException):
+            # Explicit control-flow signals escape the loop, with or without function middleware; only ordinary
+            # exceptions are absorbed into tool-error results below.
             raise
         except _FunctionArgumentValidationError as exc:
             return _function_argument_validation_error_result(function_call_content, exc, config)
@@ -2670,8 +3081,6 @@ async def _auto_invoke_function(
             ),
         )
 
-    from ._middleware import MiddlewareTermination
-
     # MiddlewareTermination bubbles up to signal loop termination
     try:
         function_result = await middleware_pipeline.execute(
@@ -2701,24 +3110,8 @@ async def _auto_invoke_function(
                     "Function arguments changed after approval.",
                     result=_replacement_approval_request(function_call_content, exc.arguments, tool),
                 ) from exc
-        # Re-raise to signal loop termination, but first capture any result set by middleware
         if middleware_context.result is not None:
-            # Pass through function_approval_request directly (e.g., from security policy middleware)
-            # so the approval flow in _handle_function_call_results activates correctly.
-            if (
-                isinstance(middleware_context.result, Content)
-                and middleware_context.result.type == "function_approval_request"
-            ):
-                term_exc.result = middleware_context.result
-            else:
-                # Store result in exception for caller to extract
-                term_exc.result = _finalize_function_result(
-                    call_id=call_id,
-                    id=function_call_content.id,
-                    result=middleware_context.result,
-                    base_additional_properties=function_call_content.additional_properties,
-                    context=middleware_context,
-                )
+            term_exc.result = _termination_result(function_call_content, middleware_context.result, middleware_context)
         raise
     except _FunctionArgumentsChangedAfterApproval as exc:
         raise MiddlewareTermination(
@@ -2727,10 +3120,21 @@ async def _auto_invoke_function(
         ) from exc
     except _FunctionArgumentValidationError as exc:
         return _function_argument_validation_error_result(function_call_content, exc, config, middleware_context)
-    except (MiddlewareFailure, UserInputRequiredException):
+    except MiddlewareFailure as exc:
         # MiddlewareFailure is the loop's explicit fail-closed escape: middleware that
         # must abort the run (enforcement layers, guardrails) raises it instead of
         # relying on the tool-error conversion below, and it propagates to the caller.
+        if middleware_context.result is not None:
+            result = _finalize_function_result(
+                call_id=call_id,
+                id=function_call_content.id,
+                result=middleware_context.result,
+                base_additional_properties=function_call_content.additional_properties,
+                context=middleware_context,
+            )
+            _retain_completed_results(exc, [(function_call_content, [result])])
+        raise
+    except UserInputRequiredException:
         raise
     except Exception as exc:
         return _function_execution_error_result(function_call_content, tool.name, exc, config, middleware_context)
@@ -2758,6 +3162,18 @@ def _underlying_function_call(content: Content) -> Content:
     if content.type == "function_approval_response" and content.function_call is not None:
         return content.function_call
     return content
+
+
+def _rejection_result(function_call: Content, *, id: str | None) -> Content:
+    """Build the terminal result that answers a call whose approval the caller rejected."""
+    from ._types import _APPROVAL_REJECTION_RESULT_KEY, Content  # pyright: ignore[reportPrivateUsage]
+
+    return Content.from_function_result(
+        call_id=function_call.call_id,  # type: ignore[arg-type]
+        id=id,
+        result="Error: Tool call invocation was rejected by user.",
+        additional_properties={**function_call.additional_properties, _APPROVAL_REJECTION_RESULT_KEY: True},
+    )
 
 
 def _as_user_input_pause(function_call: Content) -> Content:
@@ -2812,16 +3228,7 @@ async def _execute_single_function_call(
             )
         return [result], False
     except MiddlewareTermination as exc:
-        if isinstance(exc.result, Content):
-            return [exc.result], True
-        source_function_call = _underlying_function_call(function_call)
-        return [
-            Content.from_function_result(
-                call_id=source_function_call.call_id,  # type: ignore[arg-type]
-                id=source_function_call.id,
-                result=exc.result,
-            )
-        ], True
+        return [_termination_result(source_function_call, exc.result)], True
     except UserInputRequiredException as exc:
         source_function_call = _underlying_function_call(function_call)
         call_id = source_function_call.call_id
@@ -2990,20 +3397,29 @@ async def _try_execute_function_call_groups(
             execution_tasks = [create_execution_task(function_call) for function_call in function_calls_to_execute]
             try:
                 return list(await asyncio.gather(*execution_tasks))
-            except BaseException:
+            except BaseException as exc:
                 # A loud escape from one call (e.g. MiddlewareFailure aborting the run
                 # fail-closed) fails the whole batch: cancel in-flight siblings and wait for
                 # them so no new tool work starts after the loop is abandoned. Cancellation
                 # is cooperative — a synchronous tool body already running in a worker thread
-                # (asyncio.to_thread) cannot be interrupted and may complete its side effects,
-                # but its result is discarded with the batch and never reaches the transcript,
-                # the model, or history.
+                # (asyncio.to_thread) cannot be interrupted and may complete its side effects.
                 for task in execution_tasks:
                     task.cancel()
-                await asyncio.gather(*execution_tasks, return_exceptions=True)
+                settled_results = await asyncio.gather(*execution_tasks, return_exceptions=True)
+                for function_call, result in zip(function_calls_to_execute, settled_results):
+                    if isinstance(result, BaseException):
+                        if result is not exc:
+                            _retain_completed_results(exc, _completed_results_of(result))
+                    else:
+                        _retain_completed_results(exc, [(function_call, result[0])])
                 raise
         for function_call in function_calls_to_execute:
-            execution_results.append(await create_execution_task(function_call))
+            try:
+                execution_results.append(await create_execution_task(function_call))
+            except BaseException as exc:
+                for completed_call, (contents, _) in zip(function_calls_to_execute, execution_results):
+                    _retain_completed_results(exc, [(completed_call, contents)])
+                raise
         return execution_results
 
     if requires_approval:
@@ -3719,6 +4135,43 @@ def _drop_unrecorded_local_approval_responses(messages: list[Message], settled_r
     return dropped
 
 
+def _has_pending_request_for_response(pending: Mapping[str, Content], response: Content) -> bool:
+    """Return whether a pending approval request exists for the call that ``response`` answers.
+
+    A request counts when it has the response's id, its function-call occurrence id, or its provider ``call_id``.
+    """
+    call_id = response.function_call.call_id if response.function_call is not None else None
+    return any(
+        request_id == response.id
+        or (
+            request.function_call is not None
+            and (
+                (response.id is not None and request.function_call.id == response.id)
+                or (call_id is not None and request.function_call.call_id == call_id)
+            )
+        )
+        for request_id, request in pending.items()
+    )
+
+
+def _responses_answered_by_a_later_result(messages: Sequence[Message]) -> set[int]:
+    """Pick the approval responses that a later terminal result for their call answers.
+
+    That order is a completed exchange, such as the decision a retry restores ahead of its results. A response that
+    arrives after its result is a late replay instead.
+    """
+    open_responses: dict[str, list[Content]] = {}
+    answered: set[int] = set()
+    for message in messages:
+        for content in message.contents:
+            if content.type == "function_approval_response":
+                if content.function_call is not None and content.function_call.call_id is not None:
+                    open_responses.setdefault(content.function_call.call_id, []).append(content)
+            elif content.type == "function_result" and content.call_id in open_responses:
+                answered.update(id(response) for response in open_responses.pop(content.call_id))
+    return answered
+
+
 def _bind_approval_responses_to_pending_requests(
     messages: list[Message],
     invocation_session: AgentSession | None,
@@ -3733,6 +4186,7 @@ def _bind_approval_responses_to_pending_requests(
     filtered_messages: list[Message] = []
     bound_response_ids: set[int] = set()
     claimed_request_ids: set[str] = set()
+    answered_response_ids = _responses_answered_by_a_later_result(messages)
     for message in messages:
         filtered_contents: list[Content] = []
         for content in message.contents:
@@ -3747,10 +4201,22 @@ def _bind_approval_responses_to_pending_requests(
             if rebound is None:
                 if staged_response_ids and id(content) in staged_response_ids:
                     continue
+                has_pending_request = _has_pending_request_for_response(
+                    _load_pending_approval_requests(invocation_session), content
+                )
+                if id(content) in answered_response_ids and not has_pending_request:
+                    continue
+                outcome = (
+                    "the pending request was retained for retry"
+                    if has_pending_request
+                    else "no pending approval request remains for it, because it was already answered or this "
+                    "session never issued it"
+                )
                 logger.warning(
                     "Ignored an approval response with id %r because it did not match the active approval "
-                    "occurrence identity; the pending request was retained for retry.",
+                    "occurrence identity; %s.",
                     content.id,
+                    outcome,
                 )
                 continue
             request_id = rebound.additional_properties.get(_APPROVAL_REQUEST_ID_KEY)
@@ -4844,6 +5310,110 @@ def _derive_stateless_approval_response_order(
     return order
 
 
+_APPROVAL_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"function_approval_request", "function_approval_response"})
+_PLAIN_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"text", "data", "uri"})
+
+
+def _layout_kind(message: Message) -> Literal["call", "result", "approval", "plain", "other"]:
+    """Classify a message by what a provider sees of it, for ``_keep_results_behind_their_calls``."""
+    types = {content.type for content in message.contents}
+    if "function_call" in types:
+        return "call"
+    if types == {"function_result"}:
+        return "result"
+    if types <= _APPROVAL_CONTENT_TYPES:
+        # Providers drop approval contents, so a message that holds only those does not separate anything.
+        return "approval"
+    if types <= _PLAIN_CONTENT_TYPES | _APPROVAL_CONTENT_TYPES:
+        return "plain"
+    return "other"
+
+
+def _keep_results_behind_their_calls(messages: list[Message]) -> None:
+    """Reorder the model input so that no plain message sits between a tool call and its result.
+
+    Providers such as Chat Completions and Anthropic reject any message between a call and its result. A turn that
+    carries user text next to an approval decision or a Host result produces that order, and stored history keeps it,
+    so every later turn would fail. This pass moves such a result message up, directly behind the message that holds
+    its call. It only reorders the list: it never edits a message, never touches stored history, and leaves a valid
+    order as it is. A result message stays where it is when one of its results has no open call, when it shares its
+    message with other content, or when content other than plain text (reasoning, hosted tool items) sits between it
+    and its call. The pass must not raise: approved tools have already run when it is called.
+    """
+    kinds = [_layout_kind(message) for message in messages]
+    open_calls: dict[str, list[int]] = {}
+    anchors: dict[int, int] = {}
+    unpaired: set[int] = set()
+    for index, message in enumerate(messages):
+        for content in message.contents:
+            if content.call_id is None:
+                continue
+            if content.type == "function_call":
+                open_calls.setdefault(content.call_id, []).append(index)
+            elif content.type == "function_result" and kinds[index] == "result":
+                # The nearest call wins, so a stale call that never got a result does not take a later result.
+                if calls := open_calls.get(content.call_id):
+                    anchors[index] = max(anchors.get(index, -1), calls.pop())
+                else:
+                    unpaired.add(index)
+
+    insert_before: dict[int, list[int]] = {}
+    for index, anchor in anchors.items():
+        if index in unpaired:
+            continue
+        between = range(anchor + 1, index)
+        if any(kinds[position] == "other" for position in between):
+            continue
+        if (gap := next((position for position in between if kinds[position] == "plain"), None)) is not None:
+            insert_before.setdefault(gap, []).append(index)
+    if not insert_before:
+        return
+
+    moved = {index for indexes in insert_before.values() for index in indexes}
+    reordered: list[Message] = []
+    for index, message in enumerate(messages):
+        reordered.extend(messages[moved_index] for moved_index in sorted(insert_before.get(index, ())))
+        if index not in moved:
+            reordered.append(message)
+    messages[:] = reordered
+    logger.debug("Moved %d tool result message(s) directly behind their calls.", len(moved))
+
+
+def _drop_answered_approval_requests(messages: list[Message]) -> None:
+    """Remove local approval requests that no longer wait for a decision from the model input.
+
+    A retry restores the results of a failed run behind a history that still holds the request they answer, after the
+    history filter has run. Providers ignore such a request or, like Anthropic, turn its message into an empty one
+    between a call and its result. This applies the history filter's rule to the whole input. A request that still
+    waits for a decision stays, and so does a hosted one, which is provider protocol data.
+    """
+    from ._sessions import _approval_controls_to_keep  # pyright: ignore[reportPrivateUsage]
+
+    keep = _approval_controls_to_keep(messages)
+    answered = {
+        id(content)
+        for message in messages
+        for content in message.contents
+        if content.type == "function_approval_request"
+        and not _is_hosted_tool_approval(content)
+        and id(content) not in keep
+    }
+    if not answered:
+        return
+    cleaned: list[Message] = []
+    for message in messages:
+        contents = [content for content in message.contents if id(content) not in answered]
+        if not contents:
+            continue
+        if len(contents) == len(message.contents):
+            cleaned.append(message)
+        else:
+            trimmed = copy.copy(message)
+            trimmed.contents = contents
+            cleaned.append(trimmed)
+    messages[:] = cleaned
+
+
 def _remove_unanswered_approval_batches_from_model_input(messages: list[Message]) -> None:
     pending_requests = _collect_unanswered_approval_requests(messages)
     if not pending_requests:
@@ -4961,8 +5531,6 @@ def _replace_approval_contents_with_results(
     Returns:
         The terminal contents produced while resolving the approval responses, in response order.
     """
-    from ._types import _APPROVAL_REJECTION_RESULT_KEY, Content  # pyright: ignore[reportPrivateUsage]
-
     result_groups_by_call_id: dict[str, deque[list[Content]]] = {}
     for result_group in approved_function_result_groups:
         call_id = next(
@@ -5084,14 +5652,9 @@ def _replace_approval_contents_with_results(
                     replacements = call_result_groups.popleft() if call_result_groups else None
                 else:
                     replacements = [
-                        Content.from_function_result(
-                            call_id=call_id,
+                        _rejection_result(
+                            content.function_call,
                             id=occurrence.function_call.id if occurrence is not None else content.function_call.id,
-                            result="Error: Tool call invocation was rejected by user.",
-                            additional_properties={
-                                **content.function_call.additional_properties,
-                                _APPROVAL_REJECTION_RESULT_KEY: True,
-                            },
                         )
                     ]
                 if not replacements:
@@ -5155,6 +5718,22 @@ def _replace_approval_contents_with_results(
     return resolved_contents
 
 
+def _ensure_function_call_identity(item: Content) -> tuple[str, str]:
+    """Assign the same occurrence and correlation IDs before either persistence or execution."""
+    if item.id is None:
+        item.id = _generate_function_call_occurrence_id()
+    if not item.call_id:
+        item.call_id = item.id
+        warnings.warn(
+            "An actionable function_call had an empty call_id. Agent Framework used its generated "
+            "Content.id for local correlation. Providers should supply and preserve their service call_id; "
+            "this fallback will be removed in a future release.",
+            FutureWarning,
+            stacklevel=4,
+        )
+    return item.id, item.call_id
+
+
 def _extract_function_calls(response: ChatResponse) -> list[Content]:
     completed_occurrence_ids: set[str] = set()
     open_occurrence_ids_by_call_id: dict[str, deque[str]] = {}
@@ -5168,22 +5747,12 @@ def _extract_function_calls(response: ChatResponse) -> list[Content]:
                 continue
             if not _is_actionable_function_call(item):
                 continue
-            if item.id is None:
-                item.id = _generate_function_call_occurrence_id()
-            if not item.call_id:
-                item.call_id = item.id
-                warnings.warn(
-                    "An actionable function_call had an empty call_id. Agent Framework used its generated "
-                    "Content.id for local correlation. Providers should supply and preserve their service call_id; "
-                    "this fallback will be removed in a future release.",
-                    FutureWarning,
-                    stacklevel=3,
-                )
-            if item.id in seen_occurrence_ids:
+            occurrence_id, call_id = _ensure_function_call_identity(item)
+            if occurrence_id in seen_occurrence_ids:
                 continue
-            seen_occurrence_ids.add(item.id)
+            seen_occurrence_ids.add(occurrence_id)
             candidate_calls.append(item)
-            open_occurrence_ids_by_call_id.setdefault(item.call_id, deque()).append(item.id)
+            open_occurrence_ids_by_call_id.setdefault(call_id, deque()).append(occurrence_id)
     return [function_call for function_call in candidate_calls if function_call.id not in completed_occurrence_ids]
 
 
@@ -5336,27 +5905,76 @@ _InvalidationResultT = TypeVar("_InvalidationResultT")
 async def _await_provider_call(
     operation: Callable[..., Awaitable[_InvalidationResultT]],
     on_invalidated: Callable[[ResponseInvalidatedException], None],
+    *,
+    on_failure: Callable[[], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> _InvalidationResultT:
-    """Await one provider operation and clean up invalidated local calls."""
+    """Await one provider operation, clean up invalidated local calls and report any other failure.
+
+    ``on_failure`` runs before the failure leaves, so a caller can settle a service thread that the failure left
+    open. Cancellation is a stop signal and is not a failure. An invalidated response is not one either: its calls
+    are gone and no further model request may follow.
+    """
     try:
         return await operation(**kwargs)
     except ResponseInvalidatedException as error:
         on_invalidated(error)
         raise
+    except Exception:
+        if on_failure is not None:
+            await on_failure()
+        raise
+
+
+class _ProviderStreamScope:
+    """Close a provider stream on exit, forwarding the error its owning stream is being closed with.
+
+    Closing an async generator raises ``GeneratorExit`` at its suspended ``yield``, which hides why the
+    consumer closed it. Without this, the provider stream would finish cleanup as a success.
+    """
+
+    def __init__(self, stream: ResponseStream[Any, Any], owner: Sequence[ResponseStream[Any, Any]]) -> None:
+        self._stream = stream
+        self._owner = owner
+
+    async def __aenter__(self) -> ResponseStream[Any, Any]:
+        return self._stream
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        closing_error = self._owner[0]._closing_error if self._owner else None  # pyright: ignore[reportPrivateUsage]
+        if isinstance(exc, GeneratorExit) and closing_error is not None:
+            try:
+                await self._stream.close(closing_error)
+            except Exception:
+                logger.warning("Stream cleanup failed while handling an existing exception.", exc_info=True)
+            return
+        await self._stream.__aexit__(exc_type, exc, tb)
 
 
 async def _iterate_provider_stream(
     stream: AsyncIterable[_InvalidationResultT],
     on_invalidated: Callable[[ResponseInvalidatedException], None],
+    on_failure: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterable[_InvalidationResultT]:
-    """Yield one provider stream and clean up invalidated local calls."""
-    try:
-        async for item in stream:
-            yield item
-    except ResponseInvalidatedException as error:
-        on_invalidated(error)
-        raise
+    """Yield one provider stream, clean up invalidated local calls and report any other failure.
+
+    The stream is advanced by hand, so ``on_failure`` sees only what the stream raises. An error that the consumer
+    throws into this generator while it waits at ``yield`` is not a provider failure.
+    """
+    iterator = aiter(stream)
+    while True:
+        try:
+            item = await anext(iterator)
+        except StopAsyncIteration:
+            return
+        except ResponseInvalidatedException as error:
+            on_invalidated(error)
+            raise
+        except Exception:
+            if on_failure is not None:
+                await on_failure()
+            raise
+        yield item
 
 
 def _apply_batch_limit_decision(
@@ -5425,13 +6043,56 @@ def _prepare_messages_for_next_iteration(prepared_messages: list[Message], respo
 
 @dataclass
 class _FunctionProcessingResult:
-    """Control data produced while resolving or executing function calls."""
+    """Control data produced while resolving or executing function calls.
+
+    ``fresh_results`` holds the results that this step produced and that no model request has carried yet. A service
+    thread that holds the matching calls needs them to stay valid when the next model request fails.
+    """
 
     errors_in_a_row: int
     action: Literal["return", "continue", "stop"] = "continue"
     function_call_count: int = 0
     response_messages: tuple[Message, ...] = ()
     streaming_updates: tuple[ChatResponseUpdate, ...] = ()
+    middleware_terminated: bool = False
+    fresh_results: tuple[Content, ...] = ()
+    caller_owned_results: bool = False
+    service_recovery_input_messages: Sequence[Message] | None = None
+
+
+def _fresh_results_of(contents: Iterable[Content]) -> tuple[Content, ...]:
+    """Pick the function results a locally run tool produced out of a step's contents."""
+    return tuple(content for content in contents if content.type == "function_result")
+
+
+def _with_staged_host_results(
+    input_messages: Sequence[Message],
+    prepared_messages: Sequence[Message],
+    host_result_ids: set[int],
+) -> list[Message]:
+    """Add the Host results that an earlier partial resume supplied to this run's input.
+
+    The session holds those results until the batch completes, and no request has carried them to the service. A
+    settlement or a retained retry must send them with the rest, or their calls stay open on the service.
+    """
+    from ._types import Message
+
+    supplied = {
+        (content.call_id, content.id)
+        for message in input_messages
+        for content in message.contents
+        if content.type == "function_result"
+    }
+    staged = [
+        copy.copy(content)
+        for message in prepared_messages
+        for content in message.contents
+        if id(content) in host_result_ids and (content.call_id, content.id) not in supplied
+    ]
+    messages = [*input_messages, Message(role="tool", contents=staged)] if staged else list(input_messages)
+    if isinstance(input_messages, _ReplacedRunInput):
+        return _ReplacedRunInput(messages, input_messages.request_keys)
+    return messages
 
 
 _FunctionCallExecutor: TypeAlias = Callable[..., Awaitable[_FunctionExecutionBatch]]
@@ -5473,6 +6134,7 @@ def _handle_function_call_results(
     errors_in_a_row: int,
     had_errors: bool,
     max_errors: int,
+    middleware_terminated: bool,
 ) -> _FunctionProcessingResult:
     """Append execution results to the response and determine the next loop action."""
     from ._types import ChatResponseUpdate, Message
@@ -5554,6 +6216,7 @@ def _handle_function_call_results(
             function_call_count=function_call_count,
             response_messages=response_messages,
             streaming_updates=streaming_updates,
+            middleware_terminated=middleware_terminated,
         )
 
     errors_in_a_row, reached_error_limit = _update_consecutive_error_count(
@@ -5570,6 +6233,8 @@ def _handle_function_call_results(
         action="stop" if reached_error_limit else "continue",
         function_call_count=function_call_count,
         streaming_updates=(ChatResponseUpdate(contents=execution_results, role="tool"),),
+        middleware_terminated=middleware_terminated,
+        fresh_results=_fresh_results_of(execution_results),
     )
 
 
@@ -5644,7 +6309,9 @@ async def _resolve_deferred_mixed_pause_calls(
     host_result_ids: set[int],
     deferred_function_calls: Sequence[Content],
     function_call_order: Sequence[Mapping[str, str | None]],
-    settle_dangling_calls: Callable[[Sequence[Content]], Awaitable[None]] | None,
+    settle_results: Callable[[Sequence[Content]], Awaitable[None]] | None,
+    recovery_input_messages: Sequence[Message],
+    recovery_enabled: bool,
 ) -> _FunctionProcessingResult:
     """Reclassify and execute ordinary calls released by a Host-owned pause batch."""
     from ._middleware import MiddlewareFailure
@@ -5672,9 +6339,16 @@ async def _resolve_deferred_mixed_pause_calls(
                 function_calls=list(deferred_function_calls),
                 options=options,
             )
-        except MiddlewareFailure:
-            if settle_dangling_calls is not None:
-                await settle_dangling_calls(deferred_function_calls)
+        except MiddlewareFailure as exc:
+            await _abort_function_batch(
+                exc,
+                deferred_function_calls,
+                session=invocation_session,
+                recovery_input_messages=recovery_input_messages,
+                recovery_enabled=recovery_enabled,
+                settle=settle_results,
+                replay=True,
+            )
             raise
         result_groups = execution.result_groups
         should_terminate = execution.should_terminate
@@ -5706,6 +6380,7 @@ async def _resolve_deferred_mixed_pause_calls(
         for content in terminal_contents
     )
     response_messages, streaming_updates = _messages_and_updates_for_terminal_contents(terminal_contents)
+    fresh_results = _fresh_results_of(terminal_contents)
     action: Literal["return", "continue", "stop"] = "continue"
     if should_terminate or requires_user_input:
         action = "return"
@@ -5717,6 +6392,9 @@ async def _resolve_deferred_mixed_pause_calls(
         function_call_count=executed_function_count,
         response_messages=response_messages,
         streaming_updates=streaming_updates,
+        middleware_terminated=should_terminate,
+        fresh_results=fresh_results,
+        caller_owned_results=bool(host_result_ids and fresh_results),
     )
 
 
@@ -5732,17 +6410,18 @@ async def _resolve_approval_responses(
     approval_session_is_authoritative: bool = True,
     disable_approval_response_binding: bool = False,
     middleware_pipeline: FunctionMiddlewarePipeline | None = None,
-    settle_dangling_calls: Callable[[Sequence[Content]], Awaitable[None]] | None = None,
+    settle_results: Callable[[Sequence[Content]], Awaitable[None]] | None = None,
+    recovery_input_messages: Sequence[Message] = (),
+    recovery_enabled: bool = False,
 ) -> _FunctionProcessingResult:
     """Resolve inbound approval responses before the next model call.
 
-    ``settle_dangling_calls``, when provided, is invoked with the approved batch if
-    executing it aborts with ``MiddlewareFailure``, so a service-managed conversation
-    can be settled before the abort propagates (the replay's original calls belong to
-    an earlier, already-persisted model turn).
+    ``settle_results``, when provided, receives the results of the approved batch if executing it aborts with
+    ``MiddlewareFailure``, so a service-managed conversation can be settled before the abort propagates (the
+    replay's original calls belong to an earlier, already-persisted model turn).
     """
     from ._middleware import MiddlewareFailure
-    from ._types import Message
+    from ._types import Content, Message
 
     approval_session = invocation_session if approval_session_is_authoritative else None
     completed_mixed_batch = False
@@ -5757,6 +6436,10 @@ async def _resolve_approval_responses(
             return _FunctionProcessingResult(errors_in_a_row=errors_in_a_row, action="return")
         if completed_mixed_batch:
             deferred_function_calls, deferred_function_call_order = _load_deferred_mixed_pause_calls(approval_session)
+            if not recovery_enabled:
+                recovery_input_messages = _with_staged_host_results(
+                    recovery_input_messages, prepared_messages, host_result_ids
+                )
     else:
         partial_mixed_batch, host_result_ids = _stateless_mixed_pause_batch_status(prepared_messages)
         if not disable_approval_response_binding:
@@ -5802,7 +6485,7 @@ async def _resolve_approval_responses(
         if state is not None:
             state.pop(_PENDING_MIXED_PAUSE_BATCH_KEY, None)
         if deferred_function_calls:
-            return await _resolve_deferred_mixed_pause_calls(
+            deferred_processing = await _resolve_deferred_mixed_pause_calls(
                 prepared_messages=prepared_messages,
                 options=options,
                 errors_in_a_row=errors_in_a_row,
@@ -5813,8 +6496,12 @@ async def _resolve_approval_responses(
                 host_result_ids=host_result_ids,
                 deferred_function_calls=deferred_function_calls,
                 function_call_order=deferred_function_call_order,
-                settle_dangling_calls=settle_dangling_calls,
+                settle_results=settle_results,
+                recovery_input_messages=recovery_input_messages,
+                recovery_enabled=recovery_enabled,
             )
+            deferred_processing.service_recovery_input_messages = recovery_input_messages
+            return deferred_processing
 
     pending_responses_before_binding = list(
         _collect_approval_responses(prepared_messages, non_approval_result_ids=host_result_ids).values()
@@ -5947,22 +6634,60 @@ async def _resolve_approval_responses(
             responses_not_granted, session=invocation_session
         )
     execution_result_groups: list[list[Content]] = []
+    executed_function_count = 0
     should_terminate = False
     reached_error_limit = False
-    if responses_to_execute and not (options and options.get("tool_choice") == "none"):
+    if responses_to_execute and options and options.get("tool_choice") == "none":
+        # No tool may run on this resume: a limit was reached, or the caller asked for a plain answer. The approval is
+        # consumed, so answer each approved call with an error result, as the deferred path does. Without a result,
+        # the orphaned call makes the provider reject this request and every later one.
+        execution_result_groups = [
+            [
+                Content.from_function_result(
+                    call_id=approved_call.call_id,  # type: ignore[arg-type]
+                    id=approved_call.id,
+                    result="Error: Function invocation limit reached before the approved tool could run.",
+                    exception="FunctionInvocationLimit",
+                    additional_properties=approved_call.additional_properties,
+                )
+            ]
+            for approved_call in (_underlying_function_call(response) for response in responses_to_execute)
+        ]
+        errors_in_a_row, reached_error_limit = _update_consecutive_error_count(
+            errors_in_a_row,
+            had_errors=True,
+            max_errors=max_errors,
+        )
+    elif responses_to_execute:
         try:
             execution = await execute_function_calls(
                 function_calls=responses_to_execute,
                 options=options,
             )
-        except MiddlewareFailure:
-            # Fail-closed abort during an approved replay: the original calls belong
-            # to an already-persisted model turn, so settle them on a service-managed
-            # conversation before propagating (best-effort inside the callback).
-            if settle_dangling_calls is not None:
-                await settle_dangling_calls(responses_to_execute)
+        except MiddlewareFailure as exc:
+            # Fail-closed abort during an approved replay: the original calls belong to an already-persisted model
+            # turn, so settle them on a service-managed conversation before propagating. A rejected decision is
+            # consumed by now and its result already exists, so it is kept with the rest.
+            _retain_completed_results(
+                exc,
+                [
+                    (call, [_rejection_result(call, id=call.id)])
+                    for call in map(_underlying_function_call, responses_not_granted)
+                    if call.type == "function_call" and call.call_id is not None
+                ],
+            )
+            await _abort_function_batch(
+                exc,
+                list(pending_approval_responses.values()),
+                session=invocation_session,
+                recovery_input_messages=recovery_input_messages,
+                recovery_enabled=recovery_enabled,
+                settle=settle_results,
+                replay=True,
+            )
             raise
         execution_result_groups = execution.result_groups
+        executed_function_count = len(execution_result_groups)
         should_terminate = execution.should_terminate
         errors_in_a_row, reached_error_limit = _update_consecutive_error_count(
             errors_in_a_row,
@@ -6008,7 +6733,6 @@ async def _resolve_approval_responses(
         _store_pending_approval_requests(approval_session, list(pending_by_id.values()))
 
     # 5. Return role-correct output and tell the outer loop whether to return, stop tools, or call the model.
-    executed_function_count = len(execution_result_groups)
     requires_user_input = any(
         result.type == "function_call" or result.user_input_request for result in terminal_contents
     )
@@ -6024,6 +6748,10 @@ async def _resolve_approval_responses(
         function_call_count=executed_function_count,
         response_messages=response_messages,
         streaming_updates=streaming_updates,
+        middleware_terminated=should_terminate,
+        fresh_results=_fresh_results_of(terminal_contents),
+        caller_owned_results=bool(host_result_ids and _fresh_results_of(terminal_contents)),
+        service_recovery_input_messages=recovery_input_messages,
     )
 
 
@@ -6069,6 +6797,7 @@ async def _process_model_function_calls(
         errors_in_a_row=errors_in_a_row,
         had_errors=execution.had_errors,
         max_errors=max_errors,
+        middleware_terminated=execution.should_terminate,
     )
     has_pending_computer_call = any(
         content.type == "computer_tool_call" and content.user_input_request
@@ -6087,6 +6816,30 @@ async def _process_model_function_calls(
         if returned_approval_requests:
             _store_pending_approval_requests(approval_session, returned_approval_requests)
     return processing_result
+
+
+@dataclass(frozen=True)
+class _SettlementTarget:
+    """What a settlement request needs from the run it settles.
+
+    ``options`` and ``request_kwargs`` are the run's own dicts, not copies. The loop updates the continuation in them
+    after every model response, and a settlement must send to the continuation that is current when it runs.
+    """
+
+    super_get_response: Callable[..., Any]
+    options: dict[str, Any]
+    request_kwargs: dict[str, Any]
+    compaction_strategy: CompactionStrategy | None
+    tokenizer: TokenizerProtocol | None
+    invocation_session: AgentSession | None
+
+
+def _settlement_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the options of a request that only settles results: no tool may run, and the service finishes it now."""
+    settlement_options = {**options, "tool_choice": "none"}
+    if "background" in settlement_options:
+        settlement_options["background"] = False
+    return settlement_options
 
 
 OptionsCoT = TypeVar(
@@ -6154,26 +6907,26 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         ):
             session.service_session_id = conversation_id
 
-    async def _settle_oauth_consent_results(
+    async def _settle_terminal_service_results(
         self,
+        target: _SettlementTarget,
         *,
-        super_get_response: Callable[..., Any],
         response: ChatResponse[Any],
         result_messages: Sequence[Message],
-        options: dict[str, Any],
-        request_kwargs: dict[str, Any],
-        compaction_strategy: CompactionStrategy | None,
-        tokenizer: TokenizerProtocol | None,
-        invocation_session: AgentSession | None,
         input_messages: Sequence[Message] | None = None,
+        allow_non_oauth_results: bool = False,
+        recovery_input_messages: Sequence[Message] = (),
     ) -> ChatResponse[Any] | None:
-        """Reconcile terminal OAuth batches and retain mixed pauses until their remaining calls resolve.
+        """Commit terminal function results to service-owned history before returning.
 
-        A reconciliation request replaces the model request that follows an ordinary batch, so it is
-        sent only where an ordinary batch also continues to the model. A tool-raised input or approval
-        request keeps the batch in the native pending batch. A Host-owned or computer call returned by
-        the same model turn keeps it in the returned response, as it does without OAuth consent. A
-        service-issued approval request keeps its provider protocol and does not hold the request back.
+        OAuth consent and middleware termination stop the ordinary model loop. This extra no-tool
+        request commits their completed results to service-owned history. Incomplete local approval
+        batches remain pending, while Host-owned, computer, and service-issued approval requests keep
+        their own continuation protocols.
+
+        If the request fails, the service still holds the calls. The results, and any resume input in
+        ``recovery_input_messages`` that no request has carried, stay in the session so a retry can send
+        them. The error propagates, and the continuation stays on the last accepted response.
 
         Returns:
             The accepted reconciliation response, or ``None`` when no request was sent.
@@ -6181,11 +6934,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         from ._sessions import is_local_history_conversation_id
         from ._types import ChatResponse, Message
 
-        if not any(
-            content.type == "oauth_consent_request" for message in result_messages for content in message.contents
-        ):
-            return None
-        continuation_id = response.conversation_id or cast("str | None", options.get("conversation_id"))
+        continuation_id = response.conversation_id or cast("str | None", target.options.get("conversation_id"))
         if continuation_id is None or is_local_history_conversation_id(continuation_id):
             return None
         results = [
@@ -6195,9 +6944,15 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             if content.type == "function_result"
         ]
         if not results:
-            raise RuntimeError("OAuth consent reconciliation requires terminal function results.")
+            return None
+        has_oauth_consent = any(
+            content.type == "oauth_consent_request" for message in result_messages for content in message.contents
+        )
+        if not has_oauth_consent and not allow_non_oauth_results:
+            return None
         completed_calls = {(content.id, content.call_id) for content in results}
         pending_calls: set[tuple[str | None, str | None]] = set()
+        framework_pending_contents: list[Content] = []
         pause_contents: list[Content] = []
         for message in result_messages:
             for content in message.contents:
@@ -6207,20 +6962,26 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     content.user_input_request and content.type != "oauth_consent_request"
                 ):
                     source_call = content.function_call or content
+                    if content.type == "function_approval_request" and source_call.hosted:
+                        continue
                     identity = (source_call.id, source_call.call_id)
                     if identity not in completed_calls and identity not in pending_calls:
                         pause_contents.append(content)
                         pending_calls.add(identity)
+                        if source_call.type == "function_call" or (
+                            content.user_input_request
+                            and source_call.type not in {"computer_tool_call", "shell_tool_call"}
+                        ):
+                            framework_pending_contents.append(content)
         if pending_calls:
-            _store_pending_mixed_pause_batch(
-                invocation_session, [pause_contents], deferred_messages=input_messages or ()
-            )
+            if framework_pending_contents:
+                _store_pending_mixed_pause_batch(
+                    target.invocation_session, [pause_contents], deferred_messages=input_messages or ()
+                )
             return None
         if _response_has_pending_host_call(response):
             return None
-        settlement_options = {**options, "conversation_id": continuation_id, "tool_choice": "none"}
-        if "background" in settlement_options:
-            settlement_options["background"] = False
+        settlement_options = {**_settlement_options(target.options), "conversation_id": continuation_id}
         settlement_messages = (
             _copy_messages_for_function_invocation(input_messages)
             if input_messages is not None
@@ -6228,115 +6989,139 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         )
         for message in settlement_messages:
             message.contents = [content for content in message.contents if content.type != "oauth_consent_request"]
-        settlement = await super_get_response(
-            messages=[message for message in settlement_messages if message.contents],
-            stream=False,
-            options=settlement_options,
-            compaction_strategy=compaction_strategy,
-            tokenizer=tokenizer,
-            client_kwargs=request_kwargs,
-        )
+        try:
+            settlement = await target.super_get_response(
+                messages=[message for message in settlement_messages if message.contents],
+                stream=False,
+                options=settlement_options,
+                compaction_strategy=target.compaction_strategy,
+                tokenizer=target.tokenizer,
+                client_kwargs=target.request_kwargs,
+            )
+        except Exception:
+            _record_pending_function_settlement(
+                target.invocation_session,
+                input_messages=recovery_input_messages,
+                transcript_messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
+            )
+            raise
         if not isinstance(settlement, ChatResponse) or settlement.conversation_id is None:
-            raise RuntimeError("OAuth consent reconciliation did not return a service continuation ID.")
+            raise RuntimeError("Function-result settlement did not return a service continuation ID.")
         settlement = cast("ChatResponse[Any]", settlement)
         # The service accepted the outputs. Preserve that advance even if its new output is invalid.
         self._update_function_invocation_continuation_state(
-            request_kwargs, settlement, session=invocation_session, options=options
+            target.request_kwargs, settlement, session=target.invocation_session, options=target.options
         )
         response.conversation_id = settlement.conversation_id
         if settlement.response_id is not None:
             response.response_id = settlement.response_id
         if settlement.continuation_token is not None:
-            raise RuntimeError("OAuth consent reconciliation returned an unfinished service response.")
+            raise RuntimeError("Function-result settlement returned an unfinished service response.")
         if any(
             content.type in {"function_call", "function_approval_request", "computer_tool_call", "shell_tool_call"}
             or content.user_input_request
             for message in settlement.messages
             for content in message.contents
         ):
-            raise RuntimeError("The service requested new tool execution or user input while settling OAuth consent.")
+            raise RuntimeError("The service requested new tool execution or user input while settling results.")
         return settlement
 
-    async def _settle_dangling_service_function_calls(
-        self,
-        *,
-        super_get_response: Callable[..., Any],
-        function_calls: Sequence[Content],
-        options: dict[str, Any],
-        request_kwargs: dict[str, Any],
-        compaction_strategy: CompactionStrategy | None,
-        tokenizer: TokenizerProtocol | None,
-        invocation_session: AgentSession | None,
-        response_conversation_id: str | None = None,
-        error_result: str = "Error: Tool execution was aborted by middleware before a result was produced.",
-        error_exception: str = "MiddlewareFailure",
-    ) -> None:
-        """Resolve an aborted batch's function calls on a service-managed conversation.
+    async def _settle_service_results(self, target: _SettlementTarget, results: Sequence[Content]) -> None:
+        """Send results that no model request carried to a service-managed conversation.
 
-        When a fail-closed error aborts a tool batch, the local run raises before any
-        result exists — but on a service-managed conversation the continuation state
-        (``session.service_session_id``) was already persisted, so the hosted thread
-        ends with unresolved ``function_call`` items and OpenAI-style continuations
-        reject the session's next request (missing tool output). Settle the thread by
-        submitting one error ``function_result`` per dangling call (approval-response
-        wrappers are unwrapped to their underlying calls; hosted-tool approvals are
-        left to their own provider protocol) with ``tool_choice="none"`` so no new
-        calls are requested, then advance the persisted continuation to the settlement
-        response: for response-ID continuations the settlement response is the first
-        endpoint whose chain includes the synthetic outputs, so the next run must
-        start from it (for conversation-object ids the advance is a no-op). The
-        settlement response is otherwise discarded and the run still fails with the
-        original error. Everything here is best-effort — a settlement failure is
-        logged and never masks the abort. Costs one extra request, only on the failure
-        path and only when a service-managed conversation is in play.
+        A run can stop after its tools produced results and before a model request carried them: a tool batch
+        aborted, or the next model request failed. The service already holds the calls, so it rejects every later
+        request over the conversation until each call has an output. This request sends the results with
+        ``tool_choice="none"`` and without ``background``, then moves the continuation to the settlement response:
+        for response-ID continuations, that response is the first endpoint whose chain includes the outputs; for
+        conversation object ids, the move is a no-op. The answer is discarded, and the caller still gets the
+        original error.
+
+        Everything here is best effort. A settlement failure is logged and never masks the error that led here. The
+        request costs one extra model call, only when a service-managed conversation is in play, and it can fail the
+        way the request it stands in for failed (rate limit, outage, content filter). The thread stays as it was then.
         """
         from ._sessions import is_local_history_conversation_id
-        from ._types import ChatResponse, Content, Message
+        from ._types import ChatResponse, Message
+        from .observability import OBSERVABILITY_SETTINGS
 
-        continuation_id = response_conversation_id or cast("str | None", options.get("conversation_id"))
-        if continuation_id is None or is_local_history_conversation_id(continuation_id):
+        continuation_id = cast("str | None", target.options.get("conversation_id"))
+        if not results or continuation_id is None or is_local_history_conversation_id(continuation_id):
             return
         try:
-            error_results: list[Content] = []
-            for function_call in function_calls:
-                if _is_hosted_tool_approval(function_call):
-                    continue
-                underlying_call = _underlying_function_call(function_call)
-                if underlying_call.type != "function_call" or underlying_call.call_id is None:
-                    continue
-                error_results.append(
-                    Content.from_function_result(
-                        call_id=underlying_call.call_id,
-                        id=underlying_call.id,
-                        result=error_result,
-                        exception=error_exception,
-                        additional_properties=underlying_call.additional_properties,
-                    )
-                )
-            if not error_results:
-                return
-            options["tool_choice"] = "none"
-            settlement_response = await super_get_response(
-                messages=[Message(role="tool", contents=error_results)],
+            settlement = await target.super_get_response(
+                messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
                 stream=False,
-                options=options,
-                compaction_strategy=compaction_strategy,
-                tokenizer=tokenizer,
-                client_kwargs=request_kwargs,
+                options=_settlement_options(target.options),
+                compaction_strategy=target.compaction_strategy,
+                tokenizer=target.tokenizer,
+                client_kwargs=target.request_kwargs,
             )
-            if isinstance(settlement_response, ChatResponse):
+            if isinstance(settlement, ChatResponse):
                 self._update_function_invocation_continuation_state(
-                    request_kwargs,
-                    cast("ChatResponse[Any]", settlement_response),
-                    session=invocation_session,
-                    options=options,
+                    target.request_kwargs,
+                    cast("ChatResponse[Any]", settlement),
+                    session=target.invocation_session,
+                    options=target.options,
                 )
-        except Exception:
-            logger.warning(
-                "Failed to settle dangling function calls on the service-managed conversation; "
-                "the next request over this conversation may be rejected by the service.",
-                exc_info=True,
+        except Exception as exc:
+            _record_pending_function_settlement(
+                target.invocation_session,
+                input_messages=(),
+                transcript_messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
             )
+            # Provider errors can carry service text, so the traceback is logged only with sensitive data enabled.
+            logger.warning(
+                "Failed to settle dangling function calls on the service-managed conversation (%s); "
+                "the next request over this conversation may be rejected by the service.",
+                type(exc).__name__,
+                exc_info=OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED,
+            )
+
+    async def _retain_service_results_for_retry(
+        self,
+        session: AgentSession | None,
+        input_messages: Sequence[Message],
+        results: Sequence[Content],
+    ) -> None:
+        """Keep local results when a Host-owned result must be resubmitted with them."""
+        from ._types import Message
+
+        if results:
+            _record_pending_function_settlement(
+                session,
+                input_messages=input_messages,
+                transcript_messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
+            )
+
+    def _model_failure_handler(
+        self,
+        target: _SettlementTarget,
+        results: Sequence[Content],
+        *,
+        caller_owned_results: bool,
+        recovery_input_messages: Sequence[Message],
+        recovery_enabled: bool,
+    ) -> Callable[[], Awaitable[None]]:
+        if caller_owned_results:
+            # Local recovery already recorded these results before the request; a second copy would send each twice.
+            return partial(
+                self._retain_service_results_for_retry,
+                target.invocation_session,
+                recovery_input_messages,
+                () if recovery_enabled else results,
+            )
+        return partial(self._settle_service_results, target, results)
+
+    @staticmethod
+    def _clear_service_recovery_after_request(
+        session: AgentSession | None,
+        messages: Sequence[Message],
+        *,
+        recovery_enabled: bool,
+    ) -> None:
+        if not recovery_enabled and _pending_function_settlement_results_are_present(session, messages):
+            _clear_pending_function_settlement(session)
 
     def _get_function_middleware_pipeline(
         self,
@@ -6368,11 +7153,13 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         budget_state: dict[str, Any],
         max_errors: int,
         middleware_pipeline: FunctionMiddlewarePipeline | None = None,
+        recovery_input_messages: Sequence[Message] = (),
+        recovery_enabled: bool = False,
     ) -> ChatResponse[Any]:
         """Run the non-streaming function invocation loop."""
         from ._compaction import _reconcile_compaction_summaries  # pyright: ignore[reportPrivateUsage]
         from ._middleware import MiddlewareFailure
-        from ._types import ChatResponse, add_usage_details
+        from ._types import ChatResponse, _add_usage_with_provenance  # pyright: ignore[reportPrivateUsage]
 
         errors_in_a_row = 0
         total_function_calls = int(budget_state.get("total_function_calls", 0) or 0)
@@ -6382,19 +7169,17 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         function_call_messages: list[Message] = []
         response: ChatResponse[Any] | None = None
         aggregated_usage: UsageDetails | None = None
+        unmeasured_usage: set[str] = set()
         max_iterations = self.function_invocation_configuration.get("max_iterations", DEFAULT_MAX_ITERATIONS)
         attempt_start = int(budget_state.get("attempt_count", 0) or 0)
-
-        async def settle_approval_replay_calls(function_calls: Sequence[Content]) -> None:
-            await self._settle_dangling_service_function_calls(
-                super_get_response=super_get_response,
-                function_calls=function_calls,
-                options=options,
-                request_kwargs=request_kwargs,
-                compaction_strategy=compaction_strategy,
-                tokenizer=tokenizer,
-                invocation_session=invocation_session,
-            )
+        target = _SettlementTarget(
+            super_get_response=super_get_response,
+            options=options,
+            request_kwargs=request_kwargs,
+            compaction_strategy=compaction_strategy,
+            tokenizer=tokenizer,
+            invocation_session=invocation_session,
+        )
 
         # Apply limit decisions early to prevent execution during replay if limits are already breached.
         _apply_batch_limit_decision(
@@ -6420,7 +7205,21 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 "disable_approval_response_binding", False
             ),
             middleware_pipeline=middleware_pipeline,
-            settle_dangling_calls=settle_approval_replay_calls,
+            settle_results=partial(self._settle_service_results, target),
+            recovery_input_messages=recovery_input_messages,
+            recovery_enabled=recovery_enabled,
+        )
+        if recovery_enabled:
+            _record_pending_function_settlement(
+                invocation_session,
+                input_messages=recovery_input_messages,
+                transcript_messages=approval_processing.response_messages,
+            )
+        # Host results staged by an earlier partial resume are part of the input that no request has carried yet.
+        service_recovery_input_messages: Sequence[Message] = (
+            approval_processing.service_recovery_input_messages
+            if approval_processing.service_recovery_input_messages is not None
+            else recovery_input_messages
         )
         function_call_messages.extend(approval_processing.response_messages)
         errors_in_a_row = approval_processing.errors_in_a_row
@@ -6431,20 +7230,20 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         )
         if approval_processing.action == "return":
             response = ChatResponse(messages=list(function_call_messages))
-            settlement = await self._settle_oauth_consent_results(
-                super_get_response=super_get_response,
+            settlement = await self._settle_terminal_service_results(
+                target,
                 response=response,
                 result_messages=approval_processing.response_messages,
-                options=options,
-                request_kwargs=request_kwargs,
-                compaction_strategy=compaction_strategy,
-                tokenizer=tokenizer,
-                invocation_session=invocation_session,
                 input_messages=prepared_messages,
+                allow_non_oauth_results=approval_processing.middleware_terminated,
+                recovery_input_messages=service_recovery_input_messages,
             )
             if settlement is not None:
-                aggregated_usage = add_usage_details(aggregated_usage, settlement.usage_details)
+                aggregated_usage = _add_usage_with_provenance(
+                    aggregated_usage, unmeasured_usage, settlement.usage_details
+                )
             response.usage_details = aggregated_usage
+            response._unmeasured_usage_counts = set(unmeasured_usage)  # pyright: ignore[reportPrivateUsage]
             _clear_budget_state_from_session(invocation_session, budget_state)
             return _clear_internal_conversation_id(response)
 
@@ -6458,15 +7257,31 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 max_duration_seconds,
             )
 
+        # Stored or supplied input can leave a stale request, or another message, between a call and its result.
+        # Providers reject that.
+        _drop_answered_approval_requests(prepared_messages)
+        _keep_results_behind_their_calls(prepared_messages)
+
         # Phase 2: alternate model turns and local execution until a terminal response or safety limit is reached.
+        # If the next request fails, `fresh_results` are settled unless a mixed Host batch still needs its caller.
+        fresh_results = approval_processing.fresh_results
+        caller_owned_results = approval_processing.caller_owned_results
         for attempt_idx in range(attempt_start, max_iterations):
             budget_state["attempt_count"] = attempt_idx + 1
             on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state)
+            on_failure = self._model_failure_handler(
+                target,
+                fresh_results,
+                caller_owned_results=caller_owned_results,
+                recovery_input_messages=service_recovery_input_messages,
+                recovery_enabled=recovery_enabled,
+            )
             response = cast(
                 ChatResponse[Any],
                 await _await_provider_call(
                     super_get_response,
                     on_invalidated,
+                    on_failure=on_failure,
                     messages=prepared_messages,
                     stream=False,
                     options=options,
@@ -6475,6 +7290,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     client_kwargs=request_kwargs,
                 ),
             )
+            self._clear_service_recovery_after_request(
+                invocation_session,
+                prepared_messages,
+                recovery_enabled=recovery_enabled,
+            )
+            caller_owned_results = False
             # Compaction inserts summaries only into prepared_messages while its exclusion
             # flags land on Message objects shared with the transcript. Reconcile summaries
             # supported entirely by transcript-owned messages before returning or persisting
@@ -6487,7 +7308,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             )
             if options.get("tool_choice") == "none" and budget_state.get("truncated"):
                 _ensure_function_invocation_limit_fallback_response(response)
-            aggregated_usage = add_usage_details(aggregated_usage, response.usage_details)
+            aggregated_usage = _add_usage_with_provenance(aggregated_usage, unmeasured_usage, response.usage_details)
             self._update_function_invocation_continuation_state(
                 request_kwargs,
                 response,
@@ -6510,43 +7331,41 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             except (MiddlewareFailure, _UnknownFunctionCallError) as exc:
                 # Before propagating a fail-closed abort, settle the batch's calls on a
                 # service-managed conversation and advance the persisted continuation.
-                is_unknown_call = isinstance(exc, _UnknownFunctionCallError)
-                await self._settle_dangling_service_function_calls(
-                    super_get_response=super_get_response,
-                    function_calls=_extract_function_calls(response),
-                    options=options,
-                    request_kwargs=request_kwargs,
-                    compaction_strategy=compaction_strategy,
-                    tokenizer=tokenizer,
-                    invocation_session=invocation_session,
-                    response_conversation_id=response.conversation_id,
-                    error_result=(
-                        f"Error: Tool execution was aborted before a result was produced. {exc.args[0]}"
-                        if is_unknown_call
-                        else "Error: Tool execution was aborted by middleware before a result was produced."
-                    ),
-                    error_exception="KeyError" if is_unknown_call else "MiddlewareFailure",
+                await _abort_function_batch(
+                    exc,
+                    _extract_function_calls(response),
+                    session=invocation_session,
+                    recovery_input_messages=recovery_input_messages,
+                    recovery_enabled=recovery_enabled,
+                    settle=partial(self._settle_service_results, target),
+                    replay=False,
+                    assistant_messages=response.messages,
                 )
                 raise
+            if recovery_enabled:
+                _record_pending_function_settlement(
+                    invocation_session,
+                    input_messages=recovery_input_messages,
+                    transcript_messages=response.messages,
+                )
             total_function_calls = _record_function_calls(
                 budget_state,
                 total_function_calls,
                 function_processing.function_call_count,
             )
             if function_processing.action == "return":
-                settlement = await self._settle_oauth_consent_results(
-                    super_get_response=super_get_response,
+                settlement = await self._settle_terminal_service_results(
+                    target,
                     response=response,
-                    result_messages=function_processing.response_messages,
-                    options=options,
-                    request_kwargs=request_kwargs,
-                    compaction_strategy=compaction_strategy,
-                    tokenizer=tokenizer,
-                    invocation_session=invocation_session,
+                    result_messages=response.messages,
+                    allow_non_oauth_results=function_processing.middleware_terminated,
                 )
                 if settlement is not None:
-                    aggregated_usage = add_usage_details(aggregated_usage, settlement.usage_details)
+                    aggregated_usage = _add_usage_with_provenance(
+                        aggregated_usage, unmeasured_usage, settlement.usage_details
+                    )
                 response.usage_details = aggregated_usage
+                response._unmeasured_usage_counts = set(unmeasured_usage)  # pyright: ignore[reportPrivateUsage]
                 _prepend_function_call_messages(response, function_call_messages[:terminal_prefix_length])
                 _clear_budget_state_from_session(invocation_session, budget_state)
                 return _clear_internal_conversation_id(response)
@@ -6559,6 +7378,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 max_duration_seconds,
             )
             errors_in_a_row = function_processing.errors_in_a_row
+            fresh_results = function_processing.fresh_results
             _reset_required_tool_choice(options)
             _prepare_messages_for_next_iteration(prepared_messages, response)
 
@@ -6570,11 +7390,19 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             )
         options["tool_choice"] = "none"
         on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state)
+        on_failure = self._model_failure_handler(
+            target,
+            fresh_results,
+            caller_owned_results=caller_owned_results,
+            recovery_input_messages=service_recovery_input_messages,
+            recovery_enabled=recovery_enabled,
+        )
         response = cast(
             ChatResponse[Any],
             await _await_provider_call(
                 super_get_response,
                 on_invalidated,
+                on_failure=on_failure,
                 messages=prepared_messages,
                 stream=False,
                 options=options,
@@ -6582,6 +7410,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 tokenizer=tokenizer,
                 client_kwargs=request_kwargs,
             ),
+        )
+        self._clear_service_recovery_after_request(
+            invocation_session,
+            prepared_messages,
+            recovery_enabled=recovery_enabled,
         )
         # See the Phase 2 reconciliation: the final no-tools call can compact further
         # groups, so those summaries must also reach the returned transcript.
@@ -6591,7 +7424,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             {id(message) for message in function_call_messages},
         )
         _ensure_function_invocation_limit_fallback_response(response)
-        aggregated_usage = add_usage_details(aggregated_usage, response.usage_details)
+        aggregated_usage = _add_usage_with_provenance(aggregated_usage, unmeasured_usage, response.usage_details)
         self._update_function_invocation_continuation_state(
             request_kwargs,
             response,
@@ -6599,6 +7432,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             options=options,
         )
         response.usage_details = aggregated_usage
+        response._unmeasured_usage_counts = set(unmeasured_usage)  # pyright: ignore[reportPrivateUsage]
         _prepend_function_call_messages(response, function_call_messages)
         _clear_budget_state_from_session(invocation_session, budget_state)
         return _clear_internal_conversation_id(response)
@@ -6619,10 +7453,23 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         max_errors: int,
         middleware_pipeline: FunctionMiddlewarePipeline | None = None,
         invalidation_error: list[ResponseInvalidatedException],
+        recovery_input_messages: Sequence[Message] = (),
+        recovery_enabled: bool = False,
+        owner: Sequence[ResponseStream[Any, Any]] = (),
     ) -> AsyncIterable[ChatResponseUpdate]:
-        """Run the streaming function invocation loop."""
+        """Run the streaming function invocation loop.
+
+        ``owner`` holds the ``ResponseStream`` that wraps this generator. When it is closed with an
+        error, the active provider stream is closed with the same error instead of as a success.
+        """
         from ._middleware import MiddlewareFailure
-        from ._types import ChatResponse, ChatResponseUpdate, Content, add_usage_details
+        from ._types import (
+            ChatResponse,
+            ChatResponseUpdate,
+            Content,
+            _add_usage_with_provenance,  # pyright: ignore[reportPrivateUsage]
+            _with_unreported_counts,  # pyright: ignore[reportPrivateUsage]
+        )
 
         errors_in_a_row = 0
         total_function_calls = int(budget_state.get("total_function_calls", 0) or 0)
@@ -6633,6 +7480,9 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         completed_usage: UsageDetails | None = None
         turn_usage: UsageDetails | None = None
         last_projected_usage: UsageDetails | None = None
+        # Counts no round has reported. Snapshots keep them as None so they are not metered as zero.
+        completed_unmeasured: set[str] = set()
+        turn_unmeasured: set[str] = set()
         max_iterations = self.function_invocation_configuration.get("max_iterations", DEFAULT_MAX_ITERATIONS)
         attempt_start = int(budget_state.get("attempt_count", 0) or 0)
 
@@ -6645,13 +7495,22 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     continue
                 if content.merge_mode == "replace":
                     turn_usage = copy.deepcopy(content.usage_details)
+                    turn_unmeasured.clear()
                 else:
-                    turn_usage = add_usage_details(turn_usage, content.usage_details)
+                    turn_usage = _add_usage_with_provenance(turn_usage, turn_unmeasured, content.usage_details)
                 if completed_usage is None:
                     continue
                 if projected_contents is None:
                     projected_contents = list(update.contents)
-                cumulative_usage = add_usage_details(completed_usage, turn_usage)
+                cumulative_unmeasured = set(completed_unmeasured)
+                cumulative_usage = _with_unreported_counts(
+                    _add_usage_with_provenance(
+                        completed_usage,
+                        cumulative_unmeasured,
+                        (turn_usage and _with_unreported_counts(turn_usage, turn_unmeasured)),
+                    ),
+                    cumulative_unmeasured,
+                )
                 # Copy only the objects mutated below. Other fields stay read-only, and raw provider objects may not
                 # support deepcopy.
                 projected_content = copy.copy(content)
@@ -6665,22 +7524,34 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             projected_update.contents = projected_contents
             return projected_update
 
+        def reported_usage(turn_response: ChatResponse[Any]) -> UsageDetails | None:
+            """Return one finalized turn's usage with never-reported counts kept as None."""
+            usage = turn_response.usage_details
+            unmeasured = turn_response._unmeasured_usage_counts  # pyright: ignore[reportPrivateUsage]
+            return usage and _with_unreported_counts(usage, unmeasured)
+
         def finish_usage_turn(final_usage: UsageDetails | None) -> ChatResponseUpdate | None:
             """Complete one provider turn and emit a correction if its final usage was not streamed."""
             nonlocal completed_usage, turn_usage, last_projected_usage
-            turn_total = final_usage if final_usage is not None else turn_usage
+            turn_total = (
+                final_usage
+                if final_usage is not None
+                else (turn_usage and _with_unreported_counts(turn_usage, turn_unmeasured))
+            )
+            turn_unmeasured.clear()
             if turn_total is None:
                 turn_usage = None
                 last_projected_usage = None
                 return None
             had_completed_usage = completed_usage is not None
-            completed_usage = add_usage_details(completed_usage, turn_total)
+            completed_usage = _add_usage_with_provenance(completed_usage, completed_unmeasured, turn_total)
+            completed_snapshot = _with_unreported_counts(completed_usage, completed_unmeasured)
             correction = None
-            if had_completed_usage and completed_usage != last_projected_usage:
+            if had_completed_usage and completed_snapshot != last_projected_usage:
                 correction = ChatResponseUpdate(
                     contents=[
                         Content.from_usage(
-                            copy.deepcopy(completed_usage),
+                            copy.deepcopy(completed_snapshot),
                             merge_mode="replace",
                         )
                     ]
@@ -6689,44 +7560,48 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             last_projected_usage = None
             return correction
 
-        async def settle_approval_replay_calls(function_calls: Sequence[Content]) -> None:
-            await self._settle_dangling_service_function_calls(
-                super_get_response=super_get_response,
-                function_calls=function_calls,
-                options=options,
-                request_kwargs=request_kwargs,
-                compaction_strategy=compaction_strategy,
-                tokenizer=tokenizer,
-                invocation_session=invocation_session,
-            )
+        target = _SettlementTarget(
+            super_get_response=super_get_response,
+            options=options,
+            request_kwargs=request_kwargs,
+            compaction_strategy=compaction_strategy,
+            tokenizer=tokenizer,
+            invocation_session=invocation_session,
+        )
 
-        async def settle_oauth_pause(
+        async def settle_service_results(
             response: ChatResponse[Any],
             result_messages: Sequence[Message],
             *,
             input_messages: Sequence[Message] | None = None,
+            allow_non_oauth_results: bool = False,
+            recovery_input_messages: Sequence[Message] = (),
         ) -> ChatResponseUpdate | None:
             nonlocal completed_usage
-            settlement = await self._settle_oauth_consent_results(
-                super_get_response=super_get_response,
+            settlement = await self._settle_terminal_service_results(
+                target,
                 response=response,
                 result_messages=result_messages,
-                options=options,
-                request_kwargs=request_kwargs,
-                compaction_strategy=compaction_strategy,
-                tokenizer=tokenizer,
-                invocation_session=invocation_session,
                 input_messages=input_messages,
+                allow_non_oauth_results=allow_non_oauth_results,
+                recovery_input_messages=recovery_input_messages,
             )
             if settlement is None:
                 return None
             if settlement.usage_details is not None:
-                completed_usage = add_usage_details(completed_usage, settlement.usage_details)
+                completed_usage = _add_usage_with_provenance(
+                    completed_usage, completed_unmeasured, settlement.usage_details
+                )
             return ChatResponseUpdate(
                 response_id=settlement.response_id,
                 conversation_id=settlement.conversation_id,
                 contents=(
-                    [Content.from_usage(copy.deepcopy(completed_usage), merge_mode="replace")]
+                    [
+                        Content.from_usage(
+                            copy.deepcopy(_with_unreported_counts(completed_usage, completed_unmeasured)),
+                            merge_mode="replace",
+                        )
+                    ]
                     if completed_usage is not None
                     else []
                 ),
@@ -6756,7 +7631,21 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 "disable_approval_response_binding", False
             ),
             middleware_pipeline=middleware_pipeline,
-            settle_dangling_calls=settle_approval_replay_calls,
+            settle_results=partial(self._settle_service_results, target),
+            recovery_input_messages=recovery_input_messages,
+            recovery_enabled=recovery_enabled,
+        )
+        if recovery_enabled:
+            _record_pending_function_settlement(
+                invocation_session,
+                input_messages=recovery_input_messages,
+                transcript_messages=approval_processing.response_messages,
+            )
+        # Host results staged by an earlier partial resume are part of the input that no request has carried yet.
+        service_recovery_input_messages: Sequence[Message] = (
+            approval_processing.service_recovery_input_messages
+            if approval_processing.service_recovery_input_messages is not None
+            else recovery_input_messages
         )
         errors_in_a_row = approval_processing.errors_in_a_row
         total_function_calls = _record_function_calls(
@@ -6765,10 +7654,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             approval_processing.function_call_count,
         )
         if approval_processing.action == "return":
-            settlement_update = await settle_oauth_pause(
+            settlement_update = await settle_service_results(
                 ChatResponse(messages=list(approval_processing.response_messages)),
                 approval_processing.response_messages,
                 input_messages=prepared_messages,
+                allow_non_oauth_results=approval_processing.middleware_terminated,
+                recovery_input_messages=service_recovery_input_messages,
             )
             if settlement_update is not None:
                 yield settlement_update
@@ -6788,15 +7679,31 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 max_duration_seconds,
             )
 
+        # Stored or supplied input can leave a stale request, or another message, between a call and its result.
+        # Providers reject that.
+        _drop_answered_approval_requests(prepared_messages)
+        _keep_results_behind_their_calls(prepared_messages)
+
         # Phase 2: stream each model turn, finalize it, execute its calls, then advance the transcript.
+        # If the next request fails, `fresh_results` are settled unless a mixed Host batch still needs its caller.
+        fresh_results = approval_processing.fresh_results
+        caller_owned_results = approval_processing.caller_owned_results
         for attempt_idx in range(attempt_start, max_iterations):
             budget_state["attempt_count"] = attempt_idx + 1
             on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state, invalidation_error)
+            on_failure = self._model_failure_handler(
+                target,
+                fresh_results,
+                caller_owned_results=caller_owned_results,
+                recovery_input_messages=service_recovery_input_messages,
+                recovery_enabled=recovery_enabled,
+            )
             inner_stream = cast(
                 "ResponseStream[ChatResponseUpdate, ChatResponse[Any]]",
                 await _await_provider_call(
                     super_get_response,
                     on_invalidated,
+                    on_failure=on_failure,
                     messages=prepared_messages,
                     stream=True,
                     options=options,
@@ -6810,8 +7717,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             streamed_names_by_call_id: dict[str, str] = {}
             last_streamed_identity: tuple[str, str] | None = None
             warned_empty_call_ids: set[str] = set()
-            async with inner_stream:
-                async for update in _iterate_provider_stream(inner_stream, on_invalidated):
+            async with _ProviderStreamScope(inner_stream, owner):
+                async for update in _iterate_provider_stream(inner_stream, on_invalidated, on_failure):
                     for content in update.contents:
                         if content.type != "function_call":
                             continue
@@ -6869,7 +7776,13 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     yield project_cumulative_usage(update)
 
                 response = await _await_provider_call(inner_stream.get_final_response, on_invalidated)
-            if usage_correction := finish_usage_turn(response.usage_details):
+            self._clear_service_recovery_after_request(
+                invocation_session,
+                prepared_messages,
+                recovery_enabled=recovery_enabled,
+            )
+            caller_owned_results = False
+            if usage_correction := finish_usage_turn(reported_usage(response)):
                 yield usage_correction
             fallback_added = False
             if options.get("tool_choice") == "none" and budget_state.get("truncated"):
@@ -6904,24 +7817,23 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 )
             except (MiddlewareFailure, _UnknownFunctionCallError) as exc:
                 # See the non-streaming loop: settle and advance before propagating.
-                is_unknown_call = isinstance(exc, _UnknownFunctionCallError)
-                await self._settle_dangling_service_function_calls(
-                    super_get_response=super_get_response,
-                    function_calls=_extract_function_calls(response),
-                    options=options,
-                    request_kwargs=request_kwargs,
-                    compaction_strategy=compaction_strategy,
-                    tokenizer=tokenizer,
-                    invocation_session=invocation_session,
-                    response_conversation_id=response.conversation_id,
-                    error_result=(
-                        f"Error: Tool execution was aborted before a result was produced. {exc.args[0]}"
-                        if is_unknown_call
-                        else "Error: Tool execution was aborted by middleware before a result was produced."
-                    ),
-                    error_exception="KeyError" if is_unknown_call else "MiddlewareFailure",
+                await _abort_function_batch(
+                    exc,
+                    _extract_function_calls(response),
+                    session=invocation_session,
+                    recovery_input_messages=recovery_input_messages,
+                    recovery_enabled=recovery_enabled,
+                    settle=partial(self._settle_service_results, target),
+                    replay=False,
+                    assistant_messages=response.messages,
                 )
                 raise
+            if recovery_enabled:
+                _record_pending_function_settlement(
+                    invocation_session,
+                    input_messages=recovery_input_messages,
+                    transcript_messages=response.messages,
+                )
             errors_in_a_row = function_processing.errors_in_a_row
             total_function_calls = _record_function_calls(
                 budget_state,
@@ -6929,7 +7841,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 function_processing.function_call_count,
             )
             if function_processing.action == "return":
-                settlement_update = await settle_oauth_pause(response, function_processing.response_messages)
+                settlement_update = await settle_service_results(
+                    response,
+                    response.messages,
+                    allow_non_oauth_results=function_processing.middleware_terminated,
+                )
                 if settlement_update is not None:
                     yield settlement_update
             for update in function_processing.streaming_updates:
@@ -6946,6 +7862,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 max_function_calls,
                 max_duration_seconds,
             )
+            fresh_results = function_processing.fresh_results
             _reset_required_tool_choice(options)
             _prepare_messages_for_next_iteration(prepared_messages, response)
 
@@ -6957,11 +7874,19 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             )
         options["tool_choice"] = "none"
         on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state, invalidation_error)
+        on_failure = self._model_failure_handler(
+            target,
+            fresh_results,
+            caller_owned_results=caller_owned_results,
+            recovery_input_messages=service_recovery_input_messages,
+            recovery_enabled=recovery_enabled,
+        )
         final_inner_stream = cast(
             "ResponseStream[ChatResponseUpdate, ChatResponse[Any]]",
             await _await_provider_call(
                 super_get_response,
                 on_invalidated,
+                on_failure=on_failure,
                 messages=prepared_messages,
                 stream=True,
                 options=options,
@@ -6971,15 +7896,21 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             ),
         )
         turn_usage = None
+        turn_unmeasured.clear()
         last_projected_usage = None
-        async with final_inner_stream:
-            async for update in _iterate_provider_stream(final_inner_stream, on_invalidated):
+        async with _ProviderStreamScope(final_inner_stream, owner):
+            async for update in _iterate_provider_stream(final_inner_stream, on_invalidated, on_failure):
                 update = _drop_unexecutable_tool_contents_from_update(update)
                 if update is None:
                     continue
                 yield project_cumulative_usage(update)
             final_response = await _await_provider_call(final_inner_stream.get_final_response, on_invalidated)
-        if usage_correction := finish_usage_turn(final_response.usage_details):
+        self._clear_service_recovery_after_request(
+            invocation_session,
+            prepared_messages,
+            recovery_enabled=recovery_enabled,
+        )
+        if usage_correction := finish_usage_turn(reported_usage(final_response)):
             yield usage_correction
         fallback_added = _ensure_function_invocation_limit_fallback_response(final_response)
         self._update_function_invocation_continuation_state(
@@ -7088,6 +8019,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         )
         if options and (additional_opts := options.get("additional_function_arguments")):
             additional_function_arguments.update(cast(Mapping[str, Any], additional_opts))
+        raw_run_input_messages = additional_function_arguments.pop(_FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY, ())
+        recovery_input_messages = (
+            cast("Sequence[Message]", raw_run_input_messages) if isinstance(raw_run_input_messages, Sequence) else ()
+        )
+        recovery_enabled = additional_function_arguments.pop(_FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY, False) is True
         from ._sessions import AgentSession as _AgentSession
 
         raw_session = request_kwargs.get("session")
@@ -7165,6 +8101,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 budget_state=budget_state,
                 max_errors=max_errors,
                 middleware_pipeline=function_middleware_pipeline,
+                recovery_input_messages=recovery_input_messages,
+                recovery_enabled=recovery_enabled,
             )
 
         response_format = mutable_options.get("response_format")
@@ -7175,7 +8113,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 raise invalidation_error[0]
             return self._finalize_function_invocation_updates(updates, response_format=response_format)
 
-        return ResponseStream(
+        owner: list[ResponseStream[Any, Any]] = []
+        function_stream = ResponseStream(
             self._stream_response_with_function_invocation(
                 super_get_response=super_get_response,
                 messages=messages,
@@ -7190,9 +8129,14 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 max_errors=max_errors,
                 middleware_pipeline=function_middleware_pipeline,
                 invalidation_error=invalidation_error,
+                recovery_input_messages=recovery_input_messages,
+                recovery_enabled=recovery_enabled,
+                owner=owner,
             ),
             finalizer=finalize_stream,
         )
+        owner.append(function_stream)
+        return function_stream
 
 
 # Alias for the @tool decorator, used by security tools and samples

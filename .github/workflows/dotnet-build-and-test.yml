@@ -130,6 +130,24 @@ jobs:
         with:
           global-json-file: ${{ github.workspace }}/dotnet/global.json
 
+      - name: Prepare Aspire CLI bundle
+        if: runner.os == 'Windows'
+        working-directory: dotnet
+        shell: pwsh
+        run: |
+          # Aspire AppHost builds prepare their CLI bundle through `aspire` or `dnx.cmd` on PATH. When the
+          # runner image already contains the global.json SDK, setup-dotnet skips extraction, so the build
+          # depends on the image's dnx.cmd and fails with ASPIRE009 when Aspire cannot use it. Preparing the
+          # bundle with the pinned Aspire version and passing AspireCliBundlePath removes that dependency.
+          $packages = [xml](Get-Content Directory.Packages.props -Raw)
+          $version = $packages.SelectSingleNode('/Project/PropertyGroup/AspireVersion').InnerText
+          $bundlePath = Join-Path $env:RUNNER_TEMP 'aspire-cli-bundle'
+          # `aspire setup` validates a non-default install path only when ASPIRE_HOME points to it.
+          $env:ASPIRE_HOME = $bundlePath
+          dotnet tool exec --yes "aspire.cli@$version" -- setup --install-path $bundlePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "AspireCliBundlePath=$bundlePath" >> $env:GITHUB_ENV
+
       - name: Build dotnet solutions
         shell: bash
         run: |
@@ -465,7 +483,7 @@ jobs:
       # Generate test reports and check coverage
       - name: Generate test reports
         if: ${{ !matrix.integration-tests && matrix.targetFramework == env.COVERAGE_FRAMEWORK }}
-        uses: danielpalme/ReportGenerator-GitHub-Action@70c37c4d588cff5bf9cf190830c6f01dfcfb884b # 5.6.1
+        uses: danielpalme/ReportGenerator-GitHub-Action@fd404d06b34ea07a99ad9bf691bfc0b2cb9fcdb4 # 5.6.3
         with:
           reports: "./TestResults/Coverage/**/*.cobertura.xml"
           targetdir: "./TestResults/Reports"

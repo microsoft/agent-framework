@@ -36,7 +36,7 @@ internal static class LocalMcpInvocationMap
         {
             // Copy before mutation so session serialization never observes a dictionary
             // being changed by another concurrently invoked tool.
-            var map = stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey) is { } existing
+            var map = stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey, FoundryHostingJsonUtilities.StateBagOptions) is { } existing
                 ? new Dictionary<string, CallEntry>(existing, StringComparer.Ordinal)
                 : new Dictionary<string, CallEntry>(StringComparer.Ordinal);
             map[callId] = new CallEntry
@@ -46,7 +46,7 @@ internal static class LocalMcpInvocationMap
                 ServerLabel = serverLabel,
                 Arguments = arguments,
             };
-            stateBag.SetValue(StateBagKey, map);
+            stateBag.SetValue(StateBagKey, map, FoundryHostingJsonUtilities.StateBagOptions);
         }
     }
 
@@ -60,7 +60,7 @@ internal static class LocalMcpInvocationMap
         lock (GetGate(stateBag))
         {
             Dictionary<string, CallEntry>? existing =
-                stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey);
+                stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey, FoundryHostingJsonUtilities.StateBagOptions);
             if (existing is null || !existing.TryGetValue(callId, out CallEntry? entry))
             {
                 return null;
@@ -74,7 +74,7 @@ internal static class LocalMcpInvocationMap
             }
             else
             {
-                stateBag.SetValue(StateBagKey, map);
+                stateBag.SetValue(StateBagKey, map, FoundryHostingJsonUtilities.StateBagOptions);
             }
 
             return entry;

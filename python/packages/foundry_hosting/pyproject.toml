@@ -1,10 +1,10 @@
 [project]
 name = "agent-framework-foundry-hosting"
-description = "Foundry Hosting integration for Microsoft Agent Framework."
+description = "Shared Foundry Hosting state, identity, and consent contracts for Microsoft Agent Framework."
 authors = [{ name = "Microsoft", email = "af-support@microsoft.com"}]
 readme = "README.md"
 requires-python = ">=3.11"
-version = "1.0.0b261208"
+version = "1.0.0rc1"
 license-files = ["LICENSE"]
 urls.homepage = "https://aka.ms/agent-framework"
 urls.source = "https://github.com/microsoft/agent-framework/tree/main/python"
@@ -23,20 +23,17 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-    "agent-framework-core>=1.27.0,<2",
+    "agent-framework-core>=1.28.0,<2",
     "azure-ai-agentserver-core>=2.1.0,<3",
-    "azure-ai-agentserver-responses>=2.2.0,<3",
-    "azure-ai-agentserver-invocations>=1.1.0,<2",
-    "httpx>=0.28,<1",
-    "httpx2>=2.0.0,<3",
     "mcp>=2.2.0,<3",
-    "tenacity>=9.1.4,<10",
 ]
 
 [dependency-groups]
 test = [
-    "agent-framework-ag-ui>=1.7.1,<2",
-    "agent-framework-foundry>=2.0.0,<3",
+    "agent-framework-foundry>=2.1.0,<3",
+    "agent-framework-foundry-hosting-invocations==1.0.0rc1",
+    "agent-framework-foundry-hosting-responses==1.0.0rc2",
+    "httpx>=0.28,<1",
 ]
 
 [tool.uv]

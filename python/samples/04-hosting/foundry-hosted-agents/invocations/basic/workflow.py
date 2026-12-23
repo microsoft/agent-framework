@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-core",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-invocations",
 # ]
 # ///
 # Copyright (c) Microsoft. All rights reserved.

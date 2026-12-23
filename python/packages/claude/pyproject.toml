@@ -4,7 +4,7 @@ description = "Claude Agent SDK integration for Microsoft Agent Framework."
 authors = [{ name = "Microsoft", email = "af-support@microsoft.com"}]
 readme = "README.md"
 requires-python = ">=3.11"
-version = "1.0.0b261112"
+version = "1.0.0b261218"
 license-files = ["LICENSE"]
 urls.homepage = "https://aka.ms/agent-framework"
 urls.source = "https://github.com/microsoft/agent-framework/tree/main/python"
@@ -23,8 +23,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-    "agent-framework-core>=1.22.0,<2",
-    "claude-agent-sdk>=0.2.140,<0.3",
+    "agent-framework-core>=1.28.0,<2",
+    "claude-agent-sdk>=0.2.158,<0.3",
 ]
 
 [tool.uv]

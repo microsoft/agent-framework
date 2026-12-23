@@ -4,7 +4,7 @@ description = "Microsoft Agent Framework for building AI Agents with Python. Thi
 authors = [{ name = "Microsoft", email = "af-support@microsoft.com"}]
 readme = "README.md"
 requires-python = ">=3.11"
-version = "1.27.0"
+version = "1.29.0"
 license-files = ["LICENSE"]
 urls.homepage = "https://aka.ms/agent-framework"
 urls.source = "https://github.com/microsoft/agent-framework/tree/main/python"
@@ -23,7 +23,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-    "agent-framework-core[all]==1.27.0",
+    "agent-framework-core[all]==1.29.0",
 ]
 
 [dependency-groups]
@@ -48,7 +48,7 @@ tool-runtime = [
     "rich>=13.7.1,<16.0.0",
 ]
 tool-hooks = [
-    "prek==0.6.0",
+    "prek==0.6.1",
 ]
 tool-markdown = [
     "pygments==2.21.0",
@@ -101,6 +101,9 @@ agent-framework-devui = { workspace = true }
 agent-framework-duckdb = { workspace = true }
 agent-framework-foundry = { workspace = true }
 agent-framework-foundry-hosting = { workspace = true }
+agent-framework-foundry-hosting-a2a = { workspace = true }
+agent-framework-foundry-hosting-invocations = { workspace = true }
+agent-framework-foundry-hosting-responses = { workspace = true }
 agent-framework-foundry-local = { workspace = true }
 agent-framework-gemini = { workspace = true }
 agent-framework-github-copilot = { workspace = true }

@@ -46,10 +46,8 @@ from azure.ai.agentserver.core.storage import (
     FoundryStorageConflictError,
     FoundryStoragePreconditionError,
 )
-from azure.ai.agentserver.responses.models import CreateResponse
 from typing_extensions import TypeVar
 
-from . import RESPONSES_ALLOWED_REQUEST_FIELDS
 from ._shared import (
     AgentRequestT,
     AgentSessionConflictError,
@@ -161,13 +159,6 @@ def apply_extra_fields_policy(policy: ExtraFieldsPolicy, fields: Iterable[str], 
     if policy == "error":
         raise ValueError(f"{message} Supply parse_input to consume them.")
     logger.warning("%s They will be ignored. Supply parse_input to consume them.", message)
-
-
-def response_extra_fields(request: CreateResponse) -> list[str]:
-    """Name caller-supplied Responses fields that the default agent parser does not consume."""
-    return sorted(
-        name for name, value in request.items() if value is not None and name not in RESPONSES_ALLOWED_REQUEST_FIELDS
-    )
 
 
 def validate_extra_fields_policy(policy: str) -> ExtraFieldsPolicy:
