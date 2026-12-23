@@ -7,8 +7,8 @@ description: Measure .NET implementation coverage on changed lines against globa
 
 Changed executable C# lines under `dotnet/src` must meet or exceed the global line coverage of tracked
 C# files in `dotnet/src`. Use the same full unit-test run for both numbers, not a targeted test run,
-the existing 80% core-assembly gate, or a previous build on the base branch. The PR workflow runs
-this as a separate, non-blocking check using the existing Linux unit-test coverage artifact.
+the CI per-assembly coverage gate, or a previous build on the base branch. Run this comparison
+locally; CI applies its default threshold to reported assemblies unless a lower per-assembly threshold is configured.
 
 ## Generate the report
 
@@ -42,7 +42,7 @@ finally {
 ## Compare and act on the result
 
 Fetch the current PR target (`git fetch origin main` for a PR targeting `main`). From the repository
-root, run the same comparison used by CI. Track new C# files before running it: Git includes changes
+root, run the comparison. Track new C# files before running it: Git includes changes
 to tracked files in the working tree, but does not include untracked files.
 
 ```powershell
