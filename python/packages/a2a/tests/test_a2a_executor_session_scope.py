@@ -38,7 +38,7 @@ def _recording_agent(
 @mark.parametrize(
     "intruder",
     [
-        ServerCallContext(user=NamedUser("bob")),
+        ServerCallContext(user=NamedUser("bob"), tenant="tenant-a"),
         ServerCallContext(user=NamedUser("alice"), tenant="other-tenant"),
         ServerCallContext(),
     ],
