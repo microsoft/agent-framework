@@ -27,8 +27,10 @@ namespace Microsoft.Agents.AI.Foundry;
 /// modes (Responses Agent, Prompt Agent, Agent Endpoint) behind a single type and centralizes
 /// Foundry-specific concerns: <c>microsoft.foundry</c> telemetry tagging,
 /// <c>agent-framework-dotnet/{version}</c> User-Agent stamping, <c>x-ms-served-model</c>
-/// response-header capture, and (for Prompt Agents) per-request payload mutation that injects
-/// the agent reference and strips per-request overrides that the server owns.
+/// response-header capture, typed surfacing of Foundry <c>oauth_consent_request</c> response
+/// items as <see cref="FoundryOAuthConsentRequestContent"/>, and (for Prompt Agents) per-request
+/// payload mutation that injects the agent reference and strips per-request overrides that the
+/// server owns.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -227,6 +229,8 @@ public sealed class FoundryChatClient : DelegatingChatClient
                 response.ModelId = servedModel;
             }
 
+            FoundryOAuthConsentAdapter.AdaptResponse(response);
+
             return response;
         }
         finally
@@ -247,6 +251,8 @@ public sealed class FoundryChatClient : DelegatingChatClient
         var previous = ServedModelScope.Current;
         ServedModelScope.Current = box;
 
+        var consentStreamAdapter = new FoundryOAuthConsentStreamAdapter();
+
         try
         {
             await foreach (var chunk in base.GetStreamingResponseAsync(messages, effectiveOptions, cancellationToken).ConfigureAwait(false))
@@ -256,7 +262,25 @@ public sealed class FoundryChatClient : DelegatingChatClient
                     chunk.ModelId = servedModel;
                 }
 
+                if (consentStreamAdapter.TryTakePendingBeforeTerminal(chunk, out var pendingUpdates))
+                {
+                    foreach (var pending in pendingUpdates)
+                    {
+                        yield return pending;
+                    }
+                }
+
+                consentStreamAdapter.AdaptChunk(chunk);
+
                 yield return chunk;
+            }
+
+            if (consentStreamAdapter.TryTakeRemainingPending(out var remainingUpdates))
+            {
+                foreach (var pending in remainingUpdates)
+                {
+                    yield return pending;
+                }
             }
         }
         finally

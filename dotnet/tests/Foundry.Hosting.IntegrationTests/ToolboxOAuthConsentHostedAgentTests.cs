@@ -1,11 +1,10 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
-using System.ClientModel.Primitives;
 using System.Linq;
-using System.Text.Json;
 using System.Threading.Tasks;
 using Foundry.Hosting.IntegrationTests.Fixtures;
+using Microsoft.Agents.AI.Foundry;
 
 namespace Foundry.Hosting.IntegrationTests;
 
@@ -34,47 +33,14 @@ public sealed class ToolboxOAuthConsentHostedAgentTests(ToolboxOAuthConsentHoste
         var response = await agent.RunAsync(
             "Use the OAuth-protected tool to act on my behalf. List my pull requests.");
 
-        // Assert: the consumer captured an oauth_consent_request carrying a usable https consent link.
-        // The high-level client exposes the (non-OpenAI) consent item as an AIContent whose
-        // RawRepresentation serializes to the oauth_consent_request wire shape, mirroring how the
-        // Hosted-Toolbox-AuthPaths REPL client detects it.
-        var consentLink = response.Messages
+        // Assert: the consumer captured a typed FoundryOAuthConsentRequestContent carrying a
+        // validated HTTPS consent link, mirroring how the Hosted-Toolbox-AuthPaths REPL client detects it.
+        var consentRequest = response.Messages
             .SelectMany(m => m.Contents)
-            .Select(c => TryGetConsentLink(c.RawRepresentation))
-            .FirstOrDefault(link => link is not null);
+            .OfType<FoundryOAuthConsentRequestContent>()
+            .FirstOrDefault();
 
-        Assert.False(string.IsNullOrWhiteSpace(consentLink),
-            "Expected the response to surface an oauth_consent_request with a consent link.");
-        Assert.StartsWith("https://", consentLink, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string? TryGetConsentLink(object? raw)
-    {
-        if (raw is null)
-        {
-            return null;
-        }
-
-        try
-        {
-            BinaryData json = ModelReaderWriter.Write(raw, new ModelReaderWriterOptions("J"));
-            using JsonDocument doc = JsonDocument.Parse(json);
-            JsonElement root = doc.RootElement;
-            if (root.ValueKind == JsonValueKind.Object
-                && root.TryGetProperty("type", out JsonElement typeProp)
-                && typeProp.GetString() == "oauth_consent_request"
-                && root.TryGetProperty("consent_link", out JsonElement linkProp)
-                && linkProp.GetString() is string link
-                && !string.IsNullOrWhiteSpace(link))
-            {
-                return link;
-            }
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException or FormatException)
-        {
-            // Not a persistable model, or no consent link present — treat as no consent.
-        }
-
-        return null;
+        Assert.NotNull(consentRequest);
+        Assert.Equal(Uri.UriSchemeHttps, consentRequest!.ConsentLink.Scheme);
     }
 }
