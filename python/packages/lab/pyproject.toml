@@ -58,7 +58,7 @@ math = [
 [dependency-groups]
 dev = [
     "agent-framework-openai>=1.14.2,<2",
-    "uv==0.13.14",
+    "uv==0.13.17",
     "ruff==0.17.7",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
