@@ -1623,7 +1623,7 @@ wheels = [
 
 [[package]]
 name = "azure-ai-agentserver-core"
-version = "2.4.0b1"
+version = "2.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -1636,9 +1636,9 @@ dependencies = [
     { name = "opentelemetry-sdk" },
     { name = "starlette" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/9f/651c0dea383e593303bfd007375e34e8f802e0815dbf2a13ea5d2cdf78e0/azure_ai_agentserver_core-2.4.0b1.tar.gz", hash = "sha256:d08101bb45a0fd3cddde0814202fffaaebaa219181b23791a6fe9562b92b6b94", size = 470548, upload-time = "2026-12-02T17:21:13.309Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/78/f5/33c20e16fb09950a9c557356eb5b7f07dd4726aa9a795ac82ad054447453/azure_ai_agentserver_core-2.4.0.tar.gz", hash = "sha256:644a458804639677ff1d20595e45f8b840af127054d434ad1c2f7c54d06e6b09", size = 479526, upload-time = "2026-12-17T09:10:35.853Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1e/7e/48dbf8fd48fd36fcff13917aa2488d4ea09fea36bd7bde1a759ae1b2837f/azure_ai_agentserver_core-2.4.0b1-py3-none-any.whl", hash = "sha256:a721214ac330eb78b6feb06138973bcd62c811e9dd5f955b771afe0a3d69dbd9", size = 234350, upload-time = "2026-12-02T17:21:15.083Z" },
+    { url = "https://files.pythonhosted.org/packages/24/5c/26d8e76318d4c8fa3cff2c5542817e89e8372a4b8fd9b471a72b07dcea73/azure_ai_agentserver_core-2.4.0-py3-none-any.whl", hash = "sha256:2328827a7b623e77d779fa5766f1f750428a584f3d526f593df44d19a4704c8c", size = 235964, upload-time = "2026-12-17T09:10:37.795Z" },
 ]
 
 [[package]]
@@ -1658,7 +1658,7 @@ wheels = [
 
 [[package]]
 name = "azure-ai-agentserver-responses"
-version = "2.4.0"
+version = "2.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -1666,9 +1666,9 @@ dependencies = [
     { name = "azure-core" },
     { name = "isodate" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b1/1d/d116f1f62fa06422d131a18125b916b82e3ce6eb9ac72c501bed91e33ff8/azure_ai_agentserver_responses-2.4.0.tar.gz", hash = "sha256:4ad178283a6c2247b96d31ffbc61d87c9cce4ed1c69f85fa532c8e175fd78613", size = 884469, upload-time = "2026-10-30T07:01:02.994Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8d/62/7785cdb4904d4d3eed642787af85011f1a3fe072cd7356e571afff28af89/azure_ai_agentserver_responses-2.5.0.tar.gz", hash = "sha256:845a0c4f5e6ce40de1ecba92fa5c6ff3521663064b97de6fe466301e18022239", size = 892548, upload-time = "2026-12-17T09:57:12.509Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/37/b3/f77e3877c6ac20b354f9b3acb29ae0b9fa74aac11c5fdc6cc1f7f84e60c7/azure_ai_agentserver_responses-2.4.0-py3-none-any.whl", hash = "sha256:7a56c6e58c01295ed869e99cb8008bc36fc1740f91772d2f4802b6bce56ea2da", size = 445878, upload-time = "2026-10-30T07:01:04.955Z" },
+    { url = "https://files.pythonhosted.org/packages/af/30/972317f8bf22929689a90e632c6e6e4aa573e0af9f971847c31d6a27b9b5/azure_ai_agentserver_responses-2.5.0-py3-none-any.whl", hash = "sha256:3517a7a0d6fbaaa68e31c2a904fea7d2e5e783b13b6acd7e3f2f0744eca12624", size = 446512, upload-time = "2026-12-17T09:57:14.587Z" },
 ]
 
 [[package]]
@@ -1697,9 +1697,9 @@ dependencies = [
     { name = "openai" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/51/4d/cbbf6a1b5cae5777d832ee78ac038eaf43ad0dfd75926e3b41b8b344d56e/azure_ai_projects-2.12.0.tar.gz", hash = "sha256:8ca7f40649a955ccf19d47680aa7aad7c28742fcf50a51624cb4e0028037987a", size = 1420004, upload-time = "2026-12-10T21:41:43.194597Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/4d/cbbf6a1b5cae5777d832ee78ac038eaf43ad0dfd75926e3b41b8b344d56e/azure_ai_projects-2.12.0.tar.gz", hash = "sha256:8ca7f40649a955ccf19d47680aa7aad7c28742fcf50a51624cb4e0028037987a", size = 1420004, upload-time = "2026-12-10T21:41:43.194Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/d1/a7b03d9644e03ac201d15607a77e0a787b2a9be93fa7b62b3f9fe2065b03/azure_ai_projects-2.12.0-py3-none-any.whl", hash = "sha256:cf3979e8c19e95e91e138b162425c665bd579fdb848f6029d51c6a96bac3833e", size = 705262, upload-time = "2026-12-10T21:41:45.452798Z" },
+    { url = "https://files.pythonhosted.org/packages/78/d1/a7b03d9644e03ac201d15607a77e0a787b2a9be93fa7b62b3f9fe2065b03/azure_ai_projects-2.12.0-py3-none-any.whl", hash = "sha256:cf3979e8c19e95e91e138b162425c665bd579fdb848f6029d51c6a96bac3833e", size = 705262, upload-time = "2026-12-10T21:41:45.452Z" },
 ]
 
 [[package]]
