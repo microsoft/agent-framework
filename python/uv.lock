@@ -1306,7 +1306,7 @@ requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
     { name = "numpy", specifier = ">=2.2.6,<3" },
     { name = "redis", specifier = ">=6.4.0,<8.2.1" },
-    { name = "redisvl", specifier = ">=0.11.0,<0.33" },
+    { name = "redisvl", specifier = ">=0.11.0,<0.36" },
 ]
 
 [[package]]
@@ -1697,9 +1697,9 @@ dependencies = [
     { name = "openai" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/51/4d/cbbf6a1b5cae5777d832ee78ac038eaf43ad0dfd75926e3b41b8b344d56e/azure_ai_projects-2.12.0.tar.gz", hash = "sha256:8ca7f40649a955ccf19d47680aa7aad7c28742fcf50a51624cb4e0028037987a", size = 1420004, upload-time = "2026-12-10T21:41:43.194597Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/4d/cbbf6a1b5cae5777d832ee78ac038eaf43ad0dfd75926e3b41b8b344d56e/azure_ai_projects-2.12.0.tar.gz", hash = "sha256:8ca7f40649a955ccf19d47680aa7aad7c28742fcf50a51624cb4e0028037987a", size = 1420004, upload-time = "2026-12-10T21:41:43.194Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/d1/a7b03d9644e03ac201d15607a77e0a787b2a9be93fa7b62b3f9fe2065b03/azure_ai_projects-2.12.0-py3-none-any.whl", hash = "sha256:cf3979e8c19e95e91e138b162425c665bd579fdb848f6029d51c6a96bac3833e", size = 705262, upload-time = "2026-12-10T21:41:45.452798Z" },
+    { url = "https://files.pythonhosted.org/packages/78/d1/a7b03d9644e03ac201d15607a77e0a787b2a9be93fa7b62b3f9fe2065b03/azure_ai_projects-2.12.0-py3-none-any.whl", hash = "sha256:cf3979e8c19e95e91e138b162425c665bd579fdb848f6029d51c6a96bac3833e", size = 705262, upload-time = "2026-12-10T21:41:45.452Z" },
 ]
 
 [[package]]
@@ -5606,7 +5606,7 @@ wheels = [
 
 [[package]]
 name = "redisvl"
-version = "0.32.0"
+version = "0.35.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonpath-ng" },
@@ -5619,9 +5619,9 @@ dependencies = [
     { name = "redis" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/83/1d/3680b4f736f37288246885f19a32bf15648dbe4fdb7bf1a3b8b8bdc6d675/redisvl-0.32.0.tar.gz", hash = "sha256:8f8b587da238d16fc77af8b9b0961d76359402ca6661540ec376b895a1d4c3bf", size = 1465248, upload-time = "2026-11-11T10:22:58.704Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/64/da/4ca575746933aca62e13639111c9e1e1e38397219fadd2c3b855cb413a0e/redisvl-0.35.0.tar.gz", hash = "sha256:170de1b8a7ae5a4adf7c025b14b42510178cb815223d4487e9c4519cfee79fc0", size = 1576577, upload-time = "2026-12-15T10:43:31.798Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/86/97/a0195e6cd7205ad6a89ffa8106114a58b34649ccb8907ec27394f4286794/redisvl-0.32.0-py3-none-any.whl", hash = "sha256:5affc519949ef260ec4ff786c36bb6c15f1527de2b5da089ef53efcfd72f5d83", size = 467734, upload-time = "2026-11-11T10:22:56.655Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/90/0b763b447841dd2ad6f2c043d6d943ac2d2e16f50b5ee41e28f38f5ce921/redisvl-0.35.0-py3-none-any.whl", hash = "sha256:6a8ea3135a61f2998442739204422a00f08ed6494be7adae581cd82378ad4489", size = 488830, upload-time = "2026-12-15T10:43:30.131Z" },
 ]
 
 [[package]]
