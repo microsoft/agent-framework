@@ -60,7 +60,7 @@ class A2AExecutor(AgentExecutor):
     Each request runs in a session whose id is derived from the A2A ``contextId``. For an
     authenticated caller, the id is scoped by the caller's tenant and user name, so another
     caller reusing the same ``contextId`` cannot restore the caller's durable history.
-    Unauthenticated callers use the raw ``contextId``.
+    Unauthenticated callers use a separate tenant-scoped namespace, disjoint from authenticated sessions.
 
     Example:
         .. code-block:: python

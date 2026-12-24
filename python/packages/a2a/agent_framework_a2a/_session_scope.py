@@ -35,15 +35,17 @@ def caller_session_id(call_context: ServerCallContext, context_id: str) -> str:
 
     An A2A ``contextId`` is a conversation lookup identifier chosen by the client, not proof of ownership. For an
     authenticated caller, the id is scoped by the caller's tenant and user name, the identity the A2A task stores use,
-    so another caller who sends the same ``contextId`` resolves to a different session. Unauthenticated callers keep
-    the raw ``contextId``, matching the .NET A2A host when no isolation key provider is configured.
+    so another caller who sends the same ``contextId`` resolves to a different session. An unauthenticated caller is
+    scoped to a separate, tenant-specific namespace, so a client-supplied ``contextId`` cannot address an authenticated
+    caller's session. Unauthenticated callers in the same tenant share that namespace.
 
     Raises:
         PermissionError: If the caller is authenticated but has no user name, so the session cannot be scoped.
     """
     user = call_context.user
     if not user.is_authenticated:
-        return context_id
+        owner = json.dumps({"anonymous": call_context.tenant}, ensure_ascii=False, separators=(",", ":"))
+        return scoped_session_key(owner, context_id)
     if not user.user_name:
         raise PermissionError(_MISSING_USER_NAME_MESSAGE)
     owner = json.dumps([call_context.tenant, user.user_name], ensure_ascii=False, separators=(",", ":"))

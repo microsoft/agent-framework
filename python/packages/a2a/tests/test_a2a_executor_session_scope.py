@@ -70,13 +70,34 @@ async def test_caller_continues_own_history(tmp_path: Path, monkeypatch: MonkeyP
     assert any(SECRET in text for text in client.calls[1])
 
 
-async def test_unauthenticated_callers_keep_raw_context_id(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+async def test_anonymous_context_id_cannot_address_authenticated_session(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    agent, client, session_ids = _recording_agent(tmp_path, monkeypatch)
+    handler = build_handler(agent)
+
+    alice = ServerCallContext(user=NamedUser("alice"), tenant="tenant-a")
+    await send_message(handler, alice, SECRET)
+    await send_message(
+        handler,
+        ServerCallContext(tenant="tenant-a"),
+        "what did we discuss?",
+        session_ids[0],
+    )
+
+    assert session_ids[0] != session_ids[1]
+    assert SECRET not in client.calls[1]
+
+
+async def test_unauthenticated_callers_use_separate_stable_namespace(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     agent, _, session_ids = _recording_agent(tmp_path, monkeypatch)
     handler = build_handler(agent)
 
-    task = await send_message(handler, ServerCallContext(), "hello")
+    first = await send_message(handler, ServerCallContext(tenant="tenant-a"), "hello")
+    await send_message(handler, ServerCallContext(tenant="tenant-a"), "again", first.context_id)
 
-    assert session_ids == [task.context_id]
+    assert session_ids[0] == session_ids[1]
+    assert session_ids[0] != first.context_id
 
 
 async def test_authenticated_caller_without_user_name_fails_before_model_runs(
