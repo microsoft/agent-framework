@@ -704,12 +704,12 @@
     aria-hidden "^1.2.4"
     react-remove-scroll "^2.7.2"
 
-"@radix-ui/react-separator@^1.2.0":
-  version "1.2.0"
-  resolved "https://registry.npmjs.org/@radix-ui/react-separator/-/react-separator-1.2.0.tgz"
-  integrity sha512-1jUAap0wZEqVP05Ou7kJgRxe/W+Qftng+rUNWGa0qkKbv9r5pWTG3E7a3ELKo2eJoHKMECnzuYrZpSyO1YgcYQ==
+"@radix-ui/react-separator@^1.2.3":
+  version "1.2.3"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-separator/-/react-separator-1.2.3.tgz#d561e26be8bcf9bd34d50442ef572111e01dd491"
+  integrity sha512-Q3eS/4ysqeuegMTh44OAOVuRds/NEBkKwUrUnOGsjmaqsvUeOpUcUziZGLuj99MMkejOUlNqIqj0bEdLQiDVZw==
   dependencies:
-    "@radix-ui/react-primitive" "2.2.0"
+    "@radix-ui/react-primitive" "2.2.3"
 
 "@radix-ui/react-slot@1.5.0":
   version "1.5.0"
