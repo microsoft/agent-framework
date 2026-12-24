@@ -1,0 +1,87 @@
+# Copyright (c) Microsoft. All rights reserved.
+
+# Agent Framework Python conventions from python/CODING_STANDARD.md that the configured
+# Ruff rule set does not enforce (flake8-builtins "A" and flake8-future-annotations "FA"
+# are not selected; TypeVar naming has no Ruff rule).
+
+import code
+import python
+
+let cb = codebase(python.parse())
+
+predicate notIgnored(Statement) => isUnsuppressed(Statement)
+
+# "TypeVar names MUST use a descriptive T suffix" (ChatResponseT, not TChatResponse or T).
+predicate isTypeVarCallee(CodeExpression) =>
+    CodeExpression.Kind:in([identifier, memberAccess]) && CodeExpression.Name == 'TypeVar'
+predicate isBadTypeVarName(CodeExpression) =>
+    CodeExpression.Kind == stringLiteral &&
+    (!CodeExpression.StringValue:matches(@'^_?[A-Za-z][A-Za-z0-9_]*T$') ||
+        CodeExpression.StringValue:matches(@'^_?T[A-Z0-9]?$') ||
+        CodeExpression.StringValue:matches(@'^_?T[A-Z][a-z]'))
+predicate isTypeVarCall(CodeExpression) =>
+    CodeExpression.Kind == invocation &&
+    CodeExpression.Target != nic &&
+    CodeExpression.Target:isTypeVarCallee
+predicate declaresBadTypeVar(Statement) =>
+    Statement.Kind == assignment &&
+    Statement.ValueExpression != nic &&
+    Statement.ValueExpression:isTypeVarCall &&
+    Statement.ValueExpression.Children.Count > 0 &&
+    Statement.ValueExpression.Children.First:isBadTypeVarName
+
+## TypeVar names use a descriptive T suffix
+export let maf-typevar-suffix = checkRule('maf/typevar-suffix',
+    cb.Statements:declaresBadTypeVar:notIgnored
+        :toWarning('TypeVar \'{item.ValueExpression.Children.First.StringValue}\' should use a descriptive T suffix (for example ChatResponseT)',
+            nameof(maf-typevar-suffix)))
+
+# "Code MUST NOT shadow Python built-ins."
+let builtin-names = ['abs' 'aiter' 'all' 'anext' 'any' 'ascii' 'bin' 'bool' 'breakpoint' 'bytearray'
+    'bytes' 'callable' 'chr' 'classmethod' 'compile' 'complex' 'delattr' 'dict' 'dir' 'divmod'
+    'enumerate' 'eval' 'exec' 'filter' 'float' 'format' 'frozenset' 'getattr' 'globals' 'hasattr'
+    'hash' 'hex' 'id' 'input' 'int' 'isinstance' 'issubclass' 'iter' 'len' 'list' 'locals' 'map'
+    'max' 'memoryview' 'min' 'next' 'object' 'oct' 'open' 'ord' 'pow' 'print' 'property' 'range'
+    'repr' 'reversed' 'round' 'set' 'setattr' 'slice' 'sorted' 'staticmethod' 'str' 'sum' 'super'
+    'tuple' 'type' 'vars' 'zip']
+predicate isBuiltinName(Parameter) => Parameter.Name:in(builtin-names)
+predicate hasBuiltinParameter(Method) => Method.Parameters:any(isBuiltinName)
+function shadowedParameters(m: Method) => m.Parameters.Where(item.Name:in(builtin-names)).Select(item.Name)
+
+## Parameters must not shadow Python built-ins
+export let maf-builtin-parameter = checkRule('maf/builtin-parameter',
+    cb.Methods:hasBuiltinParameter
+        :toWarning('{item.Name} has parameter(s) shadowing built-ins: {shadowedParameters(item)}',
+            nameof(maf-builtin-parameter)))
+
+# Module-level and nested functions (File.Methods); class attributes such as Model.format do not shadow.
+predicate isBuiltinFunctionName(Method) => Method.Name:in(builtin-names)
+let module-functions = cb.Files.Methods
+
+## Functions must not shadow Python built-ins
+export let maf-builtin-function = checkRule('maf/builtin-function',
+    module-functions:isBuiltinFunctionName
+        :toWarning('Function {item.Name} shadows a Python built-in', nameof(maf-builtin-function)))
+
+# "Package source files that are new or materially edited MUST use from __future__ import annotations."
+# Only new/edited files are required, so whole-repository results are informational; CHECK limits
+# reports to changed lines when Cop runs with a change scope.
+predicate isFutureAnnotations(Import) => Import.Module == '__future__' && Import.Name == 'annotations'
+predicate isPackageSourceFile(File) =>
+    !File.Path:matches(@'(^|/)(tests?|samples|getting_started|scripts)/|(^|/)test_[^/]*$|(^|/)conftest\.py$')
+predicate isPackageFileMissingFutureAnnotations(Line) =>
+    Line.Number == 1 &&
+    Line.File.Path:endsWith('.py') &&
+    Line.File:isPackageSourceFile &&
+    Line.File.Imports:none(isFutureAnnotations) &&
+    (Line.File.Types.Count + Line.File.Methods.Count) > 0
+
+## Package source modules use from __future__ import annotations
+export let maf-future-annotations = checkRule('maf/future-annotations',
+    cb.Lines:isPackageFileMissingFutureAnnotations
+        :toInfo('Package module lacks from __future__ import annotations (required when new or materially edited)',
+            nameof(maf-future-annotations)))
+
+let maf-python-rules = maf-typevar-suffix + maf-builtin-parameter + maf-builtin-function + maf-future-annotations
+
+command MAIN = CHECK(maf-python-rules)
