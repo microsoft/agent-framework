@@ -1,0 +1,3 @@
+{"agentId":"agent","responseId":"response","messages":[]}
+{"agentId":"agent","responseId":"response","messages":[{"role":"assistant","chunks":[""]},{"role":"assistant","chunks":["first","\n","second"]}]}
+{"agentId":"agent","responseId":"response","messages":[{"role":"assistant","chunks":["e","\u0301"," \ud83d\ude00"]},{"role":"user","chunks":["\u0000","\"\\","\r\n"]},{"role":"assistant","chunks":["done"]}]}
