@@ -10,7 +10,7 @@ using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Workflows.Specialized;
 
-internal record AIAgentHostState(JsonElement? ThreadState, bool? CurrentTurnEmitEvents);
+internal record AIAgentHostState(JsonElement? ThreadState, bool? CurrentTurnEmitEvents, AIAgentPendingRequests.RequestState[] PendingRequests);
 
 internal static class TurnExtensions
 {
@@ -30,6 +30,7 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
     private readonly AIAgentHostOptions _options;
     private AgentSession? _session;
     private bool? _currentTurnEmitEvents;
+    private AIAgentPendingRequests _pendingRequests = new();
 
     private AIContentExternalHandler<ToolApprovalRequestContent, ToolApprovalResponseContent>? _userInputHandler;
     private AIContentExternalHandler<FunctionCallContent, FunctionResultContent>? _functionCallHandler;
@@ -75,8 +76,19 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
 
     internal void ResetChat(ResetChatSignal signal, IWorkflowContext context)
     {
+        foreach (var item in this._pendingRequests.ToArray().Where(item => item.Response is null))
+        {
+            _ = item.Request switch
+            {
+                ToolApprovalRequestContent approval => this._userInputHandler!.TryCancelRequest(approval.RequestId),
+                FunctionCallContent function => this._functionCallHandler!.TryCancelRequest(function.CallId),
+                _ => throw new InvalidOperationException("Unexpected pending request content."),
+            };
+        }
+
         this._session = null;
         this._currentTurnEmitEvents = null;
+        this._pendingRequests.Clear();
     }
 
     private ValueTask HandleUserInputResponseAsync(
@@ -84,29 +96,12 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         IWorkflowContext context,
         CancellationToken cancellationToken)
     {
-        if (!this._userInputHandler!.MarkRequestAsHandled(response.RequestId, out var request))
+        if (!this._pendingRequests.TryRecordResponse(response))
         {
             throw new InvalidOperationException($"No pending ToolApprovalRequest found with id '{response.RequestId}'.");
         }
 
-        // Merge the external response with any already-buffered regular messages so mixed-content
-        // resumes can be processed in one invocation.
-        return this.ProcessTurnMessagesAsync(async (pendingMessages, ctx, ct) =>
-        {
-            ChatMessage responseMessage = new(ChatRole.User, [response])
-            {
-                CreatedAt = DateTimeOffset.UtcNow,
-                MessageId = Guid.NewGuid().ToString("N"),
-            };
-            pendingMessages.Add(responseMessage);
-
-            await this.ContinueTurnAsync(
-                pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct,
-                (responseMessage, response, request.ToolCall.CallId)).ConfigureAwait(false);
-
-            // Clear the buffered turn messages because they were consumed by ContinueTurnAsync.
-            return null;
-        }, context, cancellationToken);
+        return this.ResumeWithResponsesAsync(context, cancellationToken);
     }
 
     private ValueTask HandleFunctionResultAsync(
@@ -114,23 +109,48 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         IWorkflowContext context,
         CancellationToken cancellationToken)
     {
-        if (!this._functionCallHandler!.MarkRequestAsHandled(result.CallId))
+        if (!this._pendingRequests.TryRecordResponse(result))
         {
             throw new InvalidOperationException($"No pending FunctionCall found with id '{result.CallId}'.");
         }
 
-        // Merge the external response with any already-buffered regular messages so mixed-content
-        // resumes can be processed in one invocation.
+        return this.ResumeWithResponsesAsync(context, cancellationToken);
+    }
+
+    private ValueTask ResumeWithResponsesAsync(IWorkflowContext context, CancellationToken cancellationToken)
+    {
+        if (this.HasOutstandingRequests)
+        {
+            return default;
+        }
+
         return this.ProcessTurnMessagesAsync(async (pendingMessages, ctx, ct) =>
         {
-            pendingMessages.Add(new ChatMessage(ChatRole.Tool, [result])
+            var responses = this._pendingRequests.TakeResponses();
+            if (responses.Length == 0)
             {
-                AuthorName = this._agent.Name ?? this._agent.Id,
-                CreatedAt = DateTimeOffset.UtcNow,
-                MessageId = Guid.NewGuid().ToString("N"),
-            });
+                return pendingMessages;
+            }
 
-            await this.ContinueTurnAsync(pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct).ConfigureAwait(false);
+            List<(ChatMessage Message, ToolApprovalResponseContent Response, string CallId)> answeredApprovals = [];
+            foreach (var item in responses)
+            {
+                bool isFunctionResult = item.Response is FunctionResultContent;
+                ChatMessage message = new(isFunctionResult ? ChatRole.Tool : ChatRole.User, [item.Response!])
+                {
+                    AuthorName = isFunctionResult ? this._agent.Name ?? this._agent.Id : null,
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    MessageId = Guid.NewGuid().ToString("N"),
+                };
+                pendingMessages.Add(message);
+                if (item.Response is ToolApprovalResponseContent approval &&
+                    item.Request is ToolApprovalRequestContent request)
+                {
+                    answeredApprovals.Add((message, approval, request.ToolCall.CallId));
+                }
+            }
+
+            await this.ContinueTurnAsync(pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct, answeredApprovals).ConfigureAwait(false);
 
             // Clear the buffered turn messages because they were consumed by ContinueTurnAsync.
             return null;
@@ -140,28 +160,21 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
     private async ValueTask<AgentSession> EnsureSessionAsync(IWorkflowContext context, CancellationToken cancellationToken) =>
         this._session ??= await this._agent.CreateSessionAsync(cancellationToken).ConfigureAwait(false);
 
-    private const string UserInputRequestStateKey = nameof(_userInputHandler);
-    private const string FunctionCallRequestStateKey = nameof(_functionCallHandler);
     private const string AIAgentHostStateKey = nameof(AIAgentHostState);
 
     protected internal override async ValueTask OnCheckpointingAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
     {
         JsonElement? sessionState = this._session is not null ? await this._agent.SerializeSessionAsync(this._session, cancellationToken: cancellationToken).ConfigureAwait(false) : null;
-        AIAgentHostState state = new(sessionState, this._currentTurnEmitEvents);
+        AIAgentHostState state = new(sessionState, this._currentTurnEmitEvents, this._pendingRequests.ToArray());
         Task coreStateTask = context.QueueStateUpdateAsync(AIAgentHostStateKey, state, cancellationToken: cancellationToken).AsTask();
-        Task userInputRequestsTask = this._userInputHandler?.OnCheckpointingAsync(UserInputRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
-        Task functionCallRequestsTask = this._functionCallHandler?.OnCheckpointingAsync(FunctionCallRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
 
         Task baseTask = base.OnCheckpointingAsync(context, cancellationToken).AsTask();
 
-        await Task.WhenAll(coreStateTask, userInputRequestsTask, functionCallRequestsTask, baseTask).ConfigureAwait(false);
+        await Task.WhenAll(coreStateTask, baseTask).ConfigureAwait(false);
     }
 
     protected internal override async ValueTask OnCheckpointRestoredAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
     {
-        Task userInputRestoreTask = this._userInputHandler?.OnCheckpointRestoredAsync(UserInputRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
-        Task functionCallRestoreTask = this._functionCallHandler?.OnCheckpointRestoredAsync(FunctionCallRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
-
         AIAgentHostState? state = await context.ReadStateAsync<AIAgentHostState>(AIAgentHostStateKey, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (state != null)
         {
@@ -169,14 +182,13 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
                          ? await this._agent.DeserializeSessionAsync(state.ThreadState.Value, cancellationToken: cancellationToken).ConfigureAwait(false)
                          : null;
             this._currentTurnEmitEvents = state.CurrentTurnEmitEvents;
+            this._pendingRequests = new(state.PendingRequests);
         }
 
-        await Task.WhenAll(userInputRestoreTask, functionCallRestoreTask).ConfigureAwait(false);
         await base.OnCheckpointRestoredAsync(context, cancellationToken).ConfigureAwait(false);
     }
 
-    private bool HasOutstandingRequests => (this._userInputHandler?.HasPendingRequests == true)
-                                        || (this._functionCallHandler?.HasPendingRequests == true);
+    private bool HasOutstandingRequests => this._pendingRequests.HasPendingRequests;
 
     // While we save this on the instance, we are not cross-run shareable, but as AgentBinding uses the factory pattern this is not an issue
     private async ValueTask ContinueTurnAsync(
@@ -184,13 +196,13 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         IWorkflowContext context,
         bool emitEvents,
         CancellationToken cancellationToken,
-        (ChatMessage Message, ToolApprovalResponseContent Response, string CallId)? answeredApproval = null)
+        IReadOnlyList<(ChatMessage Message, ToolApprovalResponseContent Response, string CallId)>? answeredApprovals = null)
     {
         this._currentTurnEmitEvents = emitEvents;
         if (this._options.ForwardIncomingMessages)
         {
-            List<ChatMessage> incomingMessages = answeredApproval is { } answer
-                ? messages.Where(m => !ReferenceEquals(m, answer.Message)).ToList()
+            List<ChatMessage> incomingMessages = answeredApprovals is not null
+                ? messages.Where(m => !answeredApprovals.Any(answer => ReferenceEquals(m, answer.Message))).ToList()
                 : messages;
             if (incomingMessages.Count > 0)
             {
@@ -209,12 +221,18 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         // causes invalid request errors when the receiving agent uses the Responses API,
         // because these item types are not valid as input items.
         List<ChatMessage> forwardableMessages = FilterForwardableMessages(response.Messages);
-        if (answeredApproval is { } approval)
+        if (answeredApprovals is not null)
         {
             // Other agents received the approval request; they also need its answer before the tool result.
-            ChatMessage completedAnswer = approval.Message.Clone();
-            completedAnswer.Contents = [CreateCompletedApprovalResponse(approval.Response, approval.CallId, response.Messages)];
-            forwardableMessages.InsertRange(0, FilterForwardableMessages([completedAnswer]));
+            List<ChatMessage> completedAnswers = [];
+            foreach (var approval in answeredApprovals)
+            {
+                ChatMessage completedAnswer = approval.Message.Clone();
+                completedAnswer.Contents = [CreateCompletedApprovalResponse(approval.Response, approval.CallId, response.Messages)];
+                completedAnswers.Add(completedAnswer);
+            }
+
+            forwardableMessages.InsertRange(0, FilterForwardableMessages(completedAnswers));
         }
 
         if (forwardableMessages.Count > 0)
@@ -232,10 +250,17 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
     }
 
     protected override ValueTask TakeTurnAsync(List<ChatMessage> messages, IWorkflowContext context, bool? emitEvents, CancellationToken cancellationToken = default)
-        => this.ContinueTurnAsync(messages,
-                                  context,
-                                  TurnExtensions.ShouldEmitStreamingEvents(turnTokenSetting: emitEvents, this._options.EmitAgentUpdateEvents),
-                                  cancellationToken);
+    {
+        if (this.HasOutstandingRequests)
+        {
+            throw new InvalidOperationException($"Cannot start a new turn for agent '{this.Id}' while external responses are pending.");
+        }
+
+        return this.ContinueTurnAsync(messages,
+                                      context,
+                                      TurnExtensions.ShouldEmitStreamingEvents(turnTokenSetting: emitEvents, this._options.EmitAgentUpdateEvents),
+                                      cancellationToken);
+    }
 
     /// <summary>
     /// Preserves the external approval decision while using tool details from the agent's completed output
@@ -370,7 +395,7 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
             await context.YieldOutputAsync(response, cancellationToken).ConfigureAwait(false);
         }
 
-        await collector.SubmitAsync(context, cancellationToken).ConfigureAwait(false);
+        await collector.SubmitAsync(this._pendingRequests, context, cancellationToken).ConfigureAwait(false);
 
         return response;
     }

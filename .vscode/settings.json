@@ -1,3 +1,5 @@
 {
-	"dotnet.defaultSolution": "dotnet/agent-framework-src-and-tests.slnf"
+	"dotnet.defaultSolution": "dotnet/agent-framework-src-and-tests.slnf",
+	"$comment": "Revisit disabling the lightweight test experience when upgrading to C# Dev Kit 11. Remove the override only after verifying test discovery, execution, and debugging with the default experience.",
+	"dotnet.testWindow.enableNextTest": false
 }

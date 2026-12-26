@@ -276,6 +276,7 @@ internal sealed class HandoffAgentExecutor :
 
     private AIContentExternalHandler<ToolApprovalRequestContent, ToolApprovalResponseContent>? _userInputHandler;
     private AIContentExternalHandler<FunctionCallContent, FunctionResultContent>? _functionCallHandler;
+    private AIAgentPendingRequests _pendingRequests = new();
 
     protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
     {
@@ -305,7 +306,7 @@ internal sealed class HandoffAgentExecutor :
         IWorkflowContext context,
         CancellationToken cancellationToken)
     {
-        if (!this._userInputHandler!.MarkRequestAsHandled(response.RequestId))
+        if (!this._pendingRequests.TryRemove(response))
         {
             throw new InvalidOperationException($"No pending ToolApprovalRequest found with id '{response.RequestId}'.");
         }
@@ -334,7 +335,7 @@ internal sealed class HandoffAgentExecutor :
         IWorkflowContext context,
         CancellationToken cancellationToken)
     {
-        if (!this._functionCallHandler!.MarkRequestAsHandled(result.CallId))
+        if (!this._pendingRequests.TryRemove(result))
         {
             throw new InvalidOperationException($"No pending FunctionCall found with id '{result.CallId}'.");
         }
@@ -533,17 +534,15 @@ internal sealed class HandoffAgentExecutor :
         }
     }
 
-    private const string UserInputRequestStateKey = nameof(_userInputHandler);
-    private const string FunctionCallRequestStateKey = nameof(_functionCallHandler);
+    private const string PendingRequestsStateKey = nameof(_pendingRequests);
 
     protected internal override async ValueTask OnCheckpointingAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
     {
-        Task userInputRequestsTask = this._userInputHandler?.OnCheckpointingAsync(UserInputRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
-        Task functionCallRequestsTask = this._functionCallHandler?.OnCheckpointingAsync(FunctionCallRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
+        Task pendingRequestsTask = context.QueueStateUpdateAsync(PendingRequestsStateKey, this._pendingRequests.ToArray(), cancellationToken: cancellationToken).AsTask();
         Task agentSessionTask = CheckpointAgentSessionAsync();
 
         Task baseTask = base.OnCheckpointingAsync(context, cancellationToken).AsTask();
-        await Task.WhenAll(userInputRequestsTask, functionCallRequestsTask, agentSessionTask, baseTask).ConfigureAwait(false);
+        await Task.WhenAll(pendingRequestsTask, agentSessionTask, baseTask).ConfigureAwait(false);
 
         async Task CheckpointAgentSessionAsync()
         {
@@ -554,11 +553,11 @@ internal sealed class HandoffAgentExecutor :
 
     protected internal override async ValueTask OnCheckpointRestoredAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
     {
-        Task userInputRestoreTask = this._userInputHandler?.OnCheckpointRestoredAsync(UserInputRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
-        Task functionCallRestoreTask = this._functionCallHandler?.OnCheckpointRestoredAsync(FunctionCallRequestStateKey, context, cancellationToken).AsTask() ?? Task.CompletedTask;
+        var pendingRequests = await context.ReadStateAsync<AIAgentPendingRequests.RequestState[]>(PendingRequestsStateKey, cancellationToken: cancellationToken).ConfigureAwait(false);
+        this._pendingRequests = new(pendingRequests ?? []);
         Task agentSessionTask = RestoreAgentSessionAsync();
 
-        await Task.WhenAll(userInputRestoreTask, functionCallRestoreTask, agentSessionTask).ConfigureAwait(false);
+        await agentSessionTask.ConfigureAwait(false);
         await base.OnCheckpointRestoredAsync(context, cancellationToken).ConfigureAwait(false);
 
         async Task RestoreAgentSessionAsync()
@@ -570,8 +569,7 @@ internal sealed class HandoffAgentExecutor :
             }
         }
     }
-    private bool HasOutstandingRequests => (this._userInputHandler?.HasPendingRequests == true)
-                                        || (this._functionCallHandler?.HasPendingRequests == true);
+    private bool HasOutstandingRequests => this._pendingRequests.HasPendingRequests;
 
     private async ValueTask<AgentInvocationResult> InvokeAgentAsync(IEnumerable<ChatMessage> messages, IWorkflowContext context, bool emitUpdateEvents, CancellationToken cancellationToken = default)
     {
@@ -638,7 +636,7 @@ internal sealed class HandoffAgentExecutor :
             await context.YieldOutputAsync(response, cancellationToken).ConfigureAwait(false);
         }
 
-        await collector.SubmitAsync(context, cancellationToken).ConfigureAwait(false);
+        await collector.SubmitAsync(this._pendingRequests, context, cancellationToken).ConfigureAwait(false);
 
         return new(response, LookupHandoffTarget(requestedHandoff));
 
