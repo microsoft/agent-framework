@@ -3,8 +3,15 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Microsoft.Agents.AI.Hosting.OpenAI;
+
+/// <summary>
+/// Represents an isolation key resolution result, distinguishing an explicitly resolved key
+/// (including <see langword="null"/> when no provider is registered) from an unresolved state.
+/// </summary>
+internal readonly record struct ResolvedIsolationKey(bool IsResolved, string? Key, bool HasProvider = false);
 
 /// <summary>
 /// Resolves the isolation key for the caller and composes storage identifiers that are scoped to it.
@@ -19,6 +26,7 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI;
 internal sealed class IsolationKeyResolver
 {
     private readonly IsolationKeyProvider? _keyProvider;
+    private readonly Func<IsolationKeyContext, CancellationToken, ValueTask<string?>>? _resolveKeyAsync;
     private readonly bool _strict;
 
     /// <summary>
@@ -32,31 +40,132 @@ internal sealed class IsolationKeyResolver
         this._strict = strict;
     }
 
+    private IsolationKeyResolver(
+        Func<IsolationKeyContext, CancellationToken, ValueTask<string?>> resolveKeyAsync,
+        bool strict)
+    {
+        this._resolveKeyAsync = resolveKeyAsync;
+        this._strict = strict;
+    }
+
+    internal bool HasProvider => this._keyProvider is not null || this._resolveKeyAsync is not null;
+
     /// <summary>
-    /// Resolves the isolation key for the current caller.
+    /// Creates a scope-safe deferred resolver for direct non-HTTP service calls without resolving
+    /// <see cref="IsolationKeyProvider"/> from the root container during singleton construction.
+    /// </summary>
+    public static IsolationKeyResolver? CreateDeferred(IServiceProvider rootServices)
+    {
+        IServiceProviderIsService? serviceChecker = rootServices.GetService<IServiceProviderIsService>();
+        bool hasProvider = serviceChecker is not null
+            ? serviceChecker.IsService(typeof(IsolationKeyProvider))
+            : rootServices.GetService<IsolationKeyProvider>() is not null;
+        if (!hasProvider)
+        {
+            return null;
+        }
+
+        IServiceScopeFactory? scopeFactory = rootServices.GetService<IServiceScopeFactory>();
+        return new IsolationKeyResolver(
+            (context, ct) => ResolveFromServiceProviderAsync(rootServices, scopeFactory, context, ct),
+            strict: true);
+
+        static async ValueTask<string?> ResolveFromServiceProviderAsync(
+            IServiceProvider root,
+            IServiceScopeFactory? factory,
+            IsolationKeyContext context,
+            CancellationToken cancellationToken)
+        {
+            if (factory is not null)
+            {
+                AsyncServiceScope scope = factory.CreateAsyncScope();
+                await using (scope.ConfigureAwait(false))
+                {
+                    IsolationKeyProvider? provider = scope.ServiceProvider.GetService<IsolationKeyProvider>();
+                    if (provider is null)
+                    {
+                        return null;
+                    }
+
+                    IsolationKeyContext effectiveContext = context.Services is not null
+                        ? context
+                        : new IsolationKeyContext(context.User, scope.ServiceProvider, context.RawRepresentation, context.AdditionalProperties);
+                    return await provider.GetIsolationKeyAsync(effectiveContext, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            IsolationKeyProvider? rootProvider = root.GetService<IsolationKeyProvider>();
+            if (rootProvider is null)
+            {
+                return null;
+            }
+
+            IsolationKeyContext rootContext = context.Services is not null
+                ? context
+                : new IsolationKeyContext(context.User, root, context.RawRepresentation, context.AdditionalProperties);
+            return await rootProvider.GetIsolationKeyAsync(rootContext, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Resolves a required isolation key from <paramref name="provider"/> using the explicit <paramref name="context"/>.
+    /// </summary>
+    public static async ValueTask<string> ResolveStrictKeyAsync(
+        IsolationKeyProvider provider,
+        IsolationKeyContext context,
+        CancellationToken cancellationToken)
+    {
+        string? key = await provider.GetIsolationKeyAsync(context, cancellationToken).ConfigureAwait(false);
+        key = string.IsNullOrWhiteSpace(key) ? null : key;
+
+        if (key is null)
+        {
+            throw CreateMissingKeyException();
+        }
+
+        return key;
+    }
+
+    /// <summary>
+    /// Resolves the isolation key for the current caller without request-specific context.
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The isolation key, or <see langword="null"/> when no key is available and strict mode is off.</returns>
     /// <exception cref="InvalidOperationException">Isolation is configured but no key could be resolved.</exception>
-    public async ValueTask<string?> GetKeyAsync(CancellationToken cancellationToken)
+    public ValueTask<string?> GetKeyAsync(CancellationToken cancellationToken)
+        => this.GetKeyAsync(IsolationKeyContext.Empty, cancellationToken);
+
+    /// <summary>
+    /// Resolves the isolation key for the specified explicit <paramref name="context"/>.
+    /// </summary>
+    /// <param name="context">The explicit caller and request context.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The isolation key, or <see langword="null"/> when no key is available and strict mode is off.</returns>
+    /// <exception cref="InvalidOperationException">Isolation is configured but no key could be resolved.</exception>
+    public async ValueTask<string?> GetKeyAsync(IsolationKeyContext context, CancellationToken cancellationToken)
     {
-        string? key = this._keyProvider is null
-            ? null
-            : await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
+        string? key = this._keyProvider is not null
+            ? await this._keyProvider.GetIsolationKeyAsync(context, cancellationToken).ConfigureAwait(false)
+            : this._resolveKeyAsync is not null
+                ? await this._resolveKeyAsync(context, cancellationToken).ConfigureAwait(false)
+                : null;
 
         // Match session storage: blank keys count as missing.
         key = string.IsNullOrWhiteSpace(key) ? null : key;
 
         if (this._strict && key is null)
         {
-            throw new InvalidOperationException(
-                "Agent isolation key is required but was not provided by the configured IsolationKeyProvider. " +
-                "Ensure the endpoints require an authenticated caller (for example by calling RequireAuthorization()) " +
-                "and that the configured claim type is present on that caller.");
+            throw CreateMissingKeyException();
         }
 
         return key;
     }
+
+    private static InvalidOperationException CreateMissingKeyException() =>
+        new(
+            "Agent isolation key is required but was not provided by the configured IsolationKeyProvider. " +
+            "Ensure the endpoints require an authenticated caller (for example by calling RequireAuthorization()) " +
+            "and that the configured claim type is present on that caller.");
 
     /// <summary>
     /// Resolves the isolation key and composes a storage identifier scoped to it.

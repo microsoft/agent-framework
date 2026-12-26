@@ -2,7 +2,6 @@
 
 using System;
 using Microsoft.Agents.AI.Hosting;
-using Microsoft.Agents.AI.Hosting.OpenAI;
 using Microsoft.Agents.AI.Hosting.OpenAI.Conversations;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -34,7 +33,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// </para>
     /// <para>
     /// Configure an authentication scheme separately. Claims-based isolation requires
-    /// <c>AddHttpContextAccessor()</c> and a claim that uniquely identifies the caller.
+    /// a claim that uniquely identifies the caller.
     /// These requirements apply even without an <see cref="Agents.AI.AgentSessionStore"/> because conversations
     /// have their own storage. Protect separately mapped Responses endpoints as well.
     /// </para>
@@ -43,28 +42,12 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
-        // Resolve the optional caller isolation provider.
-        var isolationKeyProvider = endpoints.ServiceProvider.GetService<IsolationKeyProvider>();
-
-        // Require a key whenever isolation is configured.
-        var isolationKeyResolver = new IsolationKeyResolver(isolationKeyProvider, strict: isolationKeyProvider is not null);
-
-        // Resolve the underlying conversation services.
+        // Resolve the underlying conversation services. Caller isolation is resolved per request from
+        // HttpContext.RequestServices inside ConversationsHttpHandler so scoped providers are supported
+        // without relying on IHttpContextAccessor.
         var storage = endpoints.ServiceProvider.GetService<IConversationStorage>()
             ?? throw new InvalidOperationException("IConversationStorage is not registered. Call AddOpenAIConversations() in your service configuration.");
         var conversationIndex = endpoints.ServiceProvider.GetService<IAgentConversationIndex>();
-
-        // Wrap conversation storage so each operation is scoped by the caller's isolation key.
-        if (storage is not IsolationKeyScopedConversationStorage)
-        {
-            storage = new IsolationKeyScopedConversationStorage(storage, isolationKeyResolver);
-        }
-
-        // Wrap agent conversation lookup so each operation is scoped by the caller's isolation key.
-        if (conversationIndex is not null and not IsolationKeyScopedAgentConversationIndex)
-        {
-            conversationIndex = new IsolationKeyScopedAgentConversationIndex(conversationIndex, isolationKeyResolver);
-        }
 
         var handlers = new ConversationsHttpHandler(storage, conversationIndex);
 

@@ -23,63 +23,69 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
     private readonly string _registrationKey;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly OpenAIResponsesMapOptions _mapOptions;
-    private readonly IsolationKeyScopedAgentSessionStoreFactory _isolationFactory;
 
     public AIAgentResponseExecutor(
         AIAgent agent,
         string registrationKey,
         IServiceScopeFactory scopeFactory,
-        IsolationKeyScopedAgentSessionStoreFactory isolationFactory,
         OpenAIResponsesMapOptions? mapOptions = null)
     {
         ArgumentNullException.ThrowIfNull(agent);
         ArgumentException.ThrowIfNullOrEmpty(registrationKey);
         ArgumentNullException.ThrowIfNull(scopeFactory);
-        ArgumentNullException.ThrowIfNull(isolationFactory);
 
         this._agent = agent;
         this._registrationKey = registrationKey;
         this._scopeFactory = scopeFactory;
-        this._isolationFactory = isolationFactory;
         this._mapOptions = mapOptions ?? new OpenAIResponsesMapOptions();
     }
 
     public AIAgentResponseExecutor(
         string registrationKey,
         IServiceScopeFactory scopeFactory,
-        IsolationKeyScopedAgentSessionStoreFactory isolationFactory,
         OpenAIResponsesMapOptions? mapOptions = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(registrationKey);
         ArgumentNullException.ThrowIfNull(scopeFactory);
-        ArgumentNullException.ThrowIfNull(isolationFactory);
 
         this._registrationKey = registrationKey;
         this._scopeFactory = scopeFactory;
-        this._isolationFactory = isolationFactory;
         this._mapOptions = mapOptions ?? new OpenAIResponsesMapOptions();
     }
 
     public async ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        ResolvedIsolationKey isolationKey = default,
         CancellationToken cancellationToken = default)
     {
         AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
-            (AIAgent agent, AgentSessionStore? sessionStore) = this.ResolveAgent(scope.ServiceProvider);
+            IServiceProvider services = scope.ServiceProvider;
+            (AIAgent agent, AgentSessionStore? sessionStore) = this.ResolveAgent(services);
             ResponseError? sessionError =
                 AgentResponseExecution.ValidateSessionRequirements(request, sessionStore is not null);
             return sessionError
                 ?? this.ValidateRunOptions(request)
                 ?? await AgentResponseExecution.ValidatePendingApprovalResponsesAsync(
                     agent,
-                    // Validation runs during the HTTP request, so the provider can identify the caller.
-                    async ct => sessionStore is null
-                        ? null
-                        : new ResponseSessionStorage(
-                            await this._isolationFactory.CreateStoreAsync(sessionStore, ct).ConfigureAwait(false),
-                            this._registrationKey),
+                    async ct =>
+                    {
+                        if (sessionStore is null)
+                        {
+                            return null;
+                        }
+
+                        AgentSessionStore scopedStore = isolationKey.IsResolved
+                            ? IsolationKeyScopedAgentSessionStoreFactory
+                                .CreateForDeferredProvider(services, this._registrationKey, isolationKey.HasProvider)
+                                .CreateStore(sessionStore, isolationKey.Key)
+                            : await IsolationKeyScopedAgentSessionStoreFactory
+                                .Create(services, this._registrationKey)
+                                .CreateStoreAsync(sessionStore, new IsolationKeyContext(services: services), ct)
+                                .ConfigureAwait(false);
+                        return new ResponseSessionStorage(scopedStore, this._registrationKey);
+                    },
                     request,
                     cancellationToken).ConfigureAwait(false);
         }
@@ -115,14 +121,17 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
         AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
-            (AIAgent agent, AgentSessionStore? sessionStore) = this.ResolveAgent(scope.ServiceProvider);
+            IServiceProvider services = scope.ServiceProvider;
+            (AIAgent agent, AgentSessionStore? sessionStore) = this.ResolveAgent(services);
 
-            // Background work cannot safely query IHttpContextAccessor after the request has ended, so the run's
-            // store uses the trusted isolation key captured by InMemoryResponsesService before detaching.
+            // Background work detaches from the originating HTTP request, so the run's store uses the
+            // immutable isolation key captured before detaching without resolving providers in this scope.
             ResponseSessionStorage? sessionStorage = sessionStore is null
                 ? null
                 : new ResponseSessionStorage(
-                    this._isolationFactory.CreateStore(sessionStore, context.IsolationKey),
+                    IsolationKeyScopedAgentSessionStoreFactory
+                        .CreateForDeferredProvider(services, this._registrationKey, context.HasIsolationKeyProvider || context.IsolationKey is not null)
+                        .CreateStore(sessionStore, context.IsolationKey),
                     this._registrationKey);
 
             // Agent selection is fixed by the endpoint. The remaining response execution behavior is

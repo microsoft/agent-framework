@@ -7,6 +7,7 @@ using Microsoft.Agents.AI.Hosting.OpenAI.Models;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Models;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Microsoft.Agents.AI.Hosting.OpenAI.Responses;
 
@@ -30,12 +31,21 @@ internal sealed class ResponsesHttpHandler
     /// Creates a model response for the given input.
     /// </summary>
     public async Task<IResult> CreateResponseAsync(
+        HttpContext httpContext,
         [FromBody] CreateResponse request,
         [FromQuery] bool? stream,
         CancellationToken cancellationToken)
     {
+        // Resolve the caller's isolation key once up front from the active HttpContext so validation,
+        // non-streaming execution, streaming execution (before SSE headers are written), and detached
+        // background runs all share the same immutable key and never capture HttpContext.
+        ResolvedIsolationKey isolationKey = await ResolveIsolationKeyAsync(httpContext, cancellationToken).ConfigureAwait(false);
+
         // Validate the request first
-        ResponseError? validationError = await this._responsesService.ValidateRequestAsync(request, cancellationToken).ConfigureAwait(false);
+        ResponseError? validationError = await this._responsesService.ValidateRequestAsync(
+            request,
+            isolationKey,
+            cancellationToken).ConfigureAwait(false);
         if (validationError is not null)
         {
             var (statusCode, wireCode) = ResponseErrorCodes.MapValidationError(validationError.Code);
@@ -64,6 +74,7 @@ internal sealed class ResponsesHttpHandler
             {
                 var streamingResponse = this._responsesService.CreateResponseStreamingAsync(
                     request,
+                    isolationKey,
                     cancellationToken: cancellationToken);
 
                 return new SseJsonResult<StreamingResponseEvent>(
@@ -74,6 +85,7 @@ internal sealed class ResponsesHttpHandler
 
             var response = await this._responsesService.CreateResponseAsync(
                 request,
+                isolationKey,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             return response.Status switch
@@ -101,18 +113,22 @@ internal sealed class ResponsesHttpHandler
     /// Retrieves a response by ID.
     /// </summary>
     public async Task<IResult> GetResponseAsync(
+        HttpContext httpContext,
         string responseId,
         [FromQuery] string[]? include,
         [FromQuery] bool? stream,
         [FromQuery] int? starting_after,
         CancellationToken cancellationToken)
     {
+        ResolvedIsolationKey isolationKey = await ResolveIsolationKeyAsync(httpContext, cancellationToken).ConfigureAwait(false);
+
         // If streaming is requested, return SSE stream
         if (stream == true)
         {
             var streamingResponse = this._responsesService.GetResponseStreamingAsync(
                 responseId,
                 startingAfter: starting_after,
+                isolationKey: isolationKey,
                 cancellationToken: cancellationToken);
 
             return new SseJsonResult<StreamingResponseEvent>(
@@ -122,7 +138,10 @@ internal sealed class ResponsesHttpHandler
         }
 
         // Non-streaming: return the response object
-        var response = await this._responsesService.GetResponseAsync(responseId, cancellationToken).ConfigureAwait(false);
+        var response = await this._responsesService.GetResponseAsync(
+            responseId,
+            isolationKey,
+            cancellationToken).ConfigureAwait(false);
         return response is not null
             ? Results.Ok(response)
             : Results.NotFound(new ErrorResponse
@@ -139,12 +158,19 @@ internal sealed class ResponsesHttpHandler
     /// Cancels an in-progress response.
     /// </summary>
     public async Task<IResult> CancelResponseAsync(
+        HttpContext httpContext,
         string responseId,
         CancellationToken cancellationToken)
     {
+        // Resolve isolation before entering the try block so a missing key fails closed instead of being masked as 400.
+        ResolvedIsolationKey isolationKey = await ResolveIsolationKeyAsync(httpContext, cancellationToken).ConfigureAwait(false);
+
         try
         {
-            var response = await this._responsesService.CancelResponseAsync(responseId, cancellationToken).ConfigureAwait(false);
+            var response = await this._responsesService.CancelResponseAsync(
+                responseId,
+                isolationKey,
+                cancellationToken).ConfigureAwait(false);
             return Results.Ok(response);
         }
         catch (InvalidOperationException ex)
@@ -164,10 +190,16 @@ internal sealed class ResponsesHttpHandler
     /// Deletes a response.
     /// </summary>
     public async Task<IResult> DeleteResponseAsync(
+        HttpContext httpContext,
         string responseId,
         CancellationToken cancellationToken)
     {
-        var deleted = await this._responsesService.DeleteResponseAsync(responseId, cancellationToken).ConfigureAwait(false);
+        ResolvedIsolationKey isolationKey = await ResolveIsolationKeyAsync(httpContext, cancellationToken).ConfigureAwait(false);
+
+        var deleted = await this._responsesService.DeleteResponseAsync(
+            responseId,
+            isolationKey,
+            cancellationToken).ConfigureAwait(false);
         return deleted
             ? Results.Ok(new DeleteResponse { Id = responseId, Object = "response", Deleted = true })
             : Results.NotFound(new ErrorResponse
@@ -184,6 +216,7 @@ internal sealed class ResponsesHttpHandler
     /// Lists the input items for a response.
     /// </summary>
     public async Task<IResult> ListResponseInputItemsAsync(
+        HttpContext httpContext,
         string responseId,
         [FromQuery] int? limit,
         [FromQuery] string? order,
@@ -191,6 +224,9 @@ internal sealed class ResponsesHttpHandler
         [FromQuery] string? before,
         CancellationToken cancellationToken)
     {
+        // Resolve isolation before entering the try block so a missing key fails closed instead of being masked as 404.
+        ResolvedIsolationKey isolationKey = await ResolveIsolationKeyAsync(httpContext, cancellationToken).ConfigureAwait(false);
+
         try
         {
             // Convert string order to SortOrder enum
@@ -208,6 +244,7 @@ internal sealed class ResponsesHttpHandler
                 sortOrder,
                 after,
                 before,
+                isolationKey,
                 cancellationToken).ConfigureAwait(false);
 
             return Results.Ok(result);
@@ -223,5 +260,25 @@ internal sealed class ResponsesHttpHandler
                 }
             });
         }
+    }
+
+    private static async ValueTask<ResolvedIsolationKey> ResolveIsolationKeyAsync(
+        HttpContext httpContext,
+        CancellationToken cancellationToken)
+    {
+        // Resolve per request from RequestServices so scoped IsolationKeyProvider registrations work
+        // consistently with AG-UI and without ambient IHttpContextAccessor lookups.
+        IsolationKeyProvider? provider = httpContext.RequestServices.GetService<IsolationKeyProvider>();
+        if (provider is null)
+        {
+            return new ResolvedIsolationKey(IsResolved: true, Key: null, HasProvider: false);
+        }
+
+        var isolationContext = new IsolationKeyContext(
+            user: httpContext.User,
+            services: httpContext.RequestServices,
+            rawRepresentation: httpContext);
+        string key = await IsolationKeyResolver.ResolveStrictKeyAsync(provider, isolationContext, cancellationToken).ConfigureAwait(false);
+        return new ResolvedIsolationKey(IsResolved: true, Key: key, HasProvider: true);
     }
 }

@@ -2,6 +2,8 @@
 
 using System;
 using System.Diagnostics.CodeAnalysis;
+using System.Threading;
+using System.Threading.Tasks;
 using A2A;
 using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Hosting;
@@ -40,8 +42,10 @@ public static class A2AServerServiceCollectionExtensions
     /// <para>
     /// A <c>contextId</c> is a conversation lookup identifier, not proof of ownership.
     /// Multi-user hosts must derive isolation keys from a trusted caller identity, for example by
-    /// registering <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c>
-    /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> with a claim that uniquely identifies the caller.
+    /// registering <c>UseClaimsBasedAgentIsolation(...)</c>
+    /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> with a claim that uniquely identifies the caller
+    /// and mapping HTTP endpoints through <c>MapA2AHttpJson</c> or <c>MapA2AJsonRpc</c> (or attaching
+    /// <c>WithA2AIsolation(...)</c> when mapping directly with <c>A2A.AspNetCore</c>'s <c>MapHttpA2A</c> or <c>MapA2A</c>).
     /// The server uses the <see cref="IsolationKeyProvider"/> to scope the session store for
     /// the default handler or the task store for a custom handler. Custom handlers must isolate
     /// any state they manage themselves.
@@ -175,7 +179,16 @@ public static class A2AServerServiceCollectionExtensions
 
     private static A2AServer CreateA2AServer(IServiceProvider serviceProvider, AIAgent agent, A2AServerRegistrationOptions? options)
     {
-        var isolationKeyProvider = serviceProvider.GetService<IsolationKeyProvider>();
+        // Detect whether an IsolationKeyProvider is registered without resolving it from the root
+        // service provider, so scoped providers do not fail DI scope validation when A2AServer is a singleton.
+        IServiceProviderIsService? serviceChecker = serviceProvider.GetService<IServiceProviderIsService>();
+        bool hasIsolationKeyProvider = serviceChecker is not null
+            ? serviceChecker.IsService(typeof(IsolationKeyProvider))
+            : serviceProvider.GetService<IsolationKeyProvider>() is not null;
+        IServiceScopeFactory? scopeFactory = serviceProvider.GetService<IServiceScopeFactory>();
+        Func<CancellationToken, ValueTask<string?>>? resolveFallbackKeyAsync = hasIsolationKeyProvider
+            ? ct => ResolveKeyOutsideHttpAsync(serviceProvider, scopeFactory, IsolationKeyContext.Empty, ct)
+            : null;
         var logger = (serviceProvider.GetService<ILoggerFactory>() ?? NullLoggerFactory.Instance).CreateLogger<A2AServer>();
 
         var agentHandler = serviceProvider.GetKeyedService<IAgentHandler>(agent.Name);
@@ -183,26 +196,95 @@ public static class A2AServerServiceCollectionExtensions
         {
             // Without a registered store, sessions are ephemeral, but isolation rules still apply.
             var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name) ?? new NoopAgentSessionStore();
-            var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(serviceProvider, agent.Name);
+            var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.CreateForDeferredProvider(
+                serviceProvider,
+                agent.Name,
+                hasIsolationKeyProvider,
+                resolveKeyAsync: (ctx, ct) => ResolveKeyOutsideHttpAsync(serviceProvider, scopeFactory, ctx, ct));
 
             return new MessageOnlyA2AServer(
                 new A2AAgentHandler(agent, agentSessionStore, isolationFactory, AgentRunMode.ReturnMessage),
                 logger,
-                options?.ServerOptions);
+                options?.ServerOptions,
+                resolveFallbackKeyAsync: isolationFactory.IsDisabled ? null : resolveFallbackKeyAsync,
+                isolationDisabled: isolationFactory.IsDisabled);
         }
 
         ITaskStore taskStore = serviceProvider.GetKeyedService<ITaskStore>(agent.Name) ?? new InMemoryTaskStore();
+        IsolationKeyProvider? overrideTaskProvider = null;
 
-        if (taskStore is not IsolationKeyScopedTaskStore)
+        if (taskStore is IsolationKeyScopedTaskStore existingScopedTaskStore)
         {
-            taskStore = new IsolationKeyScopedTaskStore(taskStore, isolationKeyProvider, strict: isolationKeyProvider != null);
+            overrideTaskProvider = existingScopedTaskStore.KeyProvider;
+        }
+        else
+        {
+            taskStore = IsolationKeyScopedTaskStore.CreateWithDeferredProvider(taskStore, resolveFallbackKeyAsync, strict: hasIsolationKeyProvider);
         }
 
-        return new A2AServer(
+        Func<CancellationToken, ValueTask<string?>>? effectiveTaskFallbackKeyAsync = overrideTaskProvider is not null
+            ? ct => overrideTaskProvider.GetIsolationKeyAsync(IsolationKeyContext.Empty, ct)
+            : resolveFallbackKeyAsync;
+        if (effectiveTaskFallbackKeyAsync is null)
+        {
+            return new A2AServer(
+                agentHandler,
+                taskStore,
+                new ChannelEventNotifier(),
+                logger,
+                options?.ServerOptions);
+        }
+
+        bool taskStoreStrict = taskStore is IsolationKeyScopedTaskStore scopedTaskStore
+            ? scopedTaskStore.IsStrict
+            : hasIsolationKeyProvider;
+
+        // Capture the caller's isolation key before execution can detach from direct non-HTTP calls,
+        // and enforce strict isolation before custom handlers execute.
+        return new IsolationKeyCapturingA2AServer(
             agentHandler,
             taskStore,
             new ChannelEventNotifier(),
             logger,
+            effectiveTaskFallbackKeyAsync,
+            taskStoreStrict,
+            overrideTaskProvider,
             options?.ServerOptions);
+    }
+
+    private static async ValueTask<string?> ResolveKeyOutsideHttpAsync(
+        IServiceProvider rootServices,
+        IServiceScopeFactory? scopeFactory,
+        IsolationKeyContext context,
+        CancellationToken cancellationToken)
+    {
+        if (scopeFactory is not null)
+        {
+            AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+            await using (scope.ConfigureAwait(false))
+            {
+                IsolationKeyProvider? provider = scope.ServiceProvider.GetService<IsolationKeyProvider>();
+                if (provider is null)
+                {
+                    return null;
+                }
+
+                IsolationKeyContext effectiveContext = context.Services is not null
+                    ? context
+                    : new IsolationKeyContext(context.User, scope.ServiceProvider, context.RawRepresentation, context.AdditionalProperties);
+                return await provider.GetIsolationKeyAsync(effectiveContext, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        IsolationKeyProvider? rootProvider = rootServices.GetService<IsolationKeyProvider>();
+        if (rootProvider is null)
+        {
+            return null;
+        }
+
+        IsolationKeyContext rootContext = context.Services is not null
+            ? context
+            : new IsolationKeyContext(context.User, rootServices, context.RawRepresentation, context.AdditionalProperties);
+        return await rootProvider.GetIsolationKeyAsync(rootContext, cancellationToken).ConfigureAwait(false);
     }
 }

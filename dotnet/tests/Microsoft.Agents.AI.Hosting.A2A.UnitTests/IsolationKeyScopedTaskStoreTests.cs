@@ -332,10 +332,59 @@ public sealed class IsolationKeyScopedTaskStoreTests
         Assert.Throws<ArgumentNullException>(() => new IsolationKeyScopedTaskStore(null!, null, strict: false));
     }
 
+    /// <summary>
+    /// Verifies that an explicitly captured key in <see cref="A2AIsolationKeyScope"/> takes precedence over the fallback provider.
+    /// </summary>
+    [Fact]
+    public async Task GetTaskAsync_CapturedScopeKey_TakesPrecedenceOverProviderAsync()
+    {
+        // Arrange
+        var innerStore = new Mock<ITaskStore>();
+        var mockProvider = new Mock<IsolationKeyProvider>();
+        mockProvider
+            .Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(BobKey);
+        var store = new IsolationKeyScopedTaskStore(innerStore.Object, mockProvider.Object, strict: true);
+
+        // Act
+        using (A2AIsolationKeyScope.Push(AliceKey))
+        {
+            await store.GetTaskAsync(TaskId);
+        }
+
+        // Assert
+        innerStore.Verify(s => s.GetTaskAsync($"{AliceKey}::{TaskId}", It.IsAny<CancellationToken>()), Times.Once);
+        mockProvider.Verify(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that an explicitly captured null key fails closed in strict mode without falling back to the provider.
+    /// </summary>
+    [Fact]
+    public async Task GetTaskAsync_CapturedNullScopeKey_StrictMode_FailsClosedWithoutCallingProviderAsync()
+    {
+        // Arrange
+        var innerStore = new Mock<ITaskStore>();
+        var mockProvider = new Mock<IsolationKeyProvider>();
+        mockProvider
+            .Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(AliceKey);
+        var store = new IsolationKeyScopedTaskStore(innerStore.Object, mockProvider.Object, strict: true);
+
+        // Act & Assert
+        using (A2AIsolationKeyScope.Push(null))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetTaskAsync(TaskId));
+        }
+
+        mockProvider.Verify(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>()), Times.Never);
+        innerStore.VerifyNoOtherCalls();
+    }
+
     private static IsolationKeyProvider CreateKeyProvider(string? key)
     {
         var mock = new Mock<IsolationKeyProvider>();
-        mock.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
+        mock.Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(key);
         return mock.Object;
     }
