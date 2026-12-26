@@ -48,7 +48,7 @@ wheels = [
 
 [[package]]
 name = "agent-framework-core"
-version = "1.27.0"
+version = "1.29.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "msgspec" },
@@ -59,9 +59,9 @@ dependencies = [
     { name = "regex" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4e/8e/7eba76e3c227e773a3cf194f932fbf8b7cbdaf359ec6c8277c3f19bd868e/agent_framework_core-1.27.0.tar.gz", hash = "sha256:9d51aa65b87ac6e1cccba85398d1cadcbb462cda9f470c923bec0a0d62b85b38", size = 837033, upload-time = "2026-12-08T14:46:02.753Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fa/2b/075148887930dfe9bcc322e8121520ac07e9243fbd28d2a95644e631d210/agent_framework_core-1.29.0.tar.gz", hash = "sha256:e5e298539e01c0dfb19ba0f425dfbba558ceebccd1d1b57d9350d334d3fc81b8", size = 869833, upload-time = "2026-12-18T16:31:04.846Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/14/5c/ea157687ea8d83aadee4b30c4fa9768b42344334a2e74d589dde1a0711e6/agent_framework_core-1.27.0-py3-none-any.whl", hash = "sha256:844a7c5ac604026c029014c3c3ce1f04a4c46a2e1d75ccf0bf7446df73b2203f", size = 898609, upload-time = "2026-12-08T14:46:33.087Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/66/0df9a263c4a995fa1bc6b65c8786b75c19aca983600e3a01993e756e3802/agent_framework_core-1.29.0-py3-none-any.whl", hash = "sha256:aee12a887e0b27e19e317808a779d32c39eaf57502dc42d46eb8aa744b54db77", size = 932412, upload-time = "2026-12-18T16:31:17.39Z" },
 ]
 
 [[package]]
@@ -155,15 +155,15 @@ tau2 = [{ name = "tau2", git = "https://github.com/sierra-research/tau2-bench?re
 
 [[package]]
 name = "agent-framework-openai"
-version = "1.18.2"
+version = "1.19.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "openai" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d7/d9/d09025590ea8138d7dbe364133c4de4981878d4e5254a144005ac4d18924/agent_framework_openai-1.18.2.tar.gz", hash = "sha256:e88cd384af6cdc12a855425fd92d6131519550cc6157afc24796250af8ebb33e", size = 79711, upload-time = "2026-11-12T18:25:28.587Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ec/ef/5d8412a390b2d31f985242e6d4c064c379fc00d9e152030cfbf0538f4577/agent_framework_openai-1.19.1.tar.gz", hash = "sha256:f5f7645243a68d02fdc09c0cd26e8011fa0335e1565ef57d83543843a3208a7d", size = 83685, upload-time = "2026-12-18T16:31:10.459Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/e6/cb4bff3b07a50cec20585767c2e1034a1561b103dd290c5ac64f9ba8e87e/agent_framework_openai-1.18.2-py3-none-any.whl", hash = "sha256:f0522f10ced39f9956cdb55956582f1abcbfdda528cf7d9a02c46f2f73e09460", size = 84617, upload-time = "2026-11-12T18:26:08.062Z" },
+    { url = "https://files.pythonhosted.org/packages/79/0d/8c6a36982e759a467b86bf92e3bce139c99984d648a1e0146b1d1b9166ca/agent_framework_openai-1.19.1-py3-none-any.whl", hash = "sha256:49f1ba6e4962e52b4d25760bc382e86115e2a5cb0021e64c28e8cf64f097b476", size = 88118, upload-time = "2026-12-18T16:31:23.798Z" },
 ]
 
 [[package]]
