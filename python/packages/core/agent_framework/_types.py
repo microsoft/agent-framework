@@ -24,7 +24,7 @@ from collections.abc import (
 from copy import copy as shallow_copy
 from copy import deepcopy
 from datetime import datetime
-from inspect import isawaitable, ismethod
+from inspect import isasyncgen, isawaitable, ismethod
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -5106,6 +5106,20 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
         finally:
             self._buffered_materializing = False
 
+    def _close_target(self) -> AsyncIterable[UpdateT] | None:
+        return self._iterator if self._iterator is not None else self._stream
+
+    def _is_concurrent_access_error(self, exc: BaseException) -> bool:
+        """A busy async generator rejects anext() and aclose() without terminating."""
+        if not isinstance(exc, RuntimeError):
+            return False
+        # A RuntimeError from the generator's own finally block is terminal.
+        # Follow mapped streams to check the generator itself.
+        source: AsyncIterable[Any] | None = self._close_target()
+        while isinstance(source, ResponseStream):
+            source = source._close_target()
+        return isasyncgen(source) and source.ag_running
+
     async def __anext__(self) -> UpdateT:
         self._start_content_pipeline()
         if not self._stream_updates:
@@ -5125,6 +5139,9 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
             await self._finish_consumption()
             raise
         except BaseException as exc:
+            # A competing get_final_response() must leave cleanup to the active pull.
+            if self._is_concurrent_access_error(exc):
+                raise
             # CancelledError must reach close() too: a cancel landing in an
             # async map/flat_map transform, hook, or gate otherwise leaves the
             # provider stream suspended until GC. Hooks run first because they
@@ -5151,11 +5168,12 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
         Args:
             exc: The error that ended the stream, recorded on this and nested streams while cleanup hooks run.
         """
-        iterator_failed = False
+        close_error: BaseException | None = None
         # A source that owns nested streams reads this while it closes, so it can forward the failure.
+        previous_error = self._closing_error
         self._closing_error = exc
         try:
-            source = self._iterator if self._iterator is not None else self._stream
+            source = self._close_target()
             if source is not None:
                 if isinstance(source, ResponseStream):
                     await cast(ResponseStream[UpdateT, Any], source).close(exc)
@@ -5163,21 +5181,26 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
                     close = getattr(source, "aclose", None)
                     if close is not None:
                         await close()
-        except BaseException:
-            iterator_failed = True
+        except BaseException as error:
+            close_error = error
             raise
         finally:
-            self._closing_error = None
-            self._consumed = True
-            try:
-                if exc is None:
-                    await self._run_cleanup_hooks()
-                else:
-                    await self._handle_stream_error(exc)
-            except Exception:
-                if not iterator_failed:
-                    raise
-                logger.warning("Stream cleanup hook failed after iterator close failed.", exc_info=True)
+            self._closing_error = previous_error
+            if close_error is None or not self._is_concurrent_access_error(close_error):
+                try:
+                    await self._finish_close(exc)
+                except Exception:
+                    if close_error is None:
+                        raise
+                    logger.warning("Stream cleanup hook failed after iterator close failed.", exc_info=True)
+
+    async def _finish_close(self, exc: BaseException | None) -> None:
+        self._consumed = True
+        self._pending_mapped_updates.clear()
+        if exc is None:
+            await self._run_cleanup_hooks()
+        else:
+            await self._handle_stream_error(exc)
 
     async def _resolve_stream_with_pull_contexts(self) -> AsyncIterable[UpdateT]:
         """Resolve the underlying stream while activating any registered pull context managers.
