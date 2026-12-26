@@ -31,9 +31,40 @@ If the remote service requires cookies for authentication, sessions, or load-bal
 Scope that client to the intended authenticated user or security context and
 manage its lifetime; do not share a user-specific cookie jar across users.
 
+**Breaking change:** When `A2AAgent` builds its own A2A client from `url=` or `agent_card=`, it rejects a supplied
+HTTP client with `follow_redirects=True`. Supply a client with `follow_redirects=False` (the HTTPX default) and
+keep redirects disabled while the agent uses it. A caller-built `client=` manages its own redirect policy.
+
 Supplied HTTP clients remain caller-owned even when `client=` is also provided.
 Applications that previously relied on the agent closing a supplied HTTP client
 in that combination must now close it explicitly.
+
+#### Agent card URL validation
+
+An `AgentCard` fetched from a remote peer is untrusted: its interface URLs decide where `A2AAgent` sends prompts and
+any credentials from `auth_interceptor` or `http_client`. When `A2AAgent` creates its client from `agent_card=`, it
+validates those URLs first:
+
+```python
+card = await A2ACardResolver(httpx_client=http_client, base_url="https://agent.example.com").get_agent_card()
+
+async with A2AAgent(agent_card=card, allowed_hosts=["agent.example.com"]) as agent:
+    response = await agent.run("Hello!")
+```
+
+- `allowed_hosts` lists the hosts the card's interface URLs may point to. Each entry is a DNS name or IP literal with
+  an optional port; an entry without a port allows any port on that host. `None` allows any host, and an empty list
+  allows none.
+- Only absolute `https` interface URLs are used. Set `allow_insecure_http=True` to also accept `http`, for example for
+  local development.
+- Interfaces that fail these checks are skipped, including in the transport-negotiation fallback. If none remain,
+  `ValueError` is raised. The caller's card is not modified.
+
+A URL passed with `url=` and a caller-built `client=` are trusted and not checked; `allowed_hosts` and
+`allow_insecure_http` are rejected in those cases.
+
+**Breaking change:** `allowed_hosts` is required when `A2AAgent` creates its client from `agent_card=`, and cards that
+list only `http` interface URLs are rejected unless `allow_insecure_http=True` is set.
 
 ### A2AExecutor (Hosting)
 

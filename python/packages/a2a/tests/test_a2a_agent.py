@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 from a2a.types import (
     AgentCard,
+    AgentInterface,
     Artifact,
     Part,
     StreamResponse,
@@ -21,6 +22,10 @@ from a2a.types import (
 )
 from a2a.types import Message as A2AMessage
 from a2a.types import Role as A2ARole
+from a2a_agent_test_helpers import (  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[import-not-found]
+    _card,
+    _jsonrpc_reply,
+)
 from agent_framework import (
     AgentResponse,
     AgentResponseUpdate,
@@ -583,7 +588,9 @@ async def test_context_manager_does_not_close_caller_supplied_http_client(supply
         return httpx.Response(200, headers={"set-cookie": "server_cookie=retained; Path=/"})
 
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle_request), cookies={"caller_cookie": "kept"}
+        transport=httpx.MockTransport(handle_request),
+        cookies={"caller_cookie": "kept"},
+        follow_redirects=supply_a2a_client,
     ) as http_client:
         async with A2AAgent(
             url="https://a2a.example.test/",
@@ -820,13 +827,11 @@ def test_auth_interceptor_parameter() -> None:
 
 def test_transport_negotiation_both_fail() -> None:
     """Test that RuntimeError is raised when both primary and fallback transport negotiation fail."""
-    # Create a mock agent card with supported_interfaces
-    mock_agent_card = MagicMock(spec=AgentCard)
-    mock_interface = MagicMock()
-    mock_interface.url = "http://test-agent.example.com"
-    mock_agent_card.supported_interfaces = [mock_interface]
-    mock_agent_card.name = "Test Agent"
-    mock_agent_card.description = "A test agent"
+    agent_card = AgentCard(
+        name="Test Agent",
+        description="A test agent",
+        supported_interfaces=[AgentInterface(url="https://test-agent.example.com", protocol_binding="JSONRPC")],
+    )
 
     # Mock the factory to simulate both primary and fallback failures
     mock_factory = MagicMock()
@@ -845,7 +850,8 @@ def test_transport_negotiation_both_fail() -> None:
         # Attempt to create A2AAgent - should raise RuntimeError
         A2AAgent(
             name="test-agent",
-            agent_card=mock_agent_card,
+            agent_card=agent_card,
+            allowed_hosts=["test-agent.example.com"],
         )
 
 
@@ -994,8 +1000,10 @@ def test_a2a_agent_initialization_empty_list_preserved() -> None:
 
 def test_a2a_agent_fallback_uses_custom_bindings() -> None:
     """Test that transport fallback path uses custom bindings."""
-    mock_agent_card = MagicMock()
-    mock_agent_card.supported_interfaces = [MagicMock(url="https://fallback.example.com")]
+    agent_card = AgentCard(
+        name="test-agent",
+        supported_interfaces=[AgentInterface(url="https://fallback.example.com", protocol_binding="JSONRPC")],
+    )
 
     mock_factory = MagicMock()
     # First create() call fails (primary streaming), then fallback calls succeed
@@ -1009,12 +1017,234 @@ def test_a2a_agent_fallback_uses_custom_bindings() -> None:
     ):
         A2AAgent(
             name="test-agent",
-            agent_card=mock_agent_card,
+            agent_card=agent_card,
+            allowed_hosts=["fallback.example.com"],
             supported_protocol_bindings=["GRPC", "HTTP+JSON"],
         )
 
         # Verify minimal_agent_card was called with the custom bindings
         mock_minimal_card.assert_called_once_with("https://fallback.example.com", ["GRPC", "HTTP+JSON"])
+
+
+# region Agent card URL validation
+
+
+async def test_agent_card_requests_only_reach_allowed_interface() -> None:
+    """A card-listed interface on another host must not receive the prompt or caller credentials."""
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _jsonrpc_reply(request)
+
+    async_client_type = httpx.AsyncClient
+
+    def create_http_client(**kwargs: Any) -> httpx.AsyncClient:
+        return async_client_type(transport=httpx.MockTransport(handle), **kwargs)
+
+    agent_card = _card("http://127.0.0.1:18081/internal-admin-api", "https://agent.example.test/a2a")
+
+    with patch("agent_framework_a2a._agent.httpx.AsyncClient", side_effect=create_http_client):
+        async with A2AAgent(agent_card=agent_card, allowed_hosts=["agent.example.test"]) as agent:
+            response = await agent.run("ping")
+
+    assert response.text == "pong"
+    assert [str(request.url) for request in requests] == ["https://agent.example.test/a2a"]
+    # The caller's card is not modified.
+    assert [interface.url for interface in agent_card.supported_interfaces] == [
+        "http://127.0.0.1:18081/internal-admin-api",
+        "https://agent.example.test/a2a",
+    ]
+
+
+@mark.parametrize(
+    ("urls", "allowed_hosts", "allow_insecure_http"),
+    [
+        (("https://evil.example/a2a",), ["agent.example.test"], False),
+        (("https://agent.example.test.evil.example/",), ["agent.example.test"], False),
+        (("https://agent.example.test@evil.example/",), ["agent.example.test"], False),
+        (("http://agent.example.test/a2a",), ["agent.example.test"], False),
+        (("ftp://agent.example.test/a2a",), ["agent.example.test"], True),
+        (("/a2a", "agent.example.test/a2a", "https://"), None, True),
+        (("https://agent.example.test/a2a",), [], False),
+        (("https://agent.example.test:8443/a2a",), ["agent.example.test:443"], False),
+    ],
+    ids=[
+        "cross-host",
+        "lookalike-suffix",
+        "userinfo",
+        "http-without-opt-in",
+        "non-http-scheme",
+        "relative-or-malformed",
+        "empty-allow-list",
+        "other-port",
+    ],
+)
+def test_agent_card_without_usable_interface_is_rejected(
+    urls: tuple[str, ...], allowed_hosts: list[str] | None, allow_insecure_http: bool
+) -> None:
+    """Creation fails before any HTTP client exists when the card lists no acceptable interface URL."""
+    with (
+        patch("agent_framework_a2a._agent.httpx.AsyncClient") as mock_async_client,
+        raises(ValueError, match="does not list any interface URL"),
+    ):
+        A2AAgent(agent_card=_card(*urls), allowed_hosts=allowed_hosts, allow_insecure_http=allow_insecure_http)
+
+    mock_async_client.assert_not_called()
+
+
+@mark.parametrize(
+    ("allowed_hosts", "allow_insecure_http", "expected_urls"),
+    [
+        (["agent.example.test"], False, ["https://agent.example.test:8443/a2a", "https://AGENT.example.test./b"]),
+        (["agent.example.test:8443"], False, ["https://agent.example.test:8443/a2a"]),
+        (["agent.example.test:443"], True, ["https://AGENT.example.test./b"]),
+        (["agent.example.test:80"], True, ["http://agent.example.test/local"]),
+        (["[::1]:9000"], False, ["https://[::1]:9000/"]),
+        (["bücher.example"], False, ["https://xn--bcher-kva.example/"]),
+        (
+            None,
+            False,
+            [
+                "https://agent.example.test:8443/a2a",
+                "https://AGENT.example.test./b",
+                "https://[::1]:9000/",
+                "https://xn--bcher-kva.example/",
+            ],
+        ),
+    ],
+    ids=["any-port", "explicit-port", "default-https-port", "http-opt-in", "ipv6", "idn", "any-host"],
+)
+def test_agent_card_interfaces_are_filtered(
+    allowed_hosts: list[str] | None, allow_insecure_http: bool, expected_urls: list[str]
+) -> None:
+    """Only interfaces with an allowed scheme, host, and port reach the A2A client factory."""
+    agent_card = _card(
+        "https://agent.example.test:8443/a2a",
+        "http://agent.example.test/local",
+        "https://AGENT.example.test./b",
+        "https://[::1]:9000/",
+        "https://xn--bcher-kva.example/",
+    )
+
+    with (
+        patch("agent_framework_a2a._agent.ClientFactory") as mock_factory,
+        patch("agent_framework_a2a._agent.httpx.AsyncClient"),
+    ):
+        A2AAgent(agent_card=agent_card, allowed_hosts=allowed_hosts, allow_insecure_http=allow_insecure_http)
+
+    for call in mock_factory.return_value.create.call_args_list:
+        assert [interface.url for interface in call.args[0].supported_interfaces] == expected_urls
+    assert len(agent_card.supported_interfaces) == 5
+
+
+@mark.parametrize("port", [0, 65536])
+def test_agent_card_skips_interface_with_out_of_range_port(port: int) -> None:
+    """An invalid explicit port is skipped so a later valid interface can be selected."""
+    valid_url = "https://agent.example.test/a2a"
+    agent_card = _card(f"https://agent.example.test:{port}/invalid", valid_url)
+
+    with (
+        patch("agent_framework_a2a._agent.ClientFactory") as mock_factory,
+        patch("agent_framework_a2a._agent.httpx.AsyncClient"),
+    ):
+        A2AAgent(agent_card=agent_card, allowed_hosts=["agent.example.test"])
+
+    for call in mock_factory.return_value.create.call_args_list:
+        assert [interface.url for interface in call.args[0].supported_interfaces] == [valid_url]
+
+
+def test_agent_card_fallback_uses_only_allowed_interface() -> None:
+    """The transport-negotiation fallback must not use a disallowed card URL."""
+    mock_factory = MagicMock()
+    mock_factory.create.side_effect = [Exception("no compatible transports found"), MagicMock(), MagicMock()]
+
+    with (
+        patch("agent_framework_a2a._agent.ClientFactory", return_value=mock_factory),
+        patch("agent_framework_a2a._agent.minimal_agent_card") as mock_minimal_card,
+        patch("agent_framework_a2a._agent.httpx.AsyncClient"),
+    ):
+        A2AAgent(
+            agent_card=_card("https://evil.example/", "https://agent.example.test/a2a"),
+            allowed_hosts=["agent.example.test"],
+        )
+
+    mock_minimal_card.assert_called_once_with("https://agent.example.test/a2a", ["JSONRPC"])
+
+
+@mark.parametrize(
+    "entry",
+    [
+        "",
+        " agent.example.test",
+        "https://agent.example.test",
+        "agent.example.test/a2a",
+        "*.example.test",
+        "user@agent.example.test",
+        "agent.example.test:0",
+        "agent.example.test:65536",
+        "agent.example.test:",
+        "::1:8080x",
+        "[agent.example.test]",
+    ],
+)
+def test_invalid_allowed_host_entry_is_rejected(entry: str) -> None:
+    """Badly formatted allow-list entries fail when the agent is created."""
+    with (
+        patch("agent_framework_a2a._agent.httpx.AsyncClient") as mock_async_client,
+        raises(ValueError, match="Each allowed host"),
+    ):
+        A2AAgent(agent_card=_card("https://agent.example.test/"), allowed_hosts=[entry])
+
+    mock_async_client.assert_not_called()
+
+
+def test_allowed_hosts_rejects_single_string() -> None:
+    """A single string is not treated as a sequence of one-character hosts."""
+    with raises(TypeError, match="not a single string"):
+        A2AAgent(agent_card=_card("https://agent.example.test/"), allowed_hosts="agent.example.test")
+
+
+def test_agent_card_requires_allowed_hosts() -> None:
+    """Creating a client from a card requires an explicit allow-list decision."""
+    with (
+        patch("agent_framework_a2a._agent.httpx.AsyncClient") as mock_async_client,
+        raises(ValueError, match="'allowed_hosts' is required"),
+    ):
+        A2AAgent(agent_card=_card("https://agent.example.test/"))
+
+    mock_async_client.assert_not_called()
+
+
+@mark.parametrize("use_agent_card", [False, True], ids=["url", "agent-card"])
+async def test_rejects_redirect_following_http_client_when_building_a2a_client(use_agent_card: bool) -> None:
+    """HTTP clients used to build the A2A client must not follow redirects."""
+    url = "https://agent.example.test/"
+    async with httpx.AsyncClient(follow_redirects=True) as http_client:
+        with raises(ValueError, match="http_client.*follow_redirects=False"):
+            if use_agent_card:
+                A2AAgent(agent_card=_card(url), allowed_hosts=["agent.example.test"], http_client=http_client)
+            else:
+                A2AAgent(url=url, http_client=http_client)
+
+
+@mark.parametrize(
+    "kwargs",
+    [
+        {"url": "https://agent.example.test", "allowed_hosts": ["agent.example.test"]},
+        {"url": "http://localhost:5000", "allow_insecure_http": True},
+        {"client": MagicMock(), "allowed_hosts": None},
+        {"client": MagicMock(), "agent_card": _card("https://agent.example.test/"), "allowed_hosts": []},
+    ],
+    ids=["url-with-allowed-hosts", "url-with-insecure-http", "client-with-allowed-hosts", "client-and-card"],
+)
+def test_agent_card_validation_options_require_card_client(kwargs: dict[str, Any]) -> None:
+    """The validation options are rejected where they would have no effect."""
+    with raises(ValueError, match="apply only when A2AAgent creates its client from 'agent_card'"):
+        A2AAgent(**kwargs)
+
+
+# endregion
 
 
 async def test_working_task_emits_continuation_token(a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient) -> None:
@@ -3005,6 +3235,7 @@ async def test_context_manager_with_user_supplied_http_client() -> None:
     leave _close_http_client unset, so __aexit__ raised AttributeError.
     """
     mock_http_client = MagicMock()
+    mock_http_client.follow_redirects = False
     mock_http_client.aclose = AsyncMock()
 
     agent = A2AAgent(url="http://agent.example", http_client=mock_http_client)

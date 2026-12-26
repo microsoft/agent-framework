@@ -3,6 +3,7 @@
 import asyncio
 import os
 import re
+from urllib.parse import urlsplit
 
 import httpx
 from a2a.client import A2ACardResolver
@@ -68,6 +69,9 @@ async def main() -> None:
         description=agent_card.description,
         agent_card=agent_card,
         url=a2a_agent_host,
+        # The card may only point back to the configured host; accept http only if that host uses it.
+        allowed_hosts=[urlsplit(a2a_agent_host).netloc],
+        allow_insecure_http=urlsplit(a2a_agent_host).scheme == "http",
     ) as a2a_agent:
         # 4. Convert each A2A skill into a FunctionTool.
         #    Skill names may contain spaces or special characters, so we
