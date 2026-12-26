@@ -12,9 +12,10 @@
   <Import Project="$(RepoRoot)/dotnet/nuget/nuget-package.props" />
 
   <PropertyGroup>
-    <InjectSharedDiagnosticIds>true</InjectSharedDiagnosticIds>
-    <InjectSharedThrow>true</InjectSharedThrow>
-    <InjectSharedSessionIsolation>true</InjectSharedSessionIsolation>
+    <!--
+      Shared source helpers (Throw, DiagnosticIds) are not injected here: Microsoft.Agents.AI.Hosting
+      injects them and grants this assembly access to its internals, so a second copy would conflict (CS0436).
+    -->
   </PropertyGroup>
 
   <ItemGroup>

@@ -41,7 +41,8 @@ public sealed class AzureBlobAgentHostBuilderExtensionsTests
         services.AddAIAgent(AgentName, (_, _) => agent)
             .WithAzureBlobSessionStore(
                 containerClient.Object,
-                new AzureBlobAgentSessionStoreOptions { CreateContainerIfNotExists = true });
+                new AzureBlobAgentSessionStoreOptions { CreateContainerIfNotExists = true },
+                configureIsolation: o => o.AllowMissingIsolationKey = true);
         using var provider = services.BuildServiceProvider();
         var store = provider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
 
@@ -91,7 +92,7 @@ public sealed class AzureBlobAgentHostBuilderExtensionsTests
                 service.ServiceType == typeof(AgentSessionStore) &&
                 service.ServiceKey as string == "assistant");
         Assert.Equal(ServiceLifetime.Singleton, descriptor.Lifetime);
-        Assert.IsType<AzureBlobAgentSessionStore>(store);
+        Assert.NotNull(store.GetService<AzureBlobAgentSessionStore>());
     }
 
     [Fact]
@@ -151,7 +152,8 @@ public sealed class AzureBlobAgentHostBuilderExtensionsTests
         services.AddAIAgent(AgentName, (_, _) => agent)
             .WithAzureBlobSessionStore(
                 containerClient.Object,
-                new AzureBlobAgentSessionStoreOptions { BlobNamePrefix = "/tenant/sessions/" });
+                new AzureBlobAgentSessionStoreOptions { BlobNamePrefix = "/tenant/sessions/" },
+                configureIsolation: o => o.DisableIsolationKeyProvider = true);
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
         AgentSessionStore prefixedStore = serviceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
 
@@ -162,5 +164,52 @@ public sealed class AzureBlobAgentHostBuilderExtensionsTests
         // Assert
         Assert.Equal(2, blobNames.Count);
         Assert.Equal($"tenant/sessions/{blobNames[0]}", blobNames[1]);
+    }
+
+    [Fact]
+    public async Task WithAzureBlobSessionStore_ResolvedFromDI_AppliesIsolationKeyAndRejectsMissingKeyAsync()
+    {
+        // Arrange
+        List<string> blobNames = [];
+        var blobClient = new Mock<BlobClient>(MockBehavior.Strict);
+        blobClient
+            .Setup(client => client.DeleteIfExistsAsync(DeleteSnapshotsOption.IncludeSnapshots, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response.FromValue(true, Mock.Of<Response>()));
+        var containerClient = new Mock<BlobContainerClient>(MockBehavior.Strict);
+        containerClient
+            .Setup(client => client.GetBlobClient(It.IsAny<string>()))
+            .Callback((string blobName) => blobNames.Add(blobName))
+            .Returns(blobClient.Object);
+
+        const string AgentName = "assistant";
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: AgentName);
+        var key = new AgentSessionStoreKey("session-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, AgentName);
+        var keyProvider = new SwitchableIsolationKeyProvider("alice");
+        var services = new ServiceCollection();
+        services.AddSingleton<IsolationKeyProvider>(keyProvider);
+        services.AddAIAgent(AgentName, (_, _) => agent)
+            .WithAzureBlobSessionStore(containerClient.Object);
+        using ServiceProvider serviceProvider = services.BuildServiceProvider(validateScopes: true);
+        AgentSessionStore store = serviceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+
+        // Act
+        await store.DeleteSessionAsync(agent, key);
+        keyProvider.CurrentKey = "bob";
+        await store.DeleteSessionAsync(agent, key);
+        keyProvider.CurrentKey = null;
+
+        // Assert
+        Assert.Equal(2, blobNames.Count);
+        Assert.NotEqual(blobNames[0], blobNames[1]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.DeleteSessionAsync(agent, key).AsTask());
+        Assert.NotNull(store.GetService<AzureBlobAgentSessionStore>());
+    }
+
+    private sealed class SwitchableIsolationKeyProvider(string? currentKey) : IsolationKeyProvider
+    {
+        public string? CurrentKey { get; set; } = currentKey;
+
+        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default) =>
+            new(this.CurrentKey);
     }
 }
