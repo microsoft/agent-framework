@@ -239,7 +239,9 @@ class A2AExecutor(AgentExecutor):
             logger.exception("A2AExecutor encountered an error during execution.", exc_info=e)
             await updater.update_status(
                 state=TaskState.TASK_STATE_FAILED,
-                message=updater.new_agent_message([Part(text=str(e))]),
+                # Do not use str(e) here: it can expose sensitive internal details to remote callers.
+                # The exception is already logged server-side.
+                message=updater.new_agent_message([Part(text="Agent execution failed.")]),
             )
 
     def _build_run_kwargs(self, context: RequestContext) -> dict[str, Any]:
