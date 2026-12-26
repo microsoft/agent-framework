@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from collections.abc import Sequence
@@ -25,6 +26,10 @@ if sys.version_info >= (3, 13):
     from typing import TypeVar  # pragma: no cover
 else:
     from typing_extensions import TypeVar  # pragma: no cover
+if sys.version_info >= (3, 12):
+    from typing import override  # pragma: no cover
+else:
+    from typing_extensions import override  # pragma: no cover
 
 
 logger = logging.getLogger("agent_framework.ollama")
@@ -112,8 +117,29 @@ class RawOllamaEmbeddingClient(
 
         self.model = ollama_settings["embedding_model"]  # type: ignore[assignment,reportTypedDictNotRequiredAccess]
         self.client = client or AsyncClient(host=ollama_settings.get("host"))
+        self._owns_client = client is None
+        self._close_task: asyncio.Task[None] | None = None
         self.host = str(self.client._client.base_url)  # type: ignore[reportUnknownMemberType,reportPrivateUsage,reportUnknownArgumentType]
         super().__init__(additional_properties=additional_properties)
+
+    @override
+    async def close(self) -> None:
+        """Close the owned HTTP transport, leaving caller-supplied clients open.
+
+        ``ollama<0.6`` has no ``AsyncClient.aclose``; the underlying httpx
+        transport is closed directly, matching the constructor's own access.
+        httpx marks a client closed before its transport finishes closing, so a
+        teardown cancelled midway can never be resumed by a later ``close()``.
+        The teardown therefore runs as its own task: cancelling a caller of
+        ``close()`` leaves it running, and every later call waits on that task.
+        """
+        if not self._owns_client:
+            return
+        if self._close_task is None:
+            self._close_task = asyncio.get_running_loop().create_task(
+                self.client._client.aclose(),  # type: ignore[reportPrivateUsage]
+            )
+        await asyncio.shield(self._close_task)
 
     def service_url(self) -> str:
         """Get the URL of the service."""
