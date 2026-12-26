@@ -97,7 +97,8 @@ class AgentA2AAdapter(Generic[AgentT]):
             name: Public card name override. Defaults to the resolved target name.
             description: Public card description override. Defaults to the resolved target description.
             default_input_modes: Input modes advertised by the card. Defaults to
-                ``("text",)``. Other A2A mode strings may include
+                ``("text",)``. The modes ``"text/plain"`` and ``"text/*"`` also
+                select built-in text handling. Other A2A mode strings may include
                 ``"application/json"``, ``"application/octet-stream"``, or media
                 types such as ``"image/png"``; these examples are not exhaustive.
             default_output_modes: Output modes advertised by the card. Defaults
@@ -264,7 +265,8 @@ class WorkflowA2AAdapter(Generic[WorkflowT]):
             name: Public card name override. Defaults to the resolved workflow name.
             description: Public card description override. Defaults to the resolved workflow description.
             default_input_modes: Input mode override. ``None`` or an empty sequence
-                infers modes from the start executor. Explicit alternatives include
+                infers modes from the start executor. The modes ``"text/plain"``
+                and ``"text/*"`` also select built-in text handling. Explicit alternatives include
                 ``"text"``, ``"application/json"``, ``"application/octet-stream"``,
                 and media types such as ``"image/png"``; A2A mode strings are
                 extensible, so these examples are not exhaustive.
