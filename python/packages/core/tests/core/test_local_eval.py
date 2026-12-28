@@ -1467,15 +1467,17 @@ class TestToolChecksUseSplitResponse:
         assert second.response == "No idea."
 
         result = tool_called_check("get_weather")(second)
-        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert "get_weather" in result.reason  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert isinstance(result, CheckResult)
+        assert result.passed is False
+        assert "get_weather" in result.reason
 
     def test_tool_called_check_still_sees_current_turn(self):
         items = EvalItem.per_turn_items(two_turn_conversation())
         first = items[0]
 
         result = tool_called_check("get_weather")(first)
-        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert isinstance(result, CheckResult)
+        assert result.passed is True
 
     def test_tool_calls_present_ignores_earlier_turn(self):
         items = EvalItem.per_turn_items(two_turn_conversation())
@@ -1483,8 +1485,8 @@ class TestToolChecksUseSplitResponse:
         second.expected_tool_calls = [ExpectedToolCall("get_weather")]
 
         result = tool_calls_present(second)
-        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert "get_weather" in result.reason  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is False
+        assert "get_weather" in result.reason
 
     def test_tool_call_args_match_ignores_earlier_turn(self):
         items = EvalItem.per_turn_items(two_turn_conversation())
@@ -1492,8 +1494,8 @@ class TestToolChecksUseSplitResponse:
         second.expected_tool_calls = [ExpectedToolCall("get_weather", {"location": "NYC"})]
 
         result = tool_call_args_match(second)
-        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert "not called" in result.reason  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is False
+        assert "not called" in result.reason
 
     def test_full_split_still_counts_whole_trajectory(self):
         items = EvalItem.per_turn_items(two_turn_conversation())
@@ -1502,7 +1504,7 @@ class TestToolChecksUseSplitResponse:
         second.expected_tool_calls = [ExpectedToolCall("get_weather")]
 
         result = tool_calls_present(second)
-        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is True
 
     def test_single_turn_conversation_is_unchanged(self):
         conversation = [
@@ -1513,9 +1515,11 @@ class TestToolChecksUseSplitResponse:
         item = EvalItem(conversation=conversation)
         item.expected_tool_calls = [ExpectedToolCall("get_weather", {"location": "NYC"})]
 
-        assert tool_called_check("get_weather")(item).passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert tool_calls_present(item).passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert tool_call_args_match(item).passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        result = tool_called_check("get_weather")(item)
+        assert isinstance(result, CheckResult)
+        assert result.passed is True
+        assert tool_calls_present(item).passed is True
+        assert tool_call_args_match(item).passed is True
 
 
 class TestToolChecksIgnoreLoopInjectedTurns:
@@ -1530,21 +1534,22 @@ class TestToolChecksIgnoreLoopInjectedTurns:
         item = EvalItem(conversation=loop_aggregated_conversation())
 
         result = tool_called_check("get_weather")(item)
-        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert isinstance(result, CheckResult)
+        assert result.passed is True
 
     def test_tool_calls_present_sees_call_from_earlier_loop_iteration(self):
         item = EvalItem(conversation=loop_aggregated_conversation())
         item.expected_tool_calls = [ExpectedToolCall("get_weather", {"location": "NYC"})]
 
         result = tool_calls_present(item)
-        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is True
 
     def test_tool_call_args_match_sees_call_from_earlier_loop_iteration(self):
         item = EvalItem(conversation=loop_aggregated_conversation())
         item.expected_tool_calls = [ExpectedToolCall("get_weather", {"location": "NYC"})]
 
         result = tool_call_args_match(item)
-        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is True
 
     def test_loop_injected_nudge_is_not_a_turn(self):
         items = EvalItem.per_turn_items(loop_aggregated_conversation())
@@ -1562,4 +1567,5 @@ class TestToolChecksIgnoreLoopInjectedTurns:
         assert len(items) == 2
         assert items[1].response == "No idea."
         result = tool_called_check("get_weather")(items[1])
-        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert isinstance(result, CheckResult)
+        assert result.passed is False

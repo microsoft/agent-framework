@@ -120,11 +120,7 @@ def _mark_loop_injected(messages: Sequence[Message]) -> None:
     them apart.
     """
     for message in messages:
-        properties = message.additional_properties
-        if properties is None:
-            message.additional_properties = {LOOP_INJECTED_MESSAGE_PROPERTY: True}
-        else:
-            properties[LOOP_INJECTED_MESSAGE_PROPERTY] = True
+        message.additional_properties[LOOP_INJECTED_MESSAGE_PROPERTY] = True
 
 
 def _render_criteria_block(criteria: Sequence[str] | None) -> str:
