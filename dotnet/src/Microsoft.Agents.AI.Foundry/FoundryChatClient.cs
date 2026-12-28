@@ -244,13 +244,46 @@ public sealed class FoundryChatClient : DelegatingChatClient
         MarkRequestFeature();
 
         var box = new StrongBox<string?>(null);
-        var previous = ServedModelScope.Current;
-        ServedModelScope.Current = box;
+        IAsyncEnumerator<ChatResponseUpdate>? enumerator = null;
 
         try
         {
-            await foreach (var chunk in base.GetStreamingResponseAsync(messages, effectiveOptions, cancellationToken).ConfigureAwait(false))
+            // Async iterators resume in the consumer's ExecutionContext after each yield return
+            // and during disposal. Apply box around enumerator creation, every MoveNextAsync, and
+            // DisposeAsync, restoring the consumer's current scope after each step so synchronous
+            // completions never leak box or overwrite the consumer's scope with a stale value.
+            StrongBox<string?>? saved = ServedModelScope.Current;
+            ServedModelScope.Current = box;
+            try
             {
+                enumerator = base.GetStreamingResponseAsync(messages, effectiveOptions, cancellationToken)
+                    .GetAsyncEnumerator(cancellationToken);
+            }
+            finally
+            {
+                ServedModelScope.Current = saved;
+            }
+
+            while (true)
+            {
+                bool hasNext;
+                saved = ServedModelScope.Current;
+                ServedModelScope.Current = box;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    ServedModelScope.Current = saved;
+                }
+
+                if (!hasNext)
+                {
+                    yield break;
+                }
+
+                ChatResponseUpdate chunk = enumerator.Current;
                 if (box.Value is { } servedModel)
                 {
                     chunk.ModelId = servedModel;
@@ -261,7 +294,19 @@ public sealed class FoundryChatClient : DelegatingChatClient
         }
         finally
         {
-            ServedModelScope.Current = previous;
+            if (enumerator is not null)
+            {
+                StrongBox<string?>? saved = ServedModelScope.Current;
+                ServedModelScope.Current = box;
+                try
+                {
+                    await enumerator.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    ServedModelScope.Current = saved;
+                }
+            }
         }
     }
 
