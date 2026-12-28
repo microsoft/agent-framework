@@ -1,7 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.ClientModel;
 using System.ClientModel.Primitives;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -10,6 +12,9 @@ using System.Threading.Tasks;
 using Azure.AI.Extensions.OpenAI;
 using Azure.AI.Projects;
 using Microsoft.Extensions.AI;
+using OpenAI;
+
+#pragma warning disable OPENAI001, MEAI001
 
 namespace Microsoft.Agents.AI.Foundry.UnitTests;
 
@@ -411,7 +416,7 @@ public class FoundryAgentTests
         bool agentFrameworkUserAgentFound = false;
         using HttpHandlerAssert httpHandler = new(request =>
         {
-            if (request.Headers.TryGetValues("User-Agent", out System.Collections.Generic.IEnumerable<string>? values))
+            if (request.Headers.TryGetValues("User-Agent", out IEnumerable<string>? values))
             {
                 foreach (string value in values)
                 {
@@ -871,19 +876,166 @@ public class FoundryAgentTests
 
     #endregion
 
+    #region Request policy registration with clientFactory tests
+
+    [Fact]
+    public async Task ProjectEndpointConstructor_NonForwardingClientFactory_AppliesAllRequestPoliciesAsync()
+    {
+        // Arrange
+        var capturedHeaders = new List<Dictionary<string, string>>();
+        using HttpHandlerAssert handler = CreatePolicyRecordingHandler(capturedHeaders, responseSessionId: "sess-created");
+#pragma warning disable CA5399
+        using var http = new HttpClient(handler, disposeHandler: false);
+#pragma warning restore CA5399
+        var agent = new FoundryAgent(
+            s_testEndpoint,
+            new FakeAuthenticationTokenProvider(),
+            model: "gpt-4o-mini",
+            instructions: "Test",
+            clientOptions: new AIProjectClientOptions { Transport = new HttpClientPipelineTransport(http) },
+            clientFactory: inner => new NonForwardingChatClient(inner));
+        ChatClientAgentSession session = await agent.CreateFoundryHostedAgentSessionAsync(userIdentity: "alice");
+        var runOptions = new ChatClientAgentRunOptions(
+            new ChatOptions().WithClientHeader("x-client-end-user-id", "alice-app"));
+
+        // Act
+        await agent.RunAsync("hi", session, runOptions);
+
+        // Assert
+        Dictionary<string, string> headers = Assert.Single(capturedHeaders);
+        Assert.Equal("alice", headers[FoundryChatOptionsExtensions.FoundryHostedAgentUserIdentityHeaderName]);
+        Assert.Equal("alice-app", headers["x-client-end-user-id"]);
+        Assert.Equal("sess-created", session.FoundryHostedAgentSessionId);
+    }
+
+    [Fact]
+    public async Task AgentEndpointConstructor_NonForwardingClientFactory_AppliesAllRequestPoliciesAsync()
+    {
+        // Arrange
+        var capturedHeaders = new List<Dictionary<string, string>>();
+        using HttpHandlerAssert handler = CreatePolicyRecordingHandler(capturedHeaders, responseSessionId: "sess-endpoint");
+#pragma warning disable CA5399
+        using var http = new HttpClient(handler, disposeHandler: false);
+#pragma warning restore CA5399
+        var agent = new FoundryAgent(
+            s_testAgentEndpoint,
+            new FakeAuthenticationTokenProvider(),
+            clientOptions: new ProjectOpenAIClientOptions { Transport = new HttpClientPipelineTransport(http) },
+            clientFactory: inner => new NonForwardingChatClient(inner));
+        ChatClientAgentSession session = await agent.CreateFoundryHostedAgentSessionAsync(userIdentity: "alice");
+        var runOptions = new ChatClientAgentRunOptions(
+            new ChatOptions().WithClientHeader("x-client-end-user-id", "alice-app"));
+
+        // Act
+        await agent.RunAsync("hi", session, runOptions);
+
+        // Assert
+        Dictionary<string, string> headers = Assert.Single(capturedHeaders);
+        Assert.Equal("alice", headers[FoundryChatOptionsExtensions.FoundryHostedAgentUserIdentityHeaderName]);
+        Assert.Equal("alice-app", headers["x-client-end-user-id"]);
+        Assert.Equal("sess-endpoint", session.FoundryHostedAgentSessionId);
+    }
+
+    [Fact]
+    public async Task ProjectEndpointConstructor_ClientFactoryReplacingWithDifferentOpenAIClient_RegistersPoliciesOnReplacementAsync()
+    {
+        // Arrange
+        var unusedOriginalHeaders = new List<Dictionary<string, string>>();
+        var replacementHeaders = new List<Dictionary<string, string>>();
+        using HttpHandlerAssert unusedOriginalHandler = CreatePolicyRecordingHandler(unusedOriginalHeaders);
+        using HttpHandlerAssert replacementHandler = CreatePolicyRecordingHandler(replacementHeaders, responseSessionId: "sess-replacement");
+#pragma warning disable CA5399
+        using var originalHttp = new HttpClient(unusedOriginalHandler, disposeHandler: false);
+        using var replacementHttp = new HttpClient(replacementHandler, disposeHandler: false);
+#pragma warning restore CA5399
+        IChatClient replacementClient = new OpenAIClient(
+                new ApiKeyCredential("fake"),
+                new OpenAIClientOptions { Transport = new HttpClientPipelineTransport(replacementHttp) })
+            .GetResponsesClient()
+            .AsIChatClient("gpt-4o-mini");
+
+        var agent = new FoundryAgent(
+            s_testEndpoint,
+            new FakeAuthenticationTokenProvider(),
+            model: "gpt-4o-mini",
+            instructions: "Test",
+            clientOptions: new AIProjectClientOptions { Transport = new HttpClientPipelineTransport(originalHttp) },
+            clientFactory: _ => replacementClient);
+        ChatClientAgentSession session = await agent.CreateFoundryHostedAgentSessionAsync(userIdentity: "alice");
+        var runOptions = new ChatClientAgentRunOptions(
+            new ChatOptions().WithClientHeader("x-client-end-user-id", "alice-app"));
+
+        // Act
+        await agent.RunAsync("hi", session, runOptions);
+
+        // Assert
+        Assert.Empty(unusedOriginalHeaders);
+        Dictionary<string, string> headers = Assert.Single(replacementHeaders);
+        Assert.Equal("alice", headers[FoundryChatOptionsExtensions.FoundryHostedAgentUserIdentityHeaderName]);
+        Assert.Equal("alice-app", headers["x-client-end-user-id"]);
+        Assert.Equal("sess-replacement", session.FoundryHostedAgentSessionId);
+    }
+
+    #endregion
+
+    private static HttpHandlerAssert CreatePolicyRecordingHandler(
+        List<Dictionary<string, string>> capturedHeaders,
+        string? responseSessionId = null) =>
+        new(request =>
+        {
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var h in request.Headers)
+            {
+                headers[h.Key] = string.Join(",", h.Value);
+            }
+
+            capturedHeaders.Add(headers);
+
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(TestDataUtil.GetOpenAIDefaultResponseJson(), Encoding.UTF8, "application/json"),
+                RequestMessage = request,
+            };
+            if (responseSessionId is not null)
+            {
+                response.Headers.TryAddWithoutValidation(HostedSessionIdCapturePolicy.SessionIdHeader, responseSessionId);
+            }
+
+            return response;
+        });
+
+    private sealed class NonForwardingChatClient(IChatClient inner) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default) =>
+            inner.GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default) =>
+            inner.GetStreamingResponseAsync(messages, options, cancellationToken);
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose() => inner.Dispose();
+    }
+
     private sealed class HeaderStampPolicy : PipelinePolicy
     {
         private readonly string _name;
         private readonly string _value;
         public HeaderStampPolicy(string name, string value) { this._name = name; this._value = value; }
 
-        public override void Process(PipelineMessage message, System.Collections.Generic.IReadOnlyList<PipelinePolicy> pipeline, int currentIndex)
+        public override void Process(PipelineMessage message, IReadOnlyList<PipelinePolicy> pipeline, int currentIndex)
         {
             message.Request.Headers.Set(this._name, this._value);
             ProcessNext(message, pipeline, currentIndex);
         }
 
-        public override ValueTask ProcessAsync(PipelineMessage message, System.Collections.Generic.IReadOnlyList<PipelinePolicy> pipeline, int currentIndex)
+        public override ValueTask ProcessAsync(PipelineMessage message, IReadOnlyList<PipelinePolicy> pipeline, int currentIndex)
         {
             message.Request.Headers.Set(this._name, this._value);
             return ProcessNextAsync(message, pipeline, currentIndex);
