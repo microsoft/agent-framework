@@ -55,10 +55,11 @@ public static class FoundryChatOptionsExtensions
     public static ChatOptions WithFoundryHostedAgentSessionId(this ChatOptions options, string hostedSessionId)
     {
         _ = Throw.IfNull(options);
-        _ = Throw.IfNullOrWhitespace(hostedSessionId);
+        // Trim surrounding whitespace so pinned input ids match x-agent-session-id response trimming.
+        string normalized = Throw.IfNullOrWhitespace(hostedSessionId).Trim();
 
         options.AdditionalProperties ??= new AdditionalPropertiesDictionary();
-        options.AdditionalProperties[FoundryHostedAgentSessionIdKey] = hostedSessionId;
+        options.AdditionalProperties[FoundryHostedAgentSessionIdKey] = normalized;
         return options;
     }
 
@@ -75,6 +76,11 @@ public static class FoundryChatOptionsExtensions
             return null;
         }
 
-        return raw as string;
+        if (raw is not string sessionId || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        return sessionId.Trim();
     }
 }

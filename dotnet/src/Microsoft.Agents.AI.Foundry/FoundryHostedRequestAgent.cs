@@ -1,11 +1,13 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.ClientModel.Primitives;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
+using OpenAI;
 using OpenAI.Responses;
 
 #pragma warning disable OPENAI001
@@ -44,15 +46,22 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         // Apply both scopes before option cloning so extensible ChatOptions.Clone() runs under
         // this run's scope rather than inheriting an outer run's identity or capture box.
         ApplyScopes(scope);
+        bool failed = false;
         try
         {
             var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
             return await this.InnerAgent.RunAsync(messages, session, effectiveOptions, cancellationToken).ConfigureAwait(false);
         }
+        catch
+        {
+            failed = true;
+            throw;
+        }
         finally
         {
             // Persist any platform-captured hosted session id even when option cloning or later agent processing fails.
-            ApplySessionSticky(session, scope.SessionIdBox);
+            // Do not mask an already-unwinding exception if a concurrent run pinned a different id first.
+            ApplySessionSticky(session, scope.SessionIdBox, throwOnConflict: !failed);
         }
     }
 
@@ -68,19 +77,39 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         // ChatOptions.Clone() executes under this run's scope rather than an outer run's scope.
         ApplyScopes(scope);
         IAsyncEnumerator<AgentResponseUpdate>? enumerator = null;
+        bool failed = false;
         try
         {
-            var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
-            enumerator = this.InnerAgent
-                .RunStreamingAsync(messages, session, effectiveOptions, cancellationToken)
-                .GetAsyncEnumerator(cancellationToken);
+            try
+            {
+                var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
+                enumerator = this.InnerAgent
+                    .RunStreamingAsync(messages, session, effectiveOptions, cancellationToken)
+                    .GetAsyncEnumerator(cancellationToken);
+            }
+            catch
+            {
+                failed = true;
+                throw;
+            }
 
             while (true)
             {
                 // Async iterators resume in the consumer's ExecutionContext after each yield return,
                 // so re-apply both run scopes before every inner iterator advancement.
                 ApplyScopes(scope);
-                if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    failed = true;
+                    throw;
+                }
+
+                if (!hasNext)
                 {
                     yield break;
                 }
@@ -90,6 +119,7 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         }
         finally
         {
+            bool disposeSucceeded = false;
             try
             {
                 if (enumerator is not null)
@@ -99,12 +129,15 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
                     ApplyScopes(scope);
                     await enumerator.DisposeAsync().ConfigureAwait(false);
                 }
+
+                disposeSucceeded = true;
             }
             finally
             {
                 // Persist any platform-captured hosted session id even when option cloning, later
                 // agent processing, or inner disposal fails, and when the consumer disposes early.
-                ApplySessionSticky(session, scope.SessionIdBox);
+                // Do not mask an already-unwinding exception if a concurrent run pinned a different id first.
+                ApplySessionSticky(session, scope.SessionIdBox, throwOnConflict: !failed && disposeSucceeded);
             }
         }
     }
@@ -184,33 +217,115 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
 
     private static void AttachHostedSessionIdFactory(ChatOptions chatOptions, StrongBox<string?> sessionIdBox)
     {
-        var previousFactory = chatOptions.RawRepresentationFactory;
-        chatOptions.RawRepresentationFactory = client =>
+        // Unwrap any prior FoundryHostedRequestAgent wrapper so forwarding cloned prepared RunOptions
+        // (such as AIAgent.CurrentRunContext.RunOptions) into a nested run never stacks wrappers or
+        // leaks the parent run's hosted session id into an unpinned nested run.
+        Func<IChatClient, object?>? previousFactory = chatOptions.RawRepresentationFactory;
+        if (previousFactory?.Target is HostedSessionIdRawRepresentationFactory existingWrapper)
         {
-            object? previous = previousFactory?.Invoke(client);
-            if (previous is not null and not CreateResponseOptions)
-            {
-                return previous;
-            }
+            previousFactory = existingWrapper.InnerFactory;
+        }
 
-            var responseOptions = previous as CreateResponseOptions ?? new CreateResponseOptions();
-            if (!string.IsNullOrWhiteSpace(sessionIdBox.Value))
-            {
-                responseOptions.Patch.Set("$.agent_session_id"u8, sessionIdBox.Value);
-            }
-
-            return responseOptions;
-        };
+        var wrapper = new HostedSessionIdRawRepresentationFactory(previousFactory, sessionIdBox);
+        chatOptions.RawRepresentationFactory = wrapper.Invoke;
     }
 
-    private static void ApplySessionSticky(AgentSession? session, StrongBox<string?> sessionIdBox)
+    private static void ApplySessionSticky(AgentSession? session, StrongBox<string?> sessionIdBox, bool throwOnConflict)
     {
         if (session is null || string.IsNullOrWhiteSpace(sessionIdBox.Value))
         {
             return;
         }
 
-        session.FoundryHostedAgentSessionId = sessionIdBox.Value!;
+        // Enforce first-writer-wins so concurrent unpinned runs sharing an AgentSession cannot
+        // silently clobber each other's captured Foundry hosted session id.
+        if (!session.TrySetFoundryHostedAgentSessionIdIfUnset(sessionIdBox.Value!, out string? existingId)
+            && throwOnConflict)
+        {
+            throw new InvalidOperationException(
+                $"Concurrent Foundry hosted session conflict. The AgentSession is already pinned to hosted session '{existingId}', " +
+                $"so the captured hosted session '{sessionIdBox.Value!.Trim()}' cannot overwrite it.");
+        }
+    }
+
+    private static CreateResponseOptions CloneCreateResponseOptions(CreateResponseOptions source)
+    {
+        // Round-trip through ModelReaderWriter so Patch.Set("$.agent_session_id") never mutates
+        // a caller-owned or shared CreateResponseOptions instance across runs or sessions.
+        BinaryData serialized = ModelReaderWriter.Write(source, ModelReaderWriterOptions.Json, OpenAIContext.Default);
+        return ModelReaderWriter.Read<CreateResponseOptions>(serialized, ModelReaderWriterOptions.Json, OpenAIContext.Default)
+            ?? new CreateResponseOptions();
+    }
+
+    private sealed class HostedSessionIdRawRepresentationFactory
+    {
+        private readonly StrongBox<string?> _sessionIdBox;
+
+        public HostedSessionIdRawRepresentationFactory(
+            Func<IChatClient, object?>? innerFactory,
+            StrongBox<string?> sessionIdBox)
+        {
+            this.InnerFactory = innerFactory;
+            this._sessionIdBox = sessionIdBox;
+        }
+
+        public Func<IChatClient, object?>? InnerFactory { get; }
+
+        public object? Invoke(IChatClient client)
+        {
+            object? previous = this.InnerFactory?.Invoke(client);
+
+            // Guard against an ancestor run's wrapper executing when an intermediate layer (such as
+            // ChatClientAgent) wrapped our delegate before prepared options were forwarded into a nested run.
+            if (!ReferenceEquals(HostedSessionIdCaptureScope.Current, this._sessionIdBox))
+            {
+                return previous;
+            }
+
+            string? activeSessionId = this._sessionIdBox.Value;
+            bool hasSessionId = !string.IsNullOrWhiteSpace(activeSessionId);
+
+            if (previous is not null and not CreateResponseOptions)
+            {
+                if (hasSessionId)
+                {
+                    throw new InvalidOperationException(
+                        $"ChatOptions.RawRepresentationFactory returned an instance of type '{previous.GetType().FullName}', " +
+                        $"which cannot carry the Foundry hosted-agent session id. Return a {nameof(CreateResponseOptions)} instance or null.");
+                }
+
+                return previous;
+            }
+
+            if (previous is CreateResponseOptions existing)
+            {
+                // Reject pre-existing $.agent_session_id patches so callers cannot bypass session
+                // conflict checks or response session-switch validation.
+                if (existing.Patch.Contains("$.agent_session_id"u8) && !existing.Patch.IsRemoved("$.agent_session_id"u8))
+                {
+                    throw new InvalidOperationException(
+                        "Do not set 'agent_session_id' directly on CreateResponseOptions.Patch. " +
+                        "Pin the Foundry hosted session through CreateFoundryHostedAgentSessionAsync or ChatOptions.WithFoundryHostedAgentSessionId instead.");
+                }
+
+                if (!hasSessionId)
+                {
+                    return existing;
+                }
+
+                CreateResponseOptions cloned = CloneCreateResponseOptions(existing);
+                cloned.Patch.Set("$.agent_session_id"u8, activeSessionId!.Trim());
+                return cloned;
+            }
+
+            var responseOptions = new CreateResponseOptions();
+            if (hasSessionId)
+            {
+                responseOptions.Patch.Set("$.agent_session_id"u8, activeSessionId!.Trim());
+            }
+
+            return responseOptions;
+        }
     }
 
     private sealed class RunScope

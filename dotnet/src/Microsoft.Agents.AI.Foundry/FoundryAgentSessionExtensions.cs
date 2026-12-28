@@ -1,6 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using Microsoft.Agents.AI.Foundry;
 using Microsoft.Shared.DiagnosticIds;
 using Microsoft.Shared.Diagnostics;
@@ -37,6 +39,10 @@ public static class FoundryAgentSessionExtensions
 
     private const string FoundryHostedAgentUserIdentityKey = "Microsoft.Agents.AI.Foundry.UserIdentity";
 
+    // Per-session lock table so concurrent unpinned runs racing to persist a platform-assigned
+    // Foundry hosted session id perform an atomic first-writer-wins check without pinning session lifetime.
+    private static readonly ConditionalWeakTable<AgentSession, object> s_hostedSessionLocks = new();
+
     extension(AgentSession session)
     {
         /// <summary>
@@ -67,16 +73,51 @@ public static class FoundryAgentSessionExtensions
             get
             {
                 _ = Throw.IfNull(session);
-                return session.StateBag.TryGetValue<string>(FoundryHostedAgentSessionIdKey, out var value)
-                    ? value
-                    : null;
+                if (!session.StateBag.TryGetValue<string>(FoundryHostedAgentSessionIdKey, out var value)
+                    || value is null
+                    || string.IsNullOrWhiteSpace(value))
+                {
+                    return null;
+                }
+
+                // Trim on read as well as write so restored JSON values match response header trimming.
+                return value.Trim();
             }
 
             internal set
             {
                 _ = Throw.IfNull(session);
-                _ = Throw.IfNullOrWhitespace(value);
-                session.StateBag.SetValue(FoundryHostedAgentSessionIdKey, value);
+                string normalized = Throw.IfNullOrWhitespace(value).Trim();
+                object sessionLock = s_hostedSessionLocks.GetOrCreateValue(session);
+                lock (sessionLock)
+                {
+                    session.StateBag.SetValue(FoundryHostedAgentSessionIdKey, normalized);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Atomically sets <c>FoundryHostedAgentSessionId</c> when unset, or verifies that
+        /// an already-pinned value equals <paramref name="hostedSessionId"/>.
+        /// </summary>
+        internal bool TrySetFoundryHostedAgentSessionIdIfUnset(string hostedSessionId, out string? existingSessionId)
+        {
+            _ = Throw.IfNull(session);
+            string normalized = Throw.IfNullOrWhitespace(hostedSessionId).Trim();
+
+            object sessionLock = s_hostedSessionLocks.GetOrCreateValue(session);
+            lock (sessionLock)
+            {
+                string? current = session.FoundryHostedAgentSessionId;
+                if (current is null)
+                {
+                    session.StateBag.SetValue(FoundryHostedAgentSessionIdKey, normalized);
+                    existingSessionId = normalized;
+                    return true;
+                }
+
+                existingSessionId = current;
+                return string.Equals(current, normalized, StringComparison.Ordinal);
             }
         }
 
