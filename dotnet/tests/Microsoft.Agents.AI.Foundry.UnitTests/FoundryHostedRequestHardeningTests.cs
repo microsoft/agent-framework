@@ -84,6 +84,53 @@ public sealed class FoundryHostedRequestHardeningTests
         }
     }
 
+    [Fact]
+    public async Task SharedCreateResponseOptions_PinnedClonePreservesPatchRemoveAndSetNullOverridesAsync()
+    {
+        // Arrange
+        using var handler = new RecordingHandler(MinimalResponseJson());
+        (FoundryHostedRequestAgent agent, ChatClientAgent innerChatAgent, HttpClient http) = CreateEndToEndAgent(handler);
+        using (http)
+        {
+            AgentSession pinnedSession = await innerChatAgent.CreateSessionAsync();
+            pinnedSession.FoundryHostedAgentSessionId = "sess-pinned";
+
+            var removeOptions = new ChatClientAgentRunOptions(new ChatOptions
+            {
+                Temperature = 0.7f,
+                RawRepresentationFactory = _ =>
+                {
+                    var opts = new CreateResponseOptions();
+                    opts.Patch.Remove("$.temperature"u8);
+                    return opts;
+                },
+            });
+
+            var setNullOptions = new ChatClientAgentRunOptions(new ChatOptions
+            {
+                Temperature = 0.7f,
+                RawRepresentationFactory = _ =>
+                {
+                    var opts = new CreateResponseOptions();
+                    opts.Patch.SetNull("$.temperature"u8);
+                    return opts;
+                },
+            });
+
+            // Act
+            await agent.RunAsync("remove test", pinnedSession, removeOptions);
+            await agent.RunAsync("setnull test", pinnedSession, setNullOptions);
+
+            // Assert
+            Assert.Equal(2, handler.Requests.Count);
+            Assert.Contains("\"agent_session_id\":\"sess-pinned\"", handler.Requests[0].Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"temperature\"", handler.Requests[0].Body, StringComparison.Ordinal);
+
+            Assert.Contains("\"agent_session_id\":\"sess-pinned\"", handler.Requests[1].Body, StringComparison.Ordinal);
+            Assert.Contains("\"temperature\":null", handler.Requests[1].Body, StringComparison.Ordinal);
+        }
+    }
+
     #endregion
 
     #region Finding 1b: Forwarded prepared RunOptions in nested runs
@@ -224,6 +271,50 @@ public sealed class FoundryHostedRequestHardeningTests
                     BinaryData.FromString("""{"agent_session_id":"sess-from-seed"}"""),
                     ModelReaderWriterOptions.Json,
                     OpenAIContext.Default),
+            });
+
+            // Act
+            InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => agent.RunAsync("hi", session, runOptions));
+
+            // Assert
+            Assert.Contains("agent_session_id", ex.Message, StringComparison.Ordinal);
+            Assert.Empty(handler.Requests);
+        }
+    }
+
+    [Theory]
+    [InlineData("root-plain")]
+    [InlineData("root-unicode")]
+    [InlineData("append")]
+    public async Task RawRepresentationFactory_AlternateAgentSessionIdPatchForms_ThrowsBeforeTransportAsync(string form)
+    {
+        // Arrange
+        using var handler = new RecordingHandler(MinimalResponseJson());
+        (FoundryHostedRequestAgent agent, ChatClientAgent innerChatAgent, HttpClient http) = CreateEndToEndAgent(handler);
+        using (http)
+        {
+            AgentSession session = await innerChatAgent.CreateSessionAsync();
+            var runOptions = new ChatClientAgentRunOptions(new ChatOptions
+            {
+                RawRepresentationFactory = _ =>
+                {
+                    var opts = new CreateResponseOptions();
+                    if (string.Equals(form, "root-plain", StringComparison.Ordinal))
+                    {
+                        opts.Patch.Set("$"u8, BinaryData.FromString("""{"model":"gpt-4o-mini","input":[],"agent_session_id":"sess-spoof"}"""));
+                    }
+                    else if (string.Equals(form, "root-unicode", StringComparison.Ordinal))
+                    {
+                        opts.Patch.Set("$"u8, BinaryData.FromString("""{"model":"gpt-4o-mini","input":[],"\u0061gent_session_id":"sess-spoof"}"""));
+                    }
+                    else
+                    {
+                        opts.Patch.Append("$.agent_session_id"u8, "sess-spoof");
+                    }
+
+                    return opts;
+                },
             });
 
             // Act
@@ -436,6 +527,7 @@ public sealed class FoundryHostedRequestHardeningTests
         {
             await foreach (AgentResponseUpdate _ in normalConflictAgent.RunStreamingAsync("hi", sessionA))
             {
+                // Drain the stream so sticky-session conflict detection executes on completion.
             }
         });
 
@@ -443,6 +535,7 @@ public sealed class FoundryHostedRequestHardeningTests
         {
             await foreach (AgentResponseUpdate _ in failingConflictAgent.RunStreamingAsync("hi", sessionB))
             {
+                // Drain the stream so the primary streaming failure propagates.
             }
         });
 
@@ -451,6 +544,32 @@ public sealed class FoundryHostedRequestHardeningTests
         Assert.Equal("sess-winner", sessionA.FoundryHostedAgentSessionId);
         Assert.Equal("primary streaming failure", primaryEx.Message);
         Assert.Equal("sess-winner", sessionB.FoundryHostedAgentSessionId);
+    }
+
+    [Fact]
+    public async Task RunStreamingAsync_ConsumerExceptionWithConcurrentConflict_DoesNotMaskConsumerExceptionAsync()
+    {
+        // Arrange
+        var session = new TestSession();
+        var agent = new FoundryHostedRequestAgent(new StreamingCallbackAgent((_, _) =>
+        {
+            session.FoundryHostedAgentSessionId = "sess-winner";
+            HostedSessionIdCaptureScope.Current!.Value = "sess-loser";
+            return Task.CompletedTask;
+        }));
+
+        // Act
+        FormatException consumerEx = await Assert.ThrowsAsync<FormatException>(async () =>
+        {
+            await foreach (AgentResponseUpdate _ in agent.RunStreamingAsync("hi", session))
+            {
+                throw new FormatException("consumer processing failure");
+            }
+        });
+
+        // Assert
+        Assert.Equal("consumer processing failure", consumerEx.Message);
+        Assert.Equal("sess-winner", session.FoundryHostedAgentSessionId);
     }
 
     #endregion
@@ -630,19 +749,15 @@ public sealed class FoundryHostedRequestHardeningTests
                 headers[h.Key] = string.Join(",", h.Value);
             }
 
-            string body;
-            if (request.Content is null)
-            {
-                body = string.Empty;
-            }
-            else
-            {
 #if NET
-                body = await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 #else
-                body = await request.Content.ReadAsStringAsync().ConfigureAwait(false);
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync().ConfigureAwait(false);
 #endif
-            }
 
             this.Requests.Add(new RecordedRequest(headers, body));
 

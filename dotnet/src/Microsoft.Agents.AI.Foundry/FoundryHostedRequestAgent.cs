@@ -4,6 +4,7 @@ using System;
 using System.ClientModel.Primitives;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
@@ -46,22 +47,19 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         // Apply both scopes before option cloning so extensible ChatOptions.Clone() runs under
         // this run's scope rather than inheriting an outer run's identity or capture box.
         ApplyScopes(scope);
-        bool failed = false;
+        bool completedNormally = false;
         try
         {
             var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
-            return await this.InnerAgent.RunAsync(messages, session, effectiveOptions, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            failed = true;
-            throw;
+            AgentResponse response = await this.InnerAgent.RunAsync(messages, session, effectiveOptions, cancellationToken).ConfigureAwait(false);
+            completedNormally = true;
+            return response;
         }
         finally
         {
             // Persist any platform-captured hosted session id even when option cloning or later agent processing fails.
             // Do not mask an already-unwinding exception if a concurrent run pinned a different id first.
-            ApplySessionSticky(session, scope.SessionIdBox, throwOnConflict: !failed);
+            ApplySessionSticky(session, scope.SessionIdBox, throwOnConflict: completedNormally);
         }
     }
 
@@ -77,40 +75,24 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         // ChatOptions.Clone() executes under this run's scope rather than an outer run's scope.
         ApplyScopes(scope);
         IAsyncEnumerator<AgentResponseUpdate>? enumerator = null;
-        bool failed = false;
+        bool completedNormally = false;
         try
         {
-            try
-            {
-                var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
-                enumerator = this.InnerAgent
-                    .RunStreamingAsync(messages, session, effectiveOptions, cancellationToken)
-                    .GetAsyncEnumerator(cancellationToken);
-            }
-            catch
-            {
-                failed = true;
-                throw;
-            }
+            var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
+            enumerator = this.InnerAgent
+                .RunStreamingAsync(messages, session, effectiveOptions, cancellationToken)
+                .GetAsyncEnumerator(cancellationToken);
 
             while (true)
             {
                 // Async iterators resume in the consumer's ExecutionContext after each yield return,
                 // so re-apply both run scopes before every inner iterator advancement.
                 ApplyScopes(scope);
-                bool hasNext;
-                try
+                if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
                 {
-                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    failed = true;
-                    throw;
-                }
-
-                if (!hasNext)
-                {
+                    // Only surface sticky-session conflicts on normal stream exhaustion (inside the
+                    // final MoveNextAsync) so DisposeAsync never masks consumer exceptions in await foreach.
+                    completedNormally = true;
                     yield break;
                 }
 
@@ -135,9 +117,9 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
             finally
             {
                 // Persist any platform-captured hosted session id even when option cloning, later
-                // agent processing, or inner disposal fails, and when the consumer disposes early.
-                // Do not mask an already-unwinding exception if a concurrent run pinned a different id first.
-                ApplySessionSticky(session, scope.SessionIdBox, throwOnConflict: !failed && disposeSucceeded);
+                // agent processing, consumer processing, or inner disposal fails, and on early break.
+                // Surface concurrent conflicts only on normal completion so unwinding exceptions are never masked.
+                ApplySessionSticky(session, scope.SessionIdBox, throwOnConflict: completedNormally && disposeSucceeded);
             }
         }
     }
@@ -248,13 +230,71 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         }
     }
 
-    private static CreateResponseOptions CloneCreateResponseOptions(CreateResponseOptions source)
+    // Top-level CreateResponseOptions JSON paths whose Patch.Remove tombstones or explicit
+    // Patch.SetNull overrides are not preserved across JSON round-trip deserialization because
+    // ModelReaderWriter.Write omits removed keys and Read maps null back onto unset nullable properties.
+    private static readonly byte[][] s_createResponseOptionsPatchPaths =
+    [
+        "$.model"u8.ToArray(),
+        "$.temperature"u8.ToArray(),
+        "$.top_p"u8.ToArray(),
+        "$.store"u8.ToArray(),
+        "$.instructions"u8.ToArray(),
+        "$.max_output_tokens"u8.ToArray(),
+        "$.parallel_tool_calls"u8.ToArray(),
+        "$.background"u8.ToArray(),
+        "$.tool_choice"u8.ToArray(),
+        "$.tools"u8.ToArray(),
+        "$.text"u8.ToArray(),
+        "$.reasoning"u8.ToArray(),
+        "$.conversation"u8.ToArray(),
+        "$.previous_response_id"u8.ToArray(),
+        "$.user"u8.ToArray(),
+        "$.include"u8.ToArray(),
+        "$.metadata"u8.ToArray(),
+        "$.truncation"u8.ToArray(),
+        "$.service_tier"u8.ToArray(),
+        "$.max_tool_calls"u8.ToArray(),
+        "$.top_logprobs"u8.ToArray(),
+        "$.prompt_cache_key"u8.ToArray(),
+        "$.prompt_cache_retention"u8.ToArray(),
+        "$.safety_identifier"u8.ToArray(),
+        "$.agent"u8.ToArray(),
+    ];
+
+    private static bool SerializedJsonContainsAgentSessionId(BinaryData serialized)
+    {
+        // Inspect the actual serialized JSON produced by ModelReaderWriter.Write so direct Set,
+        // SetNull, Append, root Set("$", ...), seed JSON, and JSON unicode-escaped keys (such as
+        // "\u0061gent_session_id") are all caught while explicitly removed patches pass cleanly.
+        using JsonDocument doc = JsonDocument.Parse(serialized);
+        return doc.RootElement.ValueKind == JsonValueKind.Object
+            && doc.RootElement.TryGetProperty("agent_session_id"u8, out _);
+    }
+
+    private static CreateResponseOptions CloneCreateResponseOptions(CreateResponseOptions source, BinaryData serialized)
     {
         // Round-trip through ModelReaderWriter so Patch.Set("$.agent_session_id") never mutates
         // a caller-owned or shared CreateResponseOptions instance across runs or sessions.
-        BinaryData serialized = ModelReaderWriter.Write(source, ModelReaderWriterOptions.Json, OpenAIContext.Default);
-        return ModelReaderWriter.Read<CreateResponseOptions>(serialized, ModelReaderWriterOptions.Json, OpenAIContext.Default)
+        CreateResponseOptions cloned = ModelReaderWriter.Read<CreateResponseOptions>(serialized, ModelReaderWriterOptions.Json, OpenAIContext.Default)
             ?? new CreateResponseOptions();
+
+        // Replay Patch.Remove tombstones and explicit Patch.SetNull overrides onto the clone so
+        // downstream MEAI option population cannot re-emit fields the caller explicitly suppressed.
+        foreach (byte[] path in s_createResponseOptionsPatchPaths)
+        {
+            if (source.Patch.IsRemoved(path))
+            {
+                cloned.Patch.Remove(path);
+            }
+            else if (source.Patch.TryGetJson(path, out ReadOnlyMemory<byte> rawJson)
+                && rawJson.Span.SequenceEqual("null"u8))
+            {
+                cloned.Patch.SetNull(path);
+            }
+        }
+
+        return cloned;
     }
 
     private sealed class HostedSessionIdRawRepresentationFactory
@@ -299,9 +339,11 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
 
             if (previous is CreateResponseOptions existing)
             {
-                // Reject pre-existing $.agent_session_id patches so callers cannot bypass session
-                // conflict checks or response session-switch validation.
-                if (existing.Patch.Contains("$.agent_session_id"u8) && !existing.Patch.IsRemoved("$.agent_session_id"u8))
+                BinaryData serialized = ModelReaderWriter.Write(existing, ModelReaderWriterOptions.Json, OpenAIContext.Default);
+
+                // Reject pre-existing agent_session_id properties from any patch or seed JSON form so
+                // callers cannot bypass session conflict checks or response session-switch validation.
+                if (SerializedJsonContainsAgentSessionId(serialized))
                 {
                     throw new InvalidOperationException(
                         "Do not set 'agent_session_id' directly on CreateResponseOptions.Patch. " +
@@ -313,7 +355,7 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
                     return existing;
                 }
 
-                CreateResponseOptions cloned = CloneCreateResponseOptions(existing);
+                CreateResponseOptions cloned = CloneCreateResponseOptions(existing, serialized);
                 cloned.Patch.Set("$.agent_session_id"u8, activeSessionId!.Trim());
                 return cloned;
             }

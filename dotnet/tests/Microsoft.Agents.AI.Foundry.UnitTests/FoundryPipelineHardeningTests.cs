@@ -400,6 +400,7 @@ public sealed class FoundryPipelineHardeningTests
                 {
                     await foreach (AgentResponseUpdate _ in agent.RunStreamingAsync("hi", restored))
                     {
+                        // Drain the stream so transport validation executes.
                     }
                 });
 
@@ -606,19 +607,15 @@ public sealed class FoundryPipelineHardeningTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            string body;
-            if (request.Content is null)
-            {
-                body = string.Empty;
-            }
-            else
-            {
 #if NET
-                body = await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 #else
-                body = await request.Content.ReadAsStringAsync().ConfigureAwait(false);
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync().ConfigureAwait(false);
 #endif
-            }
 
             return this.RecordAndBuildResponse(request, body);
         }
