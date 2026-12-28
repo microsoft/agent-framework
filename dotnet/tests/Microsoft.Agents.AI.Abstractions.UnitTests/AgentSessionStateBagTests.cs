@@ -2,6 +2,7 @@
 
 using System;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Microsoft.Agents.AI.Abstractions.UnitTests.Models;
 
@@ -902,6 +903,33 @@ public sealed class AgentSessionStateBagTests
         Assert.Equal("sess-1", stateBag.GetValue<string>("sessionId"));
         Assert.False(foundMismatched);
         Assert.Null(mismatched);
+    }
+
+    [Fact]
+    public void GetValue_AndTryGetValue_AsObjectWithJsonNodeUnknownTypeHandling_CachesMutableNodeEdits()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"node1":{"count":1},"node2":{"count":1}}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+        var options = new JsonSerializerOptions(AgentAbstractionsJsonUtilities.DefaultOptions)
+        {
+            UnknownTypeHandling = JsonUnknownTypeHandling.JsonNode,
+        };
+
+        // Act
+        var node1 = Assert.IsType<JsonObject>(stateBag.GetValue<object>("node1", options));
+        node1["count"] = 42;
+        bool foundNode2 = stateBag.TryGetValue("node2", out object? rawNode2, options);
+        var node2 = Assert.IsType<JsonObject>(rawNode2);
+        node2["count"] = 99;
+        JsonElement serialized = stateBag.Serialize();
+
+        // Assert
+        Assert.True(foundNode2);
+        Assert.Same(node1, stateBag.GetValue<object>("node1", options));
+        Assert.Same(node2, stateBag.GetValue<object>("node2", options));
+        Assert.Equal(42, serialized.GetProperty("node1").GetProperty("count").GetInt32());
+        Assert.Equal(99, serialized.GetProperty("node2").GetProperty("count").GetInt32());
     }
 
     #endregion

@@ -107,10 +107,11 @@ internal class AgentSessionStateBagValue
                         return false;
                     }
 
-                    // Do not cache untyped object reads of restored JSON (System.Text.Json returns a boxed JsonElement),
-                    // because caching ValueType = typeof(object) would cause subsequent typed reads such as TryGetValue<string>
-                    // to fail the exact-type cache check and return false.
-                    if (typeof(T) != typeof(object))
+                    // Do not cache boxed JsonElement results from untyped object reads of restored JSON,
+                    // because caching ValueType = typeof(object) would cause subsequent typed reads such as
+                    // TryGetValue<string> to fail the exact-type cache check and return false. Still cache
+                    // mutable object results (for example JsonNode or custom object converters) so edits persist.
+                    if (typeof(T) != typeof(object) || result is not JsonElement)
                     {
                         this._cache = new DeserializedCache(result, typeof(T), jso);
                     }
@@ -152,10 +153,11 @@ internal class AgentSessionStateBagValue
                         throw new InvalidOperationException($"Failed to deserialize session state value to type {typeof(T).FullName}.");
                     }
 
-                    // Do not cache untyped object reads of restored JSON (System.Text.Json returns a boxed JsonElement),
-                    // because caching ValueType = typeof(object) would cause subsequent typed reads such as TryGetValue<string>
-                    // to fail the exact-type cache check.
-                    if (typeof(T) != typeof(object))
+                    // Do not cache boxed JsonElement results from untyped object reads of restored JSON,
+                    // because caching ValueType = typeof(object) would cause subsequent typed reads such as
+                    // TryGetValue<string> to fail the exact-type cache check. Still cache mutable object
+                    // results (for example JsonNode or custom object converters) so edits persist.
+                    if (typeof(T) != typeof(object) || result is not JsonElement)
                     {
                         this._cache = new DeserializedCache(result, typeof(T), jso);
                     }
