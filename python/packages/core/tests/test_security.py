@@ -3537,7 +3537,7 @@ class TestSecureAgentSessionIsolation:
     @pytest.mark.parametrize("round_trip", [False, True], ids=["in_memory", "round_trip"])
     @pytest.mark.parametrize(
         "carrier",
-        ["outputs_list", "outputs_single", "output_list", "screenshot"],
+        ["outputs_list", "outputs_single", "output_list", "output_single", "screenshot"],
     )
     async def test_replayed_hosted_result_preserves_nested_user_identity_label(
         self,
@@ -3563,6 +3563,8 @@ class TestSecureAgentSessionIsolation:
             result = Content.from_image_generation_tool_result(image_id="image-1", outputs=nested)
         elif carrier == "output_list":
             result = Content.from_mcp_server_tool_result("mcp-call", output=[nested])
+        elif carrier == "output_single":
+            result = Content.from_mcp_server_tool_result("mcp-call", output=nested)
         else:
             result = Content.from_computer_tool_result(call_id="computer-call", screenshot=nested)
         if round_trip:

@@ -2021,6 +2021,8 @@ class Content:
             remaining["outputs"] = cls._from_serialized_value(single_output)
         if (tool_output := remaining.get("output")) and isinstance(tool_output, list):
             remaining["output"] = [cls._from_serialized_value(item) for item in cast(list[Any], tool_output)]
+        elif isinstance(tool_output, dict):
+            remaining["output"] = cls._from_serialized_value(tool_output)
 
         return cls(
             type=content_type,
