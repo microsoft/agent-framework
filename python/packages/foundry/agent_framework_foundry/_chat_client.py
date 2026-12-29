@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypedDict, cast
 
 from agent_framework import (
+    AgentResponse,
+    AgentResponseUpdate,
     ChatMiddlewareLayer,
     ChatResponse,
     ChatResponseUpdate,
@@ -1218,6 +1220,42 @@ class FoundryChatClient(
         ):
             response = self._retain_parsed_response_value(response, parsed_response, pydantic_response_format)
         return response
+
+    @override
+    def _finalize_agent_response_updates(
+        self,
+        updates: Sequence[AgentResponseUpdate],
+        *,
+        response_format: Any | None = None,
+    ) -> AgentResponse[Any]:
+        """Retain the SDK-parsed model when ``Agent.run`` aggregates streamed responses."""
+        pydantic_response_format = (
+            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
+        )
+        if pydantic_response_format is not None:
+            chat_updates = [
+                update.raw_representation
+                for update in updates
+                if isinstance(update.raw_representation, ChatResponseUpdate)
+            ]
+            try:
+                parsed_response = self._parse_terminal_response_from_updates(
+                    chat_updates,
+                    pydantic_response_format,
+                )
+            except Exception as ex:
+                self._handle_request_error(ex)
+            if parsed_response is not None and parsed_response.output_parsed is not None:
+                return AgentResponse.from_updates(
+                    updates,
+                    output_format_type=None,
+                    value=parsed_response.output_parsed,
+                )
+
+        return super()._finalize_agent_response_updates(
+            updates,
+            response_format=cast("type[BaseModel] | Mapping[str, Any] | None", response_format),
+        )
 
     def __init__(
         self,
