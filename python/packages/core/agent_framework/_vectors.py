@@ -38,7 +38,7 @@ from typing import (
 )
 
 import msgspec
-from pydantic import AliasChoices, AliasPath, BaseModel, TypeAdapter
+from pydantic import AliasChoices, BaseModel, TypeAdapter
 from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
 from typing_extensions import TypedDict, TypeVar
 
@@ -632,11 +632,7 @@ def _default_vector_model_decoder(
             if isinstance(validation_alias, str):
                 return validation_alias == name
             if isinstance(validation_alias, AliasChoices):
-                return name in validation_alias.choices or any(
-                    isinstance(alias, AliasPath) and alias.path == [name] for alias in validation_alias.choices
-                )
-            if isinstance(validation_alias, AliasPath):
-                return False
+                return name in validation_alias.choices
             return field.alias is None or field.alias == name
 
         alias_owners: dict[str, set[str]] = {}
@@ -648,17 +644,6 @@ def _default_vector_model_decoder(
                 aliases = (validation_alias,)
             elif isinstance(validation_alias, AliasChoices):
                 aliases = tuple(alias for alias in validation_alias.choices if isinstance(alias, str))
-                aliases += tuple(
-                    alias.path[0]
-                    for alias in validation_alias.choices
-                    if isinstance(alias, AliasPath) and len(alias.path) == 1 and isinstance(alias.path[0], str)
-                )
-            elif isinstance(validation_alias, AliasPath):
-                aliases = (
-                    (validation_alias.path[0],)
-                    if len(validation_alias.path) == 1 and isinstance(validation_alias.path[0], str)
-                    else ()
-                )
             elif isinstance(field.alias, str):
                 aliases = (field.alias,)
             else:
@@ -700,10 +685,7 @@ def _default_vector_model_decoder(
             ) or (
                 validate_by_alias
                 and isinstance(validation_alias, AliasChoices)
-                and (
-                    name in validation_alias.choices
-                    or any(isinstance(alias, AliasPath) and alias.path == [name] for alias in validation_alias.choices)
-                )
+                and name in validation_alias.choices
             )
             if use_name and not alias_owners.get(name, set()).difference({name}):
                 return name
@@ -715,29 +697,6 @@ def _default_vector_model_decoder(
                     field.alias if isinstance(field.alias, str) else name,
                 )
             return field.alias if isinstance(field.alias, str) else name
-
-        if validate_by_alias:
-            for name, field in model_fields.items():
-                validation_alias = field.validation_alias
-                if not isinstance(validation_alias, AliasChoices):
-                    continue
-                selected_name = validation_name(name)
-                for alias in validation_alias.choices:
-                    if isinstance(alias, str) and alias == selected_name:
-                        break
-                    if isinstance(alias, AliasPath) and len(alias.path) > 1 and isinstance(alias.path[0], str):
-                        root = alias.path[0]
-                        conflicting_fields = {
-                            other_name
-                            for other_name in model_fields
-                            if other_name != name and validation_name(other_name) == root
-                        }
-                        if conflicting_fields:
-                            raise ValueError(
-                                f"Pydantic vector model {record_type.__name__!r} has an ambiguous nested validation "
-                                f"alias rooted at {root!r} for fields "
-                                f"{', '.join(sorted(conflicting_fields | {name}))}."
-                            )
 
         def decode_pydantic(value: Mapping[str, Any]) -> Any:
             validation_value = {validation_name(name): value[name] for name in model_fields if name in value}

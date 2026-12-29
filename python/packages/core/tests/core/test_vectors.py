@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 
 import msgspec
 import pytest
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic import Field as PydanticField
 
 from agent_framework import (
@@ -817,33 +817,6 @@ async def test_pydantic_alias_choices_preserve_key_after_legacy_input_normalizat
     assert [(item.id, item.text) for item in restored] == [("key-one", "sample")]
 
 
-async def test_pydantic_alias_choices_with_self_path_preserve_normalized_key() -> None:
-    @vectorstoremodel(collection_name="alias_choices_self_path")
-    class AliasChoicesRecord(BaseModel):
-        id: Annotated[str, VectorStoreField("key")] = PydanticField(
-            validation_alias=AliasChoices("legacy_id", AliasPath("id"))
-        )
-        text: Annotated[str, VectorStoreField("data")]
-
-        @model_validator(mode="before")
-        @classmethod
-        def normalize_legacy_key(cls, value: Any) -> Any:
-            if isinstance(value, dict) and "legacy_id" in value:
-                value = dict(value)
-                value["id"] = f"key-{value.pop('legacy_id')}"
-            return value
-
-    collection = InMemoryCollection(AliasChoicesRecord)
-    await collection.ensure_collection_exists()
-    record = AliasChoicesRecord.model_validate({"legacy_id": "one", "text": "sample"})
-
-    keys = await collection.upsert([record], generate_vectors=False)
-    restored = await collection.get(keys)
-
-    assert keys == ["key-one"]
-    assert [(item.id, item.text) for item in restored] == [("key-one", "sample")]
-
-
 async def test_pydantic_alias_choices_fail_if_decode_changes_the_stored_key() -> None:
     @vectorstoremodel(collection_name="alias_choices_changed_key")
     class AliasChoicesRecord(BaseModel):
@@ -1014,77 +987,6 @@ async def test_pydantic_string_alias_uses_alias_when_it_overlaps_another_field_n
         actual = f"{type(error).__name__}: {error}"
 
     assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
-
-
-async def test_pydantic_alias_path_does_not_consume_another_field_name() -> None:
-    @vectorstoremodel(collection_name="alias_path_name_overlap")
-    class AliasedRecord(BaseModel):
-        model_config = ConfigDict(populate_by_name=True)
-
-        id: Annotated[str, VectorStoreField("key")] = PydanticField(validation_alias=AliasPath("text"))
-        text: Annotated[str, VectorStoreField("data")] = PydanticField(alias="body")
-
-    collection = InMemoryCollection(AliasedRecord)
-    await collection.ensure_collection_exists()
-    record = AliasedRecord.model_validate({"text": "one", "body": "sample"})
-
-    keys = await collection.upsert([record], generate_vectors=False)
-    restored = await collection.get(keys)
-
-    assert keys == ["one"]
-    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
-
-
-async def test_pydantic_alias_choices_reject_overlapping_flat_alias_paths() -> None:
-    class AliasPathCollisionRecord(BaseModel):
-        id: Annotated[str, VectorStoreField("key")] = PydanticField(
-            validation_alias=AliasChoices(AliasPath("id"), "record_id")
-        )
-        text: Annotated[str, VectorStoreField("data")] = PydanticField(validation_alias=AliasChoices("id", "body"))
-
-    try:
-        vectorstoremodel(AliasPathCollisionRecord)
-        actual = "registration succeeded"
-    except ValueError as error:
-        actual = f"registration rejected: {error}"
-
-    assert actual.startswith("registration rejected:") and "ambiguous" in actual, (
-        f"Expected an AliasPath collision to be rejected, got {actual!r}"
-    )
-
-
-def test_pydantic_alias_choices_reject_nested_paths_that_consume_another_field_key() -> None:
-    class NestedPathCollisionRecord(BaseModel):
-        id: Annotated[str, VectorStoreField("key")] = PydanticField(
-            validation_alias=AliasChoices(AliasPath("details", "id"), "record_id")
-        )
-        details: Annotated[dict[str, str], VectorStoreField("data")] = PydanticField(
-            validation_alias=AliasChoices("details", "body")
-        )
-
-    try:
-        vectorstoremodel(NestedPathCollisionRecord)
-        actual = "registration succeeded"
-    except ValueError as error:
-        actual = f"registration rejected: {error}"
-
-    assert actual.startswith("registration rejected:") and "ambiguous" in actual, (
-        f"Expected an overlapping nested path to be rejected, got {actual!r}"
-    )
-
-
-def test_pydantic_alias_choices_allow_distinct_nested_paths_with_shared_root() -> None:
-    class NestedAliasRecord(BaseModel):
-        id: Annotated[str, VectorStoreField("key")] = PydanticField(
-            validation_alias=AliasChoices("id", AliasPath("payload", "id"))
-        )
-        text: Annotated[str, VectorStoreField("data")] = PydanticField(
-            validation_alias=AliasChoices("text", AliasPath("payload", "text"))
-        )
-
-    registered = vectorstoremodel(NestedAliasRecord)
-
-    assert registered is NestedAliasRecord
 
 
 async def test_pydantic_alias_choices_allow_unaccepted_logical_name_overlap() -> None:
