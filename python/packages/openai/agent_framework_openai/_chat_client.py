@@ -500,6 +500,7 @@ def _guess_media_type(filename: str | None, fallback: str | None = "application/
 # built from a separate `run_options` dict -- so a private key cannot leak to the service.
 _SEEN_FUNCTION_CALL_OUTPUT_IDS_OPTION = "__agent_framework_seen_function_call_output_ids"
 _SEEN_TEXT_ANNOTATION_KEYS_OPTION = "__agent_framework_seen_text_annotation_keys"
+_VALIDATE_RESPONSE_FORMAT_OPTION = "__agent_framework_validate_response_format"
 
 
 def _pairable_function_call_output_call_id(item: ResponseFunctionToolCallOutputItem) -> str | None:
@@ -1015,38 +1016,30 @@ class RawOpenAIChatClient(
                     validated_options[_SEEN_TEXT_ANNOTATION_KEYS_OPTION] = seen_text_annotation_keys
                     if extra_headers is not None:
                         run_options["extra_headers"] = dict(extra_headers)
+                    used_pydantic_format = self._prepare_response_format_for_raw_request(run_options)
                     response_format = validated_options.get("response_format")
                     try:
-                        if "text_format" in run_options:
-                            # The SDK's ``responses.stream(text_format=...)`` helper preserves
-                            # client-side ``output_parsed`` partial parsing for structured outputs,
-                            # but it does not expose the raw HTTP response (no ``x-ms-served-model``
-                            # access). We accept that trade-off: this single streaming path keeps
-                            # the deployment alias as the reported model name. All other paths
-                            # surface the served-model header.
-                            async with client.responses.stream(**run_options) as response:
-                                async for chunk in response:
-                                    yield self._parse_chunk_from_openai(
-                                        chunk,
-                                        options=validated_options,
-                                        function_call_ids=function_call_ids,
-                                    )
-                        else:
-                            raw_create_response = await client.responses.with_raw_response.create(
-                                stream=True, **run_options
-                            )
-                            # See note above on ``raw_stream_response.headers``.
-                            served_model = self._extract_served_model(getattr(raw_create_response, "headers", None))
-                            async with _open_event_stream(raw_create_response) as stream_response:
-                                async for chunk in stream_response:
-                                    update = self._parse_chunk_from_openai(
-                                        chunk,
-                                        options=validated_options,
-                                        function_call_ids=function_call_ids,
-                                    )
-                                    if served_model is not None:
-                                        update.model = served_model
-                                    yield update
+                        raw_create_response = await client.responses.with_raw_response.create(
+                            stream=True, **run_options
+                        )
+                        # See note above on ``raw_stream_response.headers``.
+                        # Preserve the existing structured-stream model-name behavior: the SDK's former
+                        # ``responses.stream(text_format=...)`` path did not expose the served-model header.
+                        served_model = (
+                            None
+                            if used_pydantic_format
+                            else self._extract_served_model(getattr(raw_create_response, "headers", None))
+                        )
+                        async with _open_event_stream(raw_create_response) as stream_response:
+                            async for chunk in stream_response:
+                                update = self._parse_chunk_from_openai(
+                                    chunk,
+                                    options=validated_options,
+                                    function_call_ids=function_call_ids,
+                                )
+                                if served_model is not None:
+                                    update.model = served_model
+                                yield update
                     except Exception as ex:
                         self._handle_request_error(ex)
 
@@ -1068,7 +1061,8 @@ class RawOpenAIChatClient(
                     response = raw_response.parse()
                 except Exception as ex:
                     self._handle_request_error(ex)
-                chat_response = self._parse_response_from_openai(response, options=validated_options)
+                validated_options[_VALIDATE_RESPONSE_FORMAT_OPTION] = False
+                chat_response = self._parse_response_from_openai(response, validated_options)
                 # See note above on ``raw_stream_response.headers``.
                 served_model = self._extract_served_model(getattr(raw_response, "headers", None))
                 if served_model is not None:
@@ -1085,11 +1079,9 @@ class RawOpenAIChatClient(
             client, run_options, validated_options = await self._prepare_request(messages, options)
             if extra_headers is not None:
                 run_options["extra_headers"] = dict(extra_headers)
+            self._prepare_response_format_for_raw_request(run_options)
             try:
-                if "text_format" in run_options:
-                    raw_response = await client.responses.with_raw_response.parse(stream=False, **run_options)
-                else:
-                    raw_response = await client.responses.with_raw_response.create(stream=False, **run_options)
+                raw_response = await client.responses.with_raw_response.create(stream=False, **run_options)
                 response = raw_response.parse()
             except Exception as ex:
                 self._handle_request_error(ex)
@@ -1112,7 +1104,43 @@ class RawOpenAIChatClient(
         """Finalize streamed updates and add post-stream Azure AI Search citation metadata."""
         self._enrich_streamed_azure_ai_search_citations(updates)
         self._enrich_mcp_search_citations([content for update in updates for content in update.contents])
-        response = super()._finalize_response_updates(updates, response_format=response_format)
+        # A filtered response can contain intentionally truncated JSON. Preserve its terminal
+        # outcome rather than parsing the text as structured output.
+        has_content_filter = any(update.finish_reason == "content_filter" for update in updates)
+        pydantic_response_format: type[BaseModel] | None = None
+        if isinstance(response_format, type) and issubclass(response_format, BaseModel):
+            pydantic_response_format = response_format
+        response_format_for_finalization = cast(
+            "type[BaseModel] | Mapping[str, Any] | None",
+            None if has_content_filter and pydantic_response_format is not None else response_format,
+        )
+        try:
+            response = super()._finalize_response_updates(
+                updates,
+                response_format=response_format_for_finalization,
+            )
+        except Exception as ex:
+            if pydantic_response_format is not None:
+                self._handle_request_error(ex)
+            raise
+        if pydantic_response_format is not None and not has_content_filter:
+            try:
+                terminal_response = next(
+                    (
+                        getattr(update.raw_representation, "response", None)
+                        for update in reversed(updates)
+                        if getattr(update.raw_representation, "type", None)
+                        in ("response.completed", "response.incomplete", "response.failed")
+                    ),
+                    None,
+                )
+                if isinstance(terminal_response, OpenAIResponse):
+                    self._validate_response_format_text(terminal_response, pydantic_response_format)
+                else:
+                    # Preserve eager validation for stream fixtures without a terminal response snapshot.
+                    _ = response.value
+            except Exception as ex:
+                self._handle_request_error(ex)
         self._mark_completed_computer_calls([content for message in response.messages for content in message.contents])
         message_logprobs: list[list[Any]] = []
         current_message_id: str | None = None
@@ -1216,6 +1244,45 @@ class RawOpenAIChatClient(
             return None, text_config
 
         raise ChatClientInvalidRequestException("response_format must be a Pydantic model or mapping.")
+
+    def _prepare_response_format_for_raw_request(self, run_options: dict[str, Any]) -> bool:
+        """Move the SDK's Pydantic format into the request schema without eager parsing."""
+        if (text_format := run_options.pop("text_format", None)) is None:
+            return False
+
+        # Keep the request schema identical to the one used by responses.parse/stream, but let
+        # the client inspect the terminal response before validating structured output.
+        from openai.lib._parsing._responses import type_to_text_format_param
+
+        text_config = dict(run_options.get("text") or {})
+        text_config["format"] = type_to_text_format_param(text_format)
+        run_options["text"] = text_config
+        return True
+
+    def _validate_response_format_text(
+        self,
+        response: OpenAIResponse | ParsedResponse[Any],
+        response_format: type[BaseModel],
+    ) -> None:
+        """Validate structured text using the SDK's phase-aware Responses parser."""
+        from inspect import signature
+
+        from openai.lib._parsing._responses import parse_text
+
+        supports_phase = "phase" in signature(parse_text).parameters
+        for item in response.output or []:
+            if item.type != "message":
+                continue
+            phase = getattr(item, "phase", None)
+            if phase is not None and phase != "final_answer":
+                continue
+            for content in item.content or []:
+                if content.type == "output_text":
+                    if supports_phase:
+                        parse_text(content.text, text_format=response_format, phase=phase)
+                    else:
+                        # The phase-aware parser argument was added after our minimum SDK version.
+                        cast("Any", parse_text)(content.text, text_format=response_format)
 
     def _convert_response_format(self, response_format: Mapping[str, Any]) -> dict[str, Any]:
         """Convert Chat style response_format into Responses text format config."""
@@ -4118,16 +4185,36 @@ class RawOpenAIChatClient(
             args["conversation_id"] = conversation_id
         if response.usage and (usage_details := self._parse_usage_from_openai(response.usage)):
             args["usage_details"] = usage_details
+        finish_reason = self._get_finish_reason_from_openai_response(response)
+        if finish_reason:
+            args["finish_reason"] = finish_reason
+        response_format = options.get("response_format")
+        pydantic_response_format = (
+            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
+        )
+        is_pydantic_response_format = pydantic_response_format is not None
         if structured_response:
             args["value"] = structured_response
-        elif response_format := options.get("response_format"):
+        elif response_format and (not is_pydantic_response_format or args.get("finish_reason") != "content_filter"):
             args["response_format"] = response_format
-        if finish_reason := self._get_finish_reason_from_openai_response(response):
-            args["finish_reason"] = finish_reason
         # Set continuation_token when background operation is still in progress
         if response.status and response.status in ("in_progress", "queued"):
             args["continuation_token"] = OpenAIContinuationToken(response_id=response.id)
         chat_response = ChatResponse(**args)
+        if (
+            options.get(_VALIDATE_RESPONSE_FORMAT_OPTION, True)
+            and structured_response is None
+            and pydantic_response_format is not None
+            and args.get("finish_reason") != "content_filter"
+        ):
+            try:
+                # Preserve the SDK's phase-aware validation for ordinary structured responses.
+                self._validate_response_format_text(
+                    cast("OpenAIResponse | ParsedResponse[Any]", response),
+                    pydantic_response_format,
+                )
+            except Exception as ex:
+                self._handle_request_error(ex)
         for message in chat_response.messages:
             _set_responses_stream_part_ids(message.contents)
         self._enrich_mcp_search_citations(all_contents)
@@ -5032,6 +5119,17 @@ class OpenAIChatClient(
     """
 
     OTEL_PROVIDER_NAME: ClassVar[str] = "openai"
+
+    def _finalize_function_invocation_updates(
+        self,
+        updates: Sequence[ChatResponseUpdate],
+        *,
+        response_format: Any | None = None,
+    ) -> ChatResponse[Any]:
+        """Do not parse filtered output when aggregating the function-invocation stream."""
+        if any(update.finish_reason == "content_filter" for update in updates):
+            response_format = None
+        return super()._finalize_function_invocation_updates(updates, response_format=response_format)
 
     @overload
     def __init__(

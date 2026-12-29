@@ -165,6 +165,7 @@ class RawFoundryChatClient(
     """
 
     OTEL_PROVIDER_NAME: ClassVar[str] = "azure.ai.foundry"
+
     SUPPORTS_RICH_FUNCTION_OUTPUT: ClassVar[bool] = False
     _FEATURE_USAGE_INDEX: ClassVar[int | None] = FeatureIndex.FOUNDRY_CHAT_CLIENT
 
@@ -1173,6 +1174,18 @@ class FoundryChatClient(
     """
 
     OTEL_PROVIDER_NAME: ClassVar[str] = "azure.ai.foundry"
+
+    @override
+    def _finalize_function_invocation_updates(
+        self,
+        updates: Sequence[ChatResponseUpdate],
+        *,
+        response_format: Any | None = None,
+    ) -> ChatResponse[Any]:
+        """Do not parse filtered output when aggregating the function-invocation stream."""
+        if any(update.finish_reason == "content_filter" for update in updates):
+            response_format = None
+        return super()._finalize_function_invocation_updates(updates, response_format=response_format)
 
     def __init__(
         self,
