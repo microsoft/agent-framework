@@ -607,6 +607,14 @@ def _default_vector_model_decoder(
             # effective validation configuration.
             key_adapter = None
 
+        def validate_key(value: Any) -> Any:
+            if key_adapter is None:
+                return value
+            try:
+                return key_adapter.validate_python(value)
+            except ValidationError:
+                return value
+
         alias_owners: dict[str, set[str]] = {}
         for name, field in model_fields.items():
             validation_alias = field.validation_alias
@@ -697,9 +705,9 @@ def _default_vector_model_decoder(
                 return decoded
             stored_key = value[key_name]
             current_key = getattr(decoded, key_name)
-            expected_key = key_adapter.validate_python(stored_key) if key_adapter is not None else stored_key
             if current_key == stored_key:
                 return decoded
+            expected_key = validate_key(stored_key)
             if current_key == expected_key:
                 return decoded
             for alias in choices:
@@ -730,7 +738,7 @@ def _default_vector_model_decoder(
             decoded = record_type.model_validate(validation_value)
             return decode_key_preserving_alias(value, decoded)
 
-        return decode_pydantic, key_adapter.validate_python if key_adapter is not None else None
+        return decode_pydantic, validate_key if key_adapter is not None else None
     if is_dataclass(record_type) or issubclass(record_type, msgspec.Struct):
         return lambda value: msgspec.convert(value, record_type), None
     return lambda value: record_type(**value), None
