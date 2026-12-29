@@ -15402,3 +15402,58 @@ async def test_whole_loop_finalization_preserves_per_turn_metadata_and_response_
     assert isinstance(response.value, Answer)
     assert response.value.reply == "Second"
     assert len(updates) > 0
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("tool_choice", "follow_up"),
+    [
+        ("required", None),
+        ({"mode": "required"}, None),
+        ({"mode": "required", "required_function_name": "lookup"}, None),
+        ({"mode": "required", "allowed_tools": ["lookup"]}, {"mode": "auto", "allowed_tools": ["lookup"]}),
+        ({"mode": "required", "allowed_tools": []}, {"mode": "auto", "allowed_tools": []}),
+        ({"mode": "auto", "allowed_tools": ["lookup"]}, {"mode": "auto", "allowed_tools": ["lookup"]}),
+    ],
+)
+async def test_required_tool_choice_reset_keeps_allowed_tools(
+    chat_client_base: SupportsChatGetResponse, streaming: bool, tool_choice: Any, follow_up: Any
+) -> None:
+    """Relax a required choice after the tool runs without dropping the caller's allowlist."""
+    tool_choices: list[Any] = []
+    original = copy.deepcopy(tool_choice)
+
+    @chat_middleware
+    async def record_tool_choice(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        tool_choices.append((context.options or {}).get("tool_choice"))
+        await call_next()
+
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        return "found"
+
+    chat_client_base.chat_middleware = [record_tool_choice]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    call = Content.from_function_call(call_id="1", name="lookup", arguments="{}")
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(contents=[call], role="assistant")],
+            [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=Message(role="assistant", contents=[call])),
+            ChatResponse(messages=Message(role="assistant", contents=["done"])),
+        ]
+
+    response = await run_chat_response(
+        chat_client_base,
+        [Message(role="user", contents=["hello"])],
+        streaming=streaming,
+        options={"tools": [lookup], "tool_choice": tool_choice},
+        session=AgentSession(),
+        updates=[],
+    )
+
+    assert response.text == "done"
+    assert tool_choices == [original, follow_up]
+    assert tool_choice == original

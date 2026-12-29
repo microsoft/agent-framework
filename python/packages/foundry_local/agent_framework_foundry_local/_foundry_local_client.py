@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from threading import Event, Lock
@@ -42,6 +43,8 @@ __all__ = [
     "FoundryLocalClient",
     "FoundryLocalSettings",
 ]
+
+logger = logging.getLogger("agent_framework.foundry_local")
 
 ResponseModelT = TypeVar("ResponseModelT", bound=BaseModel | None, default=None)
 _MANAGER_SETUP_LOCK = Lock()
@@ -327,6 +330,9 @@ class FoundryLocalClient(
                 # Older OpenAI adapters pass raw JSON schemas through unchanged.
                 prepared["response_format"] = {"type": "json_schema", "json_schema": response_format}
         tool_choice: str | Mapping[str, Any] | None = prepared.get("tool_choice")
+        if isinstance(tool_choice, Mapping) and tool_choice.get("type") == "allowed_tools":
+            logger.warning("allowed_tools is not supported by Foundry Local; the setting will be ignored")
+            tool_choice = prepared["tool_choice"] = tool_choice["allowed_tools"]["mode"]
         if tool_choice == "required" or (isinstance(tool_choice, Mapping) and tool_choice.get("type") == "function"):
             # Native schema grammar overrides forced tools; retain it only for the final reply.
             prepared.pop("response_format", None)

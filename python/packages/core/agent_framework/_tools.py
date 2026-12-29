@@ -6020,7 +6020,9 @@ def _reset_required_tool_choice(options: dict[str, Any]) -> None:
     tool_choice = options.get("tool_choice")
     required_mode = isinstance(tool_choice, Mapping) and cast(Mapping[str, Any], tool_choice).get("mode") == "required"
     if tool_choice == "required" or required_mode:
-        options["tool_choice"] = None
+        allowed_tools = cast(Mapping[str, Any], tool_choice).get("allowed_tools") if required_mode else None
+        # Relax the mode so the model can answer, but never widen the caller's allowlist.
+        options["tool_choice"] = None if allowed_tools is None else {"mode": "auto", "allowed_tools": allowed_tools}
 
 
 def _prepare_messages_for_next_iteration(prepared_messages: list[Message], response: ChatResponse[Any]) -> None:
