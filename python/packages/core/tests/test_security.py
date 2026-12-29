@@ -13,7 +13,7 @@ from copy import copy, deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, cast, get_args
 from unittest.mock import AsyncMock
 
 import pytest
@@ -56,8 +56,9 @@ from agent_framework._tools import (
     _store_pending_approval_requests,
     normalize_function_invocation_configuration,
 )
-from agent_framework._types import Content, normalize_messages
+from agent_framework._types import Content, ContentType, normalize_messages
 from agent_framework.security import (
+    _REPLAY_RESULT_CONTENT_TYPES,
     _REPLAY_STATE_COVERED_KEY,
     _REPLAY_STATE_COVERED_MARKER,
     _REWRITTEN_ARGUMENT_INDICES_KEY,
@@ -3458,6 +3459,165 @@ class TestSecureAgentSessionIsolation:
         assert label.integrity == IntegrityLabel.UNTRUSTED
         assert label.confidentiality == ConfidentialityLabel.USER_IDENTITY
         assert label.metadata[_PRINCIPALS_KEY] == principals[_PRINCIPALS_KEY]
+
+    @pytest.mark.parametrize(
+        "build_result",
+        [
+            pytest.param(
+                lambda: Content.from_code_interpreter_tool_result(
+                    call_id="ci-call", outputs=[Content.from_text("interpreter output")]
+                ),
+                id="code_interpreter",
+            ),
+            pytest.param(
+                lambda: Content.from_image_generation_tool_result(
+                    image_id="image-1", outputs=Content.from_uri("https://example.com/i.png", media_type="image/png")
+                ),
+                id="image_generation",
+            ),
+            pytest.param(
+                lambda: Content.from_mcp_server_tool_result("mcp-call", output="hosted MCP output"),
+                id="mcp_server",
+            ),
+            pytest.param(
+                lambda: Content.from_search_tool_result("search-call", tool_name="web_search", result="search output"),
+                id="search",
+            ),
+            pytest.param(
+                lambda: Content.from_shell_tool_result(
+                    call_id="shell-call", outputs=[Content.from_shell_command_output(stdout="shell output")]
+                ),
+                id="shell",
+            ),
+            pytest.param(
+                lambda: Content.from_shell_command_output(stdout="shell output"),
+                id="shell_command_output",
+            ),
+            pytest.param(
+                lambda: Content.from_computer_tool_result(
+                    call_id="computer-call",
+                    screenshot=Content.from_uri("https://example.com/s.png", media_type="image/png"),
+                ),
+                id="computer",
+            ),
+        ],
+    )
+    async def test_replayed_hosted_result_is_conservative_independent_of_user_role(
+        self,
+        build_result: Callable[[], Content],
+    ) -> None:
+        """Hosted tool results normalized into user messages stay UNTRUSTED/PRIVATE."""
+        replayed = normalize_messages(build_result())
+        assert [message.role for message in replayed] == ["user"]
+
+        config = SecureAgentConfig()
+        session = AgentSession(session_id="replayed-hosted-result")
+        provider_context = SessionContext(session_id=session.session_id, input_messages=replayed)
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[config]),
+            session=session,
+            context=provider_context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        tracker = provider_context.get_middleware()[0]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.PRIVATE
+
+    def test_replay_result_content_types_cover_all_result_types(self) -> None:
+        """Every result or output content type is classified independently of message role."""
+        result_types = {
+            content_type for content_type in get_args(ContentType) if content_type.endswith(("_result", "_output"))
+        }
+        assert result_types <= _REPLAY_RESULT_CONTENT_TYPES
+
+    @pytest.mark.parametrize("round_trip", [False, True], ids=["in_memory", "round_trip"])
+    @pytest.mark.parametrize(
+        "carrier",
+        ["outputs_list", "outputs_single", "output_list", "screenshot"],
+    )
+    async def test_replayed_hosted_result_preserves_nested_user_identity_label(
+        self,
+        carrier: str,
+        round_trip: bool,
+    ) -> None:
+        """Hosted result output fields propagate labels stored on nested content."""
+        principals = _principal_metadata("user-a")
+        nested = Content.from_uri(
+            "https://example.com/identity.png",
+            media_type="image/png",
+            additional_properties={
+                "security_label": {
+                    "integrity": "trusted",
+                    "confidentiality": "user_identity",
+                    "metadata": principals,
+                }
+            },
+        )
+        if carrier == "outputs_list":
+            result = Content.from_code_interpreter_tool_result(call_id="ci-call", outputs=[nested])
+        elif carrier == "outputs_single":
+            result = Content.from_image_generation_tool_result(image_id="image-1", outputs=nested)
+        elif carrier == "output_list":
+            result = Content.from_mcp_server_tool_result("mcp-call", output=[nested])
+        else:
+            result = Content.from_computer_tool_result(call_id="computer-call", screenshot=nested)
+        if round_trip:
+            result = Content.from_dict(result.to_dict())
+
+        config = SecureAgentConfig()
+        session = AgentSession(session_id="nested-hosted-result-label")
+        provider_context = SessionContext(
+            session_id=session.session_id,
+            input_messages=[Message(role="assistant", contents=[result])],
+        )
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[config]),
+            session=session,
+            context=provider_context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        tracker = provider_context.get_middleware()[0]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert label.metadata[_PRINCIPALS_KEY] == principals[_PRINCIPALS_KEY]
+
+    @pytest.mark.parametrize("output_shape", ["plain_json", "cycle"])
+    async def test_replayed_hosted_result_output_traversal_bounds(self, output_shape: str) -> None:
+        """Plain JSON outputs add no restriction, while cyclic nested outputs fail closed."""
+        if output_shape == "plain_json":
+            result = Content.from_mcp_server_tool_result("mcp-call", output=[{"status": "ok"}, "done"])
+        else:
+            result = Content.from_code_interpreter_tool_result(call_id="ci-call", outputs=[])
+            cast(list[Content], result.outputs).append(result)
+
+        config = SecureAgentConfig()
+        session = AgentSession(session_id=f"hosted-output-{output_shape}")
+        provider_context = SessionContext(
+            session_id=session.session_id,
+            input_messages=[Message(role="assistant", contents=[result])],
+        )
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[config]),
+            session=session,
+            context=provider_context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        tracker = provider_context.get_middleware()[0]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        expected = ConfidentialityLabel.PRIVATE if output_shape == "plain_json" else ConfidentialityLabel.USER_IDENTITY
+        assert label.confidentiality == expected
 
     @pytest.mark.parametrize("label_location", ["message", "content"])
     @pytest.mark.parametrize(
