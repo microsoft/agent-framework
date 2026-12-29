@@ -8927,7 +8927,7 @@ class TestMCPIFCMetaLabels:
 
         async def invoke_nested(context: FunctionInvocationContext) -> list[Content]:
             inner_context = FunctionInvocationContext(function=inner_tool, arguments={})
-            return cast(list[Content], await inner_tool.invoke(arguments={}, context=inner_context))
+            return await inner_tool.invoke(arguments={}, context=inner_context)
 
         outer_tool = FunctionTool(
             name="outer_tool",
