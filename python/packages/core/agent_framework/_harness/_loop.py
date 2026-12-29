@@ -524,59 +524,32 @@ class AgentLoopMiddleware(AgentMiddleware):
         if context.stream:
             self._process_streaming(context, call_next, original_messages)
         else:
-            try:
-                if self.fresh_context and context.session is not None:
-                    await self._begin_fresh_context_history(context)
-                snapshot = context.session.to_dict() if self.fresh_context and context.session is not None else None
-                await self._process_non_streaming(context, call_next, original_messages, snapshot)
-            finally:
-                if self.fresh_context:
-                    self._end_fresh_context_history(context)
+            snapshot = await self._snapshot_fresh_context(context)
+            await self._process_non_streaming(context, call_next, original_messages, snapshot)
 
-    @staticmethod
-    async def _begin_fresh_context_history(context: AgentContext) -> None:
-        """Snapshot file-backed history visibility before the first loop iteration."""
+    async def _snapshot_fresh_context(self, context: AgentContext) -> dict[str, Any] | None:
+        """Capture the session and pin the visible file records before any iteration writes."""
         session = context.session
-        if session is None:
-            return
-        try:
-            for provider in getattr(context.agent, "context_providers", []):
-                if isinstance(provider, FileHistoryProvider) and provider.load_messages:
-                    await provider._begin_fresh_context_history(  # pyright: ignore[reportPrivateUsage]
-                        session.session_id,
-                        session.state.setdefault(provider.source_id, {}),
-                    )
-        except BaseException:
-            AgentLoopMiddleware._end_fresh_context_history(context)
-            raise
-
-    @staticmethod
-    def _end_fresh_context_history(context: AgentContext) -> None:
-        """Remove temporary file-history windows while keeping the final visible transcript."""
-        session = context.session
-        if session is None:
-            return
+        if not self.fresh_context or session is None:
+            return None
+        # Serialize first: a failing codec must not leave partially initialized history state.
+        snapshot = session.to_dict()
+        snapshot_state = cast(dict[str, Any], snapshot["state"])
+        initial_ranges: list[tuple[str, list[list[int]]]] = []
         for provider in getattr(context.agent, "context_providers", []):
-            if isinstance(provider, FileHistoryProvider):
-                state = session.state.get(provider.source_id)
-                if isinstance(state, dict):
-                    provider._end_fresh_context_history(  # pyright: ignore[reportPrivateUsage]
-                        cast(dict[str, Any], state)
-                    )
-
-    @staticmethod
-    def _reset_fresh_context_history_iteration(context: AgentContext) -> None:
-        """Hide earlier file-history iterations after restoring the session baseline."""
-        session = context.session
-        if session is None:
-            return
-        for provider in getattr(context.agent, "context_providers", []):
-            if isinstance(provider, FileHistoryProvider):
-                state = session.state.get(provider.source_id)
-                if isinstance(state, dict):
-                    provider._reset_fresh_context_iteration(  # pyright: ignore[reportPrivateUsage]
-                        cast(dict[str, Any], state)
-                    )
+            if isinstance(provider, FileHistoryProvider) and provider.load_messages:
+                ranges = await provider._initial_visible_history_ranges(  # pyright: ignore[reportPrivateUsage]
+                    session.session_id, session.state.get(provider.source_id, {})
+                )
+                if ranges is not None:
+                    initial_ranges.append((provider.source_id, ranges))
+        # Existing ranges already describe the enclosing pass for a nested loop. Restoring this
+        # snapshot branches from that view, and the final pass's ranges remain live on exit.
+        for source_id, ranges in initial_ranges:
+            key = FileHistoryProvider._VISIBLE_HISTORY_RANGES_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+            snapshot_state.setdefault(source_id, {})[key] = [item.copy() for item in ranges]
+            session.state.setdefault(source_id, {})[key] = ranges
+        return snapshot
 
     @staticmethod
     def _has_pending_approval_request(result: AgentResponse | None) -> bool:
@@ -684,7 +657,6 @@ class AgentLoopMiddleware(AgentMiddleware):
                         break
                     if snapshot is not None and context.session is not None:
                         self._restore_session(context.session, snapshot)
-                        self._reset_fresh_context_history_iteration(context)
                     aggregated.extend(context.messages)
                 await call_next()
                 iteration += 1
@@ -756,7 +728,6 @@ class AgentLoopMiddleware(AgentMiddleware):
                     # Reset the session to the pre-loop baseline so the next run starts fresh; only the
                     # progress log (injected by _resolve_next_message) carries continuity forward.
                     self._restore_session(context.session, snapshot)
-                    self._reset_fresh_context_history_iteration(context)
                 next_messages = await self._resolve_next_message(
                     loop_kwargs, messages_used, original_messages, budget=budget
                 )
@@ -800,9 +771,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                     additional_properties={_LOOP_EXIT_REASON_KEY: reason, _LOOP_BUDGET_KEY: budget.snapshot()}
                 )
                 return
-            if self.fresh_context and context.session is not None:
-                await self._begin_fresh_context_history(context)
-            snapshot = context.session.to_dict() if self.fresh_context and context.session is not None else None
+            snapshot = await self._snapshot_fresh_context(context)
 
             dispatched = False
 
@@ -811,7 +780,6 @@ class AgentLoopMiddleware(AgentMiddleware):
                 dispatched = True
                 if budget is not None and iteration and snapshot is not None and context.session is not None:
                     self._restore_session(context.session, snapshot)
-                    self._reset_fresh_context_history_iteration(context)
                 await call_next()
 
             # Only a clean loop exit (should_continue stop, max_iterations, approval escape
@@ -983,7 +951,6 @@ class AgentLoopMiddleware(AgentMiddleware):
                         # response was already awaited above, so the service-side conversation id has
                         # been propagated and is safe to discard here.
                         self._restore_session(context.session, snapshot)
-                        self._reset_fresh_context_history_iteration(context)
                     next_messages = await self._resolve_next_message(
                         loop_kwargs, messages_used, original_messages, budget=budget
                     )
@@ -1010,12 +977,8 @@ class AgentLoopMiddleware(AgentMiddleware):
                 raise
             finally:
                 context.options.pop(_LOOP_ITERATION_TOKEN_KEY, None)
-                try:
-                    if completed_cleanly:
-                        await self._fire_turn_scoped_after_providers(context, final_result, original_messages)
-                finally:
-                    if self.fresh_context:
-                        self._end_fresh_context_history(context)
+                if completed_cleanly:
+                    await self._fire_turn_scoped_after_providers(context, final_result, original_messages)
 
         def _finalize(updates: Sequence[AgentResponseUpdate]) -> AgentResponse:
             if failure is not None:

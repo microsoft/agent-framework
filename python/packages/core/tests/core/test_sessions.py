@@ -2487,7 +2487,9 @@ class TestFileHistoryProvider:
             Message(role="assistant", contents=["final service call"]),
         ]
         await provider.save_messages(session_id, baseline, state=state)
-        await provider._begin_fresh_context_history(session_id, state)  # pyright: ignore[reportPrivateUsage]
+        state[provider._VISIBLE_HISTORY_RANGES_STATE_KEY] = (  # pyright: ignore[reportPrivateUsage]
+            await provider._initial_visible_history_ranges(session_id, state)  # pyright: ignore[reportPrivateUsage]
+        )
 
         for message in iteration_messages:
             await provider.save_messages(session_id, [message], state=state)
@@ -2495,13 +2497,6 @@ class TestFileHistoryProvider:
         visible = await provider.get_messages(session_id, state=state)
         assert [message.text for message in visible] == ["before loop", "first service call", "final service call"]
 
-        provider._end_fresh_context_history(state)  # pyright: ignore[reportPrivateUsage]
-        visible_after_loop = await provider.get_messages(session_id, state=state)
-        assert [message.text for message in visible_after_loop] == [
-            "before loop",
-            "first service call",
-            "final service call",
-        ]
         assert [message.text for message in await provider.get_messages(session_id)] == [
             "before loop",
             "first service call",

@@ -1270,6 +1270,23 @@ def _adopt_run_persistence_gate_claim(agent: object, identity: object) -> None: 
         gate.bind_owner(identity)
 
 
+def _capture_file_history_states(
+    session: AgentSession | None, providers: Sequence[ContextProvider]
+) -> dict[str, dict[str, Any]]:
+    """Bind deferred file writes to the visibility branch that queued them."""
+    if session is None:
+        return {}
+    states: dict[str, dict[str, Any]] = {}
+    for provider in providers:
+        if isinstance(provider, FileHistoryProvider):
+            state = session.state.get(provider.source_id)
+            if isinstance(state, dict):
+                typed_state = cast(dict[str, Any], state)
+                if provider._has_visible_history_ranges(typed_state):  # pyright: ignore[reportPrivateUsage]
+                    states[provider.source_id] = typed_state
+    return states
+
+
 def _defer_run_persistence(persist: Callable[[], Awaitable[None]]) -> bool:
     """Queue a persistence side effect behind the active run-persistence gate, if any.
 
@@ -1908,6 +1925,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         *,
         service_call_context: SessionContext,
         response: ChatResponse,
+        file_history_states: dict[str, dict[str, Any]],
     ) -> None:
         """Persist a single model-call response through the configured history providers."""
         if not self._service_stores_history:
@@ -1930,7 +1948,11 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 agent=self._agent,
                 session=self._session,
                 context=service_call_context,
-                state=self._session.state.setdefault(provider.source_id, {}),
+                state=(
+                    file_history_states[provider.source_id]
+                    if provider.source_id in file_history_states
+                    else self._session.state.setdefault(provider.source_id, {})
+                ),
             )
             if provider.store_inputs:
                 from ._tools import (
@@ -2055,6 +2077,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
             self._persist_service_call_response,
             service_call_context=service_call_context,
             response=response,
+            file_history_states=_capture_file_history_states(self._session, self._providers),
         )
         if not _defer_run_persistence(persist):
             await persist()
@@ -2671,10 +2694,6 @@ class FileHistoryProvider(HistoryProvider):
     _MSGPACK_RECORD_HEADER_BYTES: ClassVar[int] = 4
     _MAX_MSGPACK_RECORD_BYTES: ClassVar[int] = 64 * 1024 * 1024
     _VISIBLE_HISTORY_RANGES_STATE_KEY: ClassVar[str] = "_agent_framework.file_history.visible_ranges"
-    _FRESH_CONTEXT_BASELINE_STATE_KEY: ClassVar[str] = "_agent_framework.file_history.fresh_context_baseline"
-    _FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY: ClassVar[str] = (
-        "_agent_framework.file_history.fresh_context_iteration_ranges"
-    )
     _FILE_WRITE_LOCKS: ClassVar[tuple[threading.Lock, ...]] = tuple(
         threading.Lock() for _ in range(_FILE_LOCK_STRIPE_COUNT)
     )
@@ -2773,25 +2792,18 @@ class FileHistoryProvider(HistoryProvider):
             messages = [m for m in messages if not m.additional_properties.get("_excluded", False)]
         return messages
 
-    async def _begin_fresh_context_history(self, session_id: str | None, state: dict[str, Any]) -> None:
-        """Snapshot the visible transcript window for a fresh-context loop."""
+    async def _initial_visible_history_ranges(
+        self, session_id: str | None, state: dict[str, Any]
+    ) -> list[list[int]] | None:
+        """Pin implicit visibility to the current file length, if not already pinned."""
+        if self._has_visible_history_ranges(state):
+            return None
         messages = await self._read_all_messages(session_id)
-        ranges = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
-        ranges = [[0, len(messages)]] if ranges is None else self._normalize_message_ranges(ranges, len(messages))
-        state[self._FRESH_CONTEXT_BASELINE_STATE_KEY] = ranges
-        state[self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY] = []
+        return [[0, len(messages)]] if messages else []
 
-    def _reset_fresh_context_iteration(self, state: dict[str, Any]) -> None:
-        """Start a new iteration without exposing the previous iteration's appends."""
-        if self._FRESH_CONTEXT_BASELINE_STATE_KEY in state:
-            state[self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY] = []
-
-    def _end_fresh_context_history(self, state: dict[str, Any]) -> None:
-        """Persist the final iteration's visible ranges and remove run-scoped markers."""
-        baseline = state.pop(self._FRESH_CONTEXT_BASELINE_STATE_KEY, None)
-        iteration_ranges = state.pop(self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY, [])
-        if baseline is not None:
-            state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = [*baseline, *iteration_ranges]
+    def _has_visible_history_ranges(self, state: dict[str, Any]) -> bool:
+        """Return whether the session holds an explicit file-history view."""
+        return self._VISIBLE_HISTORY_RANGES_STATE_KEY in state
 
     async def _read_all_messages(self, session_id: str | None) -> list[Message]:
         """Read every physical history record, without applying state or provider filters."""
@@ -2858,18 +2870,9 @@ class FileHistoryProvider(HistoryProvider):
         return messages if ranges is None else self._select_message_ranges(messages, ranges)
 
     def _message_ranges_for_state(self, state: dict[str, Any], message_count: int) -> list[list[int]] | None:
-        """Return persisted visible ranges plus the active fresh-context iteration's ranges."""
-        baseline = state.get(self._FRESH_CONTEXT_BASELINE_STATE_KEY)
-        if baseline is None:
-            ranges = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
-            return None if ranges is None else self._normalize_message_ranges(ranges, message_count)
-        return [
-            *self._normalize_message_ranges(baseline, message_count),
-            *self._normalize_message_ranges(
-                state.get(self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY, []),
-                message_count,
-            ),
-        ]
+        """Return explicit transcript visibility, if configured."""
+        ranges = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
+        return None if ranges is None else self._normalize_message_ranges(ranges, message_count)
 
     def _record_visible_append(
         self,
@@ -2880,22 +2883,8 @@ class FileHistoryProvider(HistoryProvider):
         """Extend an explicit visible transcript window after a successful append."""
         if state is None or appended_count == 0:
             return
-        baseline = state.get(self._FRESH_CONTEXT_BASELINE_STATE_KEY)
-        visible = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
-        if baseline is not None:
-            iteration_ranges = self._normalize_message_ranges(
-                state.get(self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY, []),
-                previous_count,
-            )
-            iteration_ranges.append([previous_count, previous_count + appended_count])
-            state[self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY] = iteration_ranges
-            state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = [
-                *self._normalize_message_ranges(baseline, previous_count),
-                *iteration_ranges,
-            ]
-            return
-        if visible is not None:
-            ranges = self._normalize_message_ranges(visible, previous_count)
+        ranges = self._message_ranges_for_state(state, previous_count)
+        if ranges is not None:
             ranges.append([previous_count, previous_count + appended_count])
             state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = ranges
 
