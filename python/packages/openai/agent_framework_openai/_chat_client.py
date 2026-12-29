@@ -89,7 +89,7 @@ from agent_framework.exceptions import (
     ResponseInvalidatedException,
 )
 from agent_framework.observability import ChatTelemetryLayer
-from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
+from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError, Omit
 from openai.types.responses import (
     FunctionShellToolParam,
     ResponseCustomToolCall,
@@ -1384,7 +1384,7 @@ class RawOpenAIChatClient(
         )
         parsed_outputs = iter(parsed_response.output)
         unparsed_response = parse_response(
-            text_format=cast("Any", None),
+            text_format=Omit(),
             input_tools=None,
             response=response.model_copy(update={"output": unparsed_outputs}),
         )

@@ -2075,12 +2075,14 @@ async def test_pydantic_response_format_skips_commentary_phase(streaming: bool) 
 
 def test_pydantic_response_format_skips_commentary_for_legacy_sdk_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep commentary out of parsing when the installed SDK has no phase-aware parser."""
+    from openai import Omit
+
     parsing = import_module("openai.lib._parsing._responses")
     chat_client_module = import_module("agent_framework_openai._chat_client")
     sdk_parse_response = parsing.parse_response
 
     def legacy_parse_response(*, text_format: Any, input_tools: Any, response: Any) -> Any:
-        if text_format is not None and any(
+        if not isinstance(text_format, Omit) and any(
             item.type == "message" and getattr(item, "phase", None) not in (None, "final_answer")
             for item in response.output
         ):
