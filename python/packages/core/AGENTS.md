@@ -52,7 +52,16 @@ agent_framework/
 ### Agents (`_agents.py`)
 
 - **`SupportsAgentRun`** - Protocol defining the agent interface
-- **`BaseAgent`** - Abstract base class for agents
+- **`BaseAgent`** - Abstract base class for agents with identity and session management. Its `context_providers` and
+  `middleware` constructor arguments are deprecated compatibility paths for agent classes written before
+  `ContextProvidersMixin`; they will be removed in the next major version.
+- **`ContextProvidersMixin`** - Mixin placed before `BaseAgent` by agents that run context providers (`RawAgent`,
+  `WorkflowAgent`, `A2AAgent`, `RawGitHubCopilotAgent`). It owns `context_providers` and `_run_after_providers`.
+  Agents that accept `context_providers` or `middleware` but do not run them (`ClaudeAgent`, `CopilotStudioAgent`,
+  `FunctionalWorkflowAgent`, and `middleware` on `WorkflowAgent`/`A2AAgent`) raise `TypeError` for non-empty values.
+- **`as_tool()` / `as_mcp_server()`** - Deprecated; both will be removed in the next major version (see #8950).
+  Use a plain function tool or a workflow instead of `as_tool()`, and `AgentMCPTool` from
+  `agent-framework-hosting-mcp` instead of `as_mcp_server()`. Internal callers use the private `_as_tool()`.
 - **`Agent`** - Main agent class wrapping a chat client with tools, instructions, and middleware
 - **`RawAgent.open()` / `close()`** (inherited by `Agent`) - Explicitly enter the client's and configured MCP tools'
   async contexts, then release them along with lazily connected MCP tools. `async with agent` delegates to these

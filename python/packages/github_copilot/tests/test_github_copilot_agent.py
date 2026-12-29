@@ -3158,10 +3158,13 @@ class TestGitHubCopilotAgentToolConversion:
                 raise AssertionError("The child must not run.")
 
         mock_session.send_and_wait.return_value = assistant_message_event
-        child = ChildAgent(name="ChildAgent", middleware=[ToolApprovalMiddleware(source_id="shared-approval")])
+        child = ChildAgent(name="ChildAgent")
+        child.middleware = [ToolApprovalMiddleware(source_id="shared-approval")]
+        with pytest.warns(DeprecationWarning, match="as_tool"):
+            child_tool = child.as_tool(name="delegate", propagate_session=True)
         parent = GitHubCopilotAgent(
             client=mock_client,
-            tools=[child.as_tool(name="delegate", propagate_session=True)],
+            tools=[child_tool],
             middleware=[ToolApprovalMiddleware(source_id="shared-approval")],
         )
         session = parent.create_session()

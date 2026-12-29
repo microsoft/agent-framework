@@ -47,7 +47,7 @@ _LAZY_MODULE_EXPORTS: Final[Mapping[str, tuple[str, ...]]] = {
         "create_agent_hooks_middleware_from_declaration",
         "create_agent_hooks_middleware_from_emitter",
     ),
-    "._agents": ("Agent", "BaseAgent", "RawAgent", "SupportsAgentRun"),
+    "._agents": ("Agent", "BaseAgent", "ContextProvidersMixin", "RawAgent", "SupportsAgentRun"),
     "._clients": (
         "BaseChatClient",
         "BaseEmbeddingClient",
@@ -496,6 +496,7 @@ __all__ = [
     "ComputerSafetyCheck",
     "Content",
     "ContextProvider",
+    "ContextProvidersMixin",
     "ContextWindowCompactionStrategy",
     "ContinuationToken",
     "ConversationSplit",

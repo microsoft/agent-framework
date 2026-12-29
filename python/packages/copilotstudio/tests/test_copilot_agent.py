@@ -39,6 +39,19 @@ class TestCopilotStudioAgent:
     def mock_copilot_client(self) -> MagicMock:
         return MagicMock(spec=CopilotClient)
 
+    def test_init_rejects_unused_context_providers_and_middleware(self, mock_copilot_client: MagicMock) -> None:
+        """CopilotStudioAgent does not run context providers or middleware, so non-empty values raise."""
+
+        async def middleware(context: Any, call_next: Any) -> None:
+            await call_next()
+
+        with pytest.raises(TypeError, match="does not run context providers"):
+            CopilotStudioAgent(client=mock_copilot_client, context_providers=[MagicMock()])
+        with pytest.raises(TypeError, match="does not run agent middleware"):
+            CopilotStudioAgent(client=mock_copilot_client, middleware=[middleware])
+
+        CopilotStudioAgent(client=mock_copilot_client, context_providers=[], middleware=None)
+
     @patch("agent_framework_copilotstudio._acquire_token.acquire_token")
     @patch("agent_framework_copilotstudio._agent.load_settings")
     def test_init_missing_environment_id(self, mock_load_settings: MagicMock, mock_acquire_token: MagicMock) -> None:

@@ -1,3 +1,15 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "agent-framework-hosting-mcp",
+#     "agent-framework-openai",
+#     "anyio",
+#     "mcp>=2.2.0,<3",
+#     "python-dotenv",
+# ]
+# ///
+# Run with: uv run agent_as_mcp_server.py
+
 # Copyright (c) Microsoft. All rights reserved.
 
 from typing import Annotated, Any
@@ -5,13 +17,23 @@ from typing import Annotated, Any
 import anyio
 from agent_framework import Agent, tool
 from agent_framework.openai import OpenAIChatClient
+from agent_framework_hosting_mcp import AgentMCPTool
 from dotenv import load_dotenv
+from mcp import types
+from mcp.server import ServerRequestContext
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
 
 # Load environment variables from .env file
 load_dotenv()
 
 """
-This sample demonstrates how to expose an Agent as an MCP server.
+This sample demonstrates how to expose an Agent as an MCP server over stdio.
+
+`AgentMCPTool` from the `agent-framework-hosting-mcp` package generates the MCP tool
+definition, runs the agent, and converts the response to native MCP content. The
+application owns the MCP `Server` and its transport. This replaces the deprecated
+`Agent.as_mcp_server()` method.
 
 To run this sample, set up your MCP host (like Claude Desktop or VSCode GitHub Copilot Agents)
 with the following configuration:
@@ -63,17 +85,22 @@ async def run() -> None:
         tools=[get_specials, get_item_price],
     )
 
-    # Expose the agent as an MCP server
-    server = agent.as_mcp_server()
+    # Expose the agent as a single MCP tool on an app-owned MCP server
+    agent_tool = AgentMCPTool(agent, argument_description="The question about the menu.")
 
-    # Run server
-    from mcp.server.stdio import stdio_server
+    async def list_tools(
+        _ctx: ServerRequestContext[Any], _params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        return await agent_tool.list_tools()
 
-    async def handle_stdin(stdin: Any | None = None, stdout: Any | None = None) -> None:
-        async with stdio_server() as (read_stream, write_stream):
-            await server.run(read_stream, write_stream, server.create_initialization_options())
+    async def call_tool(_ctx: ServerRequestContext[Any], params: types.CallToolRequestParams) -> types.CallToolResult:
+        return await agent_tool.call_tool(params.name, params.arguments)
 
-    await handle_stdin()
+    server = Server("RestaurantAgent", on_list_tools=list_tools, on_call_tool=call_tool)
+
+    # Run server over stdio
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
 if __name__ == "__main__":

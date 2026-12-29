@@ -808,6 +808,19 @@ class TestWorkflowAgent:
         assert agent.description == "A test agent"
         assert history_provider in agent.context_providers
 
+    def test_workflow_as_agent_rejects_middleware(self) -> None:
+        """WorkflowAgent does not run agent middleware, so a non-empty value raises."""
+        executor = SimpleExecutor(id="executor1", response_text="Response")
+        workflow = WorkflowBuilder(start_executor=executor).build()
+
+        async def middleware(context: Any, call_next: Any) -> None:
+            await call_next()
+
+        with pytest.raises(TypeError, match="does not run agent middleware"):
+            workflow.as_agent(middleware=[middleware])
+
+        assert isinstance(workflow.as_agent(middleware=[]), WorkflowAgent)
+
     def test_workflow_as_agent_defaults_name_and_description_from_workflow(self) -> None:
         """Test that as_agent() defaults name and description to the workflow's own values."""
         executor = SimpleExecutor(id="executor1", response_text="Response")

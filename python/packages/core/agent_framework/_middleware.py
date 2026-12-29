@@ -1989,8 +1989,10 @@ class AgentMiddlewareLayer:
         middleware_list = categorize_middleware(middleware_sequence)
         self.agent_middleware = middleware_list["agent"]
         self._cached_agent_middleware_pipeline: AgentMiddlewarePipeline | None = None
-        # Pass middleware to super so BaseAgent can store it for dynamic rebuild
-        super().__init__(*args, middleware=middleware_sequence, **kwargs)  # type: ignore[call-arg]
+        super().__init__(*args, **kwargs)
+        # Store middleware after the wrapped agent initializes, so any agent class can use this layer.
+        # AgentMiddlewareLayer.run() reads it on every run, so assigning or mutating it later takes effect.
+        self.middleware: list[MiddlewareTypes] | None = middleware_sequence
         # Note: We intentionally don't extend client's middleware lists here.
         # Chat and function middleware is passed to the chat client at runtime via kwargs
         # in AgentMiddlewareLayer.run(), where it's properly combined with run-level middleware.

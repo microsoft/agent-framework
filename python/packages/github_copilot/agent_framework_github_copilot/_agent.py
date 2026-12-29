@@ -33,9 +33,11 @@ from agent_framework import (
     BaseAgent,
     Content,
     ContextProvider,
+    ContextProvidersMixin,
     FunctionInvocationContext,
     HistoryProvider,
     Message,
+    MiddlewareTypes,
     ResponseStream,
     SessionContext,
     UsageDetails,
@@ -638,7 +640,7 @@ OptionsT = TypeVar(
 )
 
 
-class RawGitHubCopilotAgent(BaseAgent, Generic[OptionsT]):
+class RawGitHubCopilotAgent(ContextProvidersMixin, BaseAgent, Generic[OptionsT]):
     """A GitHub Copilot Agent without telemetry layers.
 
     This is the core GitHub Copilot agent implementation without OpenTelemetry instrumentation.
@@ -715,8 +717,8 @@ class RawGitHubCopilotAgent(BaseAgent, Generic[OptionsT]):
             name=name,
             description=description,
             context_providers=context_providers,
-            middleware=list(middleware) if middleware else None,
         )
+        self.middleware: list[MiddlewareTypes] | None = list(middleware) if middleware else None
 
         self._client = client
         self._owns_client = client is None

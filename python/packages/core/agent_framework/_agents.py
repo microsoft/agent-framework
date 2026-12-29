@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import warnings
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableMapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from copy import deepcopy
@@ -82,8 +83,9 @@ from .observability import AgentTelemetryLayer
 
 if sys.version_info >= (3, 13):
     from typing import TypeVar  # pragma: no cover
+    from warnings import deprecated  # pragma: no cover
 else:
-    from typing_extensions import TypeVar  # pragma: no cover
+    from typing_extensions import TypeVar, deprecated  # pragma: no cover
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -130,6 +132,21 @@ def _provider_service_session_state_keys(agent: object) -> frozenset[str]:
         if isinstance(declared, (list, tuple, set, frozenset)):
             keys.update(key for key in cast("Collection[Any]", declared) if isinstance(key, str))
     return frozenset(keys)
+
+
+def _caller_stacklevel() -> int:
+    """Return the warnings stacklevel of the first frame outside agent and layer constructors.
+
+    Legacy agent classes reach ``BaseAgent.__init__`` through a varying number of layer and provider
+    ``__init__`` frames, so a fixed stacklevel would attribute the warning to framework code, where
+    default warning filters hide ``DeprecationWarning``.
+    """
+    frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # caller of BaseAgent.__init__ (stacklevel 2)
+    level = 2
+    while frame is not None and frame.f_code.co_name == "__init__":
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def _merge_delegated_session_state(
@@ -433,14 +450,127 @@ class SupportsAgentRun(Protocol):
 # region BaseAgent
 
 
+class ContextProvidersMixin:
+    """Mixin for agents that run context providers.
+
+    Add this mixin before :class:`BaseAgent` in the bases of an agent that calls
+    ``before_run`` and ``after_run`` on its context providers. It stores the providers in
+    ``context_providers`` and provides ``_run_after_providers``.
+
+    Examples:
+        .. code-block:: python
+
+            from agent_framework import BaseAgent, ContextProvidersMixin
+
+
+            class MyAgent(ContextProvidersMixin, BaseAgent):
+                async def run(self, messages=None, *, stream=False, session=None, **kwargs):
+                    # Call provider.before_run(...) for each provider in self.context_providers,
+                    # then run the agent and call self._run_after_providers(...).
+                    ...
+
+
+            agent = MyAgent(name="my-agent", context_providers=[my_provider])
+    """
+
+    require_per_service_call_history_persistence: bool = False
+
+    def __init__(
+        self,
+        *,
+        context_providers: Sequence[ContextProvider] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Initialize the context providers.
+
+        Keyword Args:
+            context_providers: Context providers to include during agent invocation.
+            kwargs: Keyword arguments passed to the next class in the MRO.
+        """
+        self.context_providers: list[ContextProvider] = list(context_providers or [])
+        super().__init__(**kwargs)
+
+    async def _run_after_providers(
+        self,
+        *,
+        session: AgentSession | None,
+        context: SessionContext,
+        only_per_turn: bool = False,
+    ) -> None:
+        """Run after_run on all context providers in reverse order.
+
+        When an egress-enforcement gate is active for this run (see
+        ``_sessions._defer_run_persistence``), the provider work is deferred to the gate
+        owner so denied or transformed content never becomes durable ahead of its
+        verdict. The gate owner resets the gate before executing deferred callables, so
+        the re-entrant call below runs inline.
+
+        Keyword Args:
+            session: The conversation session.
+            context: The invocation context with response populated.
+            only_per_turn: When True, run only providers that opted into
+                once-per-turn semantics (``after_run_once_per_turn``); used by
+                AgentLoopMiddleware when a loop ends. When False, those
+                providers are skipped while a loop iteration is in progress.
+        """
+        if _defer_run_persistence(partial(self._run_after_providers, session=session, context=context)):
+            return
+        provider_session = session
+        if provider_session is None and self.context_providers:
+            provider_session = AgentSession()
+
+        # When per-service-call persistence is enabled, the per-service-call middleware owns
+        # HistoryProvider persistence (in both the local and service-managed cases), so skip
+        # them on the once-per-run path to avoid double persistence.
+        # getattr keeps the deprecated BaseAgent fallback working for agents without this mixin.
+        per_service_call_history_required = getattr(
+            self, "require_per_service_call_history_persistence", False
+        ) and any(isinstance(provider, HistoryProvider) for provider in self.context_providers)
+        # The loop stamps the runs it drives via their options; anything else
+        # (nested run, caller-side run while a stream is paused) is its own turn.
+        in_loop_iteration = context.options.get(_LOOP_ITERATION_TOKEN_KEY) is not None
+        for provider in reversed(self.context_providers):
+            if per_service_call_history_required and isinstance(provider, HistoryProvider):
+                continue
+            once_per_turn = getattr(provider, "after_run_once_per_turn", False)
+            if only_per_turn and not once_per_turn:
+                continue
+            if in_loop_iteration and once_per_turn:
+                continue
+            if provider_session is None:
+                raise RuntimeError("Provider session must be available when context providers are configured.")
+            await provider.after_run(
+                agent=self,  # type: ignore[arg-type]
+                session=provider_session,
+                context=context,
+                state=provider_session.state.setdefault(provider.source_id, {}),
+            )
+            if isinstance(provider, HistoryProvider) and provider.store_inputs:
+                from ._tools import (
+                    _clear_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    provider_session,
+                    context.get_messages(include_input=True, include_response=True),
+                ):
+                    _clear_pending_function_settlement(provider_session)
+        if provider_session is not None and not only_per_turn:
+            from ._tools import _drop_committed_function_settlement  # pyright: ignore[reportPrivateUsage]
+
+            _drop_committed_function_settlement(provider_session)
+
+
 class BaseAgent(SerializationMixin):
     """Base class for all Agent Framework agents.
 
     This is the minimal base class without middleware or telemetry layers.
     For most use cases, prefer :class:`Agent` which includes all standard layers.
 
-    This class provides core functionality for agent implementations, including
-    context providers, middleware support, and session management.
+    This class provides identity and session management for agent implementations.
+    Agents that run context providers combine it with :class:`ContextProvidersMixin`.
+    Agents that apply agent middleware combine it with :class:`AgentMiddlewareLayer`.
 
     Note:
         BaseAgent cannot be instantiated directly as it doesn't implement the
@@ -492,7 +622,6 @@ class BaseAgent(SerializationMixin):
     """
 
     DEFAULT_EXCLUDE: ClassVar[set[str]] = {"additional_properties"}
-    require_per_service_call_history_persistence: bool = False
 
     def __init__(
         self,
@@ -500,9 +629,9 @@ class BaseAgent(SerializationMixin):
         id: str | None = None,
         name: str | None = None,
         description: str | None = None,
+        additional_properties: MutableMapping[str, Any] | None = None,
         context_providers: Sequence[ContextProvider] | None = None,
         middleware: Sequence[MiddlewareTypes] | None = None,
-        additional_properties: MutableMapping[str, Any] | None = None,
     ) -> None:
         """Initialize a BaseAgent instance.
 
@@ -511,21 +640,65 @@ class BaseAgent(SerializationMixin):
                 a new UUID will be generated.
             name: The name of the agent, can be None.
             description: The description of the agent.
-            context_providers: Context providers to include during agent invocation.
-            middleware: List of middleware. The constructor copies the sequence; assign
-                to or mutate the ``middleware`` attribute for post-construction changes.
             additional_properties: Additional properties set on the agent.
+            context_providers: Deprecated. Add :class:`ContextProvidersMixin` to the agent class instead.
+                Kept for agent classes written before the mixin existed.
+            middleware: Deprecated. Add :class:`AgentMiddlewareLayer` to the agent class, or store
+                middleware on the agent class itself. Kept for agent classes written before this change.
         """
         if id is None:
             id = str(uuid4())
         self.id = id
         self.name = name
         self.description = description
-        self.context_providers: list[ContextProvider] = list(context_providers or [])
+        self.additional_properties: dict[str, Any] = cast(dict[str, Any], additional_properties or {})
+        # Compatibility for agent classes, including older published provider packages, that rely on
+        # BaseAgent storing these values. Remove in the next major version.
+        if not isinstance(self, ContextProvidersMixin):
+            if context_providers:
+                warnings.warn(
+                    "Passing context_providers to BaseAgent is deprecated and will be removed in the next major "
+                    "version. Add ContextProvidersMixin to the agent class, or upgrade the package that provides "
+                    "the agent.",
+                    DeprecationWarning,
+                    stacklevel=_caller_stacklevel(),
+                )
+            self.context_providers: list[ContextProvider] = list(context_providers or [])
+        if middleware:
+            warnings.warn(
+                "Passing middleware to BaseAgent is deprecated and will be removed in the next major version. "
+                "Add AgentMiddlewareLayer to the agent class, or upgrade the package that provides the agent.",
+                DeprecationWarning,
+                stacklevel=_caller_stacklevel(),
+            )
         self.middleware: list[MiddlewareTypes] | None = (
             _copy_middleware_sequence(middleware) if middleware is not None else None
         )
-        self.additional_properties: dict[str, Any] = cast(dict[str, Any], additional_properties or {})
+
+    async def _run_after_providers(
+        self,
+        *,
+        session: AgentSession | None,
+        context: SessionContext,
+        only_per_turn: bool = False,
+    ) -> None:
+        """Run after_run on context providers for agents without :class:`ContextProvidersMixin`.
+
+        Deprecated compatibility path for agent classes, including older published provider packages,
+        that call this method on BaseAgent. Remove in the next major version.
+        """
+        warnings.warn(
+            "BaseAgent._run_after_providers is deprecated and will be removed in the next major version. "
+            "Add ContextProvidersMixin to the agent class, or upgrade the package that provides the agent.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        await ContextProvidersMixin._run_after_providers(  # pyright: ignore[reportPrivateUsage]
+            cast("ContextProvidersMixin", self),
+            session=session,
+            context=context,
+            only_per_turn=only_per_turn,
+        )
 
     def create_session(self, *, session_id: str | None = None) -> AgentSession:
         """Create a new lightweight session.
@@ -607,76 +780,14 @@ class BaseAgent(SerializationMixin):
         service_session_id = session.service_session_id if session else None
         return service_session_id if isinstance(service_session_id, str) else None
 
-    async def _run_after_providers(
-        self,
-        *,
-        session: AgentSession | None,
-        context: SessionContext,
-        only_per_turn: bool = False,
-    ) -> None:
-        """Run after_run on all context providers in reverse order.
-
-        When an egress-enforcement gate is active for this run (see
-        ``_sessions._defer_run_persistence``), the provider work is deferred to the gate
-        owner so denied or transformed content never becomes durable ahead of its
-        verdict. The gate owner resets the gate before executing deferred callables, so
-        the re-entrant call below runs inline.
-
-        Keyword Args:
-            session: The conversation session.
-            context: The invocation context with response populated.
-            only_per_turn: When True, run only providers that opted into
-                once-per-turn semantics (``after_run_once_per_turn``); used by
-                AgentLoopMiddleware when a loop ends. When False, those
-                providers are skipped while a loop iteration is in progress.
-        """
-        if _defer_run_persistence(partial(self._run_after_providers, session=session, context=context)):
-            return
-        provider_session = session
-        if provider_session is None and self.context_providers:
-            provider_session = AgentSession()
-
-        # When per-service-call persistence is enabled, the per-service-call middleware owns
-        # HistoryProvider persistence (in both the local and service-managed cases), so skip
-        # them on the once-per-run path to avoid double persistence.
-        per_service_call_history_required = self.require_per_service_call_history_persistence and any(
-            isinstance(provider, HistoryProvider) for provider in self.context_providers
-        )
-        # The loop stamps the runs it drives via their options; anything else
-        # (nested run, caller-side run while a stream is paused) is its own turn.
-        in_loop_iteration = context.options.get(_LOOP_ITERATION_TOKEN_KEY) is not None
-        for provider in reversed(self.context_providers):
-            if per_service_call_history_required and isinstance(provider, HistoryProvider):
-                continue
-            once_per_turn = getattr(provider, "after_run_once_per_turn", False)
-            if only_per_turn and not once_per_turn:
-                continue
-            if in_loop_iteration and once_per_turn:
-                continue
-            if provider_session is None:
-                raise RuntimeError("Provider session must be available when context providers are configured.")
-            await provider.after_run(
-                agent=self,  # type: ignore[arg-type]
-                session=provider_session,
-                context=context,
-                state=provider_session.state.setdefault(provider.source_id, {}),
-            )
-            if isinstance(provider, HistoryProvider) and provider.store_inputs:
-                from ._tools import (
-                    _clear_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
-                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
-                )
-
-                if _pending_function_settlement_results_are_present(
-                    provider_session,
-                    context.get_messages(include_input=True, include_response=True),
-                ):
-                    _clear_pending_function_settlement(provider_session)
-        if provider_session is not None and not only_per_turn:
-            from ._tools import _drop_committed_function_settlement  # pyright: ignore[reportPrivateUsage]
-
-            _drop_committed_function_settlement(provider_session)
-
+    @deprecated(
+        "BaseAgent.as_tool() is deprecated and will be removed in the next major version. "
+        "Call the agent from your own function tool, for example a function decorated with @tool "
+        "that returns (await agent.run(task)).text, or use a workflow for delegated work that needs "
+        "approvals, human input, durable state, or a shared conversation. "
+        "See https://github.com/microsoft/agent-framework/issues/8950.",
+        category=DeprecationWarning,
+    )
     def as_tool(
         self,
         *,
@@ -689,6 +800,12 @@ class BaseAgent(SerializationMixin):
         propagate_session: bool = False,
     ) -> FunctionTool:
         """Create a FunctionTool that wraps this agent.
+
+        .. deprecated::
+            ``as_tool()`` is deprecated and will be removed in the next major version. Call the agent
+            from your own function tool, or use a workflow when the delegated work needs approvals,
+            human input, durable state, or a shared conversation. See
+            https://github.com/microsoft/agent-framework/issues/8950.
 
         Keyword Args:
             name: The name for the tool. If None, uses the agent's name.
@@ -745,6 +862,28 @@ class BaseAgent(SerializationMixin):
                 # Use the tool with another agent
                 coordinator = Agent(client=client, name="coordinator", tools=research_tool)
         """
+        return self._as_tool(
+            name=name,
+            description=description,
+            arg_name=arg_name,
+            arg_description=arg_description,
+            approval_mode=approval_mode,
+            stream_callback=stream_callback,
+            propagate_session=propagate_session,
+        )
+
+    def _as_tool(
+        self,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        arg_name: str = "task",
+        arg_description: str | None = None,
+        approval_mode: Literal["always_require", "never_require"] = "never_require",
+        stream_callback: Callable[[AgentResponseUpdate], Awaitable[None] | None] | None = None,
+        propagate_session: bool = False,
+    ) -> FunctionTool:
+        """Create the FunctionTool behind ``as_tool()`` and ``as_mcp_server()`` without a deprecation warning."""
         # Verify that self implements SupportsAgentRun
         if not isinstance(self, SupportsAgentRun):
             raise TypeError(f"Agent {self.__class__.__name__} must implement SupportsAgentRun to be used as a tool")
@@ -776,7 +915,7 @@ class BaseAgent(SerializationMixin):
             """
             parent_session = ctx.session
             session = AgentSession()
-            child_approval_source_ids = _tool_approval_source_ids(self.middleware)
+            child_approval_source_ids = _tool_approval_source_ids(getattr(self, "middleware", None))
             parent_approval_source_ids: frozenset[str] = frozenset()
             parent_service_session_state_keys: frozenset[str] = frozenset()
 
@@ -927,7 +1066,7 @@ class BaseAgent(SerializationMixin):
 # region Agent
 
 
-class RawAgent(BaseAgent, Generic[OptionsCoT]):
+class RawAgent(ContextProvidersMixin, BaseAgent, Generic[OptionsCoT]):
     """A Chat Client Agent without middleware or telemetry layers.
 
     This is the core chat agent implementation. For most use cases,
@@ -1046,7 +1185,9 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             name: The name of the agent.
             description: A brief description of the agent's purpose.
             context_providers: Context providers to include during agent invocation.
-            middleware: List of middleware to intercept agent and function invocations.
+            middleware: List of middleware to intercept agent and function invocations. The constructor
+                copies the sequence; assign to or mutate the ``middleware`` attribute for post-construction
+                changes.
             require_per_service_call_history_persistence: When True (and a HistoryProvider is
                 present), the provider always persists history via per-service-call middleware,
                 regardless of whether the client stores history server-side. If the client does
@@ -1086,8 +1227,10 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             name=name,
             description=description,
             context_providers=context_providers,
-            middleware=middleware,
             additional_properties=additional_properties,
+        )
+        self.middleware: list[MiddlewareTypes] | None = (
+            _copy_middleware_sequence(middleware) if middleware is not None else None
         )
         self.client = client
         self.compaction_strategy = compaction_strategy
@@ -2084,6 +2227,11 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
 
         return session_context, chat_options
 
+    @deprecated(
+        "Agent.as_mcp_server() is deprecated and will be removed in the next major version. "
+        "Use AgentMCPTool from the agent-framework-hosting-mcp package with your own MCP server instead.",
+        category=DeprecationWarning,
+    )
     def as_mcp_server(
         self,
         *,
@@ -2097,6 +2245,10 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
 
         This function automatically creates a MCP server from an agent instance, it uses the provided arguments to
         configure the server and exposes the agent as a single MCP tool.
+
+        .. deprecated::
+            ``as_mcp_server()`` is deprecated and will be removed in the next major version. Use ``AgentMCPTool``
+            from the ``agent-framework-hosting-mcp`` package with an application-owned MCP server instead.
 
         Keyword Args:
             server_name: The name of the server.
@@ -2132,7 +2284,7 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         if kwargs:
             server_args.update(kwargs)
 
-        agent_tool = self.as_tool(name=self._get_agent_name())
+        agent_tool = self._as_tool(name=self._get_agent_name())
 
         async def _log(ctx: ServerRequestContext[dict[str, Any]], level: types.LoggingLevel, data: Any) -> None:
             """Log locally and forward through the session handling this request."""

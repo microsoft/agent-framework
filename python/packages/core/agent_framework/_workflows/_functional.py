@@ -2104,13 +2104,16 @@ class FunctionalWorkflow:
             name: Display name for the agent.  Defaults to the workflow name.
             description: Optional description override.  Defaults to the
                 workflow's ``description``.
-            context_providers: Optional context providers to associate with
-                the agent.  Stored for caller introspection.
+            context_providers: Not supported. Functional workflow agents do not run
+                context providers; passing a non-empty value raises ``TypeError``.
             **kwargs: Reserved for future parity with
-                :meth:`Workflow.as_agent`.
+                :meth:`Workflow.as_agent`. ``middleware`` is not supported.
 
         Returns:
             A :class:`FunctionalWorkflowAgent` wrapping this workflow.
+
+        Raises:
+            TypeError: If ``context_providers`` or ``middleware`` is passed.
         """
         return FunctionalWorkflowAgent(
             workflow=self,
@@ -2771,10 +2774,10 @@ class FunctionalWorkflowAgent(BaseAgent):
         workflow: The :class:`FunctionalWorkflow` to wrap.
         name: Display name for the agent.  Defaults to the workflow name.
         description: Display description.  Defaults to ``workflow.description``.
-        context_providers: Optional context providers stored for caller
-            introspection.
+        context_providers: Not supported. Functional workflow agents do not run
+            context providers; passing a non-empty value raises ``TypeError``.
         **kwargs: Reserved for future parity with :class:`WorkflowAgent`;
-            currently ignored.
+            currently ignored. ``middleware`` is not supported and raises ``TypeError``.
     """
 
     REQUEST_INFO_FUNCTION_NAME: str = "request_info"
@@ -2788,6 +2791,16 @@ class FunctionalWorkflowAgent(BaseAgent):
         context_providers: Sequence[Any] | None = None,
         **kwargs: Any,
     ) -> None:
+        if context_providers:
+            raise TypeError(
+                "FunctionalWorkflowAgent does not run context providers. "
+                "Configure them on the agents used inside the workflow instead."
+            )
+        if kwargs.pop("middleware", None):
+            raise TypeError(
+                "FunctionalWorkflowAgent does not run agent middleware. "
+                "Configure middleware on the agents or clients used inside the workflow instead."
+            )
         # kwargs is accepted for signature parity with graph Workflow.as_agent
         # but not otherwise consumed.
         del kwargs
@@ -2797,7 +2810,6 @@ class FunctionalWorkflowAgent(BaseAgent):
             id=f"FunctionalWorkflowAgent_{resolved_name}",
             name=resolved_name,
             description=description if description is not None else workflow.description,
-            context_providers=context_providers,
         )
         self._pending_requests: dict[str, WorkflowEvent[Any]] = {}
 

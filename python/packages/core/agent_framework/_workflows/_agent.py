@@ -17,7 +17,7 @@ from typing import (
     overload,
 )
 
-from .._agents import BaseAgent
+from .._agents import BaseAgent, ContextProvidersMixin
 from .._sessions import (
     AgentSession,
     ContextProvider,
@@ -110,7 +110,7 @@ class _StreamingRoleGate:
         return effective_role is None or effective_role == "assistant"
 
 
-class WorkflowAgent(BaseAgent):
+class WorkflowAgent(ContextProvidersMixin, BaseAgent):
     """An `Agent` subclass that wraps a workflow and exposes it as an agent.
 
     A ``WorkflowAgent`` wraps one stateful workflow. The ``session`` passed to :meth:`run` applies to the
@@ -185,9 +185,11 @@ class WorkflowAgent(BaseAgent):
                 contributed instructions, tools, and chat or function middleware are not
                 propagated to executors; configure them on the agents or clients within the
                 workflow instead.
-            **kwargs: Additional keyword arguments passed to BaseAgent. Middleware stored by
-                BaseAgent is not executed by WorkflowAgent; configure middleware on the agents
-                or clients within the workflow instead.
+            **kwargs: Additional keyword arguments passed to BaseAgent.
+
+        Raises:
+            TypeError: If ``middleware`` is passed. WorkflowAgent does not run agent middleware; configure
+                middleware on the agents or clients within the workflow instead.
 
         Note:
             Only output events (type='output') and request_info events (type='request_info') from
@@ -195,6 +197,11 @@ class WorkflowAgent(BaseAgent):
             Other workflow events are ignored. Use `output_from` in WorkflowBuilder to control
             which executors' outputs are surfaced as agent responses.
         """
+        if kwargs.pop("middleware", None):
+            raise TypeError(
+                "WorkflowAgent does not run agent middleware. "
+                "Configure middleware on the agents or clients within the workflow instead."
+            )
         if id is None:
             id = f"WorkflowAgent_{uuid.uuid4().hex[:8]}"
         # Initialize with standard BaseAgent parameters first

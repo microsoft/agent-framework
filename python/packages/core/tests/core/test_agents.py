@@ -8,6 +8,7 @@ import copy
 import inspect
 import json
 import logging
+import warnings
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableSequence, Sequence
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,6 +26,7 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentSession,
     AgentTriggeredCompactionStrategy,
+    BaseAgent,
     ChatContext,
     ChatOptions,
     ChatResponse,
@@ -32,6 +34,7 @@ from agent_framework import (
     CompactionProvider,
     Content,
     ContextProvider,
+    ContextProvidersMixin,
     ContinuationToken,
     Embedding,
     FunctionMiddleware,
@@ -76,6 +79,7 @@ from agent_framework.exceptions import (
     ChatClientInvalidResponseException,
     ToolExecutionException,
 )
+from agent_framework.observability import AgentTelemetryLayer
 from agent_framework.security import (
     PRINCIPAL_METADATA_KEY,
     ConfidentialityLabel,
@@ -1832,6 +1836,82 @@ async def test_chat_agent_as_tool_basic(client: SupportsChatGetResponse) -> None
     assert tool.input_model is None
 
 
+async def test_chat_agent_as_tool_is_deprecated(client: SupportsChatGetResponse) -> None:
+    """as_tool() warns that it will be removed in the next major version."""
+    agent = Agent(client=client, name="TestAgent")
+
+    with pytest.warns(DeprecationWarning, match=r"as_tool\(\) is deprecated .* next major version"):
+        agent.as_tool()  # ty: ignore[deprecated]
+
+
+async def test_base_agent_as_tool_works_without_middleware_attribute() -> None:
+    """as_tool() does not require the agent to have a middleware attribute."""
+
+    class NoMiddlewareAgent(BaseAgent):
+        def run(self, messages: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
+            raise AssertionError("not called")
+
+    agent = NoMiddlewareAgent(name="NoMiddleware")
+    del agent.middleware
+
+    with pytest.warns(DeprecationWarning, match="as_tool"):
+        tool = agent.as_tool()  # ty: ignore[deprecated]
+
+    assert tool.name == "NoMiddleware"
+
+
+async def test_base_agent_legacy_context_providers_and_middleware_are_deprecated() -> None:
+    """BaseAgent keeps storing and running legacy values, with deprecation warnings."""
+
+    class LegacyAgent(BaseAgent):
+        def run(self, messages: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
+            raise AssertionError("not called")
+
+    async def middleware(context: Any, call_next: Any) -> None:
+        await call_next()
+
+    provider = MockContextProvider()
+    with pytest.warns(DeprecationWarning, match="context_providers to BaseAgent"):
+        agent = LegacyAgent(context_providers=[provider])
+    assert agent.context_providers == [provider]
+    assert agent.middleware is None
+
+    session = AgentSession()
+    with pytest.warns(DeprecationWarning, match="_run_after_providers"):
+        await agent._run_after_providers(session=session, context=SessionContext(input_messages=[]))
+    assert provider.after_run_called
+
+    with pytest.warns(DeprecationWarning, match="middleware to BaseAgent"):
+        agent = LegacyAgent(middleware=[middleware])
+    assert agent.middleware == [middleware]
+    assert agent.context_providers == []
+
+    class LayeredLegacyAgent(AgentTelemetryLayer, LegacyAgent):  # type: ignore[misc]  # ty: ignore[incompatible-method-override]
+        pass
+
+    # The warning points at user code, not at the layer __init__ frames in between.
+    with pytest.warns(DeprecationWarning, match="context_providers to BaseAgent") as record:
+        LayeredLegacyAgent(context_providers=[provider])
+    assert record[0].filename == __file__
+
+
+async def test_context_providers_mixin_owns_context_providers_without_warning() -> None:
+    """Agents with ContextProvidersMixin store providers without the BaseAgent deprecation path."""
+
+    class MixinAgent(ContextProvidersMixin, BaseAgent):
+        def run(self, messages: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
+            raise AssertionError("not called")
+
+    provider = MockContextProvider()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        agent = MixinAgent(name="mixin", context_providers=[provider])
+        await agent._run_after_providers(session=AgentSession(), context=SessionContext(input_messages=[]))
+
+    assert agent.context_providers == [provider]
+    assert provider.after_run_called
+
+
 async def test_chat_agent_as_tool_records_the_agent_it_delegates_to(client: SupportsChatGetResponse) -> None:
     """Hosts that refuse some delegates read a private link, and serialization leaves it out."""
     agent = Agent(client=client, name="TestAgent", description="Test agent for as_tool")
@@ -3371,6 +3451,21 @@ async def test_chat_agent_as_tool_propagate_session_no_service_session_id(client
 
     # The child's service_session_id must not leak back to the parent
     assert parent_session.service_session_id is None
+
+
+async def test_chat_agent_as_mcp_server_is_deprecated_without_as_tool_warning(
+    client: SupportsChatGetResponse,
+) -> None:
+    """as_mcp_server() warns about itself, but not about the as_tool() it used internally."""
+    agent = Agent(client=client, name="TestAgent", description="Test agent for MCP")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        agent.as_mcp_server()  # ty: ignore[deprecated]
+
+    messages = [str(warning.message) for warning in caught if issubclass(warning.category, DeprecationWarning)]
+    assert any("as_mcp_server() is deprecated" in message and "next major version" in message for message in messages)
+    assert not any("as_tool() is deprecated" in message for message in messages)
 
 
 async def test_chat_agent_as_mcp_server_basic(client: SupportsChatGetResponse) -> None:

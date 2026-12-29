@@ -9,7 +9,7 @@ from ._agent_hooks import (
     create_agent_hooks_middleware_from_declaration,
     create_agent_hooks_middleware_from_emitter,
 )
-from ._agents import Agent, BaseAgent, RawAgent, SupportsAgentRun
+from ._agents import Agent, BaseAgent, ContextProvidersMixin, RawAgent, SupportsAgentRun
 from ._clients import (
     BaseChatClient,
     BaseEmbeddingClient,
@@ -453,6 +453,7 @@ __all__ = [
     "ComputerSafetyCheck",
     "Content",
     "ContextProvider",
+    "ContextProvidersMixin",
     "ContextWindowCompactionStrategy",
     "ContinuationToken",
     "ConversationSplit",

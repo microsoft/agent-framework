@@ -2244,7 +2244,7 @@ async def test_custom_run_loop_agent_nested_sub_agent_persists_inline() -> None:
     # persists inline even though the outer gate never binds (the custom loop never
     # adopts the claim); the custom outer run's own persistence stays gated
     # fail-closed and is dropped on the outer deny.
-    from agent_framework import AgentSession, BaseAgent, InMemoryHistoryProvider, SessionContext
+    from agent_framework import AgentSession, BaseAgent, ContextProvidersMixin, InMemoryHistoryProvider, SessionContext
     from agent_framework._middleware import AgentMiddlewareLayer
 
     inner_provider = InMemoryHistoryProvider(source_id="inner_history")
@@ -2253,7 +2253,7 @@ async def test_custom_run_loop_agent_nested_sub_agent_persists_inline() -> None:
     sub_agent = Agent(client=MockBaseChatClient(), name="sub", context_providers=[inner_provider])
     sub_tool = sub_agent.as_tool(propagate_session=True)
 
-    class CustomLoopRawAgent(BaseAgent):
+    class CustomLoopRawAgent(ContextProvidersMixin, BaseAgent):
         def run(  # type: ignore[override]
             self,
             messages: Any = None,
