@@ -12025,7 +12025,9 @@ def scripted_client_factory() -> Callable[[list[list[Content]]], SupportsChatGet
         ) -> Any:
             del messages, options, kwargs
             contents = self._next_contents()
-            finish_reason = "tool_calls" if any(item.type == "function_call" for item in contents) else "stop"
+            finish_reason: Literal["tool_calls", "stop"] = (
+                "tool_calls" if any(item.type == "function_call" for item in contents) else "stop"
+            )
             if not stream:
 
                 async def _get() -> ChatResponse:
