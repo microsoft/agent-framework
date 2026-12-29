@@ -4314,9 +4314,6 @@ class MCPTool:
 
 def _resolve_windows_stdio_command(command: str) -> str:
     """Resolve a bare command from fully qualified host PATH entries."""
-    if ntpath.basename(command) != command:
-        return command
-
     directories = [
         directory
         for entry in os.environ.get("PATH", "").split(ntpath.pathsep)
@@ -4613,13 +4610,14 @@ class MCPStdioTool(MCPTool):
         Returns:
             An async context manager for the stdio client transport.
         """
-        if self.command is None:
+        command = self.command
+        if command is None:
             raise RuntimeError(
                 "Internal invariant violated: MCPStdioTool requires `command` to create a framework-owned Client."
             )
 
         args: dict[str, Any] = {
-            "command": self.command,
+            "command": command,
             "args": self.args,
             "env": self.env,
         }
@@ -4632,8 +4630,15 @@ class MCPStdioTool(MCPTool):
         except ModuleNotFoundError as ex:
             raise ModuleNotFoundError("`mcp` is required to use `MCPStdioTool`. Please install `mcp`.") from ex
 
-        if sys.platform == "win32":
-            args["command"] = _resolve_windows_stdio_command(self.command)
+        if sys.platform == "win32" and ntpath.basename(command) == command:
+
+            @asynccontextmanager
+            async def resolved_stdio_client() -> AsyncGenerator[Any, None]:
+                resolved = await asyncio.to_thread(_resolve_windows_stdio_command, command)
+                async with stdio_client(server=StdioServerParameters(**(args | {"command": resolved}))) as streams:
+                    yield streams
+
+            return resolved_stdio_client()
 
         return stdio_client(server=StdioServerParameters(**args))
 

@@ -8594,7 +8594,7 @@ def test_mcp_stdio_tool_get_mcp_client_with_env_and_kwargs(platform: str, comman
         ("shim", ".EXE", r"\\server\share\Second\shim.cmd.EXE"),
     ],
 )
-def test_mcp_stdio_windows_resolves_bare_command_from_host_path(
+async def test_mcp_stdio_windows_resolves_bare_command_from_host_path(
     monkeypatch: pytest.MonkeyPatch, command: str, pathext: str, expected: str
 ) -> None:
     """Resolve Windows names and shims in host PATH order without changing the child configuration."""
@@ -8614,8 +8614,14 @@ def test_mcp_stdio_windows_resolves_bare_command_from_host_path(
             "agent_framework._mcp.os.path.isfile", side_effect=lambda path: ntpath.normcase(path) in files
         ) as is_file,
         patch("mcp.client.stdio.stdio_client") as sdk_stdio,
+        patch("agent_framework._mcp.asyncio.to_thread", wraps=asyncio.to_thread) as to_thread,
     ):
-        tool.get_mcp_client()
+        transport = tool.get_mcp_client()
+        is_file.assert_not_called()
+        sdk_stdio.assert_not_called()
+        async with transport as streams:
+            assert streams is sdk_stdio.return_value.__aenter__.return_value
+        to_thread.assert_awaited_once()
 
     params = sdk_stdio.call_args.kwargs["server"]
     assert params.command == expected
