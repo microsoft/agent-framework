@@ -414,6 +414,30 @@ async def test_stateless_exit_code_propagates() -> None:
     assert result.exit_code == 7
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell -Command exit behavior")
+@pytest.mark.parametrize(
+    ("command", "expected_exit_code"),
+    [
+        ('{native} -c "import sys; sys.exit(5)"', 5),
+        ('{native} -c "import sys; sys.exit(3)" # trailing comment', 3),
+        ("$nativePath = '{native_path}'; & $nativePath -c \"import sys; sys.exit(5)\"", 5),
+        ('{native} -c "import sys; sys.exit(5)"; Write-Output done', 0),
+        ('{native} -c "import sys; sys.exit(5)"; Write-Error failure', 1),
+        ('Write-Error failure; {native} -c "import sys; sys.exit(5)"', 5),
+    ],
+)
+async def test_stateless_powershell_preserves_final_native_exit_code(
+    command: str, expected_exit_code: int
+) -> None:
+    native_command = f'& "{sys.executable}"'
+    native_path = sys.executable.replace("'", "''")
+    tool = LocalShellTool(mode="stateless", approval_mode="never_require", acknowledge_unsafe=True)
+
+    result = await tool.run(command.format(native=native_command, native_path=native_path))
+
+    assert result.exit_code == expected_exit_code
+
+
 async def test_stateless_timeout_kills_long_command() -> None:
     tool = LocalShellTool(mode="stateless", approval_mode="never_require", acknowledge_unsafe=True, timeout=0.5)
     cmd = "Start-Sleep -Seconds 5" if sys.platform == "win32" else "sleep 5"
@@ -686,7 +710,9 @@ async def test_run_stateless_adds_powershell_encoding_preamble() -> None:
 
     assert result.stdout == "ok"
     assert create_proc.await_args is not None
-    assert create_proc.await_args.args[-1].startswith("$OutputEncoding = [Console]::OutputEncoding")
+    command = create_proc.await_args.args[-1]
+    assert command.startswith("$OutputEncoding = [Console]::OutputEncoding")
+    assert "Write-Output hi\nif ($?) {" in command
 
 
 async def test_run_stateless_reader_failure_is_reported_and_cleans_up() -> None:

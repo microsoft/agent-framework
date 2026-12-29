@@ -23,6 +23,47 @@ from ._resolve import is_powershell
 from ._truncate import _validate_output_limit  # pyright: ignore[reportPrivateUsage] - shared limit validation
 from ._types import ShellResult
 
+_POWERSHELL_EXIT_CODE_TRAILER = """if ($?) {
+    exit 0
+} else {
+    # PowerShell -Command maps most non-zero native process codes to 1. Use
+    # $LASTEXITCODE only when the user's final statement resolves to an
+    # external application; otherwise it may be stale from an earlier command.
+    $__af_statements = $MyInvocation.MyCommand.ScriptBlock.Ast.EndBlock.Statements
+    $__af_last_statement = $__af_statements[$__af_statements.Count - 2]
+    if ($__af_last_statement -is [System.Management.Automation.Language.PipelineAst]) {
+        $__af_last_command = $__af_last_statement.PipelineElements[-1]
+        if ($__af_last_command -is [System.Management.Automation.Language.CommandAst]) {
+            $__af_last_command_name = $__af_last_command.GetCommandName()
+            if ($null -eq $__af_last_command_name -and $__af_last_command.CommandElements.Count -gt 0) {
+                $__af_first_element = $__af_last_command.CommandElements[0]
+                if ($__af_first_element -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                    $__af_variable_name = $__af_first_element.VariablePath.UserPath
+                    $__af_dynamic_name = Get-Variable -Name $__af_variable_name -ValueOnly -ErrorAction SilentlyContinue
+                    if ($__af_dynamic_name -is [string]) {
+                        $__af_last_command_name = $__af_dynamic_name
+                    }
+                } elseif ($__af_first_element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                    $__af_last_command_name = $__af_first_element.Value
+                }
+            }
+            if ($null -ne $__af_last_command_name) {
+                $__af_command = Get-Command -Name $__af_last_command_name -ErrorAction SilentlyContinue
+                if ($__af_command -is [System.Management.Automation.AliasInfo]) {
+                    $__af_command = $__af_command.ResolvedCommand
+                }
+                if ($__af_command -is [System.Management.Automation.ApplicationInfo]) {
+                    if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) {
+                        exit $LASTEXITCODE
+                    }
+                }
+            }
+        }
+    }
+    exit 1
+}
+"""
+
 
 def _popen_kwargs_for_group() -> dict[str, object]:
     """Platform-specific process-group isolation so we can kill children too."""
@@ -60,7 +101,12 @@ async def run_stateless(
     # For PowerShell we prepend a UTF-8 encoding preamble so powershell.exe
     # on Windows (cp1252 by default) doesn't mojibake non-ASCII output.
     if is_powershell(argv):
-        command = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + command
+        command = (
+            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            + command
+            + "\n"
+            + _POWERSHELL_EXIT_CODE_TRAILER
+        )
     full_argv = [*argv, command]
     started = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
