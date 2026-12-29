@@ -1,9 +1,12 @@
 # Copyright (c) Microsoft. All rights reserved.
+import logging
 from asyncio import CancelledError
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import pytest
 from a2a.types import Part, Task, TaskState
 from agent_framework import (
     AgentResponseUpdate,
@@ -345,20 +348,31 @@ class TestA2AExecutorExecute:
             assert any(call[1].get("state") == TaskState.TASK_STATE_CANCELED for call in call_args_list)
 
     @mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    @mark.parametrize(
+        "sensitive_data_enabled", [False, True], ids=["sensitive-data-disabled", "sensitive-data-enabled"]
+    )
     async def test_execute_reports_generic_message_on_failure(
         self,
         stream: bool,
+        sensitive_data_enabled: bool,
         mock_agent: MagicMock,
         mock_request_context: MagicMock,
         mock_event_queue: MagicMock,
         mock_task: Task,
         mock_task_updater: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         executor = A2AExecutor(agent=mock_agent, stream=stream)
         mock_request_context.current_task = mock_task
         mock_request_context.message = MagicMock()
         run_mock = MagicMock if stream else AsyncMock
-        mock_agent.run = run_mock(side_effect=RuntimeError("Test execution error"))
+        mock_agent.run = run_mock(side_effect=RuntimeError("secret detail"))
+        monkeypatch.setattr(
+            "agent_framework_a2a._a2a_executor.OBSERVABILITY_SETTINGS",
+            SimpleNamespace(SENSITIVE_DATA_ENABLED=sensitive_data_enabled),
+        )
+        caplog.set_level(logging.ERROR)
 
         with patch("agent_framework_a2a._a2a_executor.TaskUpdater", return_value=mock_task_updater):
             await executor.execute(mock_request_context, mock_event_queue)
@@ -370,6 +384,11 @@ class TestA2AExecutorExecute:
             state=TaskState.TASK_STATE_FAILED,
             message=mock_task_updater.new_agent_message.return_value,
         )
+        error_record = next(record for record in caplog.records if record.name == "agent_framework.a2a")
+        assert f"task_id={mock_task.id}" in error_record.message
+        assert "error_type=RuntimeError" in error_record.message
+        assert ("secret detail" in caplog.text) is sensitive_data_enabled
+        assert (error_record.exc_info is not None) is sensitive_data_enabled
 
     async def test_execute_processes_multiple_response_messages(
         self,
