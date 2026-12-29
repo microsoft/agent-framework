@@ -68,6 +68,31 @@ Explicit `Cookie` request headers remain supported. Response `Set-Cookie` header
 remain available in `HttpRequestResult.headers`; disabling persistence does not redact
 the response.
 
+## HTTP request allowlist
+
+For workflows that make credentialed requests to known endpoints, set
+`allowed_requests` in trusted application code:
+
+```python
+from agent_framework.declarative import DefaultHttpRequestHandler, WorkflowFactory
+
+handler = DefaultHttpRequestHandler(
+    allowed_requests=[("GET", "https://api.example.com/catalog/list")],
+)
+factory = WorkflowFactory(http_request_handler=handler)
+```
+
+The allowlist matches HTTP methods and exact outbound URLs, including any query
+parameters supplied by the workflow. The handler rejects nonmatching requests
+before calling `client_provider`. It also rejects `Host` overrides and client
+defaults that add query parameters, and does not follow redirects. An empty
+allowlist denies every request; omitting it leaves existing behavior unchanged.
+
+Only allowlist URLs whose routes you have verified at the destination. URL
+normalization does not predict how proxies or servers route requests. Use
+credentials scoped to the intended operations and preserve the approved
+destination in any custom client configuration.
+
 ## HTTP response body limits
 
 `DefaultHttpRequestHandler` limits response bodies to **10 MiB** by default.
