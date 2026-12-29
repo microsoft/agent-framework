@@ -58,8 +58,16 @@ _POWERSHELL_EXIT_CODE_TRAILER = """if ($?) {
                 $__af_first_element = $__af_last_command.CommandElements[0]
                 if ($__af_first_element -is [System.Management.Automation.Language.VariableExpressionAst]) {
                     $__af_path = $__af_first_element.VariablePath
-                    if ($__af_path.IsVariable -or $__af_path.DriveName -eq 'env') {
+                    if ($__af_path.DriveName -eq 'env') {
+                        $__af_name = [Environment]::GetEnvironmentVariable(
+                            $__af_path.UserPath.Substring($__af_path.DriveName.Length + 1)
+                        )
+                    } elseif ($__af_path.IsVariable) {
                         $__af_name = $ExecutionContext.SessionState.PSVariable.GetValue($__af_path.UserPath)
+                    } else {
+                        $__af_name = $null
+                    }
+                    if ($__af_name -is [string]) {
                         $__af_last_command_name = $__af_name
                     }
                 } elseif (
@@ -76,11 +84,16 @@ _POWERSHELL_EXIT_CODE_TRAILER = """if ($?) {
                             break
                         }
                         $__af_path = $__af_expression.VariablePath
-                        if (!$__af_path.IsVariable -and $__af_path.DriveName -ne 'env') {
+                        if ($__af_path.DriveName -eq 'env') {
+                            $__af_value = [Environment]::GetEnvironmentVariable(
+                                $__af_path.UserPath.Substring($__af_path.DriveName.Length + 1)
+                            )
+                        } elseif ($__af_path.IsVariable) {
+                            $__af_value = $ExecutionContext.SessionState.PSVariable.GetValue($__af_path.UserPath)
+                        } else {
                             $__af_text = $null
                             break
                         }
-                        $__af_value = $ExecutionContext.SessionState.PSVariable.GetValue($__af_path.UserPath)
                         if ($__af_value -isnot [string]) {
                             $__af_text = $null
                             break
