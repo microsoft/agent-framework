@@ -1189,7 +1189,10 @@ class TestAllPassedSubResults:
 # ---------------------------------------------------------------------------
 
 
-def _rubric_results(*scores_per_item: list[EvalScoreResult]) -> EvalResults:
+def _rubric_results(
+    *scores_per_item: list[EvalScoreResult],
+    sub_results: dict[str, EvalResults] | None = None,
+) -> EvalResults:
     items = [
         EvalItemResult(item_id=f"item-{i}", status="pass", scores=scores) for i, scores in enumerate(scores_per_item)
     ]
@@ -1199,6 +1202,7 @@ def _rubric_results(*scores_per_item: list[EvalScoreResult]) -> EvalResults:
         run_id="run1",
         result_counts={"passed": len(items), "failed": 0, "errored": 0, "total": len(items)},
         items=items,
+        sub_results=sub_results,
     )
 
 
@@ -1265,6 +1269,68 @@ class TestRubricAssertions:
         )
         with pytest.raises(EvalNotPassedError, match="not applicable"):
             results.assert_dimension_score_at_least("clarity", 3, evaluator="policy", require_applicable=True)
+
+    def test_require_applicable_raises_when_results_tree_has_no_items(self) -> None:
+        results = _rubric_results()
+
+        error: EvalNotPassedError | None = None
+        try:
+            results.assert_dimension_score_at_least(
+                "clarity",
+                3,
+                require_applicable=True,
+                msg="Custom empty-results message",
+            )
+        except EvalNotPassedError as exc:
+            error = exc
+
+        assert error is not None, f"Expected EvalNotPassedError for an empty root; got {error!r}"
+        assert str(error) == "Custom empty-results message"
+
+    def test_require_applicable_raises_when_nested_results_tree_has_no_items(self) -> None:
+        results = _rubric_results(
+            sub_results={
+                "first": _rubric_results(),
+                "second": _rubric_results(sub_results={"nested": _rubric_results()}),
+            },
+        )
+
+        error: EvalNotPassedError | None = None
+        try:
+            results.assert_dimension_score_at_least("clarity", 3, require_applicable=True)
+        except EvalNotPassedError as exc:
+            error = exc
+
+        assert error is not None, f"Expected EvalNotPassedError for an empty nested tree; got {error!r}"
+        assert "No items" in str(error)
+
+    def test_require_applicable_accepts_item_in_nested_results(self) -> None:
+        results = _rubric_results(
+            sub_results={
+                "nested": _rubric_results(
+                    [
+                        EvalScoreResult(
+                            name="policy",
+                            score=0.9,
+                            dimensions=[RubricScore(id="clarity", score=4, applicable=True, weight=1, reason="")],
+                        )
+                    ],
+                ),
+            },
+        )
+
+        results.assert_dimension_score_at_least("clarity", 3, require_applicable=True)
+
+    def test_empty_results_still_passes_by_default(self) -> None:
+        results = _rubric_results()
+
+        raised = False
+        try:
+            results.assert_dimension_score_at_least("clarity", 3)
+        except EvalNotPassedError:
+            raised = True
+
+        assert not raised, "Default mode should continue to pass on empty results"
 
     def test_evaluator_filter_isolates_offenders(self) -> None:
         results = _rubric_results(

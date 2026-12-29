@@ -586,13 +586,17 @@ class EvalResults:
             msg: Optional custom failure message.
 
         Raises:
-            EvalNotPassedError: When the dimension fails the threshold.
+            EvalNotPassedError: When the dimension fails the threshold, or
+                ``require_applicable`` is ``True`` and the results tree has no items.
         """
         offenders: list[str] = []
         missing_items: list[str] = []
+        has_items = False
 
         def _check(results: EvalResults) -> None:
+            nonlocal has_items
             for item in results.items:
+                has_items = True
                 found_applicable = False
                 for score in item.scores:
                     if evaluator is not None and score.name != evaluator:
@@ -616,6 +620,10 @@ class EvalResults:
                 _check(sub)
 
         _check(self)
+        if require_applicable and not has_items:
+            detail = msg if msg is not None else "No items found in evaluation results."
+            raise EvalNotPassedError(detail)
+
         problems: list[str] = []
         if offenders:
             problems.append(
