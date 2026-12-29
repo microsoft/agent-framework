@@ -10195,7 +10195,7 @@ async def test_connect_sets_logging_level_when_logger_level_is_set():
 
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         args=["arg1"],
         load_tools=False,
         load_prompts=False,
@@ -10222,7 +10222,7 @@ async def test_connect_does_not_set_logging_level_when_logger_level_is_notset():
 
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         args=["arg1"],
         load_tools=False,
         load_prompts=False,
@@ -10280,7 +10280,7 @@ async def test_connect_handles_session_set_logging_level_exception(
 async def test_connect_does_not_use_legacy_logging_method_for_modern_server() -> None:
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         load_tools=False,
         load_prompts=False,
     )
