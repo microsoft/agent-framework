@@ -394,6 +394,29 @@ agent = Agent(
 )
 ```
 
+### Delegated Agents
+
+When an agent with `SecureAgentConfig` runs inside a FIDES-tracked tool call
+of another agent, for example through `Agent.as_tool()`, FIDES links the two
+security contexts:
+
+- The delegated agent starts with the label of the invocation that called it.
+  If the calling context is UNTRUSTED or PRIVATE, the delegated agent's own
+  tools are checked against that label.
+- The result of the delegating tool combines the delegated agent's final
+  context label. Integrity and confidentiality that the delegated agent picked
+  up cannot be lost on the way back.
+
+When `propagate_session=True` and both agents use the same `source_id`, they
+already share one FIDES scope, so no extra linking is applied. In that case the
+delegated agent is checked against the shared context label only, not against
+labels of the delegating call's arguments. Do not add such a delegating tool to
+`allow_untrusted_tools`, or give the agents distinct `source_id` values. Delegated
+agents that use the label tracking middleware without `SecureAgentConfig`, and
+background agents whose results are retrieved by a later tool call, are not
+linked. Declare `confidentiality` and `source_integrity` on the delegating
+tool's `additional_properties` when those paths must carry labels.
+
 ### 3. Per-Item Embedded Labels
 
 For tools that return mixed-trust data (e.g., emails from both internal and external sources), you can embed security labels on individual items using `additional_properties.security_label`:

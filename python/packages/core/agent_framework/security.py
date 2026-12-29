@@ -143,6 +143,8 @@ _SECURITY_MATERIALIZED_AUTHORITY_CONTEXT_KEY = "_agent_framework_core_security_m
 _SECURITY_RESOLVED_AUTHORITY_CONTEXT_KEY = "_agent_framework_core_security_resolved_authority"
 _SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY = "_agent_framework_core_security_result_fallback_label"
 _SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY = "_agent_framework_core_security_nested_result_restriction"
+_SECURITY_INVOCATION_OPEN_CONTEXT_KEY = "_agent_framework_core_security_invocation_open"
+_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY = "_agent_framework_core_security_delegated_scopes"
 _MCP_IFC_POLICY_SNAPSHOTS_CONTEXT_KEY = "_agent_framework_core_mcp_ifc_policy_snapshots"
 _TOOL_POLICY_ACCEPTS_UNTRUSTED_KEY = "accepts_untrusted"
 _TOOL_POLICY_CONFIDENTIALITY_KEY = "confidentiality"
@@ -1881,6 +1883,10 @@ class _SecurityScope:
         """Return the owner identity for variables in this scope."""
         return self._scope_id
 
+    def shares_state_with(self, other: _SecurityScope) -> bool:
+        """Return whether both scopes are backed by the same state object."""
+        return self._state is other._state
+
     @property
     def durable(self) -> bool:
         """Return whether this scope is stored in an AgentSession."""
@@ -2895,7 +2901,9 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
             context.metadata["argument_label"] = argument_label
             context.metadata[_SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY] = fallback_label
             context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
+            context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             context.metadata["effective_invocation_label"] = combine_labels(context_label, argument_label)
+            context.metadata[_SECURITY_INVOCATION_OPEN_CONTEXT_KEY] = True
 
             materialization_token = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.set((
                 context,
@@ -2914,6 +2922,8 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
                 return
             self._label_result(context, function_name, fallback_label, standing_guidance_snapshot)
         finally:
+            context.metadata.pop(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY, None)
+            context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             if materialization_token is not None:
                 _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.reset(materialization_token)
             _current_context.reset(context_token)
@@ -2949,6 +2959,13 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
         nested_restriction = context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
         if isinstance(nested_restriction, ContentLabel):
             fallback_label = combine_labels(fallback_label, nested_restriction)
+        # A delegated agent's answer derives from everything in its security context.
+        delegated_scopes = context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
+        if isinstance(delegated_scopes, list):
+            fallback_label = combine_labels(
+                fallback_label,
+                *(scope.context_label for scope in cast(list[_SecurityScope], delegated_scopes)),
+            )
 
         standing_guidance_items = self._standing_guidance_items(standing_guidance, fallback_label)
 
@@ -4896,6 +4913,9 @@ class SecureAgentConfig(ContextProvider):
                 *input_labels,
             )
         _clear_replay_state_covered_markers(context.input_messages, source_id=self.source_id)
+        delegating_label = _link_delegated_security_scope(scope)
+        if delegating_label is not None:
+            scope.context_label = combine_labels(scope.context_label, delegating_label)
         middleware: list[MiddlewareTypes] = [*self._middleware_for_scope(scope)]
 
         @function_middleware
@@ -6078,6 +6098,31 @@ def _validated_principal_restriction(label: ContentLabel) -> ContentLabel | None
         confidentiality=ConfidentialityLabel.USER_IDENTITY,
         metadata={PRINCIPAL_METADATA_KEY: _principal_list(principals)},
     )
+
+
+def _link_delegated_security_scope(scope: _SecurityScope) -> ContentLabel | None:
+    """Link an agent run started inside an open FIDES tool invocation to that invocation.
+
+    The outer invocation combines the linked scope's final context label into its
+    result label. Returns the outer invocation label the nested run must inherit, or
+    ``None`` when no distinct outer invocation is open (including a shared scope).
+    """
+    outer_context = _current_context.get()
+    outer_middleware = _current_middleware.get()
+    if outer_context is None or outer_middleware is None:
+        return None
+    if outer_context.metadata.get(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY) is not True:
+        return None
+    if outer_middleware._scope.shares_state_with(scope):  # pyright: ignore[reportPrivateUsage]
+        return None
+    linked = outer_context.metadata.setdefault(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, [])
+    if not isinstance(linked, list):
+        return None
+    linked_scopes = cast(list[_SecurityScope], linked)
+    if not any(existing.shares_state_with(scope) for existing in linked_scopes):
+        linked_scopes.append(scope)
+    outer_label = outer_context.metadata.get("effective_invocation_label")
+    return outer_label if isinstance(outer_label, ContentLabel) else None
 
 
 def _record_nested_mcp_principal_restriction(
