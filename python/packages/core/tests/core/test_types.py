@@ -2948,6 +2948,36 @@ def test_text_content_add_does_not_offset_replacement_annotations() -> None:
     }
 
 
+def test_text_content_add_does_not_offset_non_text_or_invalid_regions() -> None:
+    regions: list[Any] = [
+        {"type": "other_span", "start_index": 0, "end_index": 4},
+        {"type": "text_span", "start_index": -1, "end_index": 2},
+        {"type": "text_span", "start_index": 4, "end_index": 3},
+        {"type": "text_span", "start_index": False, "end_index": True},
+        {"type": "text_span", "start_index": 0.5, "end_index": 2.5},
+    ]
+    left = Content.from_text("Rome; ")
+    right = Content.from_text(
+        "Oslo",
+        annotations=cast(
+            Any,
+            [
+                {
+                    "type": "citation",
+                    "title": "malformed spans",
+                    "annotated_regions_coordinate_space": "content",
+                    "annotated_regions": regions,
+                }
+            ],
+        ),
+    )
+
+    combined = left + right
+
+    assert combined.annotations is not None
+    assert combined.annotations[0]["annotated_regions"] == regions
+
+
 def test_streaming_text_annotations_keep_accumulated_content_coordinates() -> None:
     right_chunk = Content.from_text(
         "Python",
@@ -2959,12 +2989,10 @@ def test_streaming_text_annotations_keep_accumulated_content_coordinates() -> No
             }
         ],
     )
-    response = ChatResponse.from_updates(
-        [
-            ChatResponseUpdate(contents=[Content.from_text("See ")]),
-            ChatResponseUpdate(contents=[right_chunk]),
-        ]
-    )
+    response = ChatResponse.from_updates([
+        ChatResponseUpdate(contents=[Content.from_text("See ")]),
+        ChatResponseUpdate(contents=[right_chunk]),
+    ])
     combined = response.messages[0].contents[0]
 
     assert combined.text == "See Python"
