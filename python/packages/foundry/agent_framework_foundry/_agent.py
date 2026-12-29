@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypedDict, cast
 
 from agent_framework import (
     AgentMiddlewareLayer,
+    AgentResponse,
     AgentResponseUpdate,
     AgentSession,
     ChatAndFunctionMiddlewareTypes,
@@ -38,6 +39,7 @@ from agent_framework_openai._chat_client import OpenAIChatOptions, RawOpenAIChat
 from azure.ai.projects.aio import AIProjectClient
 from azure.core.credentials import TokenCredential
 from azure.core.credentials_async import AsyncTokenCredential
+from pydantic import BaseModel
 
 from agent_framework_foundry._oauth_helpers import parse_oauth_consent_output_items, try_parse_oauth_consent_event
 
@@ -591,14 +593,72 @@ class _FoundryAgentChatClient(
         *,
         response_format: Any | None = None,
     ) -> ChatResponse[Any]:
-        """Do not parse filtered output when aggregating the function-invocation stream."""
+        """Retain SDK-parsed values and do not parse filtered output during aggregation."""
         final_finish_reason = next(
             (update.finish_reason for update in reversed(updates) if update.finish_reason is not None),
             None,
         )
+        pydantic_response_format = (
+            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
+        )
+        parsed_response = None
         if final_finish_reason == "content_filter":
             response_format = None
-        return super()._finalize_function_invocation_updates(updates, response_format=response_format)
+        elif pydantic_response_format is not None:
+            try:
+                parsed_response = self._parse_terminal_response_from_updates(updates, pydantic_response_format)
+            except Exception as ex:
+                self._handle_request_error(ex)
+            if parsed_response is not None and parsed_response.output_parsed is None:
+                response_format = None
+
+        response = super()._finalize_function_invocation_updates(
+            updates,
+            response_format=cast("type[BaseModel] | Mapping[str, Any] | None", response_format),
+        )
+        if (
+            parsed_response is not None
+            and parsed_response.output_parsed is not None
+            and pydantic_response_format is not None
+        ):
+            response = self._retain_parsed_response_value(response, parsed_response, pydantic_response_format)
+        return response
+
+    @override
+    def _finalize_agent_response_updates(
+        self,
+        updates: Sequence[AgentResponseUpdate],
+        *,
+        response_format: Any | None = None,
+    ) -> AgentResponse[Any]:
+        """Retain the SDK-parsed model when ``Agent.run`` aggregates streamed responses."""
+        pydantic_response_format = (
+            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
+        )
+        if pydantic_response_format is not None:
+            chat_updates = [
+                update.raw_representation
+                for update in updates
+                if isinstance(update.raw_representation, ChatResponseUpdate)
+            ]
+            try:
+                parsed_response = self._parse_terminal_response_from_updates(
+                    chat_updates,
+                    pydantic_response_format,
+                )
+            except Exception as ex:
+                self._handle_request_error(ex)
+            if parsed_response is not None and parsed_response.output_parsed is not None:
+                return AgentResponse.from_updates(
+                    updates,
+                    output_format_type=None,
+                    value=parsed_response.output_parsed,
+                )
+
+        return super()._finalize_agent_response_updates(
+            updates,
+            response_format=cast("type[BaseModel] | Mapping[str, Any] | None", response_format),
+        )
 
     def __init__(
         self,

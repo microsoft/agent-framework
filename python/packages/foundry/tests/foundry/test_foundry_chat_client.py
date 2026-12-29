@@ -968,6 +968,39 @@ def test_filtered_function_invocation_response_skips_structured_parse() -> None:
     assert value is None
 
 
+def test_function_invocation_response_retains_sdk_parsed_value() -> None:
+    """Keep the SDK-selected model instead of parsing concatenated output text."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    parsed_response = MagicMock(output_parsed=expected)
+
+    with patch.object(client, "_parse_terminal_response_from_updates", return_value=parsed_response):
+        response = client._finalize_function_invocation_updates(
+            [
+                ChatResponseUpdate(
+                    contents=[Content.from_text(expected.model_dump_json())],
+                    message_id="same-message",
+                ),
+                ChatResponseUpdate(
+                    contents=[Content.from_text(OutputStruct(location="Paris").model_dump_json())],
+                    message_id="same-message",
+                    finish_reason="stop",
+                ),
+            ],
+            response_format=OutputStruct,
+        )
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, f"expected SDK-parsed value {expected!r}; got {actual_value!r} ({actual_error!r})"
+
+
 def test_function_invocation_uses_final_non_null_finish_reason() -> None:
     """A later successful model turn retains structured parsing after a filtered tool turn."""
     project_client = MagicMock()
