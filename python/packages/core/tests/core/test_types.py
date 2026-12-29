@@ -2904,7 +2904,7 @@ def test_text_content_add_offsets_right_content_coordinate_annotations() -> None
                 "type": "citation",
                 "title": "source",
                 "annotated_regions_coordinate_space": "source",
-                "annotated_regions": [{"type": "text_span", "start_index": 20, "end_index": 24}],
+                "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
             },
         ],
     )
@@ -2917,7 +2917,7 @@ def test_text_content_add_offsets_right_content_coordinate_annotations() -> None
     assert spans["left"] == {"type": "text_span", "start_index": 1, "end_index": 3}
     assert spans["default-local"] == {"type": "text_span", "start_index": 6, "end_index": 10}
     assert spans["explicit-local"] == {"type": "text_span", "start_index": 6, "end_index": 10}
-    assert spans["source"] == {"type": "text_span", "start_index": 20, "end_index": 24}
+    assert spans["source"] == {"type": "text_span", "start_index": 0, "end_index": 4}
     assert combined.text[spans["default-local"]["start_index"] : spans["default-local"]["end_index"]] == "Oslo"
     assert right.annotations is not None
     assert right.annotations[0]["annotated_regions"][0]["start_index"] == 0
