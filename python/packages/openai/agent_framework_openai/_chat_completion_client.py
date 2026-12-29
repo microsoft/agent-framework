@@ -46,6 +46,7 @@ from agent_framework._types import (
 from agent_framework.exceptions import (
     ChatClientException,
     ChatClientInvalidRequestException,
+    ResponseInvalidatedException,
 )
 from agent_framework.observability import ChatTelemetryLayer
 from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
@@ -99,6 +100,12 @@ if TYPE_CHECKING:
     AzureCredentialTypes = TokenCredential | AsyncTokenCredential
 
 logger = logging.getLogger("agent_framework.openai")
+
+# OpenAI defines ``content_filter`` as omitted content, so no call in that choice is known to be complete.
+_CONTENT_FILTER_INVALIDATION_MESSAGE = (
+    "OpenAI invalidated partial response output because a content filter stopped the choice; "
+    "local function calls must not execute."
+)
 
 _MODEL_OUTPUT_KIND_KEY = "model_output_kind"
 _MODEL_OUTPUT_REFUSAL = "refusal"
@@ -666,6 +673,7 @@ class RawOpenAIChatCompletionClient(
             async def _stream() -> AsyncIterable[ChatResponseUpdate]:
                 client = self.client
                 tool_call_identities: dict[tuple[int, int], tuple[str, str]] = {}
+                local_call_choices: set[int | None] = set()
                 if self._FEATURE_USAGE_INDEX is not None:
                     mark_feature_used(self._FEATURE_USAGE_INDEX)
                 request_options = dict(options_dict)
@@ -689,6 +697,8 @@ class RawOpenAIChatCompletionClient(
                                     continue
                                 choice_index = content.additional_properties.get("tool_call_choice_index")
                                 tool_index = content.additional_properties.get("tool_call_index")
+                                if not content.informational_only and not content.hosted:
+                                    local_call_choices.add(choice_index if isinstance(choice_index, int) else None)
                                 if not isinstance(choice_index, int) or not isinstance(tool_index, int):
                                     continue
                                 index_key = (choice_index, tool_index)
@@ -701,7 +711,14 @@ class RawOpenAIChatCompletionClient(
                                 tool_call_identities[index_key] = (occurrence_id, provider_call_id)
                                 content.id = occurrence_id
                                 content.call_id = provider_call_id
+                            for choice in chunk.choices:
+                                if choice.finish_reason == "content_filter" and (
+                                    choice.index in local_call_choices or None in local_call_choices
+                                ):
+                                    raise ResponseInvalidatedException(_CONTENT_FILTER_INVALIDATION_MESSAGE)
                             yield update
+                except ResponseInvalidatedException:
+                    raise
                 except BadRequestError as ex:
                     if ex.code == "content_filter":
                         raise OpenAIContentFilterException(
@@ -738,6 +755,8 @@ class RawOpenAIChatCompletionClient(
                 return self._parse_response_from_openai(
                     await client.chat.completions.create(stream=False, **request_options), options
                 )
+            except ResponseInvalidatedException:
+                raise
             except BadRequestError as ex:
                 if ex.code == "content_filter":
                     raise OpenAIContentFilterException(
@@ -930,6 +949,11 @@ class RawOpenAIChatCompletionClient(
                 contents.append(Content.from_text_reasoning(protected_data=json.dumps(reasoning_details)))
             if self.response_parser is not None:
                 contents = list(self.response_parser(choice.message, contents))
+            if choice.finish_reason == "content_filter" and any(
+                content.type == "function_call" and not content.informational_only and not content.hosted
+                for content in contents
+            ):
+                raise ResponseInvalidatedException(_CONTENT_FILTER_INVALIDATION_MESSAGE)
             messages.append(Message(role="assistant", contents=contents))
         return ChatResponse(
             response_id=response.id,

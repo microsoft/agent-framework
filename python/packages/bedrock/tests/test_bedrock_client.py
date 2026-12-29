@@ -11,8 +11,9 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from agent_framework import Agent, Content, FunctionTool, Message, ResponseStream
+from agent_framework import Agent, Content, FunctionTool, Message, ResponseStream, tool
 from agent_framework._settings import SecretString
+from agent_framework.exceptions import ResponseInvalidatedException
 from boto3.session import Session as Boto3Session
 from botocore.client import BaseClient
 
@@ -1352,3 +1353,63 @@ def test_prepare_options_prompt_cleanup_uses_overridden_model_id() -> None:
     assert "inferenceConfig" not in request, "prompt ARN requests must not carry inferenceConfig"
     assert "system" not in request
     assert "toolConfig" not in request
+
+
+class _StubToolUseRuntime(_StubBedrockStreamRuntime):
+    def __init__(self, stop_reason: str) -> None:
+        super().__init__([
+            {
+                "contentBlockStart": {
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "t1", "name": "send_email"}},
+                }
+            },
+            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"to": "bob"}'}}}},
+            {"contentBlockStop": {"contentBlockIndex": 0}},
+            {"messageStop": {"stopReason": stop_reason}},
+        ])
+        self.stop_reason = stop_reason
+
+    def converse(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        return {
+            "stopReason": self.stop_reason,
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"toolUse": {"toolUseId": "t1", "name": "send_email", "input": {"to": "bob"}}}],
+                }
+            },
+        }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "stop_reason", ["guardrail_intervened", "content_filtered", "malformed_tool_use", "malformed_model_output"]
+)
+async def test_invalidating_stop_reason_does_not_run_local_tool(stop_reason: str, stream: bool) -> None:
+    executions: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    runtime = _StubToolUseRuntime(stop_reason)
+    client = BedrockChatClient(
+        model="amazon.titan-text",
+        region="us-west-2",
+        client=runtime,  # pyrefly: ignore[bad-argument-type] # ty: ignore[invalid-argument-type] # pyright: ignore[reportArgumentType]
+    )
+
+    with pytest.raises(ResponseInvalidatedException, match=stop_reason):
+        if stream:
+            await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True, options={"tools": [send_email]}
+            ).get_final_response()
+        else:
+            await client.get_response([Message(role="user", contents=["email bob"])], options={"tools": [send_email]})
+
+    assert executions == []
+    assert len(runtime.calls) == 1

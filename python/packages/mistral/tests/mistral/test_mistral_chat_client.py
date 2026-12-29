@@ -18,6 +18,7 @@ from agent_framework.exceptions import (
     ChatClientInvalidAuthException,
     ChatClientInvalidRequestException,
     ChatClientInvalidResponseException,
+    ResponseInvalidatedException,
 )
 from mistralai.client import Mistral
 from mistralai.client.models import AssistantMessage, ThinkChunk
@@ -1452,3 +1453,33 @@ async def test_mistral_chat_integration_agent_with_tool() -> None:
         assert "pineapple" in result.text.lower()
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_error_finish_reason_does_not_run_local_tool_call(stream: bool) -> None:
+    executions: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    call = tool_call_payload("send_email", '{"to": "bob"}', call_id="call1", index=0)
+    if stream:
+        client, server = make_client(
+            stream_response(make_chunk_payload(tool_calls=[call]), make_chunk_payload(finish_reason="error"))
+        )
+    else:
+        client, server = make_client(json_response(make_response_payload(tool_calls=[call], finish_reason="error")))
+
+    with pytest.raises(ResponseInvalidatedException, match="'error'"):
+        if stream:
+            await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True, options={"tools": [send_email]}
+            ).get_final_response()
+        else:
+            await client.get_response([Message(role="user", contents=["email bob"])], options={"tools": [send_email]})
+
+    assert executions == []
+    assert len(server.requests) == 1
