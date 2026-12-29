@@ -653,7 +653,7 @@ def _tool_call_update(call_id: str, location: str) -> list[ChatResponseUpdate]:
 async def test_secure_agent_reuses_live_compaction_summaries(
     chat_client_base: MockBaseChatClient, stream: bool, mode: str, tmp_path: Path
 ) -> None:
-    """Keep live summaries usable across model calls; reloaded per-call summaries stop the run."""
+    """Keep live summaries usable across model calls, including with per-call history persistence."""
     history = FileHistoryProvider(storage_path=tmp_path) if mode == "per_call_file" else InMemoryHistoryProvider()
     security = SecureAgentConfig(
         message_labeler=lambda _source, _message: ContentLabel(confidentiality=ConfidentialityLabel.PRIVATE)
@@ -709,13 +709,6 @@ async def test_secure_agent_reuses_live_compaction_summaries(
                 return await agent.run("Current question", session=session, stream=True).get_final_response()
             return await agent.run("Current question", session=session)
 
-        if mode == "per_call_file":
-            # Per-call persistence reloads the summary as a new object; FIDES cannot verify it in-run.
-            with pytest.raises(ValueError, match="without verified input labels"):
-                await run()
-            assert executed == ["Paris"]
-            assert model.call_count == 1
-            return
         response = await run()
 
     assert response.messages[-1].text == "Done"

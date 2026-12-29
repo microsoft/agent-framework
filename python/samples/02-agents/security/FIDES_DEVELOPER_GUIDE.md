@@ -307,16 +307,6 @@ checks remain independent.
   an agent- or client-level `compaction_strategy`. FIDES does not trust a summary
   it did not see created: a summary loaded from storage, or one whose inputs
   were not recorded, stops the run.
-- **Limitation:** an agent- or client-level `compaction_strategy` that creates
-  summaries during the tool loop cannot be combined with
-  `require_per_service_call_history_persistence=True` and a loading
-  `HistoryProvider`. Per-call persistence saves the request and reloads it
-  before the next model call, so the summary returns as a new message that FIDES
-  cannot verify. The run stops with
-  `ValueError: Cannot use a compacted message without verified input labels.`
-  To keep in-run summarization, disable per-call history persistence. A
-  `CompactionProvider` works with per-call persistence but compacts only the
-  first model call, because later calls reload the original history.
 - Do not combine session-managed history with caller-supplied full-transcript
   replay unless the history provider explicitly preserves FIDES provenance.
 - Messages from non-history context providers are not automatically folded into
