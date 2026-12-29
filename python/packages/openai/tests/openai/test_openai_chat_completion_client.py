@@ -26,7 +26,7 @@ from agent_framework import (
 )
 from agent_framework._telemetry import FeatureIndex as CoreFeatureIndex
 from agent_framework._telemetry import mark_feature_used
-from agent_framework.exceptions import ChatClientException, SettingNotFoundError
+from agent_framework.exceptions import ChatClientException, ResponseInvalidatedException, SettingNotFoundError
 from openai import BadRequestError
 from openai.types.chat.chat_completion import ChatCompletion, Choice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
@@ -3698,3 +3698,120 @@ def test_response_parser_can_expand_chunked_content(openai_unit_test_env: dict[s
 
 
 # endregion
+
+
+def _tool_call_completion(finish_reason: str) -> ChatCompletion:
+    return ChatCompletion.model_validate({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "created": 1234567890,
+        "model": "test-model",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": finish_reason,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "send_email", "arguments": '{"to": "bob"}'},
+                        }
+                    ],
+                },
+            }
+        ],
+    })
+
+
+def _tool_call_chunks(finish_reason: str) -> list[Any]:
+    from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
+
+    def make_chunk(delta: dict[str, Any], chunk_finish_reason: str | None = None) -> ChatCompletionChunk:
+        return ChatCompletionChunk.model_validate({
+            "id": "chatcmpl-stream-tool",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": chunk_finish_reason}],
+        })
+
+    return [
+        make_chunk({
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "send_email", "arguments": '{"to": "bob"}'},
+                }
+            ],
+        }),
+        make_chunk({}, finish_reason),
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_content_filtered_tool_call_does_not_run(openai_unit_test_env: dict[str, str], stream: bool) -> None:
+    """A content_filter finish omits content, so tool calls from that choice must not run."""
+    executions: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    client = OpenAIChatCompletionClient()
+
+    async def create(**kwargs: Any) -> Any:
+        if kwargs.get("stream"):
+            return _FakeAsyncStream(_tool_call_chunks("content_filter"))
+        return _tool_call_completion("content_filter")
+
+    with (
+        patch.object(client.client.chat.completions, "create", side_effect=create) as create_mock,
+        pytest.raises(ResponseInvalidatedException, match="content filter"),
+    ):
+        if stream:
+            await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True, options={"tools": [send_email]}
+            ).get_final_response()
+        else:
+            await client.get_response([Message(role="user", contents=["email bob"])], options={"tools": [send_email]})
+
+    assert executions == []
+    assert create_mock.call_count == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_content_filter_does_not_invalidate_hosted_tool_call(
+    openai_unit_test_env: dict[str, str], stream: bool
+) -> None:
+    """A response_parser can mark calls as hosted; core never runs them locally, so the filter guard ignores them."""
+
+    def mark_hosted(_: Any, contents: list[Content]) -> list[Content]:
+        for content in contents:
+            if content.type == "function_call":
+                content.hosted = True
+        return list(contents)
+
+    client = OpenAIChatCompletionClient(response_parser=mark_hosted)
+
+    async def create(**kwargs: Any) -> Any:
+        if kwargs.get("stream"):
+            return _FakeAsyncStream(_tool_call_chunks("content_filter"))
+        return _tool_call_completion("content_filter")
+
+    with patch.object(client.client.chat.completions, "create", side_effect=create):
+        if stream:
+            response = await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True
+            ).get_final_response()
+        else:
+            response = await client.get_response([Message(role="user", contents=["email bob"])])
+
+    assert response.finish_reason == "content_filter"
