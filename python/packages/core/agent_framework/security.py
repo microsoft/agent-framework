@@ -149,6 +149,17 @@ _TOOL_POLICY_CONFIDENTIALITY_KEY = "confidentiality"
 _TOOL_POLICY_MAX_ALLOWED_CONFIDENTIALITY_KEY = "max_allowed_confidentiality"
 _TOOL_POLICY_SOURCE_INTEGRITY_KEY = "source_integrity"
 _MAX_REPLAY_CONTENT_DEPTH = 32
+# Tool and hosted-tool results carry external data, so replay never trusts them because of the message role.
+_REPLAY_RESULT_CONTENT_TYPES = frozenset({
+    "function_result",
+    "code_interpreter_tool_result",
+    "image_generation_tool_result",
+    "mcp_server_tool_result",
+    "search_tool_result",
+    "shell_tool_result",
+    "shell_command_output",
+    "computer_tool_result",
+})
 _builtin_id = builtins.id
 _REPLAY_STATE_COVERED_KEY = "_agent_framework_fides_replay_state_covered"
 _REPLAY_STATE_COVERED_MARKER = Sentinel("_REPLAY_STATE_COVERED_MARKER")
@@ -1214,7 +1225,8 @@ def _replayed_content_labels(
         if parsed is not None:
             labels.append(parsed)
 
-    if not content.items:
+    nested_values = _nested_replay_values(content)
+    if not nested_values:
         return labels, False
     if depth >= _MAX_REPLAY_CONTENT_DEPTH:
         labels.append(_uninspectable_replay_label())
@@ -1230,14 +1242,14 @@ def _replayed_content_labels(
     nested_items_are_authenticated_hidden = True
     hidden_text_parts: list[str] = []
     try:
-        for index, item in enumerate(content.items):
+        for path, item in nested_values:
             if not isinstance(item, Content):
                 labels.append(_uninspectable_replay_label())
                 nested_items_are_authenticated_hidden = False
                 continue
             item_labels, item_is_authenticated_hidden = _replayed_content_labels(
                 item,
-                source=f"{source}.items[{index}]",
+                source=f"{source}.{path}",
                 scope=scope,
                 depth=depth + 1,
                 active_content_ids=active_ids,
@@ -1255,10 +1267,35 @@ def _replayed_content_labels(
 
     is_authenticated_hidden_wrapper = (
         content.type == "function_result"
+        and content.outputs is None
+        and content.output is None
+        and content.screenshot is None
         and nested_items_are_authenticated_hidden
         and content.result == "\n".join(hidden_text_parts)
     )
     return labels, is_authenticated_hidden_wrapper
+
+
+def _nested_replay_values(content: Content) -> list[tuple[str, Any]]:
+    """Return nested replay values that can carry content labels.
+
+    Every ``items`` entry is returned so non-Content entries fail closed. Tool output fields can also hold plain
+    JSON values, so only their Content entries are returned.
+    """
+    nested: list[tuple[str, Any]] = [(f"items[{index}]", item) for index, item in enumerate(content.items or ())]
+    for field_name in ("outputs", "output"):
+        value = getattr(content, field_name)
+        if isinstance(value, Content):
+            nested.append((field_name, value))
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            nested.extend(
+                (f"{field_name}[{index}]", item)
+                for index, item in enumerate(cast(Sequence[Any], value))
+                if isinstance(item, Content)
+            )
+    if isinstance(content.screenshot, Content):
+        nested.append(("screenshot", content.screenshot))
+    return nested
 
 
 class _DuplicateJsonKeyError(ValueError):
@@ -1500,7 +1537,7 @@ def _replayed_message_label(
         if argument_label is not None:
             content_labels.append(argument_label)
         if (
-            content.type == "function_result"
+            content.type in _REPLAY_RESULT_CONTENT_TYPES
             or (
                 content.type in {"function_approval_request", "function_approval_response"}
                 and not is_bound_approval_control
