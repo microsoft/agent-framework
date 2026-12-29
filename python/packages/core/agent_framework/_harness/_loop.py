@@ -565,6 +565,20 @@ class AgentLoopMiddleware(AgentMiddleware):
                     )
 
     @staticmethod
+    def _reset_fresh_context_history_iteration(context: AgentContext) -> None:
+        """Hide earlier file-history iterations after restoring the session baseline."""
+        session = context.session
+        if session is None:
+            return
+        for provider in getattr(context.agent, "context_providers", []):
+            if isinstance(provider, FileHistoryProvider):
+                state = session.state.get(provider.source_id)
+                if isinstance(state, dict):
+                    provider._reset_fresh_context_iteration(  # pyright: ignore[reportPrivateUsage]
+                        cast(dict[str, Any], state)
+                    )
+
+    @staticmethod
     def _has_pending_approval_request(result: AgentResponse | None) -> bool:
         """Return ``True`` if ``result`` carries a pending tool-approval request.
 
@@ -670,6 +684,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                         break
                     if snapshot is not None and context.session is not None:
                         self._restore_session(context.session, snapshot)
+                        self._reset_fresh_context_history_iteration(context)
                     aggregated.extend(context.messages)
                 await call_next()
                 iteration += 1
@@ -741,6 +756,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                     # Reset the session to the pre-loop baseline so the next run starts fresh; only the
                     # progress log (injected by _resolve_next_message) carries continuity forward.
                     self._restore_session(context.session, snapshot)
+                    self._reset_fresh_context_history_iteration(context)
                 next_messages = await self._resolve_next_message(
                     loop_kwargs, messages_used, original_messages, budget=budget
                 )
@@ -795,6 +811,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                 dispatched = True
                 if budget is not None and iteration and snapshot is not None and context.session is not None:
                     self._restore_session(context.session, snapshot)
+                    self._reset_fresh_context_history_iteration(context)
                 await call_next()
 
             # Only a clean loop exit (should_continue stop, max_iterations, approval escape
@@ -966,6 +983,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                         # response was already awaited above, so the service-side conversation id has
                         # been propagated and is safe to discard here.
                         self._restore_session(context.session, snapshot)
+                        self._reset_fresh_context_history_iteration(context)
                     next_messages = await self._resolve_next_message(
                         loop_kwargs, messages_used, original_messages, budget=budget
                     )

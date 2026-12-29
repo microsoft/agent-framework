@@ -644,6 +644,112 @@ async def test_fresh_context_with_file_history_restores_pre_loop_transcript(
     assert not any("iteration-1" in text for text in later_input)
 
 
+async def test_fresh_context_loop_failure_after_restore_hides_intermediate_history(tmp_path: Any) -> None:
+    client = RecordingChatClient(texts=["iteration-1"])
+    provider = FileHistoryProvider(tmp_path)
+    session = AgentSession()
+
+    async def fail_next_message(**kwargs: Any) -> str:
+        raise RuntimeError("next message failed")
+
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue,
+                max_iterations=2,
+                fresh_context=True,
+                inject_progress=False,
+                next_message=fail_next_message,
+            )
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match="next message failed"):
+        await agent.run("first task", session=session)
+
+    provider_state = session.state[provider.source_id]
+    visible_history = await provider.get_messages(session.session_id, state=provider_state)
+    assert not any(message.text == "iteration-1" for message in visible_history)
+    assert any(message.text == "iteration-1" for message in await provider.get_messages(session.session_id))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("serialization_format", ["json", "msgpack"], ids=["jsonl", "msgpack"])
+async def test_fresh_context_file_history_keeps_all_final_iteration_service_calls(
+    tmp_path: Any, stream: bool, serialization_format: Literal["json", "msgpack"]
+) -> None:
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        """Return a fixed value."""
+        return "lookup result"
+
+    class RecordingMockClient(MockBaseChatClient[ChatOptions[None]]):
+        def __init__(self) -> None:
+            super().__init__()
+            self.received_inputs: list[list[Message]] = []
+
+        def _inner_get_response(
+            self,
+            *,
+            messages: Any,
+            stream: bool,
+            options: Any,
+            **kwargs: Any,
+        ) -> Any:
+            self.received_inputs.append(list(messages))
+            return super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+    client = RecordingMockClient()
+    iteration_responses = [
+        ChatResponse(messages=Message("assistant", [Content.from_function_call(call_id="call-1", name="lookup")])),
+        ChatResponse(messages=Message("assistant", ["iteration-1"])),
+        ChatResponse(messages=Message("assistant", [Content.from_function_call(call_id="call-2", name="lookup")])),
+        ChatResponse(messages=Message("assistant", ["iteration-2"])),
+    ]
+    client.run_responses.extend(iteration_responses)
+    client.streaming_responses.extend(response.to_updates() for response in iteration_responses)
+
+    provider = FileHistoryProvider(tmp_path, serialization_format=serialization_format)
+    session = AgentSession()
+    agent = Agent(
+        client=client,
+        tools=[lookup],
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue,
+                max_iterations=2,
+                fresh_context=True,
+                inject_progress=False,
+                next_message=lambda **_: "second task",
+            )
+        ],
+    )
+    if stream:
+        async for _ in agent.run("first task", session=session, stream=True):
+            pass
+    else:
+        await agent.run("first task", session=session)
+
+    second_service_call = client.received_inputs[3]
+    assert any(message.role == "user" and message.text == "second task" for message in second_service_call)
+    assert any(content.type == "function_call" for message in second_service_call for content in message.contents)
+    assert any(content.type == "function_result" for message in second_service_call for content in message.contents)
+    assert not any(message.text == "iteration-1" for message in second_service_call)
+
+    provider_state = session.state[provider.source_id]
+    visible_history = await provider.get_messages(session.session_id, state=provider_state)
+    visible_text = [message.text for message in visible_history]
+    assert "second task" in visible_text
+    assert "iteration-2" in visible_text
+    assert "iteration-1" not in visible_text
+    assert any(content.type == "function_call" for message in visible_history for content in message.contents)
+    assert any(content.type == "function_result" for message in visible_history for content in message.contents)
+
+
 def _session_history_text(session: AgentSession) -> str:
     """Join all history messages stored under any provider key in the session state."""
     parts: list[str] = []

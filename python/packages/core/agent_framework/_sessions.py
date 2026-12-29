@@ -2647,6 +2647,12 @@ class FileHistoryProvider(HistoryProvider):
     The custom ``dumps`` and ``loads`` constructor arguments remain available
     for JSON Lines compatibility but are deprecated.
 
+    Fresh-context loops keep intermediate iteration records in the append-only
+    file but use ranges in the provider's ``AgentSession.state`` to select the
+    pre-loop transcript and final iteration. Persist the session state alongside
+    the file when resuming a session; reading the file without that state exposes
+    every physical record, including intermediate iterations.
+
     Security posture:
         Persisted history is stored as plaintext JSONL or binary MessagePack on
         the local filesystem.
@@ -2666,6 +2672,9 @@ class FileHistoryProvider(HistoryProvider):
     _MAX_MSGPACK_RECORD_BYTES: ClassVar[int] = 64 * 1024 * 1024
     _VISIBLE_HISTORY_RANGES_STATE_KEY: ClassVar[str] = "_agent_framework.file_history.visible_ranges"
     _FRESH_CONTEXT_BASELINE_STATE_KEY: ClassVar[str] = "_agent_framework.file_history.fresh_context_baseline"
+    _FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY: ClassVar[str] = (
+        "_agent_framework.file_history.fresh_context_iteration_ranges"
+    )
     _FILE_WRITE_LOCKS: ClassVar[tuple[threading.Lock, ...]] = tuple(
         threading.Lock() for _ in range(_FILE_LOCK_STRIPE_COUNT)
     )
@@ -2757,10 +2766,7 @@ class FileHistoryProvider(HistoryProvider):
         del kwargs
         messages = await self._read_all_messages(session_id)
         if state is not None:
-            ranges = state.get(
-                self._FRESH_CONTEXT_BASELINE_STATE_KEY,
-                state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY),
-            )
+            ranges = self._message_ranges_for_state(state, len(messages))
             if ranges is not None:
                 messages = self._select_message_ranges(messages, ranges)
         if self.skip_excluded:
@@ -2773,10 +2779,19 @@ class FileHistoryProvider(HistoryProvider):
         ranges = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
         ranges = [[0, len(messages)]] if ranges is None else self._normalize_message_ranges(ranges, len(messages))
         state[self._FRESH_CONTEXT_BASELINE_STATE_KEY] = ranges
+        state[self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY] = []
+
+    def _reset_fresh_context_iteration(self, state: dict[str, Any]) -> None:
+        """Start a new iteration without exposing the previous iteration's appends."""
+        if self._FRESH_CONTEXT_BASELINE_STATE_KEY in state:
+            state[self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY] = []
 
     def _end_fresh_context_history(self, state: dict[str, Any]) -> None:
-        """Remove the run-scoped transcript window after a fresh-context loop."""
-        state.pop(self._FRESH_CONTEXT_BASELINE_STATE_KEY, None)
+        """Persist the final iteration's visible ranges and remove run-scoped markers."""
+        baseline = state.pop(self._FRESH_CONTEXT_BASELINE_STATE_KEY, None)
+        iteration_ranges = state.pop(self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY, [])
+        if baseline is not None:
+            state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = [*baseline, *iteration_ranges]
 
     async def _read_all_messages(self, session_id: str | None) -> list[Message]:
         """Read every physical history record, without applying state or provider filters."""
@@ -2839,11 +2854,22 @@ class FileHistoryProvider(HistoryProvider):
         """Return the transcript view used for append de-duplication."""
         if state is None:
             return messages
-        ranges = state.get(
-            self._FRESH_CONTEXT_BASELINE_STATE_KEY,
-            state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY),
-        )
+        ranges = self._message_ranges_for_state(state, len(messages))
         return messages if ranges is None else self._select_message_ranges(messages, ranges)
+
+    def _message_ranges_for_state(self, state: dict[str, Any], message_count: int) -> list[list[int]] | None:
+        """Return persisted visible ranges plus the active fresh-context iteration's ranges."""
+        baseline = state.get(self._FRESH_CONTEXT_BASELINE_STATE_KEY)
+        if baseline is None:
+            ranges = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
+            return None if ranges is None else self._normalize_message_ranges(ranges, message_count)
+        return [
+            *self._normalize_message_ranges(baseline, message_count),
+            *self._normalize_message_ranges(
+                state.get(self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY, []),
+                message_count,
+            ),
+        ]
 
     def _record_visible_append(
         self,
@@ -2856,14 +2882,22 @@ class FileHistoryProvider(HistoryProvider):
             return
         baseline = state.get(self._FRESH_CONTEXT_BASELINE_STATE_KEY)
         visible = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
-        if baseline is None and visible is None:
+        if baseline is not None:
+            iteration_ranges = self._normalize_message_ranges(
+                state.get(self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY, []),
+                previous_count,
+            )
+            iteration_ranges.append([previous_count, previous_count + appended_count])
+            state[self._FRESH_CONTEXT_ITERATION_RANGES_STATE_KEY] = iteration_ranges
+            state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = [
+                *self._normalize_message_ranges(baseline, previous_count),
+                *iteration_ranges,
+            ]
             return
-        ranges = self._normalize_message_ranges(
-            baseline if baseline is not None else visible,
-            previous_count,
-        )
-        ranges.append([previous_count, previous_count + appended_count])
-        state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = ranges
+        if visible is not None:
+            ranges = self._normalize_message_ranges(visible, previous_count)
+            ranges.append([previous_count, previous_count + appended_count])
+            state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = ranges
 
     async def save_messages(
         self,
