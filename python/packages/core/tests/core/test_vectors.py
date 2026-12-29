@@ -18,6 +18,7 @@ import msgspec
 import pytest
 from pydantic import AliasChoices, BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic import Field as PydanticField
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from agent_framework import (
     DISTANCE_FUNCTION_DIRECTION_HELPER,
@@ -89,6 +90,11 @@ with warnings.catch_warnings():
 
 class _NestedValidationConfigModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
+    display_name: str = PydanticField(alias="displayName")
+
+
+@pydantic_dataclass(config=ConfigDict(populate_by_name=True))
+class _NestedValidationConfigDataclass:
     display_name: str = PydanticField(alias="displayName")
 
 
@@ -748,6 +754,23 @@ async def test_pydantic_vector_decode_preserves_nested_model_validation_config()
     assert restored[0].metadata.display_name == "Shown"
 
 
+async def test_pydantic_vector_decode_preserves_nested_dataclass_validation_config() -> None:
+    @vectorstoremodel(collection_name="nested_dataclass_validation_config")
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+        metadata: Annotated[_NestedValidationConfigDataclass, VectorStoreField("data")]
+
+    collection = InMemoryCollection(Record)
+    await collection.ensure_collection_exists()
+    record = Record(id="one", metadata=_NestedValidationConfigDataclass(display_name="Shown"))
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert restored[0].metadata.display_name == "Shown"
+
+
 def test_pydantic_non_alias_key_normalization_keeps_existing_decoder_behavior() -> None:
     @vectorstoremodel
     class Record(BaseModel):
@@ -817,7 +840,7 @@ async def test_pydantic_alias_choices_preserve_key_after_legacy_input_normalizat
     assert [(item.id, item.text) for item in restored] == [("key-one", "sample")]
 
 
-async def test_pydantic_alias_choices_fail_if_decode_changes_the_stored_key() -> None:
+async def test_pydantic_alias_choices_preserve_key_with_normalized_alternate_choice() -> None:
     @vectorstoremodel(collection_name="alias_choices_changed_key")
     class AliasChoicesRecord(BaseModel):
         id: Annotated[str, VectorStoreField("key")] = PydanticField(
@@ -838,10 +861,10 @@ async def test_pydantic_alias_choices_fail_if_decode_changes_the_stored_key() ->
     record = AliasChoicesRecord.model_validate({"legacy_id": "one", "text": "sample"})
 
     keys = await collection.upsert([record], generate_vectors=False)
-    assert keys == ["key-one"]
+    restored = await collection.get(keys)
 
-    with pytest.raises(ValueError, match="changed the stored key.*custom decoder"):
-        await collection.get(keys)
+    assert keys == ["key-one"]
+    assert [(item.id, item.text) for item in restored] == [("key-one", "sample")]
 
 
 async def test_pydantic_uuid_key_round_trips_with_default_decoder() -> None:
