@@ -2475,6 +2475,35 @@ class TestFileHistoryProvider:
         assert loaded[2].text == "how are you?"
 
     @pytest.mark.parametrize("serialization_format", ["json", "msgpack"])
+    async def test_fresh_context_history_keeps_multiple_saves_visible(
+        self, tmp_path: Path, serialization_format: Literal["json", "msgpack"]
+    ) -> None:
+        provider = FileHistoryProvider(tmp_path, serialization_format=serialization_format)
+        session_id = "fresh-context"
+        state: dict[str, Any] = {}
+        baseline = [Message(role="user", contents=["before loop"])]
+        iteration_messages = [
+            Message(role="assistant", contents=["first service call"]),
+            Message(role="assistant", contents=["final service call"]),
+        ]
+        await provider.save_messages(session_id, baseline, state=state)
+        state[provider._VISIBLE_HISTORY_RANGES_STATE_KEY] = (  # pyright: ignore[reportPrivateUsage]
+            await provider._initial_visible_history_ranges(session_id, state)  # pyright: ignore[reportPrivateUsage]
+        )
+
+        for message in iteration_messages:
+            await provider.save_messages(session_id, [message], state=state)
+
+        visible = await provider.get_messages(session_id, state=state)
+        assert [message.text for message in visible] == ["before loop", "first service call", "final service call"]
+
+        assert [message.text for message in await provider.get_messages(session_id)] == [
+            "before loop",
+            "first service call",
+            "final service call",
+        ]
+
+    @pytest.mark.parametrize("serialization_format", ["json", "msgpack"])
     async def test_save_messages_different_roles_same_text_not_deduplicated(
         self, tmp_path: Path, serialization_format: Literal["json", "msgpack"]
     ) -> None:
