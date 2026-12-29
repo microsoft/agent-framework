@@ -46,13 +46,22 @@ def _to_async_iter(items: list[Any]) -> AsyncIterator[Any]:
     return _iterator()
 
 
-async def test_save_messages_marks_azure_cosmos_used_before_empty_return() -> None:
-    provider = object.__new__(CosmosHistoryProvider)
+@pytest.mark.parametrize("session_id", [None, ""], ids=["none", "empty"])
+async def test_save_messages_marks_azure_cosmos_used_before_empty_return(
+    mock_cosmos_client: MagicMock, session_id: str | None
+) -> None:
+    provider = CosmosHistoryProvider(
+        source_id="mem",
+        cosmos_client=mock_cosmos_client,
+        database_name="db1",
+        container_name="history",
+    )
 
     with patch("agent_framework_azure_cosmos._history_provider.mark_feature_used") as mark_feature_used:
-        await provider.save_messages(None, [])
+        await provider.save_messages(session_id, [])
 
     mark_feature_used.assert_called_once_with(FeatureIndex.AZURE_COSMOS)
+    mock_cosmos_client.get_database_client.return_value.create_container_if_not_exists.assert_not_awaited()
 
 
 @pytest.fixture
@@ -189,27 +198,6 @@ class TestCosmosHistoryProviderGetMessages:
 
         assert messages == []
 
-    async def test_none_session_id_generates_guid_partition_key(
-        self, mock_container: MagicMock, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        mock_container.query_items.return_value = _to_async_iter([])
-
-        provider = CosmosHistoryProvider(source_id="mem", container_client=mock_container)
-        with caplog.at_level("WARNING"):
-            await provider.get_messages(None)
-
-        query_kwargs = mock_container.query_items.call_args.kwargs
-        session_key = query_kwargs["partition_key"]
-        assert isinstance(session_key, str)
-        assert session_key != ""
-        assert session_key != "default"
-        uuid.UUID(session_key)
-        assert query_kwargs["parameters"] == [
-            {"name": "@session_id", "value": session_key},
-            {"name": "@source_id", "value": "mem"},
-        ]
-        assert "Received empty session_id" in caplog.text
-
     async def test_skips_non_dict_message_payload(self, mock_container: MagicMock) -> None:
         mock_container.query_items.return_value = _to_async_iter([{"message": "bad"}, {"message": None}])
 
@@ -217,6 +205,35 @@ class TestCosmosHistoryProviderGetMessages:
         messages = await provider.get_messages("s1")
 
         assert messages == []
+
+
+@pytest.mark.parametrize("session_id", [None, ""], ids=["none", "empty"])
+@pytest.mark.parametrize("operation", ["get", "save", "clear"])
+async def test_invalid_session_id_raises_before_container_setup(
+    mock_cosmos_client: MagicMock,
+    session_id: str | None,
+    operation: str,
+) -> None:
+    provider = CosmosHistoryProvider(
+        source_id="mem",
+        cosmos_client=mock_cosmos_client,
+        database_name="db1",
+        container_name="history",
+    )
+
+    with pytest.raises(ValueError, match="session_id must be a non-empty string"):
+        if operation == "get":
+            await provider.get_messages(session_id)
+        elif operation == "save":
+            await provider.save_messages(session_id, [Message(role="user", contents=["Hello"])])
+        else:
+            await provider.clear(session_id)
+
+    database_client = mock_cosmos_client.get_database_client.return_value
+    database_client.create_container_if_not_exists.assert_not_awaited()
+    container = database_client.create_container_if_not_exists.return_value
+    container.query_items.assert_not_called()
+    container.execute_item_batch.assert_not_awaited()
 
 
 class TestCosmosHistoryProviderListSessions:
