@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableSequence, Sequence
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -32,8 +33,10 @@ from agent_framework import (
     CompactionProvider,
     Content,
     ContextProvider,
+    ContextWindowCompactionStrategy,
     ContinuationToken,
     Embedding,
+    FileHistoryProvider,
     FunctionMiddleware,
     FunctionTool,
     GeneratedEmbeddings,
@@ -5244,6 +5247,24 @@ class _PscWriteOnlyHistoryProvider(_PscSpyHistoryProvider):
         raise RuntimeError("archive read unavailable")
 
 
+class _PscReplacingHistoryProvider(_PscSpyHistoryProvider):
+    async def get_messages(
+        self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
+    ) -> list[Message]:
+        loaded = await super().get_messages(session_id, state=state, **kwargs)
+        return [copy.deepcopy(message) for message in loaded if not message.additional_properties.get(EXCLUDED_KEY)]
+
+    async def replace_messages(
+        self,
+        session_id: str | None,
+        transform: Callable[[Sequence[Message]], Sequence[Message]],
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> None:
+        self._messages = list(transform(tuple(self._messages)))
+        self.save_calls += 1
+
+
 class _PscSpyChatClient(MockBaseChatClient):
     """Chat client that scripts a function-call/final-completion sequence.
 
@@ -5376,6 +5397,126 @@ async def _psc_run(agent: Agent[Any], text: str, session: AgentSession, *, strea
         return "".join(chunks)
     result = await agent.run(text, session=session)
     return result.text
+
+
+@_psc_stream_params
+async def test_psc_compaction_does_not_duplicate_summaries_or_drop_initial_request(stream: bool) -> None:
+    """Keep finalized per-call persistence compatible with repeated context compaction."""
+    tool_calls = 28
+
+    @tool(name="look", approval_mode="never_require")
+    def look(n: int) -> str:
+        return f"result {n} " + "x" * 12_000
+
+    provider = _PscReplacingHistoryProvider()
+    await provider.save_messages(
+        "session", [Message("assistant", ["archived"], additional_properties={EXCLUDED_KEY: True}, message_id="msg_1")]
+    )
+    script: list[tuple[str, ...]] = [("call", f"c{n}", "look", f'{{"n": {n}}}') for n in range(1, tool_calls + 1)]
+    script.append(("text", "done"))
+    client = _PscSpyChatClient(provider=provider, script=script)
+    agent = Agent(
+        client=client,
+        tools=[look],
+        compaction_strategy=ContextWindowCompactionStrategy(
+            max_context_window_tokens=200_000,
+            max_output_tokens=64_000,
+        ),
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+
+    assert await _psc_run(agent, "Do the work.", session, stream=stream) == "done"
+
+    # This option continues to persist each model call before starting the next one.
+    assert client.call_count == tool_calls + 1
+    assert client.saves_before_call == list(range(1, tool_calls + 2))
+    assert provider.save_calls == tool_calls + 2
+
+    final_request = client.received_messages[-1]
+    summary_texts = [
+        message.text for message in final_request if message.text and message.text.startswith("[Tool results:")
+    ]
+    assert summary_texts
+    assert {
+        "summaries_are_unique": len(summary_texts) == len(set(summary_texts)),
+        "initial_request_is_present": any(
+            message.role == "user" and message.text == "Do the work." for message in final_request
+        ),
+    } == {"summaries_are_unique": True, "initial_request_is_present": True}, summary_texts
+    stored = provider.stored_messages
+    assert stored[0].text == "archived"
+    assert stored[0].additional_properties[EXCLUDED_KEY] is True
+    assert sum(bool(message.additional_properties.get(EXCLUDED_KEY)) for message in stored) > 1
+    stored_ids = [message.message_id for message in stored if message.message_id is not None]
+    assert len(stored_ids) == len(set(stored_ids))
+
+
+@pytest.mark.parametrize("load_only", [False, True], ids=["append-only-provider", "load-only-provider"])
+async def test_psc_compaction_does_not_require_replacement_from_nonparticipating_history(load_only: bool) -> None:
+    provider = (
+        _PscReplacingHistoryProvider(store_inputs=False, store_outputs=False) if load_only else _PscSpyHistoryProvider()
+    )
+    session = AgentSession()
+    history = [
+        Message("user", ["original"]),
+        Message("assistant", [Content.from_function_call(call_id="call", name="lookup_weather", arguments="{}")]),
+        Message("tool", [Content.from_function_result(call_id="call", result="sunny")]),
+    ]
+    await provider.save_messages(session.session_id, history)
+    client = _PscSpyChatClient(provider=provider, script=[("text", "done")])
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        compaction_strategy=ToolResultCompactionStrategy(keep_last_tool_call_groups=0),
+        require_per_service_call_history_persistence=True,
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=False) == "done"
+
+    assert any((message.text or "").startswith("[Tool results:") for message in client.received_messages[0])
+    assert provider.save_calls == (1 if load_only else 2)
+    assert all(not message.additional_properties.get(EXCLUDED_KEY) for message in provider.stored_messages[:3])
+
+
+@_psc_stream_params
+async def test_psc_compaction_persists_paired_exclusions_after_file_reload(tmp_path: Path, stream: bool) -> None:
+    provider = FileHistoryProvider(tmp_path, skip_excluded=True)
+    session = AgentSession()
+    await provider.save_messages(
+        session.session_id,
+        [
+            Message("assistant", ["archived"], additional_properties={EXCLUDED_KEY: True}),
+            Message("user", ["original"]),
+            Message("assistant", [Content.from_function_call(call_id="call", name="lookup_weather", arguments="{}")]),
+            Message("tool", [Content.from_function_result(call_id="call", result="sunny")]),
+        ],
+    )
+    client = _PscSpyChatClient(provider=_PscSpyHistoryProvider(), script=[("text", "done")])
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        compaction_strategy=ToolResultCompactionStrategy(keep_last_tool_call_groups=0),
+        require_per_service_call_history_persistence=True,
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=stream) == "done"
+
+    reopened = FileHistoryProvider(tmp_path)
+    stored = await reopened.get_messages(session.session_id)
+    assert [message.text for message in stored if message.additional_properties.get(EXCLUDED_KEY)] == [
+        "archived",
+        "",
+        "",
+    ]
+    visible = await provider.get_messages(session.session_id)
+    assert [message.text for message in visible] == [
+        "original",
+        "[Tool results: lookup_weather: sunny]",
+        "Continue",
+        "done",
+    ]
 
 
 # driver=True (the contract under test): persistence happens per service call
