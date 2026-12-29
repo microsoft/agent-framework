@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
-from typing import Any
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel
@@ -27,6 +28,7 @@ from agent_framework import (
     ChatResponseUpdate,
     Content,
     ContextProvider,
+    FileHistoryProvider,
     JudgeVerdict,
     Message,
     MiddlewareTermination,
@@ -47,6 +49,7 @@ from agent_framework._harness._loop import (
     DEFAULT_NEXT_MESSAGE,
     AgentLoopMiddleware,
 )
+from agent_framework._sessions import _RunPersistenceGate  # pyright: ignore[reportPrivateUsage]
 from agent_framework._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
 from agent_framework.exceptions import AgentInvalidResponseException
 
@@ -579,6 +582,277 @@ async def test_fresh_context_with_session_resets_history() -> None:
     # The first iteration's assistant response ("alpha") must not leak into the second run's input.
     assert not any("alpha" in text for text in client.received_messages[1])
     assert any("task" in text for text in client.received_messages[1])
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("serialization_format", ["json", "msgpack"], ids=["jsonl", "msgpack"])
+async def test_fresh_context_with_file_history_restores_pre_loop_transcript(
+    tmp_path: Any, stream: bool, serialization_format: Literal["json", "msgpack"]
+) -> None:
+    client = RecordingChatClient(texts=["iteration-1", "iteration-2", "later"])
+    provider = FileHistoryProvider(tmp_path, serialization_format=serialization_format)
+    session = AgentSession()
+    initial_history = [
+        Message(role="user", contents=["pre-loop user turn"]),
+        Message(role="assistant", contents=["pre-loop assistant turn"]),
+    ]
+    await provider.save_messages(session.session_id, initial_history)
+    session_file = provider._session_file_path(session.session_id)  # pyright: ignore[reportPrivateUsage]
+    original_file_contents = session_file.read_bytes()
+
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue,
+                max_iterations=2,
+                fresh_context=True,
+                inject_progress=False,
+                next_message=lambda **_: "second task",
+            )
+        ],
+    )
+    if stream:
+        async for _ in agent.run("first task", session=session, stream=True):
+            pass
+    else:
+        await agent.run("first task", session=session)
+
+    second_iteration_input = client.received_messages[1]
+    assert any("pre-loop user turn" in text for text in second_iteration_input)
+    assert any("pre-loop assistant turn" in text for text in second_iteration_input)
+    assert any("second task" in text for text in second_iteration_input)
+    assert not any("iteration-1" in text for text in second_iteration_input)
+
+    persisted_file_contents = session_file.read_bytes()
+    assert len(persisted_file_contents) > len(original_file_contents)
+    assert persisted_file_contents.startswith(original_file_contents)
+    persisted_history = await provider.get_messages(session.session_id)
+    assert any(message.text == "iteration-1" for message in persisted_history)
+    assert any(message.text == "iteration-2" for message in persisted_history)
+    assert sum(message.text == "pre-loop user turn" for message in persisted_history) == 1
+    assert sum(message.text == "pre-loop assistant turn" for message in persisted_history) == 1
+    provider_state = session.state[provider.source_id]
+    assert set(provider_state) == {provider._VISIBLE_HISTORY_RANGES_STATE_KEY}  # pyright: ignore[reportPrivateUsage]
+    visible_history = await provider.get_messages(session.session_id, state=provider_state)
+    assert not any(message.text == "iteration-1" for message in visible_history)
+
+    next_agent = Agent(client=client, context_providers=[provider])
+    await next_agent.run("later task", session=session)
+    later_input = client.received_messages[2]
+    assert any("pre-loop assistant turn" in text for text in later_input)
+    assert any("iteration-2" in text for text in later_input)
+    assert not any("iteration-1" in text for text in later_input)
+
+
+async def test_fresh_context_loop_failure_after_restore_hides_intermediate_history(tmp_path: Any) -> None:
+    client = RecordingChatClient(texts=["iteration-1"])
+    provider = FileHistoryProvider(tmp_path)
+    session = AgentSession()
+
+    async def fail_next_message(**kwargs: Any) -> str:
+        raise RuntimeError("next message failed")
+
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue,
+                max_iterations=2,
+                fresh_context=True,
+                inject_progress=False,
+                next_message=fail_next_message,
+            )
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match="next message failed"):
+        await agent.run("first task", session=session)
+
+    provider_state = session.state[provider.source_id]
+    visible_history = await provider.get_messages(session.session_id, state=provider_state)
+    assert not any(message.text == "iteration-1" for message in visible_history)
+    assert any(message.text == "iteration-1" for message in await provider.get_messages(session.session_id))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_nested_fresh_loops_discard_intermediate_file_history(tmp_path: Any, stream: bool) -> None:
+    client = RecordingChatClient(texts=["outer-1 inner-1", "outer-1 inner-2", "outer-2 inner-1", "outer-2 inner-2"])
+    provider = FileHistoryProvider(tmp_path)
+    session = AgentSession()
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        middleware=[
+            AgentLoopMiddleware(always_continue, max_iterations=2, fresh_context=True, inject_progress=False)
+            for _ in range(2)
+        ],
+    )
+    if stream:
+        async for _ in agent.run("task", session=session, stream=True):
+            pass
+    else:
+        await agent.run("task", session=session)
+
+    assert not any("outer-1" in text for text in client.received_messages[2])
+    visible = await provider.get_messages(session.session_id, state=session.state[provider.source_id])
+    assert [message.text for message in visible if message.role == "assistant"] == ["outer-2 inner-2"]
+    physical = await provider.get_messages(session.session_id)
+    assert len([message for message in physical if message.role == "assistant"]) == 4
+
+
+async def test_fresh_stream_snapshot_error_leaves_file_history_state_untouched(tmp_path: Any) -> None:
+    class FailingSnapshotSession(AgentSession):
+        def to_dict(self) -> dict[str, Any]:
+            raise RuntimeError("snapshot failed")
+
+    session = FailingSnapshotSession()
+    provider = FileHistoryProvider(tmp_path)
+    agent = Agent(
+        client=RecordingChatClient(),
+        context_providers=[provider],
+        middleware=[AgentLoopMiddleware(always_continue, max_iterations=2, fresh_context=True)],
+    )
+    with pytest.raises(RuntimeError, match="snapshot failed"):
+        async for _ in agent.run("task", session=session, stream=True):
+            pass
+    assert session.state == {}
+
+
+@pytest.mark.parametrize("allow", [True, False], ids=["allow", "deny"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("per_call", [False, True], ids=["run_end", "per_call"])
+async def test_fresh_loop_deferred_file_history_keeps_only_final_pass_visible(
+    tmp_path: Any, allow: bool, stream: bool, per_call: bool
+) -> None:
+    class GatedPersistence(AgentMiddleware):
+        async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            gate = _RunPersistenceGate()
+            context._run_persistence_gate = gate  # pyright: ignore[reportPrivateUsage]
+
+            async def release() -> None:
+                assert await provider.get_messages(session.session_id) == []
+                if allow:
+                    await gate.flush()
+                else:
+                    gate.drop()
+
+            @asynccontextmanager
+            async def consumption_scope() -> AsyncGenerator[None]:
+                with gate:
+                    yield
+
+            with gate:
+                await call_next()
+            if context.stream:
+                context.stream_buffer_updates = True
+                context.stream_consumption_context_manager_factories.append(consumption_scope)
+                context._stream_release_hooks.append(release)  # pyright: ignore[reportPrivateUsage]
+            else:
+                await release()
+
+    session = AgentSession()
+    provider = FileHistoryProvider(tmp_path)
+    client = MockBaseChatClient[ChatOptions[None]]()
+    responses = [ChatResponse(messages=Message("assistant", [text])) for text in ("first", "final")]
+    client.run_responses.extend(responses)
+    client.streaming_responses.extend(response.to_updates() for response in responses)
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        require_per_service_call_history_persistence=per_call,
+        middleware=[
+            GatedPersistence(),
+            AgentLoopMiddleware(always_continue, max_iterations=2, fresh_context=True, inject_progress=False),
+        ],
+    )
+    if stream:
+        async for _ in agent.run("task", session=session, stream=True):
+            pass
+    else:
+        await agent.run("task", session=session)
+    physical = await provider.get_messages(session.session_id)
+    expected_physical = ["first", "final"] if allow else []
+    assert [message.text for message in physical if message.role == "assistant"] == expected_physical
+    visible = await provider.get_messages(session.session_id, state=session.state[provider.source_id])
+    assert [message.text for message in visible if message.role == "assistant"] == (["final"] if allow else [])
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("serialization_format", ["json", "msgpack"], ids=["jsonl", "msgpack"])
+async def test_fresh_context_file_history_keeps_all_final_iteration_service_calls(
+    tmp_path: Any, stream: bool, serialization_format: Literal["json", "msgpack"]
+) -> None:
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        """Return a fixed value."""
+        return "lookup result"
+
+    class RecordingMockClient(MockBaseChatClient[ChatOptions[None]]):
+        def __init__(self) -> None:
+            super().__init__()
+            self.received_inputs: list[list[Message]] = []
+
+        def _inner_get_response(
+            self,
+            *,
+            messages: Any,
+            stream: bool,
+            options: Any,
+            **kwargs: Any,
+        ) -> Any:
+            self.received_inputs.append(list(messages))
+            return super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+    client = RecordingMockClient()
+    iteration_responses = [
+        ChatResponse(messages=Message("assistant", [Content.from_function_call(call_id="call-1", name="lookup")])),
+        ChatResponse(messages=Message("assistant", ["iteration-1"])),
+        ChatResponse(messages=Message("assistant", [Content.from_function_call(call_id="call-2", name="lookup")])),
+        ChatResponse(messages=Message("assistant", ["iteration-2"])),
+    ]
+    client.run_responses.extend(iteration_responses)
+    client.streaming_responses.extend(response.to_updates() for response in iteration_responses)
+
+    provider = FileHistoryProvider(tmp_path, serialization_format=serialization_format)
+    session = AgentSession()
+    agent = Agent(
+        client=client,
+        tools=[lookup],
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue,
+                max_iterations=2,
+                fresh_context=True,
+                inject_progress=False,
+                next_message=lambda **_: "second task",
+            )
+        ],
+    )
+    if stream:
+        async for _ in agent.run("first task", session=session, stream=True):
+            pass
+    else:
+        await agent.run("first task", session=session)
+
+    second_service_call = client.received_inputs[3]
+    assert any(message.role == "user" and message.text == "second task" for message in second_service_call)
+    assert any(content.type == "function_call" for message in second_service_call for content in message.contents)
+    assert any(content.type == "function_result" for message in second_service_call for content in message.contents)
+    assert not any(message.text == "iteration-1" for message in second_service_call)
+
+    provider_state = session.state[provider.source_id]
+    visible_history = await provider.get_messages(session.session_id, state=provider_state)
+    visible_text = [message.text for message in visible_history]
+    assert "second task" in visible_text
+    assert "iteration-2" in visible_text
+    assert "iteration-1" not in visible_text
+    assert any(content.type == "function_call" for message in visible_history for content in message.contents)
+    assert any(content.type == "function_result" for message in visible_history for content in message.contents)
 
 
 def _session_history_text(session: AgentSession) -> str:

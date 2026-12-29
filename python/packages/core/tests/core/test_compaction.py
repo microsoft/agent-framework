@@ -1089,6 +1089,89 @@ async def test_truncation_strategy_keeps_latest_group_when_it_exceeds_target() -
     assert included_messages(messages) == messages
 
 
+@pytest.mark.parametrize("tokenizer", [None, CharacterEstimatorTokenizer()])
+@pytest.mark.parametrize("preserve_latest_user_group", [False, True])
+async def test_truncation_strategy_latest_user_group_is_opt_in(
+    tokenizer: CharacterEstimatorTokenizer | None,
+    preserve_latest_user_group: bool,
+) -> None:
+    messages = [
+        Message(role="system", contents=["system prompt"]),
+        Message(role="user", contents=["older question"]),
+        Message(role="user", contents=["latest question"]),
+        _assistant_function_call("large-result"),
+        _tool_result("large-result", "x" * 4000),
+    ]
+    max_n, compact_to = (600, 520) if tokenizer is not None else (4, 3)
+    if preserve_latest_user_group:
+        strategy = TruncationStrategy(
+            max_n=max_n,
+            compact_to=compact_to,
+            tokenizer=tokenizer,
+            preserve_latest_user_group=True,
+        )
+    else:
+        strategy = TruncationStrategy(max_n=max_n, compact_to=compact_to, tokenizer=tokenizer)
+    annotate_message_groups(messages, tokenizer=tokenizer)
+
+    changed = await strategy(messages)
+
+    projected = included_messages(messages)
+    assert changed is True
+    assert (messages[2] in projected) is preserve_latest_user_group
+    assert messages[1] not in projected
+    assert _function_call_result_pairs(projected)
+    if preserve_latest_user_group and tokenizer is not None:
+        assert included_token_count(messages) > compact_to
+    elif preserve_latest_user_group:
+        assert len(projected) > compact_to
+
+
+async def test_truncation_strategy_preserves_latest_user_group_setting() -> None:
+    messages = [
+        Message(role="system", contents=["system prompt"]),
+        Message(role="user", contents=["older question"]),
+        Message(role="user", contents=["latest question"]),
+        _assistant_function_call("large-result"),
+        _tool_result("large-result", "x" * 4000),
+    ]
+    strategy = TruncationStrategy(max_n=600, compact_to=520, tokenizer=CharacterEstimatorTokenizer())
+    strategy.preserve_latest_user_group = True
+    annotate_message_groups(messages, tokenizer=CharacterEstimatorTokenizer())
+
+    changed = await strategy(messages)
+
+    projected = included_messages(messages)
+    assert changed is True
+    assert messages[2] in projected
+    assert messages[1] not in projected
+
+
+async def test_truncation_strategy_does_not_revive_excluded_latest_user_group() -> None:
+    messages = [
+        Message(role="system", contents=["system prompt"]),
+        Message(role="user", contents=["older question"]),
+        Message(role="user", contents=["excluded latest question"]),
+        _assistant_function_call("large-result"),
+        _tool_result("large-result", "x" * 4000),
+    ]
+    strategy = TruncationStrategy(
+        max_n=600,
+        compact_to=520,
+        tokenizer=CharacterEstimatorTokenizer(),
+        preserve_latest_user_group=True,
+    )
+    annotate_message_groups(messages, tokenizer=CharacterEstimatorTokenizer())
+    messages[2].additional_properties[EXCLUDED_KEY] = True
+
+    changed = await strategy(messages)
+
+    projected = included_messages(messages)
+    assert changed is True
+    assert messages[2] not in projected
+    assert messages[1] not in projected
+
+
 async def test_truncation_strategy_keeps_nonadjacent_tool_pair_atomic() -> None:
     tokenizer = CharacterEstimatorTokenizer()
     messages = [
@@ -3458,6 +3541,33 @@ async def test_context_window_strategy_can_preserve_first_user_group(caplog: Any
     assert any(message.text == "latest " * 400 for message in projected)
     warning = next(record for record in caplog.records if record.levelno == logging.WARNING)
     assert warning.compaction_included_tokens_after > warning.compaction_input_budget_tokens
+
+
+@pytest.mark.parametrize("preserve_latest_user_group", [False, True])
+async def test_context_window_strategy_latest_user_group_is_opt_in(preserve_latest_user_group: bool) -> None:
+    messages = [
+        Message(role="system", contents=["system prompt"]),
+        Message(role="user", contents=["older question"]),
+        Message(role="user", contents=["latest question"]),
+        _assistant_function_call("large-result"),
+        _tool_result("large-result", "x" * 4000),
+    ]
+    if preserve_latest_user_group:
+        strategy = ContextWindowCompactionStrategy(
+            max_context_window_tokens=1000,
+            max_output_tokens=100,
+            preserve_latest_user_group=True,
+        )
+    else:
+        strategy = ContextWindowCompactionStrategy(max_context_window_tokens=1000, max_output_tokens=100)
+
+    changed = await strategy(messages)
+
+    projected = included_messages(messages)
+    assert changed is True
+    assert (messages[2] in projected) is preserve_latest_user_group
+    assert messages[1] not in projected
+    assert included_token_count(messages) > strategy._tool_eviction_tokens
 
 
 async def test_context_window_strategy_keep_last_tool_call_groups_respected() -> None:

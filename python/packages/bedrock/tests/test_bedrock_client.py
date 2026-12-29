@@ -483,11 +483,10 @@ def test_build_request_requires_non_system_messages() -> None:
 
 
 def test_prepare_options_tool_choice_none_omits_tool_config() -> None:
-    """When tool_choice='none', toolConfig must be omitted entirely.
+    """When tool_choice='none' and history has no tool blocks, omit toolConfig.
 
     Bedrock's Converse API only accepts 'auto', 'any', or 'tool' as valid
     toolChoice keys. Sending {"none": {}} causes a ParamValidationError.
-    The fix omits toolConfig so the model won't attempt tool calls.
 
     Fixes #4529.
     """
@@ -505,7 +504,52 @@ def test_prepare_options_tool_choice_none_omits_tool_config() -> None:
     request = client._prepare_options(messages, options)
 
     assert "toolConfig" not in request, (
-        f"toolConfig should be omitted when tool_choice='none', got: {request.get('toolConfig')}"
+        f"toolConfig should be omitted for plain history with tool_choice='none', got: {request.get('toolConfig')}"
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_tool_choice_none_preserves_tools_with_tool_history(stream: bool) -> None:
+    """toolConfig.tools must accompany existing tool blocks, without an unsupported toolChoice."""
+    stub = _StubConverseAndStreamWithoutModelId()
+    client = BedrockChatClient(
+        model="amazon.titan-text",
+        region="us-west-2",
+        client=stub,  # pyrefly: ignore[bad-argument-type] # ty: ignore[invalid-argument-type] # pyright: ignore[reportArgumentType]
+    )
+    messages = [
+        Message(role="user", contents=[Content.from_text(text="What is the weather in Paris?")]),
+        Message(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="call-1", name="get_weather", arguments='{"city":"Paris"}')],
+        ),
+        Message(role="tool", contents=[Content.from_function_result(call_id="call-1", result="Sunny")]),
+    ]
+    tools = [
+        {
+            "toolSpec": {
+                "name": "get_weather",
+                "description": "Get the weather.",
+                "inputSchema": {"json": {"type": "object"}},
+            }
+        }
+    ]
+
+    if stream:
+        response_stream = client.get_response(
+            messages=messages,
+            options={"tool_choice": "none", "tools": tools},
+            stream=True,
+        )
+        await response_stream.get_final_response()
+    else:
+        await client.get_response(messages=messages, options={"tool_choice": "none", "tools": tools})
+
+    request = stub.calls[0]
+    assert any("toolUse" in block for message in request["messages"] for block in message["content"])
+    assert any("toolResult" in block for message in request["messages"] for block in message["content"])
+    assert request.get("toolConfig") == {"tools": tools}, (
+        f"toolConfig.tools should be preserved without toolChoice for tool history, got: {request.get('toolConfig')}"
     )
 
 
