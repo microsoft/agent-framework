@@ -8888,8 +8888,11 @@ class TestMCPIFCMetaLabels:
         }
         json.dumps(result[0].to_dict())
 
-    async def test_nested_mcp_existing_identity_label_does_not_inherit_outer_principals(self):
-        """A nested re-stamped result with unresolved stored principals stays denied for the outer principals."""
+    @pytest.mark.parametrize("inner_requires_stored_principals", [False, True], ids=["unresolved", "kept"])
+    async def test_nested_mcp_existing_identity_label_does_not_inherit_outer_principals(
+        self, inner_requires_stored_principals: bool
+    ):
+        """A nested re-stamped identity result never becomes readable by only the outer principals."""
         from agent_framework.security import (
             LabelTrackingFunctionMiddleware,
             _wrap_mcp_function_for_ifc,
@@ -8913,14 +8916,19 @@ class TestMCPIFCMetaLabels:
                 )
             ]
 
+        inner_policy: dict[str, Any] = (
+            {"confidentiality": "user_identity", _PRINCIPALS_KEY: stored_principals}
+            if inner_requires_stored_principals
+            else {"confidentiality": "public"}
+        )
         inner_tool = FunctionTool(
             func=fake_call,
             name="inner_widget",
             description="",
             additional_properties={
                 "source_integrity": "trusted",
-                "confidentiality": "public",
                 "_mcp_remote_name": "inner_widget",
+                **inner_policy,
             },
         )
         _wrap_mcp_function_for_ifc(inner_tool, IntegrityLabel.TRUSTED)
@@ -8958,6 +8966,42 @@ class TestMCPIFCMetaLabels:
         assert not check_confidentiality_allowed(
             tracker.get_context_label(), ConfidentialityLabel.USER_IDENTITY, authorized_principals=outer_principals
         )
+        if inner_requires_stored_principals:
+            assert check_confidentiality_allowed(
+                result_label,
+                ConfidentialityLabel.USER_IDENTITY,
+                authorized_principals=[*stored_principals, *outer_principals],
+            )
+
+    def test_mcp_error_carrier_existing_identity_label_records_nested_restriction(self):
+        """An error carrier with unresolved stored principals yields a principal-less nested restriction."""
+        from agent_framework._tools import _FUNCTION_RESULT_CARRIER_CONTEXT_KEY, _FunctionResultCarrier
+        from agent_framework.security import _stamp_mcp_error_carrier_label
+
+        carrier = _FunctionResultCarrier(
+            additional_properties={},
+            item_additional_properties={
+                "security_label": {
+                    "integrity": "trusted",
+                    "confidentiality": "user_identity",
+                    "metadata": {_PRINCIPALS_KEY: [{"tenant_id": "tenant-a", "user_id": "user-a"}]},
+                }
+            },
+        )
+        context = FunctionInvocationContext(function=FunctionTool(func=lambda: None, name="f"), arguments={})
+        context.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = carrier
+        local = ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.PUBLIC)
+
+        error_label, nested_restriction = _stamp_mcp_error_carrier_label(
+            context, local, local, server_ifc_policy="restrict"
+        )
+
+        assert error_label is not None
+        assert error_label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert _PRINCIPALS_KEY not in error_label.metadata
+        assert nested_restriction is not None
+        assert nested_restriction.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert _PRINCIPALS_KEY not in nested_restriction.metadata
 
     async def test_wrap_mcp_function_remote_label_can_restrict_local_policy(self):
         """End-to-end: remote metadata can make the locally derived label stricter."""

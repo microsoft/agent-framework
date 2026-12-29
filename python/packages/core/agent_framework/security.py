@@ -6124,6 +6124,14 @@ def _stamp_mcp_content_labels(
             # Unresolved existing identity bindings must not be replaced by local principals downstream.
             props.pop(_VALIDATED_SECURITY_LABEL_PRINCIPALS, None)
             props[_AUTHORITATIVE_SECURITY_LABEL] = _INTERNAL_RESULT_MARKER
+        elif (
+            isinstance(existing_label, Mapping)
+            and cast(Mapping[str, Any], existing_label).get("confidentiality")
+            == ConfidentialityLabel.USER_IDENTITY.value
+            and label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        ):
+            # The kept principals come from the verified label, so nested calls must carry them outward.
+            props[_VALIDATED_SECURITY_LABEL_PRINCIPALS] = _INTERNAL_RESULT_MARKER
         props["security_label"] = label.to_dict()
         item.additional_properties = props
     return contents_list
@@ -6147,17 +6155,6 @@ def _validated_principal_restriction(label: ContentLabel) -> ContentLabel | None
     )
 
 
-def _record_nested_mcp_principal_restriction(
-    label: ContentLabel,
-    function: FunctionTool,
-) -> None:
-    """Carry validated nested MCP principals into the owning outer invocation."""
-    restriction = _validated_principal_restriction(label)
-    if restriction is None:
-        return
-    _record_nested_mcp_restriction(restriction, function)
-
-
 def _record_nested_mcp_restriction(restriction: ContentLabel, function: FunctionTool) -> None:
     """Combine ``restriction`` into the owning outer invocation's nested result restriction."""
     active_context = _current_context.get()
@@ -6173,40 +6170,38 @@ def _record_nested_mcp_restriction(restriction: ContentLabel, function: Function
     active_context.metadata[_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY] = restriction
 
 
+def _nested_mcp_item_restriction(props: Mapping[str, Any]) -> ContentLabel | None:
+    """Return the restriction a marked MCP item places on an owning outer invocation."""
+    label_data = props.get("security_label")
+    if not isinstance(label_data, MutableMapping):
+        return None
+    label_map = cast(MutableMapping[str, Any], label_data)
+    label_metadata = label_map.get("metadata")
+    if (
+        props.get(_AUTHORITATIVE_SECURITY_LABEL) is _INTERNAL_RESULT_MARKER
+        and label_map.get("confidentiality") == ConfidentialityLabel.USER_IDENTITY.value
+        and not (isinstance(label_metadata, Mapping) and PRINCIPAL_METADATA_KEY in label_metadata)
+    ):
+        # Unresolved identity bindings must not inherit the outer invocation's principals.
+        return ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.USER_IDENTITY)
+    if props.get(_VALIDATED_SECURITY_LABEL_PRINCIPALS) is not _INTERNAL_RESULT_MARKER:
+        return None
+    try:
+        label = _parse_content_label(label_map, source="nested MCP result", allow_principals=True)
+    except (TypeError, ValueError):
+        return None
+    return _validated_principal_restriction(label)
+
+
 def _record_nested_mcp_content_restrictions(
     contents: list[Content],
     function: FunctionTool,
 ) -> None:
     """Record only framework-validated identity restrictions before marker cleanup."""
     for item in contents:
-        props = item.additional_properties or {}
-        label_data = props.get("security_label")
-        if not isinstance(label_data, MutableMapping):
-            continue
-        label_map = cast(MutableMapping[str, Any], label_data)
-        label_metadata = label_map.get("metadata")
-        if (
-            props.get(_AUTHORITATIVE_SECURITY_LABEL) is _INTERNAL_RESULT_MARKER
-            and label_map.get("confidentiality") == ConfidentialityLabel.USER_IDENTITY.value
-            and not (isinstance(label_metadata, Mapping) and PRINCIPAL_METADATA_KEY in label_metadata)
-        ):
-            # Unresolved identity bindings must not inherit the outer invocation's principals.
-            _record_nested_mcp_restriction(
-                ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.USER_IDENTITY),
-                function,
-            )
-            continue
-        if props.get(_VALIDATED_SECURITY_LABEL_PRINCIPALS) is not _INTERNAL_RESULT_MARKER:
-            continue
-        try:
-            label = _parse_content_label(
-                cast(MutableMapping[str, Any], label_data),
-                source="nested MCP result",
-                allow_principals=True,
-            )
-        except (TypeError, ValueError):
-            continue
-        _record_nested_mcp_principal_restriction(label, function)
+        restriction = _nested_mcp_item_restriction(item.additional_properties or {})
+        if restriction is not None:
+            _record_nested_mcp_restriction(restriction, function)
 
 
 def _strip_mcp_authority_markers(contents: str | list[Content]) -> str | list[Content]:
@@ -6281,11 +6276,11 @@ def _stamp_mcp_error_carrier_label(
     fallback_label: ContentLabel,
     *,
     server_ifc_policy: _MCPServerIFCPolicy,
-) -> tuple[ContentLabel | None, bool]:
+) -> tuple[ContentLabel | None, ContentLabel | None]:
     """Apply retained MCP IFC to a generic function-error result carrier."""
     raw_carrier = context.metadata.get(_FUNCTION_RESULT_CARRIER_CONTEXT_KEY)
     if not isinstance(raw_carrier, _FunctionResultCarrier):
-        return None, False
+        return None, None
 
     security_meta = (
         None
@@ -6318,10 +6313,11 @@ def _stamp_mcp_error_carrier_label(
         _stamp_mcp_content_labels([probe], effective_local_label, trust_server_ifc=trust_server_ifc),
     )
     if not stamped:
-        return None, False
+        return None, None
 
     stamped_item = stamped[0]
     stamped_properties = dict(stamped_item.additional_properties)
+    nested_restriction = _nested_mcp_item_restriction(stamped_properties)
     stamped_properties.pop(_AUTHORITATIVE_SECURITY_LABEL, None)
     stamped_properties.pop(_VALIDATED_SECURITY_LABEL_PRINCIPALS, None)
     stamped_properties.pop(_LEGACY_AUTHORITATIVE_CONFIDENTIALITY, None)
@@ -6331,11 +6327,15 @@ def _stamp_mcp_error_carrier_label(
     }
     label_data = stamped_properties.get("security_label")
     if not isinstance(label_data, MutableMapping):
-        return None, False
-    return (
-        ContentLabel.from_dict(cast(MutableMapping[str, Any], label_data)),
-        server_label is not None and server_label.confidentiality == ConfidentialityLabel.USER_IDENTITY,
-    )
+        return None, None
+    error_label = ContentLabel.from_dict(cast(MutableMapping[str, Any], label_data))
+    if (
+        nested_restriction is None
+        and server_label is not None
+        and server_label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+    ):
+        nested_restriction = _validated_principal_restriction(error_label)
+    return error_label, nested_restriction
 
 
 def _current_mcp_local_label(func_tool: FunctionTool, default_integrity: IntegrityLabel) -> ContentLabel:
@@ -6369,7 +6369,7 @@ def _track_mcp_error_label(
     """Apply retained MCP IFC to a generic function error and its active tracker."""
     raw_fallback_label = context.metadata.get(_SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY)
     fallback_label = raw_fallback_label if isinstance(raw_fallback_label, ContentLabel) else local_label
-    error_label, validated_principals = _stamp_mcp_error_carrier_label(
+    error_label, nested_restriction = _stamp_mcp_error_carrier_label(
         context,
         local_label,
         fallback_label,
@@ -6381,8 +6381,8 @@ def _track_mcp_error_label(
     if active_middleware is None:
         return
     if not _has_matching_label_tracker(context, func_tool):
-        if validated_principals:
-            _record_nested_mcp_principal_restriction(error_label, func_tool)
+        if nested_restriction is not None:
+            _record_nested_mcp_restriction(nested_restriction, func_tool)
         return
     raw_carrier = context.metadata.get(_FUNCTION_RESULT_CARRIER_CONTEXT_KEY)
     if not isinstance(raw_carrier, _FunctionResultCarrier):
