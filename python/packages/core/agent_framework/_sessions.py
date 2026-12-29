@@ -2664,6 +2664,8 @@ class FileHistoryProvider(HistoryProvider):
     _ENCODED_SESSION_PREFIX: ClassVar[str] = "~session-"
     _MSGPACK_RECORD_HEADER_BYTES: ClassVar[int] = 4
     _MAX_MSGPACK_RECORD_BYTES: ClassVar[int] = 64 * 1024 * 1024
+    _VISIBLE_HISTORY_RANGES_STATE_KEY: ClassVar[str] = "_agent_framework.file_history.visible_ranges"
+    _FRESH_CONTEXT_BASELINE_STATE_KEY: ClassVar[str] = "_agent_framework.file_history.fresh_context_baseline"
     _FILE_WRITE_LOCKS: ClassVar[tuple[threading.Lock, ...]] = tuple(
         threading.Lock() for _ in range(_FILE_LOCK_STRIPE_COUNT)
     )
@@ -2752,7 +2754,32 @@ class FileHistoryProvider(HistoryProvider):
     ) -> list[Message]:
         """Retrieve messages from the session's history file."""
         mark_feature_used(FeatureIndex.CORE_FILE_HISTORY_PROVIDER)
-        del state, kwargs
+        del kwargs
+        messages = await self._read_all_messages(session_id)
+        if state is not None:
+            ranges = state.get(
+                self._FRESH_CONTEXT_BASELINE_STATE_KEY,
+                state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY),
+            )
+            if ranges is not None:
+                messages = self._select_message_ranges(messages, ranges)
+        if self.skip_excluded:
+            messages = [m for m in messages if not m.additional_properties.get("_excluded", False)]
+        return messages
+
+    async def _begin_fresh_context_history(self, session_id: str | None, state: dict[str, Any]) -> None:
+        """Snapshot the visible transcript window for a fresh-context loop."""
+        messages = await self._read_all_messages(session_id)
+        ranges = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
+        ranges = [[0, len(messages)]] if ranges is None else self._normalize_message_ranges(ranges, len(messages))
+        state[self._FRESH_CONTEXT_BASELINE_STATE_KEY] = ranges
+
+    def _end_fresh_context_history(self, state: dict[str, Any]) -> None:
+        """Remove the run-scoped transcript window after a fresh-context loop."""
+        state.pop(self._FRESH_CONTEXT_BASELINE_STATE_KEY, None)
+
+    async def _read_all_messages(self, session_id: str | None) -> list[Message]:
+        """Read every physical history record, without applying state or provider filters."""
         file_path = self._session_file_path(session_id)
         async_lock = self._session_async_write_lock(file_path)
         thread_lock = self._session_write_lock(file_path)
@@ -2761,16 +2788,82 @@ class FileHistoryProvider(HistoryProvider):
             with thread_lock:
                 if not file_path.exists():
                     return []
-
                 if self.serialization_format == "json":
                     return self._read_json_messages(file_path)
                 return self._read_msgpack_messages(file_path)
 
         async with async_lock:
-            messages = await asyncio.to_thread(_read_messages)
-        if self.skip_excluded:
-            messages = [m for m in messages if not m.additional_properties.get("_excluded", False)]
-        return messages
+            return await asyncio.to_thread(_read_messages)
+
+    @classmethod
+    def _normalize_message_ranges(cls, ranges: Any, message_count: int) -> list[list[int]]:
+        """Validate and clamp the persisted half-open ranges used for visible history."""
+        if not isinstance(ranges, list):
+            return [[0, message_count]]
+        normalized: list[list[int]] = []
+        for raw_item in cast(list[Any], ranges):
+            if not isinstance(raw_item, list):
+                return [[0, message_count]]
+            item = cast(list[Any], raw_item)
+            if len(item) != 2:
+                return [[0, message_count]]
+            start = item[0]
+            end = item[1]
+            if (
+                not isinstance(start, int)
+                or isinstance(start, bool)
+                or not isinstance(end, int)
+                or isinstance(end, bool)
+            ):
+                return [[0, message_count]]
+            start = max(start, 0)
+            end = min(max(end, start), message_count)
+            if start < end:
+                normalized.append([start, end])
+        return normalized
+
+    @classmethod
+    def _select_message_ranges(cls, messages: list[Message], ranges: Any) -> list[Message]:
+        """Select visible records from an append-only transcript."""
+        return [
+            message
+            for start, end in cls._normalize_message_ranges(ranges, len(messages))
+            for message in messages[start:end]
+        ]
+
+    def _visible_messages_for_state(
+        self,
+        messages: list[Message],
+        state: dict[str, Any] | None,
+    ) -> list[Message]:
+        """Return the transcript view used for append de-duplication."""
+        if state is None:
+            return messages
+        ranges = state.get(
+            self._FRESH_CONTEXT_BASELINE_STATE_KEY,
+            state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY),
+        )
+        return messages if ranges is None else self._select_message_ranges(messages, ranges)
+
+    def _record_visible_append(
+        self,
+        state: dict[str, Any] | None,
+        previous_count: int,
+        appended_count: int,
+    ) -> None:
+        """Extend an explicit visible transcript window after a successful append."""
+        if state is None or appended_count == 0:
+            return
+        baseline = state.get(self._FRESH_CONTEXT_BASELINE_STATE_KEY)
+        visible = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
+        if baseline is None and visible is None:
+            return
+        ranges = self._normalize_message_ranges(
+            baseline if baseline is not None else visible,
+            previous_count,
+        )
+        ranges.append([previous_count, previous_count + appended_count])
+        state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = ranges
 
     async def save_messages(
         self,
@@ -2782,7 +2875,7 @@ class FileHistoryProvider(HistoryProvider):
     ) -> None:
         """Append messages to the session's history file."""
         mark_feature_used(FeatureIndex.CORE_FILE_HISTORY_PROVIDER)
-        del state, kwargs
+        del kwargs
         if not messages:
             return
 
@@ -2794,14 +2887,21 @@ class FileHistoryProvider(HistoryProvider):
             with file_lock:
                 if self.serialization_format == "json":
                     existing_messages = self._read_json_messages(file_path) if file_path.exists() else []
-                    new_messages = filter_new_messages(existing_messages, messages)
+                    new_messages = filter_new_messages(
+                        self._visible_messages_for_state(existing_messages, state),
+                        messages,
+                    )
                     if new_messages:
                         with file_path.open("a", encoding="utf-8") as file_handle:
                             for message in new_messages:
                                 file_handle.write(f"{self._serialize_json_message(message)}\n")
+                        self._record_visible_append(state, len(existing_messages), len(new_messages))
                     return
                 existing_messages = self._read_msgpack_messages(file_path) if file_path.exists() else []
-                new_messages = filter_new_messages(existing_messages, messages)
+                new_messages = filter_new_messages(
+                    self._visible_messages_for_state(existing_messages, state),
+                    messages,
+                )
                 if not new_messages:
                     return
                 # Check the whole batch first so a record the reader would reject never reaches
@@ -2824,6 +2924,7 @@ class FileHistoryProvider(HistoryProvider):
                         # Drop any records this call already appended so the history stays loadable.
                         file_handle.truncate(append_offset)
                         raise
+                self._record_visible_append(state, len(existing_messages), len(new_messages))
 
         async with async_lock:
             await asyncio.to_thread(_append_messages)

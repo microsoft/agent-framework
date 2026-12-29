@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel
@@ -27,6 +27,7 @@ from agent_framework import (
     ChatResponseUpdate,
     Content,
     ContextProvider,
+    FileHistoryProvider,
     JudgeVerdict,
     Message,
     MiddlewareTermination,
@@ -579,6 +580,68 @@ async def test_fresh_context_with_session_resets_history() -> None:
     # The first iteration's assistant response ("alpha") must not leak into the second run's input.
     assert not any("alpha" in text for text in client.received_messages[1])
     assert any("task" in text for text in client.received_messages[1])
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("serialization_format", ["json", "msgpack"], ids=["jsonl", "msgpack"])
+async def test_fresh_context_with_file_history_restores_pre_loop_transcript(
+    tmp_path: Any, stream: bool, serialization_format: Literal["json", "msgpack"]
+) -> None:
+    client = RecordingChatClient(texts=["iteration-1", "iteration-2", "later"])
+    provider = FileHistoryProvider(tmp_path, serialization_format=serialization_format)
+    session = AgentSession()
+    initial_history = [
+        Message(role="user", contents=["pre-loop user turn"]),
+        Message(role="assistant", contents=["pre-loop assistant turn"]),
+    ]
+    await provider.save_messages(session.session_id, initial_history)
+    session_file = provider._session_file_path(session.session_id)  # pyright: ignore[reportPrivateUsage]
+    original_file_contents = session_file.read_bytes()
+
+    agent = Agent(
+        client=client,
+        context_providers=[provider],
+        middleware=[
+            AgentLoopMiddleware(
+                always_continue,
+                max_iterations=2,
+                fresh_context=True,
+                inject_progress=False,
+                next_message=lambda **_: "second task",
+            )
+        ],
+    )
+    if stream:
+        async for _ in agent.run("first task", session=session, stream=True):
+            pass
+    else:
+        await agent.run("first task", session=session)
+
+    second_iteration_input = client.received_messages[1]
+    assert any("pre-loop user turn" in text for text in second_iteration_input)
+    assert any("pre-loop assistant turn" in text for text in second_iteration_input)
+    assert any("second task" in text for text in second_iteration_input)
+    assert not any("iteration-1" in text for text in second_iteration_input)
+
+    persisted_file_contents = session_file.read_bytes()
+    assert len(persisted_file_contents) > len(original_file_contents)
+    assert persisted_file_contents.startswith(original_file_contents)
+    persisted_history = await provider.get_messages(session.session_id)
+    assert any(message.text == "iteration-1" for message in persisted_history)
+    assert any(message.text == "iteration-2" for message in persisted_history)
+    assert sum(message.text == "pre-loop user turn" for message in persisted_history) == 1
+    assert sum(message.text == "pre-loop assistant turn" for message in persisted_history) == 1
+    provider_state = session.state[provider.source_id]
+    assert provider._FRESH_CONTEXT_BASELINE_STATE_KEY not in provider_state  # pyright: ignore[reportPrivateUsage]
+    visible_history = await provider.get_messages(session.session_id, state=provider_state)
+    assert not any(message.text == "iteration-1" for message in visible_history)
+
+    next_agent = Agent(client=client, context_providers=[provider])
+    await next_agent.run("later task", session=session)
+    later_input = client.received_messages[2]
+    assert any("pre-loop assistant turn" in text for text in later_input)
+    assert any("iteration-2" in text for text in later_input)
+    assert not any("iteration-1" in text for text in later_input)
 
 
 def _session_history_text(session: AgentSession) -> str:
