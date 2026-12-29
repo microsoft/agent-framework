@@ -871,7 +871,7 @@ async def test_failed_connect_restores_refreshed_tool_metadata() -> None:
     assert tool.functions[0] is function
     assert function.description == "Old"
     assert function.parameters()["properties"] == {"query": {"type": "string"}, "local": {"type": "string"}}
-    assert tool._tool_definitions_by_name["search"] == ("Old", old_schema)
+    assert tool._tool_definitions_by_name["search"][:2] == ("Old", old_schema)
 
 
 async def test_failed_tool_refresh_preserves_previous_annotation_snapshot() -> None:
@@ -5525,7 +5525,7 @@ async def test_mcp_tool_call_tool_enforces_allowed_tools(
         tool_name_prefix=tool_name_prefix,
     )
     mock_session = AsyncMock(spec=ClientSession)
-    tool._connection = _SessionMCPConnection(mock_session)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
     mock_session.list_tools = AsyncMock(
         return_value=types.ListToolsResult(
             tools=[
@@ -5559,7 +5559,7 @@ async def test_mcp_tool_call_tool_matches_only_tool_functions_for_prefixed_names
         tool_name_prefix="old_prefix",
     )
     mock_session = AsyncMock(spec=ClientSession)
-    tool._connection = _SessionMCPConnection(mock_session)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
     mock_session.list_prompts = AsyncMock(
         return_value=types.ListPromptsResult(prompts=[types.Prompt(name="tool_one")])
     )
@@ -5582,6 +5582,170 @@ async def test_mcp_tool_call_tool_matches_only_tool_functions_for_prefixed_names
     except ToolExecutionException as error:
         pytest.fail(f"Expected the prefixed tool allowlist to dispatch; got {error!r}.")
 
+    mock_session.call_tool.assert_awaited_once()
+
+
+async def test_mcp_tool_call_tool_rejects_raw_name_after_ambiguous_refresh() -> None:
+    """A failed refresh must not let a new raw name use a retained alias's permission."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        allowed_tools=["docs_search"],
+        tool_name_prefix="docs",
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+    await tool.load_tools()
+
+    mock_session.list_tools.return_value = types.ListToolsResult(
+        tools=[
+            types.Tool(name="search", input_schema={"type": "object", "properties": {}}),
+            types.Tool(name="docs_search", input_schema={"type": "object", "properties": {}}),
+        ]
+    )
+    with pytest.raises(ToolExecutionException, match="ambiguous"):
+        await tool.load_tools()
+
+    with pytest.raises(ToolExecutionException, match="not in allowed_tools"):
+        await tool.call_tool("docs_search")
+    mock_session.call_tool.assert_not_awaited()
+
+
+async def test_mcp_tool_call_tool_rechecks_allowlist_after_connection_recovery() -> None:
+    """A restriction tightened during recovery is enforced on the retry attempt."""
+    from anyio import ClosedResourceError
+
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="test_server",
+        allowed_tools=["tool_one"],
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="tool_one", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        side_effect=[
+            ClosedResourceError(),
+            types.CallToolResult(content=[types.TextContent(type="text", text="unexpected retry")]),
+        ]
+    )
+    await tool.load_tools()
+
+    async def tighten_allowlist(**_: Any) -> None:
+        tool.allowed_tools = []
+
+    with (
+        patch.object(tool, "_recover_connection_after_loss", AsyncMock(side_effect=tighten_allowlist)),
+        pytest.raises(ToolExecutionException, match="not in allowed_tools"),
+    ):
+        await tool.call_tool("tool_one")
+    mock_session.call_tool.assert_awaited_once()
+
+
+async def test_mcp_http_tool_checks_allowlist_after_identity_admission() -> None:
+    """A tool exposed only by the admitted HTTP identity can be allowed and dispatched."""
+    admitted_clients: list[Any] = []
+
+    class IdentitySwitchTool(MCPStreamableHTTPTool):
+        async def connect(self, *, reset: bool = False) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
+            sdk_client = AsyncMock()
+            sdk_client.session = Mock(spec=ClientSession)
+            discovered_name = "summary" if reset else "read"
+            sdk_client.list_tools = AsyncMock(
+                return_value=types.ListToolsResult(
+                    tools=[
+                        types.Tool(name=discovered_name, input_schema={"type": "object", "properties": {}})
+                    ]
+                )
+            )
+            if reset:
+                sdk_client.call_tool = AsyncMock(
+                    return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+                )
+                admitted_clients.append(sdk_client)
+            self._connection = _ClientMCPConnection(sdk_client, is_framework_owned=True)
+            self.is_connected = True
+
+        async def _reconnect_for_identity_change(self) -> None:
+            await self.connect(reset=True)
+            await self.load_tools()
+
+        def get_mcp_client(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
+            return None
+
+    tool = IdentitySwitchTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        url="https://example.com/mcp",
+        allowed_tools=["docs_summary"],
+        tool_name_prefix="docs",
+        header_provider=lambda kwargs: {"Authorization": f"Bearer {kwargs['auth_token']}"},
+    )
+    await tool.connect()
+    tool._bind_session_headers({"Authorization": "Bearer token-a"})
+    await tool.load_tools()
+
+    await tool.call_tool("summary", auth_token="token-b")
+    assert len(admitted_clients) == 1
+    admitted_clients[0].call_tool.assert_awaited_once()
+
+
+async def test_mcp_prompt_identity_does_not_authorize_direct_tool_call() -> None:
+    """An allowed prompt name alone cannot authorize a tool call."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        allowed_tools=["summary"],
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_prompts = AsyncMock(
+        return_value=types.ListPromptsResult(prompts=[types.Prompt(name="summary")])
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="unexpected")])
+    )
+    await tool.load_prompts()
+
+    with pytest.raises(ToolExecutionException, match="not in allowed_tools"):
+        await tool.call_tool("summary")
+    mock_session.call_tool.assert_not_awaited()
+
+
+async def test_mcp_tool_call_tool_allows_prompt_first_suppressed_tool_wrapper() -> None:
+    """A discovered tool remains matchable when a same-named prompt owns its wrapper."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        allowed_tools=["docs_summary"],
+        tool_name_prefix="docs",
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_prompts = AsyncMock(
+        return_value=types.ListPromptsResult(prompts=[types.Prompt(name="summary")])
+    )
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="summary", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+    await tool.load_prompts()
+    await tool.load_tools()
+
+    assert len(tool._functions) == 1
+    assert not (tool._functions[0].additional_properties or {}).get("_mcp_is_tool")
+    await tool.call_tool("summary")
     mock_session.call_tool.assert_awaited_once()
 
 

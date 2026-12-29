@@ -1610,7 +1610,7 @@ class MCPTool:
         self._tool_param_names_by_name: dict[str, set[str]] = {}
         self._tool_annotations_by_name: dict[str, Any] = {}
         # Compare server definitions independently of caller edits to FunctionTool parameters.
-        self._tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._tool_definitions_by_name: dict[str, tuple[str, dict[str, Any], str, str]] = {}
         self._global_extra_arg_names, self._tool_extra_arg_names = _normalize_additional_tool_argument_names(
             additional_tool_argument_names
         )
@@ -2051,6 +2051,58 @@ class MCPTool:
             remote_name=remote_name,
         )
         return any(name in names for name in candidate_names)
+
+    def _validate_tool_allowed(self, tool_name: str) -> None:
+        """Check direct dispatch against the current discovered tool identities."""
+        if self.allowed_tools is None:
+            return
+
+        self._validate_config_names(self._functions)
+        allowed_names = set(self.allowed_tools)
+        known_candidates: dict[str, str] = {}
+        for remote_name, (_, _, local_name, normalized_name) in self._tool_definitions_by_name.items():
+            for candidate in _mcp_config_candidate_names(
+                local_name=local_name,
+                normalized_name=normalized_name,
+                remote_name=remote_name,
+            ):
+                if candidate in allowed_names:
+                    existing_remote = known_candidates.get(candidate)
+                    if existing_remote is not None and existing_remote != remote_name:
+                        raise _mcp_tool_execution_exception(
+                            f"MCP configuration name {candidate!r} is ambiguous: it matches raw remote names "
+                            f"{existing_remote!r} and {remote_name!r}. "
+                            "Use an unambiguous name or a different tool_name_prefix."
+                        )
+                    known_candidates[candidate] = remote_name
+
+        if tool_name not in self._tool_definitions_by_name:
+            raise _mcp_tool_execution_exception(f"MCP tool {tool_name!r} is not in allowed_tools.")
+
+        _, _, local_name, normalized_name = self._tool_definitions_by_name[tool_name]
+        matching_names = set(
+            _mcp_config_candidate_names(
+                local_name=local_name,
+                normalized_name=normalized_name,
+                remote_name=tool_name,
+            )
+        )
+        if not matching_names.intersection(allowed_names):
+            raise _mcp_tool_execution_exception(f"MCP tool {tool_name!r} is not in allowed_tools.")
+
+        # A requested raw name can also be another loaded tool's prefixed alias. In that case
+        # an exact allowlist match cannot distinguish the two identities.
+        if any(
+            other_remote != tool_name and tool_name in _mcp_config_candidate_names(
+                local_name=other_local,
+                normalized_name=other_normalized,
+                remote_name=other_remote,
+            )
+            for other_remote, (_, _, other_local, other_normalized) in self._tool_definitions_by_name.items()
+        ):
+            raise _mcp_tool_execution_exception(
+                f"MCP tool name {tool_name!r} is ambiguous with another loaded tool's configured name."
+            )
 
     def _progressive_functions(self) -> list[FunctionTool]:
         """Return the initial model-facing function list for progressive disclosure."""
@@ -3683,7 +3735,7 @@ class MCPTool:
         tool_call_meta_by_name: dict[str, dict[str, Any]] = {}
         tool_param_names_by_name: dict[str, set[str]] = {}
         tool_annotations_by_name: dict[str, Any] = {}
-        tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+        tool_definitions_by_name: dict[str, tuple[str, dict[str, Any], str, str]] = {}
         tool_metadata_updates: dict[str, tuple[bool, bool]] = {}
         tool_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
@@ -3733,6 +3785,7 @@ class MCPTool:
 
                 normalized_name = _normalize_mcp_name(tool.name)
                 local_name = _build_prefixed_mcp_name(normalized_name, self.tool_name_prefix)
+                tool_definitions_by_name[tool.name] = (description, deepcopy(input_schema), local_name, normalized_name)
 
                 # Skip if already loaded
                 if local_name in existing_remote_by_local:
@@ -3745,7 +3798,6 @@ class MCPTool:
                     continue
 
                 existing_remote_by_local[local_name] = tool.name
-                tool_definitions_by_name[tool.name] = (description, deepcopy(input_schema))
 
                 existing_tool = existing_tools.get(local_name)
                 if (
@@ -3843,7 +3895,7 @@ class MCPTool:
             if function.name in tool_metadata_updates:
                 description_changed, schema_changed = tool_metadata_updates[function.name]
                 remote_name = (function.additional_properties or {})[_MCP_REMOTE_NAME_KEY]
-                description, schema = tool_definitions_by_name[remote_name]
+                description, schema, _, _ = tool_definitions_by_name[remote_name]
                 if description_changed:
                     function.description = description
                 if schema_changed:
@@ -4011,22 +4063,6 @@ class MCPTool:
             raise _mcp_tool_execution_exception(
                 "Tools are not loaded for this server, please set load_tools=True in the constructor."
             )
-        if self.allowed_tools is not None:
-            self._validate_config_names(self._functions)
-            allowed_names = set(self.allowed_tools)
-            matching_function = next(
-                (
-                    function
-                    for function in self._functions
-                    if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY)
-                    and (function.additional_properties or {}).get(_MCP_REMOTE_NAME_KEY) == tool_name
-                ),
-                None,
-            )
-            if tool_name not in allowed_names and (
-                matching_function is None or not self._function_matches_names(matching_function, allowed_names)
-            ):
-                raise _mcp_tool_execution_exception(f"MCP tool {tool_name!r} is not in allowed_tools.")
         parser = self.parse_tool_results or self._parse_tool_result_from_mcp
         trace_context = otel_context.get_current()
 
@@ -4053,6 +4089,7 @@ class MCPTool:
     async def _invoke_tool(
         self, tool_name: str, kwargs: dict[str, Any], trace_context: otel_context.Context
     ) -> types.CallToolResult:
+        self._validate_tool_allowed(tool_name)
         token = otel_context.attach(trace_context)
         try:
             filtered_kwargs, meta = self._prepare_call_kwargs(tool_name, kwargs)
