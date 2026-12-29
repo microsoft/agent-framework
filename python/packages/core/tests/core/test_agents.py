@@ -5442,6 +5442,32 @@ async def test_psc_reuses_compaction_without_appending_summaries(stream: bool) -
 
 
 @_psc_stream_params
+async def test_psc_compaction_accepts_opaque_metadata(stream: bool) -> None:
+    """Model-only compaction must not require provider metadata to support deepcopy."""
+
+    class OpaqueMetadata:
+        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+            raise TypeError("opaque metadata does not support deepcopy")
+
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(provider=provider, script=[("text", "done")])
+    agent = Agent(
+        client=client,
+        compaction_strategy=TruncationStrategy(max_n=2, compact_to=2),
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    metadata = OpaqueMetadata()
+    await provider.save_messages(
+        session.session_id, [Message("assistant", ["prior"], additional_properties={"opaque": metadata})]
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=stream) == "done"
+    assert client.received_messages[0][0].additional_properties["opaque"] is metadata
+
+
+@_psc_stream_params
 async def test_psc_agent_trigger_does_not_mutate_appended_history(stream: bool) -> None:
     """Keep consumed trigger metadata private across subsequent calls."""
     strategy = AgentTriggeredCompactionStrategy(

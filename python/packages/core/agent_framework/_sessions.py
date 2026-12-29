@@ -57,6 +57,7 @@ from ._types import (
     ResponseStream,
     _append_instructions,  # pyright: ignore[reportPrivateUsage]
     _build_agent_response_from_chat_response,  # pyright: ignore[reportPrivateUsage]
+    _copy_additional_properties,  # pyright: ignore[reportPrivateUsage]
     normalize_messages,
 )
 from .exceptions import ChatClientInvalidRequestException, ChatClientInvalidResponseException
@@ -1811,7 +1812,7 @@ class _PerCallCompactionView:
 
     def __init__(self, history_sources: set[str]) -> None:
         self._history_sources = history_sources
-        self._keys: list[tuple[str | None, Any]] = []
+        self._keys: list[tuple[str | None, str | None, bool]] = []
         self._messages: list[Message] = []
         self._strategy: CompactionStrategy | None = None
         self._tokenizer: TokenizerProtocol | None = None
@@ -1819,12 +1820,23 @@ class _PerCallCompactionView:
     def __call__(
         self, messages: Sequence[Message], strategy: CompactionStrategy, tokenizer: TokenizerProtocol | None
     ) -> list[Message]:
-        keys: list[tuple[str | None, Any]] = []
+        keys: list[tuple[str | None, str | None, bool]] = []
         for message in messages:
             detached = copy.copy(message)
             detached.additional_properties = dict(message.additional_properties)
             attribution = detached.additional_properties.pop("_attribution", None)
-            keys.append((_history_messages_fingerprint([detached]), copy.deepcopy(attribution)))
+            payload = _history_messages_fingerprint([detached])
+            full = _history_messages_fingerprint([message]) if attribution is not None else payload
+            history_attribution = False
+            if isinstance(attribution, dict):
+                metadata = cast(dict[str, Any], attribution)
+                source = metadata.get("source_id")
+                history_attribution = (
+                    isinstance(source, str)
+                    and source in self._history_sources
+                    and metadata.keys() <= {"source_id", "source_type"}
+                )
+            keys.append((full, payload, attribution is None or history_attribution))
 
         prior_count = len(self._keys)
         reuse = (
@@ -1832,27 +1844,23 @@ class _PerCallCompactionView:
             and tokenizer is self._tokenizer
             and prior_count <= len(keys)
             and all(
-                old_key is not None
-                and old_key == key
+                old_full is not None
+                and full is not None
                 and (
-                    old_attribution == attribution
-                    or (
-                        old_attribution is None
-                        and isinstance(attribution, dict)
-                        and cast(dict[str, Any], attribution).get("source_id") in self._history_sources
-                        and not cast(dict[str, Any], attribution).get("origin_session_ids")
-                    )
+                    old_full == full
+                    # An original input can reappear as provider-attributed history.
+                    or (old_full == old_payload and old_payload == payload and simple_attribution)
                 )
-                for (old_key, old_attribution), (key, attribution) in zip(self._keys, keys)
+                for (old_full, old_payload, _), (full, payload, simple_attribution) in zip(self._keys, keys)
             )
         )
         working = list(self._messages) if reuse else []
         for message in messages[prior_count if reuse else 0 :]:
             detached = copy.copy(message)
-            detached.additional_properties = copy.deepcopy(message.additional_properties)
+            detached.additional_properties = _copy_additional_properties(message.additional_properties)
             detached.contents = [copy.copy(content) for content in message.contents]
             for content in detached.contents:
-                content.additional_properties = copy.deepcopy(content.additional_properties)
+                content.additional_properties = _copy_additional_properties(content.additional_properties)
             if detached.message_id is None:
                 detached.message_id = uuid.uuid4().hex
             working.append(detached)
