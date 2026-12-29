@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,13 +16,17 @@ from agent_framework import (
     GROUP_TOKEN_COUNT_KEY,
     SUMMARIZED_BY_SUMMARY_ID_KEY,
     SUMMARY_OF_MESSAGE_IDS_KEY,
+    Agent,
     AgentTriggeredCompactionStrategy,
     BaseChatClient,
+    CharacterEstimatorTokenizer,
     ChatMiddleware,
     ChatOptions,
     ChatResponse,
     ChatResponseUpdate,
+    CompactionProvider,
     Content,
+    InMemoryHistoryProvider,
     Message,
     SlidingWindowStrategy,
     SummarizationStrategy,
@@ -37,6 +41,10 @@ from agent_framework import (
 )
 from agent_framework._sessions import LOCAL_HISTORY_CONVERSATION_ID
 from agent_framework.exceptions import ChatClientInvalidRequestException
+from agent_framework.security import ConfidentialityLabel, ContentLabel, SecureAgentConfig
+
+if TYPE_CHECKING:
+    from .conftest import MockBaseChatClient
 
 
 class _NoOpChatMiddleware(ChatMiddleware):
@@ -636,6 +644,66 @@ def _tool_call_update(call_id: str, location: str) -> list[ChatResponseUpdate]:
             response_id=f"resp_{call_id}",
         )
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_secure_agent_reuses_live_compaction_summaries(
+    chat_client_base: MockBaseChatClient, stream: bool
+) -> None:
+    """Keep provider summaries usable across model calls that recalculate token counts."""
+    history = InMemoryHistoryProvider()
+    security = SecureAgentConfig(
+        message_labeler=lambda _source, _message: ContentLabel(confidentiality=ConfidentialityLabel.PRIVATE)
+    )
+    strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=0)
+    executed: list[str] = []
+
+    @tool(
+        name="lookup_weather",
+        additional_properties={"accepts_untrusted": True, "max_allowed_confidentiality": "private"},
+    )
+    def lookup_weather(location: str) -> str:
+        executed.append(location)
+        return "sunny"
+
+    agent = Agent(
+        client=chat_client_base,
+        tools=[lookup_weather],
+        context_providers=[history, CompactionProvider(before_strategy=strategy), security],
+        tokenizer=CharacterEstimatorTokenizer(),
+    )
+    session = agent.create_session()
+    await history.save_messages(
+        session.session_id,
+        [
+            Message(role="user", contents=["Previous question"]),
+            _tool_call_response("previous-call", "London").messages[0],
+            Message(role="tool", contents=[Content.from_function_result(call_id="previous-call", result="sunny")]),
+            Message(role="assistant", contents=["Previous answer"]),
+        ],
+        state=session.state.setdefault(history.source_id, {}),
+    )
+    final = Message(role="assistant", contents=["Done"])
+    chat_client_base.run_responses = [
+        _tool_call_response("current-call", "Paris"),
+        ChatResponse(messages=[final]),
+    ]
+    chat_client_base.streaming_responses = [
+        _tool_call_update("current-call", "Paris"),
+        [ChatResponseUpdate(role="assistant", contents=final.contents)],
+    ]
+    method = "_get_streaming_response" if stream else "_get_non_streaming_response"
+    with patch.object(chat_client_base, method, wraps=getattr(chat_client_base, method)) as model:
+        if stream:
+            response = await agent.run("Current question", session=session, stream=True).get_final_response()
+        else:
+            response = await agent.run("Current question", session=session)
+
+    assert response.messages[-1].text == "Done"
+    assert executed == ["Paris"]
+    first, second = [call.kwargs["messages"] for call in model.call_args_list]
+    first_summary = next(message for message in first if _is_tool_result_summary(message))
+    assert any(message.text == first_summary.text for message in second)
 
 
 @pytest.mark.parametrize("with_chat_middleware", [False, True])

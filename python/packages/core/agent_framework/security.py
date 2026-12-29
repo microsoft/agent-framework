@@ -4808,7 +4808,7 @@ class SecureAgentConfig(ContextProvider):
         message_labels: dict[int, tuple[Message, ContentLabel]] = {}
         source_labels: dict[tuple[str, int], tuple[Message, ContentLabel]] = {}
         compaction_inputs = context._compaction_inputs  # pyright: ignore[reportPrivateUsage]
-        compacted_labels: dict[int, tuple[Message, ContentLabel]] = {}
+        compacted_labels: dict[int, tuple[tuple[Content, ...], str, str | None, ContentLabel]] = {}
 
         def cached_provider_label(_: str, message: Message) -> ContentLabel | None:
             binding = message_labels.get(_builtin_id(message))
@@ -4848,24 +4848,19 @@ class SecureAgentConfig(ContextProvider):
             for message in messages:
                 identity = _builtin_id(message)
                 compacted = compaction_inputs.get(identity)
-                annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
                 if compacted is None or compacted[0] is not message:
                     if not _is_compaction_summary(message):
                         continue
-                    # The function layer copies the containers, but shares the annotation and content objects.
-                    # Only those exact live objects can carry the already-verified label across that copy.
-                    verified = compacted_labels.get(_builtin_id(annotation))
+                    # The function layer shares content objects, but token annotation can replace the group dict.
+                    verified = compacted_labels.get(_builtin_id(message.contents[0])) if message.contents else None
                     if verified is None:
                         raise ValueError("Cannot use a compacted message without verified input labels.")
-                    original, label = verified
+                    contents, role, author_name, label = verified
                     if (
-                        original.additional_properties.get(GROUP_ANNOTATION_KEY) is not annotation
-                        or original.role != message.role
-                        or original.author_name != message.author_name
-                        or len(original.contents) != len(message.contents)
-                        or any(
-                            left is not right for left, right in zip(original.contents, message.contents, strict=True)
-                        )
+                        role != message.role
+                        or author_name != message.author_name
+                        or len(contents) != len(message.contents)
+                        or any(left is not right for left, right in zip(contents, message.contents, strict=True))
                     ):
                         raise ValueError("Cannot use a compacted message without verified input labels.")
                     message_labels[identity] = (message, label)
@@ -4891,8 +4886,13 @@ class SecureAgentConfig(ContextProvider):
                     )
                 )
                 message_labels[identity] = (message, label)
-                if _is_compaction_summary(message):
-                    compacted_labels[_builtin_id(annotation)] = (message, label)
+                if message.contents and _is_compaction_summary(message):
+                    compacted_labels[_builtin_id(message.contents[0])] = (
+                        tuple(message.contents),
+                        message.role,
+                        message.author_name,
+                        label,
+                    )
                 labels.append(label)
             if labels:
                 scope.context_label = combine_labels(scope.context_label, *labels)

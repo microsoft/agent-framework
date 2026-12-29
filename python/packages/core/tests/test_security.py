@@ -4175,6 +4175,17 @@ class TestSecureAgentSessionIsolation:
         assert replayed_label.integrity == label.integrity
         assert replayed_label.confidentiality == label.confidentiality
 
+        summary = next(
+            message
+            for message in messages
+            if SUMMARY_OF_MESSAGE_IDS_KEY in message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
+            or SUMMARY_OF_GROUP_IDS_KEY in message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
+        )
+        chat_context.messages = [Message.from_dict(summary.to_dict())]
+        with pytest.raises(ValueError, match="without verified input labels"):
+            await replay(chat_context, call_next)
+        call_next.assert_awaited_once()
+
     @pytest.mark.parametrize("combined_source", [False, True])
     async def test_default_labeling_preserves_compacted_input_restrictions(self, combined_source: bool) -> None:
         history = InMemoryHistoryProvider(source_id="history")
