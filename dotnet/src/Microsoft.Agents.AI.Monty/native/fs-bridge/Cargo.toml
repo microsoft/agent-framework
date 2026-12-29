@@ -1,0 +1,17 @@
+[package]
+name = "agent-framework-monty-fs-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+monty-fs = "=1.7.0"
+monty-proto = "=1.7.0"
+monty-types = { version = "=1.7.0", features = ["tzdb"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

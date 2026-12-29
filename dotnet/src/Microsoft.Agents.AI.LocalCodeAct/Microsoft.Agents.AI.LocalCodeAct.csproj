@@ -6,6 +6,7 @@
   </PropertyGroup>
 
   <PropertyGroup>
+    <InjectSharedCodeAct>true</InjectSharedCodeAct>
     <InjectSharedThrow>true</InjectSharedThrow>
     <InjectSharedPathValidation>true</InjectSharedPathValidation>
   </PropertyGroup>

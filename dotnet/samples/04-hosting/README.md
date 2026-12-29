@@ -103,4 +103,5 @@ Do not assume that protecting the UI, the Aspire dashboard, or a reverse proxy a
 - [AG-UI configuration and client requirements](../02-agents/AGUI/README.md#security-considerations)
 - [A2A client and server](../05-end-to-end/A2AClientServer/README.md)
 - [Application-owned Responses routes](af-hosting/README.md)
+- [Foundry Monty CodeAct: .NET tools and a writable session workspace](FoundryHostedAgents/responses/Hosted-MontyCodeAct/)
 - [Agent and tool authorization](../05-end-to-end/AspNetAgentAuthorization/README.md)

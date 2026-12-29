@@ -1,0 +1,6 @@
+*
+!HostedMontyCodeAct.csproj
+!Program.cs
+!session-entrypoint.sh
+!local-feed/
+!nuget.config

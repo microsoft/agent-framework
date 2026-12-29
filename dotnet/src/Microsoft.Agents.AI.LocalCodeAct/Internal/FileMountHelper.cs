@@ -182,7 +182,7 @@ internal static class FileMountHelper
                     continue;
                 }
 
-                captured.Add(new DataContent(data, GuessMediaType(file.Name))
+                captured.Add(new DataContent(data, CodeActFileHelper.GuessMediaType(file.Name))
                 {
                     AdditionalProperties = new AdditionalPropertiesDictionary
                     {
@@ -239,32 +239,5 @@ internal static class FileMountHelper
                 }
             }
         }
-    }
-
-    private static string GuessMediaType(string fileName)
-    {
-#pragma warning disable CA1308 // Normalize strings to uppercase - file extensions are conventionally lowercase
-        var extension = Path.GetExtension(fileName).ToLowerInvariant();
-#pragma warning restore CA1308
-        return extension switch
-        {
-            ".txt" => "text/plain",
-            ".json" => "application/json",
-            ".xml" => "application/xml",
-            ".html" => "text/html",
-            ".css" => "text/css",
-            ".js" => "application/javascript",
-            ".png" => "image/png",
-            ".jpg" or ".jpeg" => "image/jpeg",
-            ".gif" => "image/gif",
-            ".svg" => "image/svg+xml",
-            ".pdf" => "application/pdf",
-            ".zip" => "application/zip",
-            ".csv" => "text/csv",
-            ".md" => "text/markdown",
-            ".py" => "text/x-python",
-            ".cs" => "text/x-csharp",
-            _ => "application/octet-stream",
-        };
     }
 }

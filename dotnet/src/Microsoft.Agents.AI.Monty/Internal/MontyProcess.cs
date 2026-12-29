@@ -1,0 +1,140 @@
+﻿// Copyright (c) Microsoft. All rights reserved.
+
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+
+namespace Microsoft.Agents.AI.Monty.Internal;
+
+/// <summary>One child process with length-prefixed stdin/stdout. Only bridge frames carry a tag.</summary>
+internal sealed class MontyProcess : IAsyncDisposable
+{
+    private readonly Process _process;
+    private readonly Task _drainStderr;
+    private readonly int _maxFrameBytes;
+    private readonly ILogger _logger;
+    private readonly byte[] _header = new byte[sizeof(uint) + 1];
+
+    public MontyProcess(string path, MontyCodeActProviderOptions options, ILogger logger, string? argument = null)
+    {
+        this._maxFrameBytes = options.MaxProtocolFrameBytes;
+        this._logger = logger;
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = path,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            WorkingDirectory = options.WorkingDirectory ?? string.Empty,
+        };
+        if (argument is not null)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        ProcessEnvironment.Configure(startInfo, options.WorkerEnvironment);
+        this._process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start Monty process.");
+        // Native diagnostics are not sandbox stderr. Drain without retaining or logging them.
+        this._drainStderr = this._process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+    }
+
+    public int Id => this._process.Id;
+
+    public async Task WriteAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken, byte? tag = null)
+    {
+        int length = checked(payload.Length + (tag.HasValue ? 1 : 0));
+        if (length > this._maxFrameBytes)
+        {
+            throw new InvalidOperationException($"Monty request frame exceeded the {this._maxFrameBytes}-byte limit.");
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(this._header, (uint)length);
+        this._header[sizeof(uint)] = tag.GetValueOrDefault();
+        using var registration = this.TerminateOnCancellation(cancellationToken);
+        var stream = this._process.StandardInput.BaseStream;
+        await stream.WriteAsync(this._header.AsMemory(0, tag.HasValue ? 5 : 4), cancellationToken).ConfigureAwait(false);
+        await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<byte[]> ReadAsync(CancellationToken cancellationToken)
+    {
+        using var registration = this.TerminateOnCancellation(cancellationToken);
+        var stream = this._process.StandardOutput.BaseStream;
+        await stream.ReadExactlyAsync(this._header.AsMemory(0, sizeof(uint)), cancellationToken).ConfigureAwait(false);
+        uint length = BinaryPrimitives.ReadUInt32LittleEndian(this._header);
+        if (length == 0 || length > this._maxFrameBytes)
+        {
+            throw new InvalidOperationException("Invalid Monty response frame length.");
+        }
+
+        var payload = new byte[length];
+        await stream.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
+        return payload;
+    }
+
+    public async Task WaitForExitAsync(CancellationToken cancellationToken)
+    {
+        await this._process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        if (this._process.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"Monty process exited with code {this._process.ExitCode}.");
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (!this._process.HasExited)
+            {
+                try
+                {
+                    // Let an idle bridge release its private backing directories on EOF.
+                    this._process.StandardInput.Close();
+                    await this._process.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is TimeoutException or IOException)
+                {
+                    this.Terminate();
+                    await this._process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                }
+            }
+            await this._drainStderr.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or IOException or TimeoutException)
+        {
+            this._logger.ProcessCleanupFailed(this.Id, ex.GetType().Name);
+        }
+        finally
+        {
+            this._process.Dispose();
+        }
+    }
+
+    // Some redirected pipes do not interrupt an in-progress read/write on cancellation.
+    private CancellationTokenRegistration TerminateOnCancellation(CancellationToken token) =>
+        token.UnsafeRegister(static state => ((MontyProcess)state!).Terminate(), this);
+
+    private void Terminate()
+    {
+        try
+        {
+            if (!this._process.HasExited)
+            {
+                this._process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        {
+            this._logger.ProcessCleanupFailed(this.Id, ex.GetType().Name);
+        }
+    }
+}
