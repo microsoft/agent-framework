@@ -64,6 +64,7 @@ from agent_framework._mcp import (
     _MCPToolRuntimeContext,
     _normalize_additional_tool_argument_names,
     _normalize_mcp_name,
+    _SessionMCPConnection,
     _should_propagate_cancelled_error,
     logger,
 )
@@ -1058,6 +1059,9 @@ async def test_overlapping_names_accept_unambiguous_policy(
             ]
         )
     )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
     await tool.load_tools()
 
     assert [function.name for function in tool.functions] == expected_names
@@ -1066,6 +1070,9 @@ async def test_overlapping_names_accept_unambiguous_policy(
     tool.allowed_tools = ["docs_search"]
     with pytest.raises(ToolExecutionException, match="configuration name 'docs_search' is ambiguous"):
         _ = tool.functions
+    with pytest.raises(ToolExecutionException, match="configuration name 'docs_search' is ambiguous"):
+        await tool.call_tool("search")
+    mock_session.call_tool.assert_not_awaited()
 
 
 @pytest.mark.parametrize("load_order", ["prompts", "tools_then_prompts", "prompts_then_tools"])
@@ -5496,6 +5503,86 @@ async def test_mcp_tool_allowed_tools(allowed_tools, expected_count, expected_na
         assert len(server.functions) == expected_count
         actual_names = [func.name for func in server.functions]
         assert sorted(actual_names) == sorted(expected_names)
+
+
+@pytest.mark.parametrize(
+    "allowed_tools,tool_name,tool_name_prefix,should_call",
+    [
+        (["tool_one"], "tool_two", None, False),
+        ([], "tool_one", None, False),
+        (["tool_one"], "tool_one", None, True),
+        (None, "tool_two", None, True),
+        (["test_server_tool_one"], "tool_one", "test_server", True),
+    ],
+)
+async def test_mcp_tool_call_tool_enforces_allowed_tools(
+    allowed_tools: list[str] | None, tool_name: str, tool_name_prefix: str | None, should_call: bool
+) -> None:
+    """Direct tool calls must enforce the same allowlist as the exposed functions."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="test_server",
+        allowed_tools=allowed_tools,
+        tool_name_prefix=tool_name_prefix,
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[
+                types.Tool(name="tool_one", input_schema={"type": "object", "properties": {}}),
+                types.Tool(name="tool_two", input_schema={"type": "object", "properties": {}}),
+            ]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+    await tool.load_tools()
+
+    if should_call:
+        try:
+            await tool.call_tool(tool_name)
+        except ToolExecutionException as error:
+            pytest.fail(f"Expected allowed MCP tool {tool_name!r} to dispatch; got {error!r}.")
+        mock_session.call_tool.assert_awaited_once()
+    else:
+        with pytest.raises(ToolExecutionException, match="not in allowed_tools"):
+            await tool.call_tool(tool_name)
+        mock_session.call_tool.assert_not_awaited()
+
+
+async def test_mcp_tool_call_tool_matches_only_tool_functions_for_prefixed_names() -> None:
+    """A same-named prompt must not shadow a tool's prefixed allowlist match."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="test_server",
+        allowed_tools=["test_server_tool_one"],
+        tool_name_prefix="old_prefix",
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)
+    mock_session.list_prompts = AsyncMock(
+        return_value=types.ListPromptsResult(prompts=[types.Prompt(name="tool_one")])
+    )
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="tool_one", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+
+    await tool.load_prompts()
+    tool.tool_name_prefix = "test_server"
+    await tool.load_tools()
+    assert [function.name for function in tool._functions] == ["old_prefix_tool_one", "test_server_tool_one"]
+
+    try:
+        await tool.call_tool("tool_one")
+    except ToolExecutionException as error:
+        pytest.fail(f"Expected the prefixed tool allowlist to dispatch; got {error!r}.")
+
+    mock_session.call_tool.assert_awaited_once()
 
 
 def test_mcp_transport_subclasses_accept_progressive_disclosure_options() -> None:

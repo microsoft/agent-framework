@@ -3998,7 +3998,7 @@ class MCPTool:
 
         Raises:
             ToolExecutionException: If the MCP server is not connected, tools are not loaded,
-                or the tool call fails.
+                the tool is not permitted by ``allowed_tools``, or the tool call fails.
         """
         return await self._call_tool(tool_name, kwargs)
 
@@ -4011,6 +4011,22 @@ class MCPTool:
             raise _mcp_tool_execution_exception(
                 "Tools are not loaded for this server, please set load_tools=True in the constructor."
             )
+        if self.allowed_tools is not None:
+            self._validate_config_names(self._functions)
+            allowed_names = set(self.allowed_tools)
+            matching_function = next(
+                (
+                    function
+                    for function in self._functions
+                    if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY)
+                    and (function.additional_properties or {}).get(_MCP_REMOTE_NAME_KEY) == tool_name
+                ),
+                None,
+            )
+            if tool_name not in allowed_names and (
+                matching_function is None or not self._function_matches_names(matching_function, allowed_names)
+            ):
+                raise _mcp_tool_execution_exception(f"MCP tool {tool_name!r} is not in allowed_tools.")
         parser = self.parse_tool_results or self._parse_tool_result_from_mcp
         trace_context = otel_context.get_current()
 
@@ -4434,9 +4450,9 @@ class MCPStdioTool(MCPTool):
                   Invalid results raise ``ToolExecutionException``; callback exceptions propagate.
                   Callbacks should not mutate the discovery item or perform side effects.
                 A tool listed in both lists requires approval. ``None`` (the default) does not require approval.
-            allowed_tools: Optional allow-list of MCP tool names to expose as functions.
-                ``None`` (the default) exposes every tool advertised by the MCP server.
-                A non-empty collection exposes only the tools whose names appear in it.
+            allowed_tools: Optional allow-list of MCP tool names to expose as functions and permit for calls.
+                ``None`` (the default) exposes and permits every tool advertised by the MCP server.
+                A non-empty collection exposes and permits only the tools whose names appear in it.
                 Names match raw remote names or unambiguous prefixed names when normalization
                 leaves the raw name unchanged. Ambiguous allow/approval names raise ``ToolExecutionException``.
                 An empty collection (``[]``) exposes no tools — if you simply want to
@@ -4722,9 +4738,9 @@ class MCPStreamableHTTPTool(MCPTool):
                   Invalid results raise ``ToolExecutionException``; callback exceptions propagate.
                   Callbacks should not mutate the discovery item or perform side effects.
                 A tool listed in both lists requires approval. ``None`` (the default) does not require approval.
-            allowed_tools: Optional allow-list of MCP tool names to expose as functions.
-                ``None`` (the default) exposes every tool advertised by the MCP server.
-                A non-empty collection exposes only the tools whose names appear in it.
+            allowed_tools: Optional allow-list of MCP tool names to expose as functions and permit for calls.
+                ``None`` (the default) exposes and permits every tool advertised by the MCP server.
+                A non-empty collection exposes and permits only the tools whose names appear in it.
                 Names match raw remote names or unambiguous prefixed names when normalization
                 leaves the raw name unchanged. Ambiguous allow/approval names raise ``ToolExecutionException``.
                 An empty collection (``[]``) exposes no tools — if you simply want to
@@ -5564,9 +5580,9 @@ class MCPWebsocketTool(MCPTool):
                   Invalid results raise ``ToolExecutionException``; callback exceptions propagate.
                   Callbacks should not mutate the discovery item or perform side effects.
                 A tool listed in both lists requires approval. ``None`` (the default) does not require approval.
-            allowed_tools: Optional allow-list of MCP tool names to expose as functions.
-                ``None`` (the default) exposes every tool advertised by the MCP server.
-                A non-empty collection exposes only the tools whose names appear in it.
+            allowed_tools: Optional allow-list of MCP tool names to expose as functions and permit for calls.
+                ``None`` (the default) exposes and permits every tool advertised by the MCP server.
+                A non-empty collection exposes and permits only the tools whose names appear in it.
                 Names match raw remote names or unambiguous prefixed names when normalization
                 leaves the raw name unchanged. Ambiguous allow/approval names raise ``ToolExecutionException``.
                 An empty collection (``[]``) exposes no tools — if you simply want to
