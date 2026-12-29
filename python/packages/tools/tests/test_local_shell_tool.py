@@ -414,28 +414,82 @@ async def test_stateless_exit_code_propagates() -> None:
     assert result.exit_code == 7
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell -Command exit behavior")
+@pytest.mark.parametrize(
+    "shell_name",
+    ["pwsh", pytest.param("powershell", marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows only"))],
+)
 @pytest.mark.parametrize(
     ("command", "expected_exit_code"),
     [
-        ('{native} -c "import sys; sys.exit(5)"', 5),
-        ('{native} -c "import sys; sys.exit(3)" # trailing comment', 3),
-        ("$nativePath = '{native_path}'; & $nativePath -c \"import sys; sys.exit(5)\"", 5),
-        ('{native} -c "import sys; sys.exit(5)"; Write-Output done', 0),
-        ('{native} -c "import sys; sys.exit(5)"; Write-Error failure', 1),
-        ('Write-Error failure; {native} -c "import sys; sys.exit(5)"', 5),
+        ("& '{exe}' -c 'import sys; sys.exit(5)'", 5),
+        ("& '{exe}' -c 'import sys; sys.stderr.writelines([chr(10), chr(10)]); sys.exit(5)' 2>&1", 5),
+        ('$exe = $env:AF_NATIVE_EXE; & "$exe" -c "import sys; sys.exit(5)"', 5),
+        ('$exe = $env:AF_NATIVE_EXE; & $exe -c "import sys; sys.exit(5)"', 5),
+        ('& "${{env:AF_NATIVE_DIR}}/${{env:AF_NATIVE_NAME}}" -c "import sys; sys.exit(5)"', 5),
+        ('& $env:AF_NATIVE_EXE -c "import sys; sys.exit(5)"', 5),
+        ('& "$env:AF_NATIVE_EXE" -c "import sys; sys.exit(3)" # trailing comment', 3),
+        ('& $env:AF_NATIVE_EXE -c "import sys; sys.exit(5)"; Write-Output done', 0),
+        ('& $env:AF_NATIVE_EXE -c "import sys; sys.exit(5)"; Write-Error failure', 1),
+        ('Write-Error failure; & $env:AF_NATIVE_EXE -c "import sys; sys.exit(5)"', 5),
+        (
+            "& '{exe}' -c 'import sys; sys.exit(5)'; & '{exe}' -c 'print(123)' > missing-directory/output.txt",
+            1,
+        ),
+        ("& '{exe}' -c 'import sys; sys.exit(5)'; & '{exe}' -c ('print(123)' / 2)", 1),
     ],
 )
 async def test_stateless_powershell_preserves_final_native_exit_code(
-    command: str, expected_exit_code: int
+    shell_name: str, command: str, expected_exit_code: int, tmp_path: Path
 ) -> None:
-    native_command = f'& "{sys.executable}"'
-    native_path = sys.executable.replace("'", "''")
-    tool = LocalShellTool(mode="stateless", approval_mode="never_require", acknowledge_unsafe=True)
+    shell_path = shutil.which(shell_name)
+    if shell_path is None:
+        pytest.skip(f"{shell_name} is not installed")
+    executable = Path(sys.executable)
+    tool = LocalShellTool(
+        mode="stateless",
+        shell=[shell_path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],
+        workdir=tmp_path,
+        env={
+            "AF_NATIVE_EXE": str(executable),
+            "AF_NATIVE_DIR": str(executable.parent),
+            "AF_NATIVE_NAME": executable.name,
+        },
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+    )
 
-    result = await tool.run(command.format(native=native_command, native_path=native_path))
+    result = await tool.run(command.format(exe=str(executable).replace("'", "''")))
 
     assert result.exit_code == expected_exit_code
+
+
+@pytest.mark.parametrize(
+    ("chain", "expected_exit_code"),
+    [
+        ('Write-Output ready && & $env:AF_NATIVE_EXE -c "import sys; sys.exit(5)"', 1),
+        ('& $env:AF_NATIVE_EXE -c "import sys; sys.exit(5)" || Write-Output recovered', 0),
+        (
+            (
+                '& $env:AF_NATIVE_EXE -c "import sys; sys.exit(5)"; '
+                'Write-Error failure && & $env:AF_NATIVE_EXE -c "import sys; sys.exit(9)"'
+            ),
+            1,
+        ),
+    ],
+)
+async def test_stateless_pwsh_keeps_pipeline_chain_exit_behavior(chain: str, expected_exit_code: int) -> None:
+    shell_path = shutil.which("pwsh")
+    if shell_path is None:
+        pytest.skip("pwsh is not installed")
+    tool = LocalShellTool(
+        mode="stateless",
+        shell=[shell_path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],
+        env={"AF_NATIVE_EXE": sys.executable},
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+    )
+
+    assert (await tool.run(chain)).exit_code == expected_exit_code
 
 
 async def test_stateless_timeout_kills_long_command() -> None:
