@@ -1522,10 +1522,12 @@ async def test_foundry_local_multimodal_request_serialization(
             response = await client.get_response(messages)
     assert response.text == "A red square"
     assert payloads[0]["messages"] == [
-        {"role": "user", "content": "Describe this image"},
         {
             "role": "user",
-            "content": [{"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}],
+            "content": [
+                {"type": "text", "text": "Describe this image"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/image.png"}},
+            ],
         },
     ]
 
