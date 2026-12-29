@@ -84,6 +84,7 @@ routes:
   - { path: dotnet/src/Microsoft.Agents.AI.LocalCodeAct/, owner: eavanvalkenburg, labels: [] }
   - { path: dotnet/src/Microsoft.Agents.AI.Mcp/, owner: SergeyMenshykh, labels: [] }
   - { path: dotnet/src/Microsoft.Agents.AI.Mem0/, owner: westey-m, labels: [] }
+  - { path: dotnet/src/Microsoft.Agents.AI.Monty/, owner: eavanvalkenburg, labels: [] }
   - { path: dotnet/src/Microsoft.Agents.AI.OpenAI/, owner: rogerbarreto, labels: [agents] }
   - { path: dotnet/src/Microsoft.Agents.AI.Purview/, owner: westey-m, labels: [security] }
   - { path: dotnet/src/Microsoft.Agents.AI.Tools.Shell/, owner: westey-m, labels: [agents] }
