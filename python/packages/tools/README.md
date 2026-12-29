@@ -59,8 +59,10 @@ Defenses (in priority order):
   `run()` do not request approval, regardless of the configured approval mode.
 - **Process-tree termination on timeout** via `psutil`, so child
   processes (`make`, watchers, network tools) cannot survive the timeout. On
-  Windows, a timed-out persistent session is closed even if the interrupted
-  command emits its completion marker. The next command starts a fresh shell;
+  Windows, persistent PowerShell timeouts and output-limit overflows terminate
+  the process tree directly instead of sending `CTRL+BREAK`, which enters the
+  PowerShell debugger. Output captured before termination is retained. The
+  persistent session is closed, and the next command starts a fresh shell;
   shell-local variables and working-directory changes from that session are lost.
 - **Bounded output capture** with independent `max_stdout_bytes` and
   `max_stderr_bytes` settings, each defaulting to 64 KiB and requiring a positive

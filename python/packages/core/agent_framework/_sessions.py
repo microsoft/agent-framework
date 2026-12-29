@@ -57,12 +57,14 @@ from ._types import (
     ResponseStream,
     _append_instructions,  # pyright: ignore[reportPrivateUsage]
     _build_agent_response_from_chat_response,  # pyright: ignore[reportPrivateUsage]
+    _copy_additional_properties,  # pyright: ignore[reportPrivateUsage]
     normalize_messages,
 )
 from .exceptions import ChatClientInvalidRequestException, ChatClientInvalidResponseException
 
 if TYPE_CHECKING:
     from ._agents import SupportsAgentRun
+    from ._compaction import CompactionStrategy, TokenizerProtocol
     from ._middleware import MiddlewareTypes
 
 
@@ -1805,6 +1807,70 @@ class MessageInjectionMiddleware(ChatMiddleware):
         )
 
 
+class _PerCallCompactionView:
+    """Keep a compacted copy of an unchanged, ordered prefix for this run."""
+
+    def __init__(self, history_sources: set[str]) -> None:
+        self._history_sources = history_sources
+        self._keys: list[tuple[str | None, str | None, bool]] = []
+        self._messages: list[Message] = []
+        self._strategy: CompactionStrategy | None = None
+        self._tokenizer: TokenizerProtocol | None = None
+
+    def __call__(
+        self, messages: Sequence[Message], strategy: CompactionStrategy, tokenizer: TokenizerProtocol | None
+    ) -> list[Message]:
+        keys: list[tuple[str | None, str | None, bool]] = []
+        for message in messages:
+            detached = copy.copy(message)
+            detached.additional_properties = dict(message.additional_properties)
+            attribution = detached.additional_properties.pop("_attribution", None)
+            payload = _history_messages_fingerprint([detached])
+            full = _history_messages_fingerprint([message]) if attribution is not None else payload
+            history_attribution = False
+            if isinstance(attribution, dict):
+                metadata = cast(dict[str, Any], attribution)
+                source = metadata.get("source_id")
+                history_attribution = (
+                    isinstance(source, str)
+                    and source in self._history_sources
+                    and metadata.keys() <= {"source_id", "source_type"}
+                )
+            keys.append((full, payload, attribution is None or history_attribution))
+
+        prior_count = len(self._keys)
+        reuse = (
+            strategy is self._strategy
+            and tokenizer is self._tokenizer
+            and prior_count <= len(keys)
+            and all(
+                old_full is not None
+                and full is not None
+                and (
+                    old_full == full
+                    # An original input can reappear as provider-attributed history.
+                    or (old_full == old_payload and old_payload == payload and simple_attribution)
+                )
+                for (old_full, old_payload, _), (full, payload, simple_attribution) in zip(self._keys, keys)
+            )
+        )
+        working = list(self._messages) if reuse else []
+        for message in messages[prior_count if reuse else 0 :]:
+            detached = copy.copy(message)
+            detached.additional_properties = _copy_additional_properties(message.additional_properties)
+            detached.contents = [copy.copy(content) for content in message.contents]
+            for content in detached.contents:
+                content.additional_properties = _copy_additional_properties(content.additional_properties)
+            if detached.message_id is None:
+                detached.message_id = uuid.uuid4().hex
+            working.append(detached)
+        self._keys = keys
+        self._messages = working
+        self._strategy = strategy
+        self._tokenizer = tokenizer
+        return working
+
+
 class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
     """Persist local chat history after each service call when history is framework-managed.
 
@@ -1849,6 +1915,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         self._service_stores_history = service_stores_history
         self._prepared_context = prepared_context
         self._service_continuation_option_names = tuple(service_continuation_option_names)
+        self._compaction_view = _PerCallCompactionView({provider.source_id for provider in providers})
         self._merged_provider_tool_names: set[str] = set()
         self._merged_provider_instructions: set[str] = set()
         if prepared_context is not None:
@@ -2087,6 +2154,10 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 context.messages = service_call_context.get_messages(include_input=True)
                 self._merge_provider_context(context, service_call_context)
             self._strip_local_conversation_id(context)
+            from ._clients import BaseChatClient
+
+            if isinstance(context.client, BaseChatClient):
+                context.kwargs["_per_call_compaction_view"] = self._compaction_view
 
         await call_next()
 

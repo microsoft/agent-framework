@@ -9,6 +9,7 @@ import shlex
 import shutil
 import signal
 import sys
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -24,6 +25,9 @@ from agent_framework.security import (
     IntegrityLabel,
     LabelTrackingFunctionMiddleware,
     PolicyEnforcementFunctionMiddleware,
+)
+from local_shell_test_helpers import (  # type: ignore[import-not-found]  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[import-not-found]
+    SimulatedWindowsPowerShell,
 )
 
 from agent_framework_tools._feature_usage import FeatureIndex
@@ -1174,6 +1178,94 @@ async def test_persistent_queued_command_restarts_after_session_recovery(failure
     assert isinstance(recovered, ShellResult), recovered
     assert recovered.stdout.strip() == "recovered"
     assert recovered.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX subprocess simulates Windows PowerShell cleanup policy")
+@pytest.mark.parametrize(
+    ("command", "timeout", "timed_out"),
+    [("hang", 0.5, True), ("overflow", 10.0, False)],
+)
+async def test_windows_powershell_timeout_or_overflow_uses_hard_cleanup_and_recovers(
+    command: str, timeout: float, timed_out: bool
+) -> None:
+    async with SimulatedWindowsPowerShell(["/bin/sh"], max_stdout_bytes=256) as session:
+        original_process = session._proc
+        assert original_process is not None
+        session._is_pwsh = True
+        started = time.monotonic()
+        first: ShellResult | BaseException
+        recovered: ShellResult | BaseException
+        first, recovered = await asyncio.gather(
+            session.run(command, timeout=timeout),
+            session.run("printf recovered", timeout=10.0),
+            return_exceptions=True,
+        )
+        elapsed = time.monotonic() - started
+
+        assert isinstance(first, ShellResult), first
+        assert first.timed_out is timed_out
+        assert first.exit_code == (124 if timed_out else -1)
+        assert "before-timeout" in first.stdout
+        assert first.truncated is not timed_out
+        assert elapsed <= timeout + 1.0
+        assert isinstance(recovered, ShellResult), recovered
+        assert recovered.stdout == "recovered"
+        assert recovered.exit_code == 0
+        assert original_process.returncode is not None
+        assert session._proc is not original_process
+
+
+@pytest.mark.parametrize(
+    ("shell_name", "shell_path"),
+    [
+        ("Windows PowerShell 5.1", shutil.which("powershell")),
+        ("PowerShell 7", shutil.which("pwsh")),
+    ],
+)
+async def test_persistent_powershell_timeout_preserves_output_and_recovers(
+    shell_name: str, shell_path: str | None
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("native PowerShell timeout regression requires Windows")
+    if shell_path is None:
+        pytest.skip(f"{shell_name} is not installed")
+
+    timeout = 1.0
+    command = (
+        "[Console]::WriteLine('before-timeout'); [Console]::Out.Flush(); "
+        "while ($true) { [Console]::WriteLine('tick'); [Console]::Out.Flush(); "
+        "Start-Sleep -Milliseconds 100 }"
+    )
+    async with LocalShellTool(
+        mode="persistent",
+        shell=[shell_path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+    ) as tool:
+        readiness = await tool.run("[Console]::WriteLine('ready')", timeout=10.0)
+        assert readiness.exit_code == 0
+        assert readiness.stdout.strip() == "ready"
+
+        session = tool._session
+        assert session is not None
+        original_process = session._proc
+        assert original_process is not None
+
+        started = time.monotonic()
+        result = await tool.run(command, timeout=timeout)
+        elapsed = time.monotonic() - started
+
+        assert result.timed_out and result.exit_code == 124
+        assert "before-timeout" in result.stdout
+        assert "Entering debug mode" not in result.stdout
+        assert "At line:1 char:" not in result.stdout
+        assert elapsed <= timeout + 3.0
+        assert original_process.returncode is not None
+
+        recovered = await tool.run("[Console]::WriteLine('recovered')", timeout=10.0)
+        assert recovered.stdout.strip() == "recovered"
+        assert recovered.exit_code == 0
+        assert session._proc is not original_process
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX inherited-pipe regression")

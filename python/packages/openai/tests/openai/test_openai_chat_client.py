@@ -54,6 +54,7 @@ from agent_framework._workflows._checkpoint_encoding import decode_checkpoint_va
 from agent_framework.exceptions import (
     ChatClientException,
     ChatClientInvalidRequestException,
+    ResponseInvalidatedException,
     SettingNotFoundError,
 )
 from agent_framework.security import SecureAgentConfig
@@ -1300,6 +1301,7 @@ async def test_streamed_reasoning_function_group_survives_serialization_for_stat
         reasoning_done,
         function_added,
         function_arguments,
+        _completed_response_event("resp_streamed", "function_call"),
     ]
     fake_stream = _FakeAsyncEventStream(events)
 
@@ -3879,8 +3881,12 @@ async def test_local_shell_tool_requires_approval_before_function_loop_execution
 
 
 @pytest.mark.asyncio
-async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call() -> None:
-    """Stateless replay preserves hosted shell transcript while executing only the local call."""
+@pytest.mark.parametrize("shell_call_status", ["completed", "in_progress"])
+async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call(shell_call_status: str) -> None:
+    """Stateless replay preserves hosted shell transcript while executing only the local call.
+
+    A shell call status reports whether the command ran, so ``in_progress`` does not invalidate the call.
+    """
     client = OpenAIChatClient(model="test-model", api_key="test-key")
     executed_commands: list[str] = []
 
@@ -3898,7 +3904,7 @@ async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call() -> None
         "call_id": "hosted-shell-call-1",
         "action": {"commands": ["pwd"], "timeout_ms": 30000, "max_output_length": 4096},
         "environment": {"type": "container_reference", "container_id": "container-1"},
-        "status": "completed",
+        "status": shell_call_status,
     })
     hosted_shell_output = ResponseFunctionShellToolCallOutput.model_validate({
         "id": "hosted-shell-output-1",
@@ -3913,7 +3919,7 @@ async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call() -> None
         "call_id": "local-shell-call-1",
         "action": {"commands": ["python --version"], "timeout_ms": 30000},
         "environment": {"type": "local"},
-        "status": "completed",
+        "status": shell_call_status,
     })
 
     mock_response1 = MagicMock()
@@ -13048,6 +13054,124 @@ async def test_prepare_options_prompt_cache_options_guarded_on_old_openai(monkey
             [Message(role="user", contents=[Content.from_text("hi")])],
             {"model": "test-model", "prompt_cache_options": {"mode": "explicit"}},
         )
+
+
+# endregion
+
+
+# region Provider-invalidated responses
+
+
+def _terminal_function_call_response(
+    status: str, *, incomplete_reason: str | None = None, call_status: str = "completed"
+) -> MagicMock:
+    response = _completed_response("resp_terminal", "function_call")
+    response.status = status
+    response.incomplete_details = MagicMock(reason=incomplete_reason) if incomplete_reason else None
+    response.output[0].status = call_status
+    return response
+
+
+def _send_email_tool(executions: list[str]) -> Any:
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    return send_email
+
+
+@pytest.mark.parametrize(
+    ("status", "incomplete_reason", "call_status"),
+    [
+        ("failed", None, "completed"),
+        ("cancelled", None, "completed"),
+        ("incomplete", "content_filter", "completed"),
+        ("incomplete", "max_output_tokens", "incomplete"),
+    ],
+)
+async def test_invalidating_terminal_response_does_not_run_local_calls(
+    status: str, incomplete_reason: str | None, call_status: str
+) -> None:
+    executions: list[str] = []
+    create = AsyncMock(
+        return_value=_terminal_function_call_response(
+            status, incomplete_reason=incomplete_reason, call_status=call_status
+        )
+    )
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ResponseInvalidatedException, match="OpenAI invalidated"),
+    ):
+        await client.get_response(
+            [Message(role="user", contents=["email bob"])], options={"tools": [_send_email_tool(executions)]}
+        )
+
+    assert executions == []
+    assert create.await_count == 1
+
+
+async def test_completed_call_in_length_limited_response_still_runs() -> None:
+    executions: list[str] = []
+    create = AsyncMock(
+        side_effect=[
+            _terminal_function_call_response("incomplete", incomplete_reason="max_output_tokens"),
+            _completed_response("resp_next", "message"),
+        ]
+    )
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with patch.object(client.client.responses.with_raw_response, "create", new=create):
+        response = await client.get_response(
+            [Message(role="user", contents=["email bob"])], options={"tools": [_send_email_tool(executions)]}
+        )
+
+    assert executions == ["bob"]
+    assert response.text == "Email sent."
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", None])
+async def test_streamed_local_call_is_invalidated_by_failed_or_missing_terminal_event(
+    terminal_status: str | None,
+) -> None:
+    executions: list[str] = []
+    function_call_added = MagicMock()
+    function_call_added.type = "response.output_item.added"
+    function_call_added.output_index = 0
+    function_call_added.item.type = "function_call"
+    function_call_added.item.call_id = "call_1"
+    function_call_added.item.name = "send_email"
+    arguments_delta = MagicMock()
+    arguments_delta.type = "response.function_call_arguments.delta"
+    arguments_delta.output_index = 0
+    arguments_delta.item_id = "fc_1"
+    arguments_delta.delta = '{"to": "bob"}'
+    events: list[object] = [function_call_added, arguments_delta]
+    if terminal_status is not None:
+        terminal_event = _completed_response_event("resp_failed", "function_call")
+        terminal_event.type = f"response.{terminal_status}"
+        terminal_event.response.status = terminal_status
+        events.append(terminal_event)
+    create = AsyncMock(return_value=_FakeAsyncEventStream(events))
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ResponseInvalidatedException, match="OpenAI invalidated"),
+    ):
+        stream = client.get_response(
+            [Message(role="user", contents=["email bob"])],
+            stream=True,
+            options={"tools": [_send_email_tool(executions)]},
+        )
+        async for _ in stream:
+            pass
+
+    assert executions == []
+    assert create.await_count == 1
 
 
 # endregion

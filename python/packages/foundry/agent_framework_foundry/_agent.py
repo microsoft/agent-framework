@@ -32,7 +32,7 @@ from agent_framework import (
     load_settings,
 )
 from agent_framework._compaction import CompactionStrategy, TokenizerProtocol
-from agent_framework._telemetry import IS_TELEMETRY_ENABLED, get_user_agent
+from agent_framework._telemetry import IS_TELEMETRY_ENABLED, USER_AGENT_KEY, get_user_agent
 from agent_framework.observability import AgentTelemetryLayer, ChatTelemetryLayer
 from agent_framework_openai._chat_client import OpenAIChatOptions, RawOpenAIChatClient
 from azure.ai.projects.aio import AIProjectClient
@@ -287,6 +287,11 @@ class RawFoundryAgentChatClient(
             compaction_strategy=compaction_strategy,
             tokenizer=tokenizer,
             additional_properties=additional_properties,
+        )
+        # These headers were applied when project_client created the SDK client. Keep them
+        # serializable even though that already-configured client was passed to super().
+        self.default_headers = (
+            {key: value for key, value in default_headers.items() if key != USER_AGENT_KEY} if default_headers else None
         )
         self._owns_client = True
         self._project_client_closed = False

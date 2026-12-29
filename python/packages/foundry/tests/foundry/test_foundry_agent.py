@@ -1144,21 +1144,28 @@ def test_raw_foundry_agent_init_creates_client() -> None:
     assert cast(Any, agent.client).agent_name == "test-agent"
 
 
-def test_raw_foundry_agent_init_passes_default_headers_to_client() -> None:
+async def test_raw_foundry_agent_init_passes_default_headers_to_client() -> None:
     """Test that RawFoundryAgent passes default_headers to the underlying client."""
 
-    mock_project = MagicMock()
-    mock_project.get_openai_client.return_value = MagicMock()
+    mock_project = MagicMock(spec=["get_openai_client"])
+    mock_openai_client = AsyncOpenAI(api_key="test-key")
+    mock_project.get_openai_client.return_value = mock_openai_client
     default_headers = {"x-ms-user-isolation-key": "user-1"}
 
-    RawFoundryAgent(
-        project_client=mock_project,
-        agent_name="hosted-agent",
-        default_headers=default_headers,
-    )
+    try:
+        agent = RawFoundryAgent(
+            project_client=mock_project,
+            agent_name="hosted-agent",
+            default_headers=default_headers,
+        )
 
-    mock_project.get_openai_client.assert_called_once()
-    assert mock_project.get_openai_client.call_args.kwargs["default_headers"] == default_headers
+        mock_project.get_openai_client.assert_called_once()
+        assert mock_project.get_openai_client.call_args.kwargs["default_headers"] == default_headers
+        client = cast(RawFoundryAgentChatClient, agent.client)
+        assert client.default_headers == default_headers
+        assert client.to_dict()["default_headers"] == default_headers
+    finally:
+        await mock_openai_client.close()
 
 
 def test_foundry_agent_init_passes_default_headers_to_client() -> None:

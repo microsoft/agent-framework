@@ -5,6 +5,7 @@ import contextlib
 import inspect
 import json
 import logging
+import ntpath
 import os
 import sys
 import warnings
@@ -6606,7 +6607,7 @@ async def test_mcp_tool_refreshes_catalogs_from_modern_subscription() -> None:
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(return_value=listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = load_tools  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
     tool.load_prompts = load_prompts  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
@@ -6662,7 +6663,7 @@ async def test_mcp_tool_reuses_and_closes_modern_catalog_subscription() -> None:
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = AsyncMock()  # type: ignore[method-assign]
     tool.load_prompts = AsyncMock()  # type: ignore[method-assign]
 
@@ -6722,7 +6723,7 @@ async def test_mcp_tool_reopens_catalog_subscription_after_stream_termination(
     capabilities = types.ServerCapabilities(tools=types.ToolsCapability(list_changed=True))
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused", load_prompts=False)
+    tool = MCPStdioTool(name="test_tool", command="./unused", load_prompts=False)
     tool.load_tools = AsyncMock()  # type: ignore[method-assign]
 
     with patch("mcp.Client", return_value=sdk_client):
@@ -6763,7 +6764,7 @@ async def test_mcp_tool_close_cancels_subscription_recovery_backoff(
     capabilities = types.ServerCapabilities(tools=types.ToolsCapability(list_changed=True))
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused", load_prompts=False)
+    tool = MCPStdioTool(name="test_tool", command="./unused", load_prompts=False)
     tool.load_tools = load_tools  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
     with patch("mcp.Client", return_value=sdk_client):
@@ -6808,7 +6809,7 @@ async def test_mcp_tool_replaces_modern_catalog_subscription_on_reset() -> None:
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = AsyncMock()  # type: ignore[method-assign]
     tool.load_prompts = AsyncMock()  # type: ignore[method-assign]
 
@@ -6865,7 +6866,7 @@ async def test_mcp_tool_uses_legacy_catalog_notifications_when_subscription_is_u
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities)
     sdk_client.listen = Mock(return_value=unsupported_listen())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = load_tools  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
     tool.load_prompts = load_prompts  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
@@ -6919,7 +6920,7 @@ async def test_mcp_tool_cleans_up_when_catalog_subscription_setup_fails() -> Non
     capabilities = types.ServerCapabilities(tools=types.ToolsCapability(list_changed=True))
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(return_value=rejected_listen())
-    tool = MCPStdioTool(name="test_tool", command="unused", load_prompts=False)
+    tool = MCPStdioTool(name="test_tool", command="./unused", load_prompts=False)
 
     with (
         patch("mcp.Client", return_value=sdk_client),
@@ -7874,7 +7875,7 @@ async def test_mcp_tool_sampling_callback_always_passes_max_tokens():
 
 async def test_connect_sampling_capabilities_with_client():
     """Test connect() uses the SDK's auto mode and advertises sampling when a chat client is configured."""
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False, load_prompts=False)
     tool.client = Mock()
 
     with patch("mcp.Client") as mock_client_class:
@@ -7893,7 +7894,7 @@ async def test_connect_sampling_capabilities_with_client():
 
 async def test_connect_no_sampling_capabilities_without_client():
     """Test connect() uses the SDK's auto mode and omits sampling capabilities without a chat client."""
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False, load_prompts=False)
 
     with patch("mcp.Client") as mock_client_class:
         sdk_client = _mock_sdk_client(protocol_version="2026-07-28")
@@ -7911,7 +7912,7 @@ async def test_connect_no_sampling_capabilities_without_client():
 async def test_connect_preserves_request_timeout_over_24_hours() -> None:
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command="./test-command",
         load_tools=False,
         load_prompts=False,
         request_timeout=90_000,
@@ -7929,7 +7930,7 @@ async def test_connect_uses_default_read_timeout_when_request_timeout_is_omitted
 
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command="./test-command",
         load_tools=False,
         load_prompts=False,
     )
@@ -7944,7 +7945,7 @@ async def test_connect_uses_default_read_timeout_when_request_timeout_is_omitted
 async def test_connect_allows_disabling_request_timeout() -> None:
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command="./test-command",
         load_tools=False,
         load_prompts=False,
         request_timeout=None,
@@ -7978,7 +7979,7 @@ async def test_connect_revalidates_request_timeout_cleared_after_construction() 
 
 async def test_connect_retains_and_close_clears_sdk_client() -> None:
     """Test a framework-owned Client and its session share one lifecycle."""
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False, load_prompts=False)
     sdk_client = _mock_sdk_client(protocol_version="2026-07-28")
 
     with patch("mcp.Client", return_value=sdk_client):
@@ -8024,7 +8025,7 @@ async def test_call_tool_uses_sdk_client_for_framework_owned_connection() -> Non
             is_error=False,
         )
     )
-    tool = MCPStdioTool(name="test", command="test-command", load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_prompts=False)
 
     with patch("mcp.Client", return_value=sdk_client):
         async with tool:
@@ -8056,7 +8057,7 @@ async def test_get_prompt_uses_sdk_client_for_framework_owned_connection() -> No
             ]
         )
     )
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False)
 
     with patch("mcp.Client", return_value=sdk_client):
         async with tool:
@@ -8101,7 +8102,7 @@ async def test_catalog_loading_uses_sdk_client_cache() -> None:
             types.ListPromptsResult(prompts=[types.Prompt(name="second_prompt", arguments=[])]),
         ]
     )
-    tool = MCPStdioTool(name="test", command="test-command")
+    tool = MCPStdioTool(name="test", command="./test-command")
 
     with patch("mcp.Client", return_value=sdk_client):
         async with tool:
@@ -8402,7 +8403,7 @@ async def test_authorization_identity_change_replaces_catalog_cache() -> None:
 
 async def test_connect_session_creation_failure():
     """Test connect() preserves the cause when SDK client construction fails."""
-    tool = MCPStdioTool(name="test", command="test-command")
+    tool = MCPStdioTool(name="test", command="./test-command")
 
     with patch("mcp.Client", side_effect=RuntimeError("Client creation failed")):
         with pytest.raises(ToolException) as exc_info:
@@ -8477,7 +8478,7 @@ async def test_connect_cleanup_on_transport_failure_http_uses_generic_message():
 
 async def test_connect_cleanup_on_initialization_failure():
     """Test that framework cleanup runs when SDK negotiation fails during entry."""
-    tool = MCPStdioTool(name="test", command="test-command")
+    tool = MCPStdioTool(name="test", command="./test-command")
 
     # Mock _exit_stack.aclose to verify it's called
     tool._exit_stack.aclose = AsyncMock()  # type: ignore[method-assign]
@@ -8558,14 +8559,14 @@ async def test_connect_cancelled_error_during_initialize_raises_tool_exception()
 
 async def test_connect_cancelled_error_during_initialize_stdio_raises_tool_exception():
     """SDK negotiation failures retain the full stdio command in the diagnostic."""
-    tool = MCPStdioTool(name="test", command="my-server", args=["--port", "8080"])
+    tool = MCPStdioTool(name="test", command="./my-server", args=["--port", "8080"])
 
     sdk_client = _mock_sdk_client()
     sdk_client.__aenter__.side_effect = asyncio.CancelledError("Cancelled via cancel scope")
 
     with (
         patch("mcp.Client", return_value=sdk_client),
-        pytest.raises(ToolException, match="Failed to create MCP session for server 'my-server --port 8080'"),
+        pytest.raises(ToolException, match=r"Failed to create MCP session for server '\./my-server --port 8080'"),
     ):
         await tool.connect()
     await tool.close()
@@ -8795,30 +8796,114 @@ async def test_connect_cancelled_error_during_session_creation_log_respects_sens
     await tool.close()
 
 
-def test_mcp_stdio_tool_get_mcp_client_with_env_and_kwargs():
+@pytest.mark.parametrize(
+    ("platform", "command"),
+    [
+        ("linux", "test-command"),
+        ("win32", r"C:\Program Files\Tools\test-command.exe"),
+        ("win32", r"\\server\share\test-command.exe"),
+        ("win32", r".\tools\test-command.exe"),
+    ],
+)
+def test_mcp_stdio_tool_get_mcp_client_with_env_and_kwargs(platform: str, command: str) -> None:
     """Test MCPStdioTool.get_mcp_client() with environment variables and client kwargs."""
     env_vars = {"PATH": "/usr/bin", "DEBUG": "1"}
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command=command,
         encoding="utf-16",
         env=env_vars,
         custom_param="value1",
         another_param=42,
     )
 
-    with patch("mcp.client.stdio.stdio_client"), patch("mcp.client.stdio.StdioServerParameters") as mock_params:
+    with (
+        patch("agent_framework._mcp.sys", SimpleNamespace(platform=platform)),
+        patch("mcp.client.stdio.stdio_client"),
+        patch("mcp.client.stdio.StdioServerParameters") as mock_params,
+    ):
         tool.get_mcp_client()
 
         # Verify all parameters including custom kwargs were passed
         mock_params.assert_called_once_with(
-            command="test-command",
+            command=command,
             args=[],
             encoding="utf-16",
             env=env_vars,
             custom_param="value1",
             another_param=42,
         )
+
+
+@pytest.mark.parametrize(
+    ("command", "pathext", "expected"),
+    [
+        ("example", ".CMD;.EXE", r"C:\Program Files\First\example.CMD"),
+        ("example", ".EXE", r"C:\Program Files\First\example.EXE"),
+        ("example.cmd", ".CMD;.EXE", r"C:\Program Files\First\example.cmd"),
+        ("shim", ".CMD;.EXE", r"\\server\share\Second\shim.CMD"),
+        ("shim", ".EXE", r"\\server\share\Second\shim.cmd.EXE"),
+    ],
+)
+async def test_mcp_stdio_windows_resolves_bare_command_from_host_path(
+    monkeypatch: pytest.MonkeyPatch, command: str, pathext: str, expected: str
+) -> None:
+    """Resolve Windows names and shims in host PATH order without changing the child configuration."""
+    first = r"C:\Program Files\First"
+    second = r"\\server\share\Second"
+    monkeypatch.setenv("PATH", rf';.;tools;\tools;C:tools;"{first}";{second}')
+    monkeypatch.setenv("PATHEXT", pathext)
+    env = {"Path": r"C:\Child"}
+    cwd = r"C:\Server"
+    tool = MCPStdioTool(name="test", command=command, args=["--stdio"], env=env, cwd=cwd)
+    files = {ntpath.normcase(ntpath.join(first, name)) for name in ("example", "example.cmd", "example.exe")}
+    files.update(ntpath.normcase(ntpath.join(second, name)) for name in ("example.exe", "shim.cmd", "shim.cmd.exe"))
+
+    with (
+        patch("agent_framework._mcp.sys", SimpleNamespace(platform="win32", version_info=sys.version_info)),
+        patch(
+            "agent_framework._mcp.os.path.isfile", side_effect=lambda path: ntpath.normcase(path) in files
+        ) as is_file,
+        patch("mcp.client.stdio.stdio_client") as sdk_stdio,
+        patch("agent_framework._mcp.asyncio.to_thread", wraps=asyncio.to_thread) as to_thread,
+    ):
+        transport = tool.get_mcp_client()
+        is_file.assert_not_called()
+        sdk_stdio.assert_not_called()
+        async with transport as streams:
+            assert streams is sdk_stdio.return_value.__aenter__.return_value
+        to_thread.assert_awaited_once()
+
+    params = sdk_stdio.call_args.kwargs["server"]
+    assert params.command == expected
+    assert params.args == ["--stdio"]
+    assert params.env == env
+    assert str(params.cwd) == cwd
+    assert tool.command == command
+    assert all(call.args[0].startswith((first + "\\", second + "\\")) for call in is_file.call_args_list)
+
+
+@pytest.mark.parametrize("host_path", ["", r";.;tools;\tools;C:tools", r"C:\Tools"])
+async def test_mcp_stdio_windows_does_not_fall_back_to_bare_command(
+    monkeypatch: pytest.MonkeyPatch, host_path: str
+) -> None:
+    """Fail through the connection API without creating an SDK transport when a bare name has no match."""
+    monkeypatch.setenv("PATH", host_path)
+    tool = MCPStdioTool(name="test", command="example", env={"PATH": r"C:\Child"})
+
+    with (
+        patch("agent_framework._mcp.sys", Mock(wraps=sys, platform="win32", version_info=sys.version_info)),
+        patch("agent_framework._mcp.os.path.isfile", return_value=False) as is_file,
+        patch("mcp.client.stdio.stdio_client") as sdk_stdio,
+        pytest.raises(ToolException, match="not found in fully qualified directories on the host PATH") as exc_info,
+    ):
+        await tool.connect()
+
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+    sdk_stdio.assert_not_called()
+    assert is_file.called == (host_path == r"C:\Tools")
+    assert all(call.args[0].startswith("C:\\Tools\\") for call in is_file.call_args_list)
+    await tool.close()
 
 
 async def test_mcp_streamable_http_tool_get_mcp_client_all_params():
@@ -10367,7 +10452,7 @@ async def test_connect_sets_logging_level_when_logger_level_is_set():
 
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         args=["arg1"],
         load_tools=False,
         load_prompts=False,
@@ -10394,7 +10479,7 @@ async def test_connect_does_not_set_logging_level_when_logger_level_is_notset():
 
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         args=["arg1"],
         load_tools=False,
         load_prompts=False,
@@ -10452,7 +10537,7 @@ async def test_connect_handles_session_set_logging_level_exception(
 async def test_connect_does_not_use_legacy_logging_method_for_modern_server() -> None:
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         load_tools=False,
         load_prompts=False,
     )

@@ -423,6 +423,8 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
         compaction_strategy: CompactionStrategy | None = None,
         tokenizer: TokenizerProtocol | None = None,
         options: Mapping[str, Any] | None = None,
+        compaction_view: Callable[[Sequence[Message], CompactionStrategy, TokenizerProtocol | None], list[Message]]
+        | None = None,
     ) -> list[Message]:
         prepared_messages = list(messages)
         if compaction_strategy is not None:
@@ -468,7 +470,10 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
         # the function-invocation tool loop reuses across iterations; otherwise inserted
         # summaries would be lost on a throwaway copy while exclusions persisted, silently
         # dropping older groups (issue #4991).
-        working_messages = messages if isinstance(messages, list) else prepared_messages
+        if compaction_view is not None:
+            working_messages = compaction_view(messages, compaction_strategy, tokenizer)
+        else:
+            working_messages = messages if isinstance(messages, list) else prepared_messages
         return await apply_compaction(
             working_messages,
             strategy=compaction_strategy,
@@ -594,6 +599,9 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
             tokenizer=tokenizer,
         )
         merged_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
+        compaction_view = merged_client_kwargs.pop("_per_call_compaction_view", None)
+        if compaction_view is not None and compaction_overrides.get("compaction_strategy") is not None:
+            compaction_overrides["compaction_view"] = compaction_view
         evaluation_tool_capture = cast(
             Callable[[Any], None] | None, merged_client_kwargs.pop("_evaluation_tool_capture", None)
         )

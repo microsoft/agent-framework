@@ -309,24 +309,28 @@ def test_init_without_timeout_keeps_openai_client() -> None:
     assert client.client is mock_openai_client
 
 
-def test_init_with_default_header() -> None:
+async def test_init_with_default_header() -> None:
     default_headers = {"X-Unit-Test": "test-guid"}
-    mock_openai_client = _make_mock_openai_client()
-    project_client = MagicMock()
+    mock_openai_client = AsyncOpenAI(api_key="test-key")
+    project_client = MagicMock(spec=["get_openai_client"])
     project_client.get_openai_client.return_value = mock_openai_client
 
-    client = FoundryChatClient(
-        project_client=project_client,
-        model=_TEST_FOUNDRY_MODEL,
-        default_headers=default_headers,
-    )
+    try:
+        client = FoundryChatClient(
+            project_client=project_client,
+            model=_TEST_FOUNDRY_MODEL,
+            default_headers=default_headers,
+        )
 
-    assert client.model == _TEST_FOUNDRY_MODEL
-    for key, value in default_headers.items():
-        assert client.default_headers is not None
-        assert key in client.default_headers
-        assert client.default_headers[key] == value
-    project_client.get_openai_client.assert_called_once_with(default_headers=default_headers)
+        assert client.model == _TEST_FOUNDRY_MODEL
+        assert client.to_dict()["default_headers"] == default_headers
+        for key, value in default_headers.items():
+            assert client.default_headers is not None
+            assert key in client.default_headers
+            assert client.default_headers[key] == value
+        project_client.get_openai_client.assert_called_once_with(default_headers=default_headers)
+    finally:
+        await mock_openai_client.close()
 
 
 def test_init_with_project_endpoint_creates_project_client() -> None:
