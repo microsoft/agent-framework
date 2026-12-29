@@ -31,6 +31,8 @@ from agent_framework._evaluation import (
 )
 from agent_framework._types import Content, Message
 
+from .rubric_results_helpers import rubric_results
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1189,28 +1191,11 @@ class TestAllPassedSubResults:
 # ---------------------------------------------------------------------------
 
 
-def _rubric_results(
-    *scores_per_item: list[EvalScoreResult],
-    sub_results: dict[str, EvalResults] | None = None,
-) -> EvalResults:
-    items = [
-        EvalItemResult(item_id=f"item-{i}", status="pass", scores=scores) for i, scores in enumerate(scores_per_item)
-    ]
-    return EvalResults(
-        provider="test",
-        eval_id="ev1",
-        run_id="run1",
-        result_counts={"passed": len(items), "failed": 0, "errored": 0, "total": len(items)},
-        items=items,
-        sub_results=sub_results,
-    )
-
-
 class TestRubricAssertions:
     """Tests for EvalResults.assert_dimension_score_at_least."""
 
     def test_dimension_at_or_above_threshold_passes(self) -> None:
-        results = _rubric_results(
+        results = rubric_results(
             [
                 EvalScoreResult(
                     name="policy",
@@ -1223,7 +1208,7 @@ class TestRubricAssertions:
         results.assert_dimension_score_at_least("clarity", 3)
 
     def test_dimension_below_threshold_raises(self) -> None:
-        results = _rubric_results(
+        results = rubric_results(
             [
                 EvalScoreResult(
                     name="policy",
@@ -1236,7 +1221,7 @@ class TestRubricAssertions:
             results.assert_dimension_score_at_least("clarity", 3)
 
     def test_non_applicable_skipped_by_default(self) -> None:
-        results = _rubric_results(
+        results = rubric_results(
             [
                 EvalScoreResult(
                     name="policy",
@@ -1249,7 +1234,7 @@ class TestRubricAssertions:
         results.assert_dimension_score_at_least("clarity", 3)
 
     def test_require_applicable_raises_when_dimension_absent(self) -> None:
-        results = _rubric_results(
+        results = rubric_results(
             [EvalScoreResult(name="policy", score=1.0, dimensions=[])],
         )
         with pytest.raises(EvalNotPassedError, match="not applicable"):
@@ -1258,7 +1243,7 @@ class TestRubricAssertions:
     def test_require_applicable_raises_when_filtered_evaluator_missing(self) -> None:
         # Regression: previously the (not evaluator or found_any) guard caused
         # this case to silently pass even with require_applicable=True.
-        results = _rubric_results(
+        results = rubric_results(
             [
                 EvalScoreResult(
                     name="other",
@@ -1271,7 +1256,7 @@ class TestRubricAssertions:
             results.assert_dimension_score_at_least("clarity", 3, evaluator="policy", require_applicable=True)
 
     def test_require_applicable_raises_when_results_tree_has_no_items(self) -> None:
-        results = _rubric_results()
+        results = rubric_results()
 
         error: EvalNotPassedError | None = None
         try:
@@ -1288,10 +1273,10 @@ class TestRubricAssertions:
         assert str(error) == "Custom empty-results message"
 
     def test_require_applicable_raises_when_nested_results_tree_has_no_items(self) -> None:
-        results = _rubric_results(
+        results = rubric_results(
             sub_results={
-                "first": _rubric_results(),
-                "second": _rubric_results(sub_results={"nested": _rubric_results()}),
+                "first": rubric_results(),
+                "second": rubric_results(sub_results={"nested": rubric_results()}),
             },
         )
 
@@ -1305,9 +1290,9 @@ class TestRubricAssertions:
         assert "No items" in str(error)
 
     def test_require_applicable_accepts_item_in_nested_results(self) -> None:
-        results = _rubric_results(
+        results = rubric_results(
             sub_results={
-                "nested": _rubric_results(
+                "nested": rubric_results(
                     [
                         EvalScoreResult(
                             name="policy",
@@ -1322,7 +1307,7 @@ class TestRubricAssertions:
         results.assert_dimension_score_at_least("clarity", 3, require_applicable=True)
 
     def test_empty_results_still_passes_by_default(self) -> None:
-        results = _rubric_results()
+        results = rubric_results()
 
         raised = False
         try:
@@ -1333,7 +1318,7 @@ class TestRubricAssertions:
         assert not raised, "Default mode should continue to pass on empty results"
 
     def test_evaluator_filter_isolates_offenders(self) -> None:
-        results = _rubric_results(
+        results = rubric_results(
             [
                 EvalScoreResult(
                     name="other",
