@@ -59,10 +59,9 @@ _SKILL_CONTEXT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"load_skill", "rea
 
 logger = logging.getLogger("agent_framework")
 
-# Record actual inputs only during provider compaction, not in serialized message annotations.
-_SUMMARY_INPUTS: ContextVar[dict[int, tuple[Message, tuple[Message, ...]]] | None] = ContextVar(
-    "_SUMMARY_INPUTS", default=None
-)
+# Record live inputs during compaction, not in serialized message annotations.
+_SummaryInputs: TypeAlias = dict[int, tuple[Message, tuple[Message, ...]]]
+_SUMMARY_INPUTS: ContextVar[_SummaryInputs | None] = ContextVar("_SUMMARY_INPUTS", default=None)
 
 
 def _record_summary_inputs(summary: Message, inputs: Iterable[Message]) -> None:

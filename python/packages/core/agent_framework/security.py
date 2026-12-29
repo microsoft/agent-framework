@@ -39,6 +39,7 @@ from weakref import WeakKeyDictionary
 from pydantic import BaseModel, Field
 from typing_extensions import Sentinel
 
+from ._clients import _COMPACTION_INPUT_LABELER_KWARG, BaseChatClient  # pyright: ignore[reportPrivateUsage]
 from ._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY, CompactionProvider
 from ._feature_stage import ExperimentalFeature, experimental
 from ._middleware import (
@@ -80,6 +81,7 @@ from ._types import Content, Message
 
 if TYPE_CHECKING:
     from ._clients import SupportsChatGetResponse
+    from ._compaction import _SummaryInputs  # pyright: ignore[reportPrivateUsage]
     from ._mcp import MCPTool
     from ._skills import SkillsSource
 
@@ -4843,6 +4845,31 @@ class SecureAgentConfig(ContextProvider):
             context.input_messages,
         )
 
+        def remember_compaction_label(message: Message, label: ContentLabel) -> None:
+            message_labels[_builtin_id(message)] = (message, label)
+            if message.contents and _is_compaction_summary(message):
+                compacted_labels[_builtin_id(message.contents[0])] = (
+                    tuple(message.contents),
+                    message.role,
+                    message.author_name,
+                    label,
+                )
+
+        def verified_compaction_label(message: Message) -> ContentLabel | None:
+            # The function layer shares content objects, but token annotation can replace the group dict.
+            verified = compacted_labels.get(_builtin_id(message.contents[0])) if message.contents else None
+            if verified is None:
+                return None
+            contents, role, author_name, label = verified
+            if (
+                role != message.role
+                or author_name != message.author_name
+                or len(contents) != len(message.contents)
+                or any(left is not right for left, right in zip(contents, message.contents, strict=True))
+            ):
+                return None
+            return label
+
         def fold_compacted_messages(messages: Iterable[Message]) -> None:
             labels: list[ContentLabel] = []
             for message in messages:
@@ -4851,17 +4878,8 @@ class SecureAgentConfig(ContextProvider):
                 if compacted is None or compacted[0] is not message:
                     if not _is_compaction_summary(message):
                         continue
-                    # The function layer shares content objects, but token annotation can replace the group dict.
-                    verified = compacted_labels.get(_builtin_id(message.contents[0])) if message.contents else None
-                    if verified is None:
-                        raise ValueError("Cannot use a compacted message without verified input labels.")
-                    contents, role, author_name, label = verified
-                    if (
-                        role != message.role
-                        or author_name != message.author_name
-                        or len(contents) != len(message.contents)
-                        or any(left is not right for left, right in zip(contents, message.contents, strict=True))
-                    ):
+                    label = verified_compaction_label(message)
+                    if label is None:
                         raise ValueError("Cannot use a compacted message without verified input labels.")
                     message_labels[identity] = (message, label)
                     labels.append(label)
@@ -4885,15 +4903,27 @@ class SecureAgentConfig(ContextProvider):
                         for source, original in origins
                     )
                 )
-                message_labels[identity] = (message, label)
-                if message.contents and _is_compaction_summary(message):
-                    compacted_labels[_builtin_id(message.contents[0])] = (
-                        tuple(message.contents),
-                        message.role,
-                        message.author_name,
-                        label,
-                    )
+                remember_compaction_label(message, label)
                 labels.append(label)
+            if labels:
+                scope.context_label = combine_labels(scope.context_label, *labels)
+
+        def fold_client_compaction(messages: Sequence[Message], inputs: _SummaryInputs) -> None:
+            def label_input(message: Message) -> ContentLabel:
+                if _is_compaction_summary(message):
+                    if (label := verified_compaction_label(message)) is not None:
+                        return label
+                    binding = inputs.get(_builtin_id(message))
+                    if binding is None or binding[0] is not message or not binding[1]:
+                        raise ValueError("Cannot use a compacted message without verified input labels.")
+                    label = combine_labels(*(label_input(original) for original in binding[1]))
+                    remember_compaction_label(message, label)
+                    return label
+                return cached_provider_label("", message) or _replayed_message_label(
+                    message, reconstruct_unstamped=True, scope=scope
+                )
+
+            labels = [label_input(message) for message in messages if _is_compaction_summary(message)]
             if labels:
                 scope.context_label = combine_labels(scope.context_label, *labels)
 
@@ -4979,6 +5009,8 @@ class SecureAgentConfig(ContextProvider):
                 replay_state_source_id=self.source_id,
                 message_labeler=cached_provider_label,
             )
+            if isinstance(chat_context.client, BaseChatClient):
+                chat_context.kwargs[_COMPACTION_INPUT_LABELER_KWARG] = fold_client_compaction
             await call_next()
 
         continuation_present, _ = _get_service_continuation(context)

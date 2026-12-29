@@ -299,9 +299,24 @@ approval controls, hidden references, or other control-plane structures. Those
 checks remain independent.
 
 - Unstamped history is classified conservatively every time FIDES loads it.
-- Rewriting, deduplicating, compacting, merging, or externally truncating a
-  transcript does not preserve or infer trust. Retained unstamped messages are
-  reconstructed conservatively as **UNTRUSTED + PRIVATE**.
+- Rewriting, deduplicating, merging, or externally truncating a transcript does
+  not preserve or infer trust. Retained unstamped messages are reconstructed
+  conservatively as **UNTRUSTED + PRIVATE**.
+- A compaction summary created during the current run inherits the combined
+  labels of the messages it replaced. This applies to `CompactionProvider` and to
+  an agent- or client-level `compaction_strategy`. FIDES does not trust a summary
+  it did not see created: a summary loaded from storage, or one whose inputs
+  were not recorded, stops the run.
+- **Limitation:** an agent- or client-level `compaction_strategy` that creates
+  summaries during the tool loop cannot be combined with
+  `require_per_service_call_history_persistence=True` and a loading
+  `HistoryProvider`. Per-call persistence saves the request and reloads it
+  before the next model call, so the summary returns as a new message that FIDES
+  cannot verify. The run stops with
+  `ValueError: Cannot use a compacted message without verified input labels.`
+  To keep in-run summarization, disable per-call history persistence. A
+  `CompactionProvider` works with per-call persistence but compacts only the
+  first model call, because later calls reload the original history.
 - Do not combine session-managed history with caller-supplied full-transcript
   replay unless the history provider explicitly preserves FIDES provenance.
 - Messages from non-history context providers are not automatically folded into

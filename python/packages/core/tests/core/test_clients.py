@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,6 +27,7 @@ from agent_framework import (
     ChatResponseUpdate,
     CompactionProvider,
     Content,
+    FileHistoryProvider,
     InMemoryHistoryProvider,
     Message,
     SlidingWindowStrategy,
@@ -647,11 +649,12 @@ def _tool_call_update(call_id: str, location: str) -> list[ChatResponseUpdate]:
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mode", ["client", "provider", "per_call_file"])
 async def test_secure_agent_reuses_live_compaction_summaries(
-    chat_client_base: MockBaseChatClient, stream: bool
+    chat_client_base: MockBaseChatClient, stream: bool, mode: str, tmp_path: Path
 ) -> None:
-    """Keep provider summaries usable across model calls that recalculate token counts."""
-    history = InMemoryHistoryProvider()
+    """Keep live summaries usable across model calls; reloaded per-call summaries stop the run."""
+    history = FileHistoryProvider(storage_path=tmp_path) if mode == "per_call_file" else InMemoryHistoryProvider()
     security = SecureAgentConfig(
         message_labeler=lambda _source, _message: ContentLabel(confidentiality=ConfidentialityLabel.PRIVATE)
     )
@@ -669,8 +672,14 @@ async def test_secure_agent_reuses_live_compaction_summaries(
     agent = Agent(
         client=chat_client_base,
         tools=[lookup_weather],
-        context_providers=[history, CompactionProvider(before_strategy=strategy), security],
+        context_providers=(
+            [history, CompactionProvider(before_strategy=strategy), security]
+            if mode == "provider"
+            else [history, security]
+        ),
+        compaction_strategy=None if mode == "provider" else strategy,
         tokenizer=CharacterEstimatorTokenizer(),
+        require_per_service_call_history_persistence=mode == "per_call_file",
     )
     session = agent.create_session()
     await history.save_messages(
@@ -694,10 +703,20 @@ async def test_secure_agent_reuses_live_compaction_summaries(
     ]
     method = "_get_streaming_response" if stream else "_get_non_streaming_response"
     with patch.object(chat_client_base, method, wraps=getattr(chat_client_base, method)) as model:
-        if stream:
-            response = await agent.run("Current question", session=session, stream=True).get_final_response()
-        else:
-            response = await agent.run("Current question", session=session)
+
+        async def run() -> Any:
+            if stream:
+                return await agent.run("Current question", session=session, stream=True).get_final_response()
+            return await agent.run("Current question", session=session)
+
+        if mode == "per_call_file":
+            # Per-call persistence reloads the summary as a new object; FIDES cannot verify it in-run.
+            with pytest.raises(ValueError, match="without verified input labels"):
+                await run()
+            assert executed == ["Paris"]
+            assert model.call_count == 1
+            return
+        response = await run()
 
     assert response.messages[-1].text == "Done"
     assert executed == ["Paris"]
