@@ -3054,7 +3054,7 @@ class TestGitHubCopilotAgentToolConversion:
 
         parent = ParentAgent(
             client=mock_client,
-            tools=[child.as_tool(name="delegate", propagate_session=True)],
+            tools=[child.as_tool(name="delegate", propagate_session=True)],  # ty: ignore[deprecated]
             context_providers=[StateProvider()],
         )
         session = parent.create_session()
@@ -3118,7 +3118,7 @@ class TestGitHubCopilotAgentToolConversion:
         approval = ToolApprovalMiddleware(source_id="parent-approval")
         parent = GitHubCopilotAgent(
             client=mock_client,
-            tools=[ChildAgent(name="ChildAgent").as_tool(name="delegate", propagate_session=True), lookup],
+            tools=[ChildAgent(name="ChildAgent").as_tool(name="delegate", propagate_session=True), lookup],  # ty: ignore[deprecated]
             middleware=[approval] if middleware_scope == "agent" else None,
         )
         session = parent.create_session()
@@ -3161,7 +3161,7 @@ class TestGitHubCopilotAgentToolConversion:
         child = ChildAgent(name="ChildAgent")
         child.middleware = [ToolApprovalMiddleware(source_id="shared-approval")]
         with pytest.warns(DeprecationWarning, match="as_tool"):
-            child_tool = child.as_tool(name="delegate", propagate_session=True)
+            child_tool = child.as_tool(name="delegate", propagate_session=True)  # ty: ignore[deprecated]
         parent = GitHubCopilotAgent(
             client=mock_client,
             tools=[child_tool],

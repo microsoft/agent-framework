@@ -82,7 +82,7 @@ async def run_agent_tool_example() -> None:
         client=create_client(),
         name="Coordinator",
         instructions="Delegate inventory reservations to InventoryAgent.",
-        tools=[inventory_agent.as_tool()],
+        tools=[inventory_agent.as_tool()],  # ty: ignore[deprecated]
     )
 
     result = await coordinator.run("Reserve 2 keyboards.")

@@ -340,12 +340,12 @@ async def pattern_2_hierarchical_with_kwargs_propagation() -> None:
             "Delegate to the appropriate specialized agent."
         ),
         tools=[
-            email_agent.as_tool(
+            email_agent.as_tool(  # ty: ignore[deprecated]
                 name="email_sender",
                 description="Send emails to recipients",
                 arg_name="task",
             ),
-            sms_agent.as_tool(
+            sms_agent.as_tool(  # ty: ignore[deprecated]
                 name="sms_sender",
                 description="Send SMS messages",
                 arg_name="task",
@@ -435,7 +435,7 @@ async def pattern_3_hierarchical_with_middleware() -> None:
         name="coordinator",
         instructions="You coordinate protected operations. Delegate to protected_executor.",
         tools=[
-            protected_agent.as_tool(
+            protected_agent.as_tool(  # ty: ignore[deprecated]
                 name="protected_executor",
                 description="Execute protected operations",
             )

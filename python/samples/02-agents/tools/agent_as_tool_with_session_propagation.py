@@ -73,7 +73,7 @@ async def main() -> None:
         tools=[store_findings, recall_findings],
     )
 
-    research_tool = research_agent.as_tool(
+    research_tool = research_agent.as_tool(  # ty: ignore[deprecated]
         name="research",
         description="Research a topic and store your findings.",
         arg_name="query",

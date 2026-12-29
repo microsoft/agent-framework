@@ -73,7 +73,7 @@ async def main() -> None:
         #    Skill names may contain spaces or special characters, so we
         #    sanitize them into valid tool identifiers before passing to as_tool().
         skill_tools = [
-            a2a_agent.as_tool(
+            a2a_agent.as_tool(  # ty: ignore[deprecated]
                 name=re.sub(r"[^0-9A-Za-z]+", "_", skill.name),
                 description=skill.description or "",
             )

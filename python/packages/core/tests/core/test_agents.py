@@ -1828,7 +1828,7 @@ async def test_chat_agent_as_tool_basic(client: SupportsChatGetResponse) -> None
     """Test basic as_tool functionality."""
     agent = Agent(client=client, name="TestAgent", description="Test agent for as_tool")
 
-    tool = agent.as_tool()
+    tool = agent.as_tool()  # ty: ignore[deprecated]
 
     assert tool.name == "TestAgent"
     assert tool.description == "Test agent for as_tool"
@@ -1921,7 +1921,7 @@ async def test_chat_agent_as_tool_records_the_agent_it_delegates_to(client: Supp
     """Hosts that refuse some delegates read a private link, and serialization leaves it out."""
     agent = Agent(client=client, name="TestAgent", description="Test agent for as_tool")
 
-    tool = agent.as_tool()
+    tool = agent.as_tool()  # ty: ignore[deprecated]
 
     assert getattr(tool, "_wrapped_agent", None) is agent
     assert "_wrapped_agent" not in tool.to_dict()
@@ -1930,7 +1930,7 @@ async def test_chat_agent_as_tool_records_the_agent_it_delegates_to(client: Supp
 async def test_chat_agent_as_tool_copies_keep_pointing_at_the_wrapped_agent(client: SupportsChatGetResponse) -> None:
     """A copy of the tool must not copy the agent it delegates to, just as the tool function does not."""
     agent = Agent(client=client, name="TestAgent", description="Test agent for as_tool")
-    tool = agent.as_tool()
+    tool = agent.as_tool()  # ty: ignore[deprecated]
 
     assert getattr(copy.copy(tool), "_wrapped_agent", None) is agent
     assert getattr(copy.deepcopy(tool), "_wrapped_agent", None) is agent
@@ -1942,7 +1942,7 @@ async def test_chat_agent_as_tool_custom_parameters(
     """Test as_tool with custom parameters."""
     agent = Agent(client=client, name="TestAgent", description="Original description")
 
-    tool = agent.as_tool(
+    tool = agent.as_tool(  # ty: ignore[deprecated]
         name="CustomTool",
         description="Custom description",
         arg_name="query",
@@ -1968,7 +1968,7 @@ async def test_chat_agent_as_tool_defaults(client: SupportsChatGetResponse) -> N
         # No description provided
     )
 
-    tool = agent.as_tool()
+    tool = agent.as_tool()  # ty: ignore[deprecated]
 
     assert tool.name == "TestAgent"
     assert tool.description == ""  # Should default to empty string
@@ -1985,7 +1985,7 @@ async def test_chat_agent_as_tool_no_name(client: SupportsChatGetResponse) -> No
 
     # Should raise ValueError since agent has no name
     with raises(ValueError, match="Agent tool name cannot be None"):
-        agent.as_tool()
+        agent.as_tool()  # ty: ignore[deprecated]
 
 
 async def test_chat_agent_as_tool_function_execution(
@@ -1994,7 +1994,7 @@ async def test_chat_agent_as_tool_function_execution(
     """Test that the generated FunctionTool can be executed."""
     agent = Agent(client=client, name="TestAgent", description="Test agent")
 
-    tool = agent.as_tool()
+    tool = agent.as_tool()  # ty: ignore[deprecated]
 
     # Test function execution
     result = await tool.invoke(arguments={"task": "Hello"})
@@ -2042,7 +2042,7 @@ async def test_chat_agent_as_tool_auto_approves_child_tool_with_middleware() -> 
         middleware=[ToolApprovalMiddleware(auto_approval_rules=[approve_weather])],
     )
 
-    result = await agent.as_tool().invoke(arguments={"task": "Check Amsterdam weather"})
+    result = await agent.as_tool().invoke(arguments={"task": "Check Amsterdam weather"})  # ty: ignore[deprecated]
 
     assert executions == ["Amsterdam"]
     assert len(observed_calls) == 1
@@ -2089,7 +2089,7 @@ async def test_chat_agent_as_tool_fails_closed_for_unresolved_child_approval() -
             "ToolApprovalMiddleware.*Use a workflow for interactive, delayed, or durable approval"
         ),
     ):
-        await agent.as_tool().invoke(arguments={"task": "Delete weather data"})
+        await agent.as_tool().invoke(arguments={"task": "Delete weather data"})  # ty: ignore[deprecated]
 
     assert executions == 0
 
@@ -2180,7 +2180,7 @@ async def test_chat_agent_as_tool_child_approval_does_not_dispatch_same_named_pa
         client=parent_client,
         name="ParentAgent",
         tools=[
-            child_agent.as_tool(
+            child_agent.as_tool(  # ty: ignore[deprecated]
                 name="delegate",
                 propagate_session=propagate_session,
                 stream_callback=observe_child_updates,
@@ -2270,7 +2270,7 @@ async def test_chat_agent_as_tool_preserves_non_approval_requests_from_mixed_chi
     parent_agent = Agent(
         client=parent_client,
         name="ParentAgent",
-        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],  # ty: ignore[deprecated]
     )
     parent_session = AgentSession()
 
@@ -2307,7 +2307,7 @@ async def test_chat_agent_as_tool_with_stream_callback(
     def stream_callback(update: AgentResponseUpdate) -> None:
         collected_updates.append(update)
 
-    tool = agent.as_tool(stream_callback=stream_callback)
+    tool = agent.as_tool(stream_callback=stream_callback)  # ty: ignore[deprecated]
 
     # Execute the tool
     result = await tool.invoke(arguments={"task": "Hello"})
@@ -2327,7 +2327,7 @@ async def test_chat_agent_as_tool_with_custom_arg_name(
     """Test as_tool with custom argument name."""
     agent = Agent(client=client, name="CustomArgAgent")
 
-    tool = agent.as_tool(arg_name="prompt", arg_description="Custom prompt input")
+    tool = agent.as_tool(arg_name="prompt", arg_description="Custom prompt input")  # ty: ignore[deprecated]
 
     # Test that the custom argument name works
     result = await tool.invoke(arguments={"prompt": "Test prompt"})
@@ -2347,7 +2347,7 @@ async def test_chat_agent_as_tool_with_async_stream_callback(
     async def async_stream_callback(update: AgentResponseUpdate) -> None:
         collected_updates.append(update)
 
-    tool = agent.as_tool(stream_callback=async_stream_callback)
+    tool = agent.as_tool(stream_callback=async_stream_callback)  # ty: ignore[deprecated]
 
     # Execute the tool
     result = await tool.invoke(arguments={"task": "Hello"})
@@ -2377,14 +2377,14 @@ async def test_chat_agent_as_tool_name_sanitization(
 
     for agent_name, expected_tool_name in test_cases:
         agent = Agent(client=client, name=agent_name, description="Test agent")
-        tool = agent.as_tool()
+        tool = agent.as_tool()  # ty: ignore[deprecated]
         assert tool.name == expected_tool_name, f"Expected {expected_tool_name}, got {tool.name} for input {agent_name}"
 
 
 async def test_chat_agent_as_tool_propagate_session_true(client: SupportsChatGetResponse) -> None:
     """Test that propagate_session=True forwards the session to the sub-agent."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool(propagate_session=True)
+    tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
 
     parent_session = AgentSession(session_id="parent-session-123")
     parent_session.state["shared_key"] = "shared_value"
@@ -2469,7 +2469,7 @@ async def test_chat_agent_as_tool_shared_session_requires_distinct_tool_approval
         client=parent_client,
         name="ParentAgent",
         middleware=[ToolApprovalMiddleware()] if parent_registration == "agent" else None,
-        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],  # ty: ignore[deprecated]
     )
 
     result = await parent_agent.run(
@@ -2517,7 +2517,7 @@ async def test_chat_agent_as_tool_approved_delegation_does_not_confuse_framework
         client=parent_client,
         name="ParentAgent",
         tools=[
-            child_agent.as_tool(
+            child_agent.as_tool(  # ty: ignore[deprecated]
                 name="delegate",
                 approval_mode="always_require",
                 propagate_session=True,
@@ -2624,7 +2624,7 @@ async def test_chat_agent_as_tool_isolates_custom_parent_approval_state(stream: 
         client=parent_client,
         name="ParentAgent",
         middleware=[ToolApprovalMiddleware(source_id="parent_approval")],
-        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],  # ty: ignore[deprecated]
     )
 
     if stream:
@@ -2730,7 +2730,7 @@ async def test_chat_agent_as_tool_isolates_run_level_parent_approval_state(
     parent_agent = Agent(
         client=parent_client,
         name="ParentAgent",
-        tools=[child_agent.as_tool(name="delegate", propagate_session=True), protected_write],
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True), protected_write],  # ty: ignore[deprecated]
         middleware=[AbortAfterDelegation()] if parent_aborts_after_delegation else None,
     )
     session = AgentSession()
@@ -2812,7 +2812,7 @@ async def test_chat_agent_as_tool_run_level_approval_state_cannot_authorize_pend
     parent_agent = Agent(
         client=parent_client,
         name="ParentAgent",
-        tools=[child_agent.as_tool(name="delegate", propagate_session=True), protected_write],
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True), protected_write],  # ty: ignore[deprecated]
     )
     session = AgentSession()
 
@@ -2902,7 +2902,7 @@ async def test_chat_agent_as_tool_run_level_approval_ownership_is_per_invocation
     parent_agent = Agent(
         client=parent_client,
         name="ParentAgent",
-        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],  # ty: ignore[deprecated]
     )
     configured_middleware = list(parent_agent.middleware or [])
     session = AgentSession()
@@ -2997,7 +2997,7 @@ async def test_chat_agent_as_tool_approval_ownership_ignores_malformed_caller_cl
     parent_agent = Agent(
         client=parent_client,
         name="ParentAgent",
-        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],
+        tools=[child_agent.as_tool(name="delegate", propagate_session=True)],  # ty: ignore[deprecated]
     )
     session = AgentSession()
     session.state["runtime_approval"] = {"rules": []}
@@ -3044,7 +3044,7 @@ async def test_chat_agent_as_tool_does_not_restore_custom_approval_queue_on_fres
         tools=[first_write, second_write],
         middleware=[ToolApprovalMiddleware(source_id="child_approval")],
     )
-    delegated_tool = child_agent.as_tool(propagate_session=True)
+    delegated_tool = child_agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
     parent_session = AgentSession()
 
     with raises(ToolExecutionException, match="sub-agent requested approval"):
@@ -3075,7 +3075,7 @@ async def test_chat_agent_as_tool_does_not_restore_custom_approval_queue_on_fres
 async def test_chat_agent_as_tool_uses_private_session_by_default(client: SupportsChatGetResponse) -> None:
     """Test that the default private session supports child middleware without sharing parent state."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool()  # default: propagate_session=False
+    tool = agent.as_tool()  # default: propagate_session=False  # ty: ignore[deprecated]
 
     parent_session = AgentSession(session_id="parent-session-456")
 
@@ -3106,7 +3106,7 @@ async def test_chat_agent_as_tool_uses_private_session_by_default(client: Suppor
 async def test_chat_agent_as_tool_propagate_session_shares_state(client: SupportsChatGetResponse) -> None:
     """Test that a propagated session allows the sub-agent to read and write parent state."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool(propagate_session=True)
+    tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
 
     parent_session = AgentSession(session_id="shared-session")
     parent_session.state["counter"] = 0
@@ -3140,7 +3140,7 @@ async def test_chat_agent_as_tool_direct_propagation_requires_parent_provider_ow
 ) -> None:
     """Fail closed when a direct invocation cannot identify parent-owned provider state."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool(propagate_session=True)
+    tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
     parent_session = AgentSession()
     parent_session.state["parent_provider_session"] = "parent-handle"
     child_run_called = False
@@ -3172,7 +3172,7 @@ async def test_chat_agent_as_tool_direct_propagation_uses_explicit_parent_provid
 ) -> None:
     """Allow a direct host to declare parent-owned provider keys explicitly."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool(propagate_session=True)
+    tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
     parent_session = AgentSession()
     parent_session.state.update({"parent_provider_session": "parent-handle", "counter": 0})
     original_run = agent.run
@@ -3237,7 +3237,7 @@ async def test_chat_agent_as_tool_propagate_session_isolates_provider_owned_stat
             child_session.service_session_id = f"child-service-session-{len(observed_child_states)}"
             return _run(*args, **kwargs)
 
-        delegated_tool = agent.as_tool(propagate_session=True)
+        delegated_tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
         with patch.object(agent, "run", side_effect=capturing_run):
             await delegated_tool.invoke(
                 context=FunctionInvocationContext(
@@ -3332,7 +3332,7 @@ async def test_chat_agent_as_tool_isolates_distinct_parent_provider_state(
         ]
     parent = ParentAgent(
         client=parent_client,
-        tools=[child.as_tool(name="delegate", propagate_session=True)],
+        tools=[child.as_tool(name="delegate", propagate_session=True)],  # ty: ignore[deprecated]
         middleware=[ToolApprovalMiddleware(source_id="parent_approval")] if with_middleware else [],
     )
     invocation_kwargs: dict[str, frozenset[str]] = {_PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY: frozenset()}
@@ -3360,7 +3360,7 @@ async def test_chat_agent_as_tool_isolates_distinct_parent_provider_state(
 async def test_chat_agent_as_tool_propagate_session_clears_service_session_id(client: SupportsChatGetResponse) -> None:
     """Test that propagate_session=True gives the child a separate session with cleared service_session_id."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool(propagate_session=True)
+    tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
 
     parent_session = AgentSession(session_id="shared-session")
     parent_session.service_session_id = "resp_parent_abc123"
@@ -3401,7 +3401,7 @@ async def test_chat_agent_as_tool_propagate_session_restores_service_session_id_
 ) -> None:
     """Test that parent's service_session_id is untouched even if the child agent raises."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool(propagate_session=True)
+    tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
 
     parent_session = AgentSession(session_id="shared-session")
     parent_session.service_session_id = "resp_parent_xyz789"
@@ -3427,7 +3427,7 @@ async def test_chat_agent_as_tool_propagate_session_restores_service_session_id_
 async def test_chat_agent_as_tool_propagate_session_no_service_session_id(client: SupportsChatGetResponse) -> None:
     """Test that child setting service_session_id does not leak back to the parent."""
     agent = Agent(client=client, name="SubAgent", description="Sub agent")
-    tool = agent.as_tool(propagate_session=True)
+    tool = agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
 
     parent_session = AgentSession(session_id="shared-session")
     parent_session.service_session_id = None
@@ -3478,7 +3478,7 @@ async def test_chat_agent_as_mcp_server_basic(client: SupportsChatGetResponse) -
     agent = Agent(client=client, name="TestAgent", description="Test agent for MCP")
 
     # Create MCP server with default parameters
-    server = agent.as_mcp_server()
+    server = agent.as_mcp_server()  # ty: ignore[deprecated]
 
     # Verify server is created
     assert server is not None
@@ -3509,7 +3509,7 @@ async def test_chat_agent_as_mcp_server_basic(client: SupportsChatGetResponse) -
 async def test_agent_as_mcp_server_registers_and_forwards_logging(client: SupportsChatGetResponse) -> None:
     from mcp import types
 
-    server = Agent(client=client, name="TestAgent").as_mcp_server()
+    server = Agent(client=client, name="TestAgent").as_mcp_server()  # ty: ignore[deprecated]
     context = MagicMock()
     context.session.send_log_message = AsyncMock()
 
@@ -3541,7 +3541,7 @@ async def test_agent_as_mcp_server_legacy_client_receives_log_messages(client: S
     async def logging_callback(params: Any) -> None:
         received.append(params)
 
-    server = Agent(client=client, name="TestAgent").as_mcp_server()
+    server = Agent(client=client, name="TestAgent").as_mcp_server()  # ty: ignore[deprecated]
     with patch("agent_framework._agents.logger.setLevel"):
         async with Client(server, mode="legacy", logging_callback=logging_callback) as mcp_client:
             await mcp_client.set_logging_level("notice")  # ty: ignore[deprecated]
@@ -5255,7 +5255,7 @@ async def test_as_tool_raises_on_user_input_request(client: SupportsChatGetRespo
     ]
 
     agent = Agent(client=client, name="OAuthAgent", description="Agent requiring consent")
-    agent_tool = agent.as_tool()
+    agent_tool = agent.as_tool()  # ty: ignore[deprecated]
 
     with raises(UserInputRequiredException) as exc_info:
         await agent_tool.invoke(arguments={"task": "Do something"})

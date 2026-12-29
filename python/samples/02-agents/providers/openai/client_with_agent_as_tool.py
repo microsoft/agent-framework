@@ -47,7 +47,7 @@ async def main() -> None:
     )
 
     # Convert writer agent to a tool using as_tool()
-    writer_tool = writer.as_tool(
+    writer_tool = writer.as_tool(  # ty: ignore[deprecated]
         name="creative_writer",
         description="Generate creative content like taglines, slogans, or short copy",
         arg_name="request",

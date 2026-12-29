@@ -2124,7 +2124,7 @@ async def test_outer_deny_never_drops_permitted_nested_run_history(streaming: bo
     outer_agent = Agent(
         client=outer_client,
         name="outer",
-        tools=[sub_agent.as_tool(propagate_session=True)],
+        tools=[sub_agent.as_tool(propagate_session=True)],  # ty: ignore[deprecated]
         middleware=[create_agent_hooks_middleware([PointGuard("output", Verdict.deny(reason="egress_blocked"))])],
     )
 
@@ -2176,7 +2176,7 @@ async def test_second_sub_agent_call_in_one_outer_run_reads_fresh_history() -> N
     outer_agent = Agent(
         client=outer_client,
         name="outer",
-        tools=[sub_agent.as_tool(propagate_session=True)],
+        tools=[sub_agent.as_tool(propagate_session=True)],  # ty: ignore[deprecated]
         middleware=[create_agent_hooks_middleware([AllowGuard()])],
     )
 
@@ -2251,7 +2251,7 @@ async def test_custom_run_loop_agent_nested_sub_agent_persists_inline() -> None:
     outer_provider = InMemoryHistoryProvider(source_id="outer_history")
     session = AgentSession()
     sub_agent = Agent(client=MockBaseChatClient(), name="sub", context_providers=[inner_provider])
-    sub_tool = sub_agent.as_tool(propagate_session=True)
+    sub_tool = sub_agent.as_tool(propagate_session=True)  # ty: ignore[deprecated]
 
     class CustomLoopRawAgent(ContextProvidersMixin, BaseAgent):
         def run(  # type: ignore[override]
@@ -2574,7 +2574,7 @@ async def test_tool_nested_run_inside_drained_attempt_persists_inline() -> None:
     outer_agent = Agent(
         client=outer_client,
         name="outer",
-        tools=[sub_agent.as_tool(propagate_session=True)],
+        tools=[sub_agent.as_tool(propagate_session=True)],  # ty: ignore[deprecated]
         context_providers=[outer_provider],
         middleware=[
             create_agent_hooks_middleware([PointGuard("output", Verdict.deny(reason="egress_blocked"))]),
@@ -2709,7 +2709,7 @@ async def test_as_tool_stream_callback_sees_nothing_on_deny() -> None:
         name="sub",
         middleware=[create_agent_hooks_middleware([PointGuard("output", Verdict.deny(reason="egress_blocked"))])],
     )
-    sub_tool = sub_agent.as_tool(stream_callback=observe)
+    sub_tool = sub_agent.as_tool(stream_callback=observe)  # ty: ignore[deprecated]
 
     with pytest.raises(InterceptionBlocked) as exc_info:
         await sub_tool.invoke(arguments={"task": "hello"})
@@ -2736,7 +2736,7 @@ async def test_as_tool_stream_callback_sees_only_transformed_egress() -> None:
         name="sub",
         middleware=[create_agent_hooks_middleware([guard])],
     )
-    sub_tool = sub_agent.as_tool(stream_callback=observe)
+    sub_tool = sub_agent.as_tool(stream_callback=observe)  # ty: ignore[deprecated]
 
     result = await sub_tool.invoke(arguments={"task": "hello"})
 
@@ -2754,7 +2754,7 @@ async def test_as_tool_stream_callback_still_observes_unhooked_streams() -> None
         seen.append(update.text)
 
     sub_agent = Agent(client=MockBaseChatClient(), name="sub")
-    sub_tool = sub_agent.as_tool(stream_callback=observe)
+    sub_tool = sub_agent.as_tool(stream_callback=observe)  # ty: ignore[deprecated]
 
     result = await sub_tool.invoke(arguments={"task": "hello"})
 

@@ -27,7 +27,7 @@ def test_workflow_agent_tools_names_the_tool_in_every_form(form: str) -> None:
 
 
 def test_workflow_agent_tools_ignores_the_tools_of_ordinary_agents() -> None:
-    outer = build_agent_with_tools(build_agent(RecordingChatClient()).as_tool(name="sub_agent_tool"))
+    outer = build_agent_with_tools(build_agent(RecordingChatClient()).as_tool(name="sub_agent_tool"))  # ty: ignore[deprecated]
 
     assert workflow_agent_tools(outer) == []
 
@@ -42,16 +42,16 @@ def test_workflow_agent_tools_finds_nothing_in_an_object_that_is_neither_an_agen
 
 def test_workflow_agent_tools_terminates_when_agents_delegate_to_each_other() -> None:
     first = build_agent_with_tools(name="first")
-    second = build_agent_with_tools(first.as_tool(name="first_tool"), name="second")
-    first.default_options["tools"] = [second.as_tool(name="second_tool")]
+    second = build_agent_with_tools(first.as_tool(name="first_tool"), name="second")  # ty: ignore[deprecated]
+    first.default_options["tools"] = [second.as_tool(name="second_tool")]  # ty: ignore[deprecated]
 
     assert workflow_agent_tools(first) == []
 
 
 def test_workflow_agent_tools_reports_a_workflow_tool_that_sits_behind_a_cycle() -> None:
     first = build_agent_with_tools(name="first")
-    second = build_agent_with_tools(first.as_tool(name="first_tool"), build_workflow_tool(), name="second")
-    first.default_options["tools"] = [second.as_tool(name="second_tool")]
+    second = build_agent_with_tools(first.as_tool(name="first_tool"), build_workflow_tool(), name="second")  # ty: ignore[deprecated]
+    first.default_options["tools"] = [second.as_tool(name="second_tool")]  # ty: ignore[deprecated]
 
     assert workflow_agent_tools(first) == [WORKFLOW_TOOL_NAME]
 
