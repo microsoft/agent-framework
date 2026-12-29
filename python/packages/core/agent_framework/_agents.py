@@ -1589,6 +1589,12 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         response_format: Any | None = None,
     ) -> AgentResponse[Any]:
         """Finalize response updates into a single AgentResponse."""
+        final_finish_reason = next(
+            (update.finish_reason for update in reversed(updates) if update.finish_reason is not None),
+            None,
+        )
+        if final_finish_reason == "content_filter":
+            response_format = None
         if isinstance(self.client, BaseChatClient):
             return self.client._finalize_agent_response_updates(  # pyright: ignore[reportPrivateUsage]
                 updates, response_format=response_format

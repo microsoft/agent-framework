@@ -1183,7 +1183,11 @@ class FoundryChatClient(
         response_format: Any | None = None,
     ) -> ChatResponse[Any]:
         """Do not parse filtered output when aggregating the function-invocation stream."""
-        if any(update.finish_reason == "content_filter" for update in updates):
+        final_finish_reason = next(
+            (update.finish_reason for update in reversed(updates) if update.finish_reason is not None),
+            None,
+        )
+        if final_finish_reason == "content_filter":
             response_format = None
         return super()._finalize_function_invocation_updates(updates, response_format=response_format)
 

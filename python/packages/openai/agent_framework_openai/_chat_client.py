@@ -22,6 +22,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import partial
+from inspect import signature
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -60,6 +61,8 @@ from agent_framework._tools import (
     tool,
 )
 from agent_framework._types import (
+    AgentResponse,
+    AgentResponseUpdate,
     Annotation,
     ChatOptions,
     ChatResponse,
@@ -1106,13 +1109,26 @@ class RawOpenAIChatClient(
         self._enrich_mcp_search_citations([content for update in updates for content in update.contents])
         # A filtered response can contain intentionally truncated JSON. Preserve its terminal
         # outcome rather than parsing the text as structured output.
-        has_content_filter = any(update.finish_reason == "content_filter" for update in updates)
+        final_finish_reason = next(
+            (update.finish_reason for update in reversed(updates) if update.finish_reason is not None),
+            None,
+        )
+        has_content_filter = final_finish_reason == "content_filter"
         pydantic_response_format: type[BaseModel] | None = None
         if isinstance(response_format, type) and issubclass(response_format, BaseModel):
             pydantic_response_format = response_format
+        parsed_response: ParsedResponse[BaseModel] | None = None
+        if pydantic_response_format is not None and not has_content_filter:
+            try:
+                parsed_response = self._parse_terminal_response_from_updates(updates, pydantic_response_format)
+            except Exception as ex:
+                self._handle_request_error(ex)
+        has_no_sdk_structured_value = parsed_response is not None and parsed_response.output_parsed is None
         response_format_for_finalization = cast(
             "type[BaseModel] | Mapping[str, Any] | None",
-            None if has_content_filter and pydantic_response_format is not None else response_format,
+            None
+            if pydantic_response_format is not None and (has_content_filter or has_no_sdk_structured_value)
+            else response_format,
         )
         try:
             response = super()._finalize_response_updates(
@@ -1124,23 +1140,14 @@ class RawOpenAIChatClient(
                 self._handle_request_error(ex)
             raise
         if pydantic_response_format is not None and not has_content_filter:
-            try:
-                terminal_response = next(
-                    (
-                        getattr(update.raw_representation, "response", None)
-                        for update in reversed(updates)
-                        if getattr(update.raw_representation, "type", None)
-                        in ("response.completed", "response.incomplete", "response.failed")
-                    ),
-                    None,
-                )
-                if isinstance(terminal_response, OpenAIResponse):
-                    self._validate_response_format_text(terminal_response, pydantic_response_format)
-                else:
+            if parsed_response is not None:
+                response = self._retain_parsed_response_value(response, parsed_response, pydantic_response_format)
+            else:
+                try:
                     # Preserve eager validation for stream fixtures without a terminal response snapshot.
                     _ = response.value
-            except Exception as ex:
-                self._handle_request_error(ex)
+                except Exception as ex:
+                    self._handle_request_error(ex)
         self._mark_completed_computer_calls([content for message in response.messages for content in message.contents])
         message_logprobs: list[list[Any]] = []
         current_message_id: str | None = None
@@ -1259,30 +1266,97 @@ class RawOpenAIChatClient(
         run_options["text"] = text_config
         return True
 
-    def _validate_response_format_text(
+    def _parse_response_with_format(
         self,
-        response: OpenAIResponse | ParsedResponse[Any],
+        response: OpenAIResponse,
         response_format: type[BaseModel],
-    ) -> None:
-        """Validate structured text using the SDK's phase-aware Responses parser."""
-        from inspect import signature
+    ) -> ParsedResponse[BaseModel]:
+        """Use the SDK parser so its selected model and parsed content are retained."""
+        from openai.lib._parsing._responses import parse_response, parse_text
 
-        from openai.lib._parsing._responses import parse_text
+        if "phase" in signature(parse_text).parameters:
+            return parse_response(text_format=response_format, input_tools=None, response=response)
 
-        supports_phase = "phase" in signature(parse_text).parameters
-        for item in response.output or []:
-            if item.type != "message":
-                continue
-            phase = getattr(item, "phase", None)
-            if phase is not None and phase != "final_answer":
-                continue
-            for content in item.content or []:
-                if content.type == "output_text":
-                    if supports_phase:
-                        parse_text(content.text, text_format=response_format, phase=phase)
-                    else:
-                        # The phase-aware parser argument was added after our minimum SDK version.
-                        cast("Any", parse_text)(content.text, text_format=response_format)
+        # Older supported SDKs lack phase-aware parsing. Exclude commentary-only messages
+        # while parsing, then merge the parsed outputs back into the complete response.
+        original_outputs = response.output or []
+        parseable_outputs = [
+            output
+            for output in original_outputs
+            if output.type != "message" or getattr(output, "phase", None) in (None, "final_answer")
+        ]
+        if len(parseable_outputs) == len(original_outputs):
+            return parse_response(text_format=response_format, input_tools=None, response=response)
+
+        unparsed_outputs = [
+            output
+            for output in original_outputs
+            if output.type == "message" and getattr(output, "phase", None) not in (None, "final_answer")
+        ]
+        parsed_response = parse_response(
+            text_format=response_format,
+            input_tools=None,
+            response=response.model_copy(update={"output": parseable_outputs}),
+        )
+        parsed_outputs = iter(parsed_response.output)
+        unparsed_response = parse_response(
+            text_format=cast("Any", None),
+            input_tools=None,
+            response=response.model_copy(update={"output": unparsed_outputs}),
+        )
+        unparsed_output_items = iter(unparsed_response.output)
+        merged_outputs = [
+            next(parsed_outputs)
+            if output.type != "message" or getattr(output, "phase", None) in (None, "final_answer")
+            else next(unparsed_output_items)
+            for output in original_outputs
+        ]
+        return parsed_response.model_copy(update={"output": merged_outputs})
+
+    @staticmethod
+    def _retain_parsed_response_value(
+        response: ChatResponse[Any],
+        parsed_response: ParsedResponse[BaseModel],
+        response_format: type[BaseModel],
+    ) -> ChatResponse[Any]:
+        """Keep the SDK-selected model instead of lazily parsing concatenated stream text."""
+        parsed_value = parsed_response.output_parsed
+        if parsed_value is None:
+            return response
+        response._value = parsed_value  # pyright: ignore[reportPrivateUsage]  # Retain aggregation state on this response.
+        response._value_parsed = True  # pyright: ignore[reportPrivateUsage]
+        response._response_format = response_format  # pyright: ignore[reportPrivateUsage]
+        return response
+
+    def _parse_terminal_response_from_updates(
+        self,
+        updates: Sequence[ChatResponseUpdate],
+        response_format: type[BaseModel],
+    ) -> ParsedResponse[BaseModel] | None:
+        """Parse and retain the terminal SDK response on its event for outer finalizers."""
+        terminal_update = next(
+            (
+                update
+                for update in reversed(updates)
+                if getattr(update.raw_representation, "type", None)
+                in ("response.completed", "response.incomplete", "response.failed")
+            ),
+            None,
+        )
+        if terminal_update is None:
+            return None
+
+        terminal_event = terminal_update.raw_representation
+        terminal_response = getattr(terminal_event, "response", None)
+        if isinstance(terminal_response, ParsedResponse):
+            return cast("ParsedResponse[BaseModel]", terminal_response)
+        if not isinstance(terminal_response, OpenAIResponse):
+            return None
+
+        parsed_response = self._parse_response_with_format(terminal_response, response_format)
+        if isinstance(terminal_event, BaseModel):
+            terminal_update.raw_representation = terminal_event.model_copy(update={"response": parsed_response})
+        return parsed_response
 
     def _convert_response_format(self, response_format: Mapping[str, Any]) -> dict[str, Any]:
         """Convert Chat style response_format into Responses text format config."""
@@ -3857,7 +3931,24 @@ class RawOpenAIChatClient(
         options: dict[str, Any],
     ) -> ChatResponse:
         """Parse an OpenAI Responses API response into a ChatResponse."""
-        structured_response: BaseModel | None = response.output_parsed if isinstance(response, ParsedResponse) else None  # type: ignore[reportUnknownMemberType]
+        response_format = options.get("response_format")
+        pydantic_response_format = (
+            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
+        )
+        finish_reason = self._get_finish_reason_from_openai_response(response)
+        if (
+            options.get(_VALIDATE_RESPONSE_FORMAT_OPTION, True)
+            and pydantic_response_format is not None
+            and getattr(response, "output_parsed", None) is None
+            and finish_reason != "content_filter"
+            and getattr(response, "status", None) not in ("in_progress", "queued")
+        ):
+            try:
+                response = self._parse_response_with_format(response, pydantic_response_format)
+            except Exception as ex:
+                self._handle_request_error(ex)
+
+        structured_response = cast("BaseModel | None", getattr(response, "output_parsed", None))
 
         metadata: dict[str, Any] = response.metadata or {}
         messages: list[Message] = []
@@ -3871,10 +3962,10 @@ class RawOpenAIChatClient(
             return messages[-1].contents
 
         try:
-            response_outputs = response.output  # type: ignore[reportUnknownMemberType]
+            response_outputs = response.output
         except AttributeError:
             response_outputs = []
-        for item in response_outputs:  # type: ignore[reportUnknownVariableType]
+        for item in response_outputs:
             message_id = cast(Any, item).id if item.type == "message" else None
             contents = contents_for_message(message_id if isinstance(message_id, str) else None)
             match item.type:
@@ -3897,7 +3988,7 @@ class RawOpenAIChatClient(
                 # ResponseOutputMessage |
                 # ResponseFunctionToolCall
                 case "message":  # ResponseOutputMessage
-                    for message_content in item.content:  # type: ignore[reportMissingTypeArgument]
+                    for message_content in item.content:
                         match message_content.type:
                             case "output_text":
                                 logprobs = getattr(cast(Any, message_content), "logprobs", None)
@@ -4181,40 +4272,24 @@ class RawOpenAIChatClient(
             "raw_representation": response,
         }
 
-        if conversation_id := self._get_conversation_id(response, options.get("store")):  # pyright: ignore[reportUnknownArgumentType]
+        if conversation_id := self._get_conversation_id(response, options.get("store")):
             args["conversation_id"] = conversation_id
         if response.usage and (usage_details := self._parse_usage_from_openai(response.usage)):
             args["usage_details"] = usage_details
-        finish_reason = self._get_finish_reason_from_openai_response(response)
         if finish_reason:
             args["finish_reason"] = finish_reason
-        response_format = options.get("response_format")
-        pydantic_response_format = (
-            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
-        )
         is_pydantic_response_format = pydantic_response_format is not None
-        if structured_response:
+        if structured_response is not None:
             args["value"] = structured_response
-        elif response_format and (not is_pydantic_response_format or args.get("finish_reason") != "content_filter"):
+        elif response_format and (
+            not is_pydantic_response_format
+            or (not isinstance(response, ParsedResponse) and args.get("finish_reason") != "content_filter")
+        ):
             args["response_format"] = response_format
         # Set continuation_token when background operation is still in progress
         if response.status and response.status in ("in_progress", "queued"):
             args["continuation_token"] = OpenAIContinuationToken(response_id=response.id)
         chat_response = ChatResponse(**args)
-        if (
-            options.get(_VALIDATE_RESPONSE_FORMAT_OPTION, True)
-            and structured_response is None
-            and pydantic_response_format is not None
-            and args.get("finish_reason") != "content_filter"
-        ):
-            try:
-                # Preserve the SDK's phase-aware validation for ordinary structured responses.
-                self._validate_response_format_text(
-                    cast("OpenAIResponse | ParsedResponse[Any]", response),
-                    pydantic_response_format,
-                )
-            except Exception as ex:
-                self._handle_request_error(ex)
         for message in chat_response.messages:
             _set_responses_stream_part_ids(message.contents)
         self._enrich_mcp_search_citations(all_contents)
@@ -5127,9 +5202,70 @@ class OpenAIChatClient(
         response_format: Any | None = None,
     ) -> ChatResponse[Any]:
         """Do not parse filtered output when aggregating the function-invocation stream."""
-        if any(update.finish_reason == "content_filter" for update in updates):
+        final_finish_reason = next(
+            (update.finish_reason for update in reversed(updates) if update.finish_reason is not None),
+            None,
+        )
+        pydantic_response_format = (
+            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
+        )
+        parsed_response: ParsedResponse[BaseModel] | None = None
+        if final_finish_reason == "content_filter":
             response_format = None
-        return super()._finalize_function_invocation_updates(updates, response_format=response_format)
+        elif pydantic_response_format is not None:
+            try:
+                parsed_response = self._parse_terminal_response_from_updates(updates, pydantic_response_format)
+            except Exception as ex:
+                self._handle_request_error(ex)
+            if parsed_response is not None and parsed_response.output_parsed is None:
+                response_format = None
+
+        response = super()._finalize_function_invocation_updates(
+            updates,
+            response_format=cast("type[BaseModel] | Mapping[str, Any] | None", response_format),
+        )
+        if (
+            parsed_response is not None
+            and parsed_response.output_parsed is not None
+            and pydantic_response_format is not None
+        ):
+            response = self._retain_parsed_response_value(response, parsed_response, pydantic_response_format)
+        return response
+
+    def _finalize_agent_response_updates(
+        self,
+        updates: Sequence[AgentResponseUpdate],
+        *,
+        response_format: Any | None = None,
+    ) -> AgentResponse[Any]:
+        """Retain the SDK-parsed value when Agent.run aggregates a streamed response."""
+        pydantic_response_format = (
+            response_format if isinstance(response_format, type) and issubclass(response_format, BaseModel) else None
+        )
+        if pydantic_response_format is not None:
+            chat_updates = [
+                update.raw_representation
+                for update in updates
+                if isinstance(update.raw_representation, ChatResponseUpdate)
+            ]
+            try:
+                parsed_response = self._parse_terminal_response_from_updates(
+                    chat_updates,
+                    pydantic_response_format,
+                )
+            except Exception as ex:
+                self._handle_request_error(ex)
+            if parsed_response is not None and parsed_response.output_parsed is not None:
+                return AgentResponse.from_updates(
+                    updates,
+                    output_format_type=None,
+                    value=parsed_response.output_parsed,
+                )
+
+        return super()._finalize_agent_response_updates(
+            updates,
+            response_format=cast("type[BaseModel] | Mapping[str, Any] | None", response_format),
+        )
 
     @overload
     def __init__(

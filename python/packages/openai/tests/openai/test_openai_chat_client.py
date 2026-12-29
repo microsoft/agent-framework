@@ -58,6 +58,7 @@ from agent_framework.exceptions import (
 )
 from agent_framework.security import SecureAgentConfig
 from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
+from openai.types.responses import Response as OpenAIResponse
 from openai.types.responses import (
     ResponseComputerToolCall,
     ResponseComputerToolCallOutputItem,
@@ -1681,7 +1682,6 @@ def _structured_response_payload(
 def _structured_response_sse(payload: dict[str, Any]) -> str:
     """Build synthetic Responses SSE events for one structured output message."""
     output_item = payload["output"][0]
-    text = output_item["content"][0]["text"]
     response_created = {
         **payload,
         "status": "in_progress",
@@ -1695,42 +1695,48 @@ def _structured_response_sse(payload: dict[str, Any]) -> str:
     events: list[dict[str, Any]] = [
         {"type": "response.created", "response": response_created},
         {"type": "response.output_item.added", "output_index": 0, "item": output_item_added},
-        {
-            "type": "response.content_part.added",
-            "item_id": output_item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": "", "annotations": []},
-        },
-        {
-            "type": "response.output_text.delta",
-            "item_id": output_item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "delta": text,
-            "logprobs": [],
-        },
-        {
-            "type": "response.output_text.done",
-            "item_id": output_item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "text": text,
-            "logprobs": [],
-        },
-        {
-            "type": "response.content_part.done",
-            "item_id": output_item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "part": output_item["content"][0],
-        },
+    ]
+    for content_index, content in enumerate(output_item["content"]):
+        text = content["text"]
+        events.extend([
+            {
+                "type": "response.content_part.added",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "delta": text,
+                "logprobs": [],
+            },
+            {
+                "type": "response.output_text.done",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "text": text,
+                "logprobs": [],
+            },
+            {
+                "type": "response.content_part.done",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "part": content,
+            },
+        ])
+    events.extend([
         {"type": "response.output_item.done", "output_index": 0, "item": output_item},
         {
             "type": "response.incomplete" if payload["status"] == "incomplete" else "response.completed",
             "response": payload,
         },
-    ]
+    ])
     return "".join(
         f"data: {json.dumps({**event, 'sequence_number': number})}\n\n" for number, event in enumerate(events)
     )
@@ -1782,6 +1788,57 @@ async def test_pydantic_response_format_preserves_content_filter_outcome(streami
     assert request_bodies[0]["text"]["format"]["name"] == "OutputStruct"
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_agent_run_pydantic_response_format_preserves_content_filter(streaming: bool) -> None:
+    """Agent.run must not reapply structured parsing after a filtered chat response."""
+    payload = _structured_response_payload('{"location":"Seattle","weather":"par', filtered=True)
+    body = _structured_response_sse(payload) if streaming else None
+
+    def handler(_: Any) -> Any:
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        agent = Agent(
+            client=OpenAIChatClient(model="test-model", async_client=api),
+            name="test-agent",
+        )
+        response: Any = None
+        actual_error: ChatClientException | None = None
+        try:
+            if streaming:
+                stream = agent.run(
+                    "hi",
+                    options={"response_format": OutputStruct},
+                    stream=True,
+                )
+                _ = [update async for update in stream]
+                response = await stream.get_final_response()
+            else:
+                response = await agent.run(
+                    "hi",
+                    options={"response_format": OutputStruct},
+                )
+        except ChatClientException as ex:
+            actual_error = ex
+
+    assert response is not None, (
+        f"expected Agent.run to preserve the content_filter response; actual error: {actual_error!r}"
+    )
+    assert response.finish_reason == "content_filter"
+    value_error: Exception | None = None
+    try:
+        value = response.value
+    except Exception as ex:
+        value_error = ex
+        value = None
+    assert value is None, f"expected filtered AgentResponse.value to remain None; got {value!r} ({value_error!r})"
+
+
 def test_filtered_function_invocation_response_skips_structured_parse() -> None:
     """The outer function-invocation finalizer must not parse filtered output."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
@@ -1804,6 +1861,29 @@ def test_filtered_function_invocation_response_skips_structured_parse() -> None:
         value = None
     assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
     assert value is None
+
+
+def test_function_invocation_uses_final_non_null_finish_reason() -> None:
+    """A later successful model turn retains structured parsing after a filtered tool turn."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"par')],
+                message_id="filtered-turn",
+                finish_reason="content_filter",
+            ),
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"Sunny"}')],
+                message_id="final-turn",
+                finish_reason="stop",
+            ),
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "stop"
+    assert response.value == OutputStruct(location="Seattle", weather="Sunny")
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -1871,6 +1951,92 @@ async def test_pydantic_response_format_preserves_normal_validation(
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+async def test_pydantic_response_format_retains_sdk_parsed_value(streaming: bool) -> None:
+    """Retain the SDK-selected parsed model instead of reparsing concatenated output text."""
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    payload = _structured_response_payload(expected.model_dump_json())
+    payload["output"][0]["content"].append({
+        "type": "output_text",
+        "text": OutputStruct(location="Paris", weather="Cloudy").model_dump_json(),
+        "annotations": [],
+    })
+    body = _structured_response_sse(payload) if streaming else None
+
+    def handler(_: Any) -> Any:
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        if streaming:
+            stream = client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+                stream=True,
+            )
+            _ = [update async for update in stream]
+            response = await stream.get_final_response()
+        else:
+            response = await client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+            )
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, f"expected SDK-parsed value {expected!r}; got {actual_value!r} ({actual_error!r})"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_agent_run_pydantic_response_format_retains_sdk_parsed_value(streaming: bool) -> None:
+    """Agent.run keeps the SDK-selected model for multi-part structured responses."""
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    payload = _structured_response_payload(expected.model_dump_json())
+    payload["output"][0]["content"].append({
+        "type": "output_text",
+        "text": OutputStruct(location="Paris", weather="Cloudy").model_dump_json(),
+        "annotations": [],
+    })
+    body = _structured_response_sse(payload) if streaming else None
+
+    def handler(_: Any) -> Any:
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        agent = Agent(
+            client=OpenAIChatClient(model="test-model", async_client=api),
+            name="test-agent",
+        )
+        if streaming:
+            stream = agent.run("hi", options={"response_format": OutputStruct}, stream=True)
+            _ = [update async for update in stream]
+            response = await stream.get_final_response()
+        else:
+            response = await agent.run("hi", options={"response_format": OutputStruct})
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, f"expected Agent.run value {expected!r}; got {actual_value!r} ({actual_error!r})"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 async def test_pydantic_response_format_skips_commentary_phase(streaming: bool) -> None:
     """The SDK ignores commentary-phase text when parsing a structured response."""
     text = "Let me check that for you."
@@ -1905,6 +2071,50 @@ async def test_pydantic_response_format_skips_commentary_phase(streaming: bool) 
     assert response.text == text
 
 
+def test_pydantic_response_format_skips_commentary_for_legacy_sdk_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep commentary out of parsing when the installed SDK has no phase-aware parser."""
+    parsing = import_module("openai.lib._parsing._responses")
+    chat_client_module = import_module("agent_framework_openai._chat_client")
+    sdk_parse_response = parsing.parse_response
+
+    def legacy_parse_response(*, text_format: Any, input_tools: Any, response: Any) -> Any:
+        if text_format is not None and any(
+            item.type == "message" and getattr(item, "phase", None) not in (None, "final_answer")
+            for item in response.output
+        ):
+            raise ValueError("legacy SDK parser attempted to parse commentary text")
+        return sdk_parse_response(text_format=text_format, input_tools=input_tools, response=response)
+
+    monkeypatch.setattr(parsing, "parse_response", legacy_parse_response)
+    monkeypatch.setattr(chat_client_module, "signature", lambda _: inspect.Signature())
+
+    payload = _structured_response_payload('{"location":"Seattle","weather":"Sunny"}')
+    payload.update({"parallel_tool_calls": False, "tool_choice": "auto", "tools": []})
+    final_answer = payload["output"][0]
+    final_answer["phase"] = "final_answer"
+    commentary = copy.deepcopy(final_answer)
+    commentary["id"] = "msg_commentary"
+    commentary["phase"] = "commentary"
+    commentary["content"][0]["text"] = "This commentary is not JSON."
+    payload["output"] = [commentary, final_answer]
+
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    parsed_response: Any = None
+    actual_error: Exception | None = None
+    try:
+        parsed_response = client._parse_response_with_format(
+            OpenAIResponse.model_validate(payload),
+            OutputStruct,
+        )
+    except Exception as ex:
+        actual_error = ex
+
+    assert actual_error is None, f"expected legacy parser to skip commentary; actual error: {actual_error!r}"
+    assert parsed_response.output_parsed == OutputStruct(location="Seattle", weather="Sunny")
+    assert len(parsed_response.output) == 2
+    assert getattr(parsed_response.output[0], "phase", None) == "commentary"
+
+
 async def test_pydantic_response_format_does_not_eagerly_parse_background_poll() -> None:
     """An in-progress background response may contain partial structured output."""
     payload = _structured_response_payload('{"location":"Seattle","weather":"par')
@@ -1927,6 +2137,35 @@ async def test_pydantic_response_format_does_not_eagerly_parse_background_poll()
             options=options,
         )
 
+    assert response.continuation_token is not None
+    assert response.text == '{"location":"Seattle","weather":"par'
+
+
+async def test_pydantic_response_format_does_not_eagerly_parse_background_create() -> None:
+    """A fresh background create may return partial JSON and a continuation token."""
+    payload = _structured_response_payload('{"location":"Seattle","weather":"par')
+    payload["status"] = "in_progress"
+
+    def handler(_: Any) -> Any:
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        options: OpenAIChatOptions[OutputStruct] = {"response_format": OutputStruct, "background": True}
+        response: ChatResponse[Any] | None = None
+        actual_error: ChatClientException | None = None
+        try:
+            response = await client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options=options,
+            )
+        except ChatClientException as ex:
+            actual_error = ex
+
+    assert response is not None, f"expected a background continuation response; actual error: {actual_error!r}"
     assert response.continuation_token is not None
     assert response.text == '{"location":"Seattle","weather":"par'
 

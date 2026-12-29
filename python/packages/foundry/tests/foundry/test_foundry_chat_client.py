@@ -964,6 +964,31 @@ def test_filtered_function_invocation_response_skips_structured_parse() -> None:
     assert value is None
 
 
+def test_function_invocation_uses_final_non_null_finish_reason() -> None:
+    """A later successful model turn retains structured parsing after a filtered tool turn."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle')],
+                message_id="filtered-turn",
+                finish_reason="content_filter",
+            ),
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"Sunny"}')],
+                message_id="final-turn",
+                finish_reason="stop",
+            ),
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "stop"
+    assert response.value == OutputStruct(location="Seattle", weather="Sunny")
+
+
 async def test_response_format_parse_path() -> None:
     mock_openai_client = _make_mock_openai_client()
     project_client = MagicMock()

@@ -1068,6 +1068,35 @@ def test_foundry_agent_filtered_function_invocation_skips_structured_parse() -> 
     assert value is None
 
 
+def test_foundry_agent_function_invocation_uses_final_non_null_finish_reason() -> None:
+    """A later successful model turn retains structured parsing after a filtered tool turn."""
+
+    class StructuredOutput(BaseModel):
+        location: str
+
+    mock_project = MagicMock()
+    mock_project.get_openai_client.return_value = MagicMock()
+    client = _FoundryAgentChatClient(project_client=mock_project, agent_name="test-agent")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"blocked')],
+                message_id="filtered-turn",
+                finish_reason="content_filter",
+            ),
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle"}')],
+                message_id="final-turn",
+                finish_reason="stop",
+            ),
+        ],
+        response_format=StructuredOutput,
+    )
+
+    assert response.finish_reason == "stop"
+    assert response.value == StructuredOutput(location="Seattle")
+
+
 def test_foundry_agent_chat_client_init_uses_explicit_parameters() -> None:
     signature = inspect.signature(_FoundryAgentChatClient.__init__)
 
