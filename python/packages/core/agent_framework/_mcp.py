@@ -4633,7 +4633,7 @@ class MCPStdioTool(MCPTool):
         if sys.platform == "win32" and ntpath.basename(command) == command:
 
             @asynccontextmanager
-            async def resolved_stdio_client() -> AsyncGenerator[Any, None]:
+            async def resolved_stdio_client() -> AsyncGenerator[Any]:
                 resolved = await asyncio.to_thread(_resolve_windows_stdio_command, command)
                 async with stdio_client(server=StdioServerParameters(**(args | {"command": resolved}))) as streams:
                     yield streams
