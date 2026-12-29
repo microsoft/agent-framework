@@ -1013,6 +1013,38 @@ async def test_pydantic_upsert_tool_accepts_normalized_key_input() -> None:
     assert [(item.id, item.text) for item in restored] == [("one", "sample")]
 
 
+async def test_pydantic_upsert_tool_preserves_existing_normalized_alias_key() -> None:
+    @vectorstoremodel(collection_name="pydantic_upsert_tool_normalized_alias_key")
+    class NormalizedRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")
+        @classmethod
+        def normalize_legacy_key(cls, value: Any) -> Any:
+            if isinstance(value, dict) and "legacy_id" in value:
+                value = dict(value)
+                value["record_id"] = f"key-{value.pop('legacy_id')}"
+            return value
+
+    collection = InMemoryCollection(NormalizedRecord)
+    await collection.ensure_collection_exists()
+    existing = NormalizedRecord.model_validate({"legacy_id": "one", "text": "old"})
+    await collection.upsert([existing], generate_vectors=False)
+    tool = create_upsert_tool(collection, generate_vectors=False)
+
+    result = await tool.invoke(
+        arguments={"records": [{"id": "key-one", "text": "updated"}]},
+        skip_parsing=True,
+    )
+    assert result == {"keys": ["key-one"]}
+
+    restored = await collection.get(["key-one"])
+    assert [(item.id, item.text) for item in restored] == [("key-one", "updated")]
+
+
 async def test_pydantic_alias_choices_use_field_names_when_populate_by_name_is_enabled() -> None:
     @vectorstoremodel(collection_name="alias_choices_by_name")
     class AliasChoicesRecord(BaseModel):
@@ -1205,6 +1237,28 @@ def test_pydantic_alias_choices_reject_overlapping_input_names() -> None:
 
     assert actual.startswith("registration rejected:") and "ambiguous" in actual, (
         f"Expected ambiguous registration to be rejected, got {actual!r}"
+    )
+
+
+def test_pydantic_alias_choices_reject_overlapping_alternates_with_name_validation() -> None:
+    class AlternateAliasCollisionRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "shared")
+        )
+        text: Annotated[str, VectorStoreField("data")] = PydanticField(
+            validation_alias=AliasChoices("document_text", "shared")
+        )
+
+    try:
+        vectorstoremodel(AlternateAliasCollisionRecord)
+        actual = "registration succeeded"
+    except ValueError as error:
+        actual = f"registration rejected: {error}"
+
+    assert actual.startswith("registration rejected:") and "ambiguous" in actual, (
+        f"Expected alternate aliases to be rejected, got {actual!r}"
     )
 
 
