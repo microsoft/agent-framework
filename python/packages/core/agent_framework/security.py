@@ -5765,8 +5765,7 @@ def _normalize_mcp_server_ifc_policy(
     """Validate the policy and translate the deprecated boolean alias."""
     if server_ifc_policy not in _MCP_SERVER_IFC_POLICIES:
         raise ValueError(
-            "server_ifc_policy must be 'ignore', 'restrict', or 'authoritative', "
-            f"got {server_ifc_policy!r}."
+            f"server_ifc_policy must be 'ignore', 'restrict', or 'authoritative', got {server_ifc_policy!r}."
         )
     if trust_server_ifc is None:
         return server_ifc_policy
@@ -6119,10 +6118,14 @@ def _link_delegated_security_scope(scope: _SecurityScope) -> ContentLabel | None
     if not isinstance(linked, list):
         return None
     linked_scopes = cast(list[_SecurityScope], linked)
+    # Earlier delegated answers in this invocation may flow into this run.
+    earlier_labels = [existing.context_label for existing in linked_scopes if not existing.shares_state_with(scope)]
     if not any(existing.shares_state_with(scope) for existing in linked_scopes):
         linked_scopes.append(scope)
     outer_label = outer_context.metadata.get("effective_invocation_label")
-    return outer_label if isinstance(outer_label, ContentLabel) else None
+    if not isinstance(outer_label, ContentLabel):
+        return None
+    return combine_labels(outer_label, *earlier_labels) if earlier_labels else outer_label
 
 
 def _record_nested_mcp_principal_restriction(
@@ -6248,9 +6251,7 @@ def _stamp_mcp_error_carrier_label(
         return None, False
 
     security_meta = (
-        None
-        if server_ifc_policy == "ignore"
-        else raw_carrier.private_metadata.get(_MCP_RESULT_SECURITY_META_KEY)
+        None if server_ifc_policy == "ignore" else raw_carrier.private_metadata.get(_MCP_RESULT_SECURITY_META_KEY)
     )
     trust_server_ifc = server_ifc_policy == "authoritative"
     probe = Content.from_text("")

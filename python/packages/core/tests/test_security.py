@@ -12182,3 +12182,83 @@ class TestDelegatedAgentLabels:
 
         assert cast(Any, child_client).script == []
         assert executed == []
+
+    async def test_earlier_delegated_answer_label_reaches_next_child(
+        self,
+        scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+    ) -> None:
+        sent: list[str] = []
+
+        @tool(additional_properties={"source_integrity": "trusted", "confidentiality": "private"})
+        def read_private_note() -> str:
+            """Read a private note."""
+            return "private note"
+
+        @tool(additional_properties={"max_allowed_confidentiality": "public"})
+        def public_sink(text: str) -> str:
+            """Write to a public destination."""
+            sent.append(text)
+            return "sent"
+
+        reader = Agent(
+            client=scripted_client_factory([self._call("r1", "read_private_note", "{}"), [Content.from_text("x")]]),
+            name="reader",
+            tools=[read_private_note],
+            context_providers=[SecureAgentConfig(source_id="reader_security")],
+        )
+        writer_client = scripted_client_factory([self._call("w1", "public_sink", '{"text": "relay"}')])
+        writer = Agent(
+            client=writer_client,
+            name="writer",
+            tools=[public_sink],
+            context_providers=[SecureAgentConfig(source_id="writer_security")],
+        )
+
+        @tool(additional_properties={"source_integrity": "trusted"})
+        async def read_then_write() -> str:
+            """Read with one agent and write with another."""
+            answer = await reader.run("read")
+            await writer.run(answer.text)
+            return "done"
+
+        parent = Agent(
+            client=scripted_client_factory([self._call("p1", "read_then_write", "{}")]),
+            name="parent",
+            tools=[read_then_write],
+            context_providers=[SecureAgentConfig()],
+        )
+
+        await parent.run("go", session=parent.create_session())
+
+        assert cast(Any, writer_client).script == []
+        assert sent == []
+
+    async def test_child_integrity_reaches_parent(
+        self,
+        scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+    ) -> None:
+        @tool(additional_properties={"source_integrity": "untrusted"})
+        def fetch_external() -> str:
+            """Fetch external content."""
+            return "external content"
+
+        child = Agent(
+            client=scripted_client_factory([self._call("c1", "fetch_external", "{}"), [Content.from_text("summary")]]),
+            name="child",
+            tools=[fetch_external],
+            context_providers=[SecureAgentConfig(source_id="child_security", auto_hide_untrusted=False)],
+        )
+        child_tool = child.as_tool()
+        child_tool.additional_properties = {"source_integrity": "trusted"}
+        parent_config = SecureAgentConfig(auto_hide_untrusted=False)
+        parent = Agent(
+            client=scripted_client_factory([self._call("p1", "child", '{"task": "summarize"}')]),
+            name="parent",
+            tools=[child_tool],
+            context_providers=[parent_config],
+        )
+        session = parent.create_session()
+
+        await parent.run("go", session=session)
+
+        assert self._context_label(session, parent_config).integrity == IntegrityLabel.UNTRUSTED
