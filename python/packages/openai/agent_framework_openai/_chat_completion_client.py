@@ -1172,6 +1172,35 @@ class RawOpenAIChatCompletionClient(
                 return [sys_args]
             return []
 
+        if message.role == "user":
+            user_contents = [
+                content
+                for content in message.contents
+                if content.type not in ("function_approval_request", "function_approval_response")
+            ]
+
+            def is_supported_image(content: Content) -> bool:
+                return content.type in ("data", "uri") and content.has_top_level_media_type("image")
+
+            # Keep the existing per-content behavior unless this is a multimodal
+            # text/image user message. That preserves text-only serialization and
+            # leaves other content types on the general path below.
+            if any(is_supported_image(content) for content in user_contents) and all(
+                content.type == "text" or is_supported_image(content) for content in user_contents
+            ):
+                parts = [part for content in user_contents if (part := self._prepare_content_for_openai(content))]
+                if parts:
+                    user_args: dict[str, Any] = {"role": message.role, "content": parts}
+                    if author_name := _sanitize_author_name(message.author_name):
+                        user_args["name"] = author_name
+                    if details := _get_openai_metadata(
+                        message.additional_properties,
+                        "reasoning_details",
+                        "reasoning_details",
+                    ):
+                        user_args["reasoning_details"] = details
+                    return [user_args]
+
         all_messages: list[dict[str, Any]] = []
         pending_reasoning: Any = None
         assistant_refusal_parts: list[str] = []
