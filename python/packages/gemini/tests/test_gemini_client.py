@@ -1043,6 +1043,45 @@ def test_supported_gemini_function_results_keep_json_and_attach_inline_media_to_
     assert image_data.data == image
 
 
+def test_gemini_function_result_skips_malformed_base64_and_preserves_valid_sibling(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, _ = _make_gemini_client(model="gemini-3-flash-preview")
+    malformed_payload = "JVBERi0xLjcK----"
+    pdf = b"%PDF-1.7\nvalid sibling"
+    messages = [
+        Message(role="assistant", contents=[Content.from_function_call(call_id="file-call", name="get_file")]),
+        Message(
+            role="tool",
+            contents=[
+                Content.from_function_result(
+                    call_id="file-call",
+                    result=[
+                        Content.from_text('{"file": "report.pdf"}'),
+                        Content.from_uri(uri=f"data:application/pdf;base64,{malformed_payload}"),
+                        Content.from_data(data=pdf, media_type="application/pdf"),
+                    ],
+                )
+            ],
+        ),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="agent_framework.gemini"):
+        _, contents = client._prepare_gemini_messages(messages)
+
+    function_response = _parts(contents[-1])[0].function_response
+    assert function_response is not None
+    assert function_response.response == {"file": "report.pdf"}
+    assert function_response.parts is not None
+    assert len(function_response.parts) == 1
+    inline_data = function_response.parts[0].inline_data
+    assert inline_data is not None
+    assert inline_data.data == pdf
+    assert inline_data.mime_type == "application/pdf"
+    assert any("inline data is not valid base64" in record.message for record in caplog.records)
+    assert malformed_payload not in caplog.text
+
+
 def test_older_gemini_model_warns_and_preserves_json_when_result_has_inline_media(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

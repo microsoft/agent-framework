@@ -32,7 +32,7 @@ from agent_framework import (
 )
 from agent_framework._settings import SecretString
 from agent_framework._telemetry import mark_feature_used
-from agent_framework._types import _get_data_bytes  # type: ignore[reportPrivateUsage]
+from agent_framework._types import _get_data_bytes, _get_data_bytes_as_str  # type: ignore[reportPrivateUsage]
 from agent_framework.exceptions import (
     AgentFrameworkException,
     ChatClientException,
@@ -863,8 +863,9 @@ class RawGeminiChatClient(
                 continue
 
             try:
-                raw_bytes = _get_data_bytes(item)
-            except ContentError:
+                encoded_data = _get_data_bytes_as_str(item)
+                raw_bytes = base64.b64decode(encoded_data, validate=True) if encoded_data else None
+            except (ContentError, ValueError):
                 logger.warning("Skipping function-result media for Gemini: inline data is not valid base64")
                 continue
             if not raw_bytes:
