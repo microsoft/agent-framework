@@ -979,22 +979,22 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self,
         agent: AgentSource[ResponsesRequest],
         *,
-        prefix: str = "",
-        response_store: ResponseProviderProtocol | None = None,
-        agent_session_store_provider: StoreProvider[SessionStore] | None = None,
-        allowed_oauth_consent_origins: Sequence[str] | None = None,
-        history_source: Literal["host_managed", "agent_managed", "inference_service"] = "host_managed",
-        background_source: Literal["host_managed", "inference_service"] = "host_managed",
-        max_history_items: int | None = None,
-        sse_keep_alive_interval_seconds: int | None = None,
-        shutdown_grace_period_seconds: int = 10,
-        on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
-        background_recovery: bool = False,
         parse_input: Callable[
             [ResponsesRequest], ParsedHostedAgentRequest[Any] | Awaitable[ParsedHostedAgentRequest[Any]]
         ]
         | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
+        history_source: Literal["host_managed", "agent_managed", "inference_service"] = "host_managed",
+        background_source: Literal["host_managed", "inference_service"] = "host_managed",
+        max_history_items: int | None = None,
+        agent_session_store_provider: StoreProvider[SessionStore] | None = None,
+        response_store: ResponseProviderProtocol | None = None,
+        background_recovery: bool = False,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
+        prefix: str = "",
+        sse_keep_alive_interval_seconds: int | None = None,
+        shutdown_grace_period_seconds: int = 10,
+        on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -1013,18 +1013,30 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 hosting rejects unmatched requests before publishing them.
 
         Keyword Args:
-            prefix: The URL prefix for the server.
-            response_store: Optional response store for caller-facing persistence and history.
-            agent_session_store_provider: Optional provider for Microsoft Agent Framework agent session storage.
-                Stores the complete native session, including pending approvals, before an
-                approval request is published. If omitted, uses `AgentSessionStoreProvider`.
-            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. When omitted,
-                only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS` are allowed.
-                A provided sequence replaces that default: every link must match an entry, and an empty
-                sequence rejects every link. To add an origin, pass
-                `[*DEFAULT_OAUTH_CONSENT_ORIGINS, "https://auth.example.com"]`. Entries are origins such as
-                `"https://auth.example.com"`, or `"https://*.example.com"` to match any subdomain, and
-                must not include a path, query, or fragment.
+            parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `ParsedHostedAgentRequest`.
+                Without a parser, the host accepts only user messages and approval replies as this turn's
+                Responses `input` and passes no run options; request settings such as `temperature` or `tools`
+                are not forwarded.
+                A parser is required when the caller runs tools for the agent: declaration-only function tools,
+                tools that ask the user for input, computer use, or tools that the caller defines. The caller
+                returns each result as a `function_call_output` or `computer_call_output` item, which becomes
+                `function_result` or `computer_tool_result` content in a `tool` message. The default input
+                rejects these items with HTTP 400, and without a parser a turn in which the agent asks the caller
+                to run a tool fails. Accepting tool results is the developer's decision because of an ambiguity:
+                the host does not check a tool result against the transcript, so a caller can also answer a call
+                that the host runs itself and that an earlier turn, for example a failed one, left without a
+                result. With or without a parser, the host rejects a tool result for a call that waits for
+                approval.
+                A parser's `ParsedHostedAgentRequest.messages` replace this turn's converted input;
+                host-managed history is still prepended. Use `request.get_input_messages()` to reuse
+                the standard conversion.
+                Native approval continuations are validated and bound by the host. `ParsedHostedAgentRequest.options`
+                are passed to the agent as run options. `ParsedHostedAgentRequest.stream` and
+                `ParsedHostedAgentRequest.background` must be `None` or match the request's flags, which the SDK owns.
+            extra_fields: Policy for request fields the default parser does not consume, such as `temperature`,
+                `tools`, or `extra_body`: `"warn"` (default) logs and ignores them, `"ignore"` drops
+                them silently, and `"error"` returns HTTP 400 before starting a streaming or non-streaming response.
+                It has no effect when `parse_input` is supplied.
             history_source: Who supplies prior messages to the *model*, independently of the caller's
                 Responses `store` flag. Defaults to `"host_managed"`:
 
@@ -1056,6 +1068,25 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             max_history_items: Positive cap on prior outer history items, only with host-managed history.
                 `None` leaves the installed SDK default unchanged; it does not mean unlimited.
                 The cap does not limit tokens, turns, retention, or workflow checkpoints.
+            agent_session_store_provider: Optional provider for Microsoft Agent Framework agent session storage.
+                Stores the complete native session, including pending approvals, before an
+                approval request is published. If omitted, uses `AgentSessionStoreProvider`.
+            response_store: Optional response store for caller-facing persistence and history.
+            background_recovery: Permit SDK recovery of eligible stored background responses,
+                defaulting to `False`. This does not start background execution or guarantee recovery or
+                exactly-once effects. Regular agents currently recover only saved inference-service
+                continuations, so this requires inference-service history and background. Native workflows
+                recover from checkpoints using this Responses option. `set_resilient_tasks_enabled` configures
+                the process-wide Invocations task runtime; it is not required for Responses hosts, so MAF leaves
+                that setting unchanged.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. When omitted,
+                only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS` are allowed.
+                A provided sequence replaces that default: every link must match an entry, and an empty
+                sequence rejects every link. To add an origin, pass
+                `[*DEFAULT_OAUTH_CONSENT_ORIGINS, "https://auth.example.com"]`. Entries are origins such as
+                `"https://auth.example.com"`, or `"https://*.example.com"` to match any subdomain, and
+                must not include a path, query, or fragment.
+            prefix: The URL prefix for the server.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
@@ -1066,37 +1097,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 drains in-flight responses and before hosting closes the agent. Handlers registered later
                 with `shutdown_handler` run after it. A failing handler is logged and does not
                 prevent later handlers or host cleanup.
-            background_recovery: Permit SDK recovery of eligible stored background responses,
-                defaulting to `False`. This does not start background execution or guarantee recovery or
-                exactly-once effects. Regular agents currently recover only saved inference-service
-                continuations, so this requires inference-service history and background. Native workflows
-                recover from checkpoints using this Responses option. `set_resilient_tasks_enabled` configures
-                the process-wide Invocations task runtime; it is not required for Responses hosts, so MAF leaves
-                that setting unchanged.
-            parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `ParsedHostedAgentRequest`.
-                Without a parser, the host accepts only user messages and approval replies as this turn's
-                Responses `input` and passes no run options; request settings such as `temperature` or `tools`
-                are not forwarded.
-                A parser is required when the caller runs tools for the agent: declaration-only function tools,
-                tools that ask the user for input, computer use, or tools that the caller defines. The caller
-                returns each result as a `function_call_output` or `computer_call_output` item, which becomes
-                `function_result` or `computer_tool_result` content in a `tool` message. The default input
-                rejects these items with HTTP 400, and without a parser a turn in which the agent asks the caller
-                to run a tool fails. Accepting tool results is the developer's decision because of an ambiguity:
-                the host does not check a tool result against the transcript, so a caller can also answer a call
-                that the host runs itself and that an earlier turn, for example a failed one, left without a
-                result. With or without a parser, the host rejects a tool result for a call that waits for
-                approval.
-                A parser's `ParsedHostedAgentRequest.messages` replace this turn's converted input;
-                host-managed history is still prepended. Use `request.get_input_messages()` to reuse
-                the standard conversion.
-                Native approval continuations are validated and bound by the host. `ParsedHostedAgentRequest.options`
-                are passed to the agent as run options. `ParsedHostedAgentRequest.stream` and
-                `ParsedHostedAgentRequest.background` must be `None` or match the request's flags, which the SDK owns.
-            extra_fields: Policy for request fields the default parser does not consume, such as `temperature`,
-                `tools`, or `extra_body`: `"warn"` (default) logs and ignores them, `"ignore"` drops
-                them silently, and `"error"` returns HTTP 400 before starting a streaming or non-streaming response.
-                It has no effect when `parse_input` is supplied.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.

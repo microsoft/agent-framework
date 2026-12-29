@@ -133,7 +133,8 @@
     <!-- MCP -->
     <PackageVersion Include="ModelContextProtocol" Version="2.4.0" />
     <PackageVersion Include="ModelContextProtocol.Extensions.Tasks" Version="2.4.0" />
-    <PackageVersion Include="YamlDotNet" Version="18.1.0" />
+    <!-- Direct dependency of Microsoft.Agents.AI.Mcp and transitive pin for Aspire.Hosting (requests [18.1.0, )); pinned to 18.1.2 to address GHSA-r5w3-c3gf-w53h (CVE-2026-142212). -->
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
     <!-- Hyperlight -->
     <PackageVersion Include="Hyperlight.HyperlightSandbox.Api" Version="0.10.0" />
     <PackageVersion Include="Hyperlight.HyperlightSandbox.Guest.Python" Version="0.10.0" />

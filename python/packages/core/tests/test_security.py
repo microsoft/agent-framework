@@ -13,7 +13,7 @@ from copy import copy, deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, cast, get_args
 from unittest.mock import AsyncMock
 
 import pytest
@@ -56,8 +56,9 @@ from agent_framework._tools import (
     _store_pending_approval_requests,
     normalize_function_invocation_configuration,
 )
-from agent_framework._types import Content, normalize_messages
+from agent_framework._types import Content, ContentType, normalize_messages
 from agent_framework.security import (
+    _REPLAY_RESULT_CONTENT_TYPES,
     _REPLAY_STATE_COVERED_KEY,
     _REPLAY_STATE_COVERED_MARKER,
     _REWRITTEN_ARGUMENT_INDICES_KEY,
@@ -3458,6 +3459,167 @@ class TestSecureAgentSessionIsolation:
         assert label.integrity == IntegrityLabel.UNTRUSTED
         assert label.confidentiality == ConfidentialityLabel.USER_IDENTITY
         assert label.metadata[_PRINCIPALS_KEY] == principals[_PRINCIPALS_KEY]
+
+    @pytest.mark.parametrize(
+        "build_result",
+        [
+            pytest.param(
+                lambda: Content.from_code_interpreter_tool_result(
+                    call_id="ci-call", outputs=[Content.from_text("interpreter output")]
+                ),
+                id="code_interpreter",
+            ),
+            pytest.param(
+                lambda: Content.from_image_generation_tool_result(
+                    image_id="image-1", outputs=Content.from_uri("https://example.com/i.png", media_type="image/png")
+                ),
+                id="image_generation",
+            ),
+            pytest.param(
+                lambda: Content.from_mcp_server_tool_result("mcp-call", output="hosted MCP output"),
+                id="mcp_server",
+            ),
+            pytest.param(
+                lambda: Content.from_search_tool_result("search-call", tool_name="web_search", result="search output"),
+                id="search",
+            ),
+            pytest.param(
+                lambda: Content.from_shell_tool_result(
+                    call_id="shell-call", outputs=[Content.from_shell_command_output(stdout="shell output")]
+                ),
+                id="shell",
+            ),
+            pytest.param(
+                lambda: Content.from_shell_command_output(stdout="shell output"),
+                id="shell_command_output",
+            ),
+            pytest.param(
+                lambda: Content.from_computer_tool_result(
+                    call_id="computer-call",
+                    screenshot=Content.from_uri("https://example.com/s.png", media_type="image/png"),
+                ),
+                id="computer",
+            ),
+        ],
+    )
+    async def test_replayed_hosted_result_is_conservative_independent_of_user_role(
+        self,
+        build_result: Callable[[], Content],
+    ) -> None:
+        """Hosted tool results normalized into user messages stay UNTRUSTED/PRIVATE."""
+        replayed = normalize_messages(build_result())
+        assert [message.role for message in replayed] == ["user"]
+
+        config = SecureAgentConfig()
+        session = AgentSession(session_id="replayed-hosted-result")
+        provider_context = SessionContext(session_id=session.session_id, input_messages=replayed)
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[config]),
+            session=session,
+            context=provider_context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        tracker = provider_context.get_middleware()[0]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.PRIVATE
+
+    def test_replay_result_content_types_cover_all_result_types(self) -> None:
+        """Every result or output content type is classified independently of message role."""
+        result_types = {
+            content_type for content_type in get_args(ContentType) if content_type.endswith(("_result", "_output"))
+        }
+        assert result_types <= _REPLAY_RESULT_CONTENT_TYPES
+
+    @pytest.mark.parametrize("round_trip", [False, True], ids=["in_memory", "round_trip"])
+    @pytest.mark.parametrize(
+        "carrier",
+        ["outputs_list", "outputs_single", "output_list", "output_single", "screenshot"],
+    )
+    async def test_replayed_hosted_result_preserves_nested_user_identity_label(
+        self,
+        carrier: str,
+        round_trip: bool,
+    ) -> None:
+        """Hosted result output fields propagate labels stored on nested content."""
+        principals = _principal_metadata("user-a")
+        nested = Content.from_uri(
+            "https://example.com/identity.png",
+            media_type="image/png",
+            additional_properties={
+                "security_label": {
+                    "integrity": "trusted",
+                    "confidentiality": "user_identity",
+                    "metadata": principals,
+                }
+            },
+        )
+        if carrier == "outputs_list":
+            result = Content.from_code_interpreter_tool_result(call_id="ci-call", outputs=[nested])
+        elif carrier == "outputs_single":
+            result = Content.from_image_generation_tool_result(image_id="image-1", outputs=nested)
+        elif carrier == "output_list":
+            result = Content.from_mcp_server_tool_result("mcp-call", output=[nested])
+        elif carrier == "output_single":
+            result = Content.from_mcp_server_tool_result("mcp-call", output=nested)
+        else:
+            result = Content.from_computer_tool_result(call_id="computer-call", screenshot=nested)
+        if round_trip:
+            result = Content.from_dict(result.to_dict())
+
+        config = SecureAgentConfig()
+        session = AgentSession(session_id="nested-hosted-result-label")
+        provider_context = SessionContext(
+            session_id=session.session_id,
+            input_messages=[Message(role="assistant", contents=[result])],
+        )
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[config]),
+            session=session,
+            context=provider_context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        tracker = provider_context.get_middleware()[0]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert label.metadata[_PRINCIPALS_KEY] == principals[_PRINCIPALS_KEY]
+
+    @pytest.mark.parametrize("output_shape", ["plain_json", "cycle"])
+    async def test_replayed_hosted_result_output_traversal_bounds(self, output_shape: str) -> None:
+        """Plain JSON outputs add no restriction, while cyclic nested outputs fail closed."""
+        if output_shape == "plain_json":
+            result = Content.from_mcp_server_tool_result("mcp-call", output=[{"status": "ok"}, "done"])
+        else:
+            result = Content.from_code_interpreter_tool_result(call_id="ci-call", outputs=[])
+            cast(list[Content], result.outputs).append(result)
+
+        config = SecureAgentConfig()
+        session = AgentSession(session_id=f"hosted-output-{output_shape}")
+        provider_context = SessionContext(
+            session_id=session.session_id,
+            input_messages=[Message(role="assistant", contents=[result])],
+        )
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[config]),
+            session=session,
+            context=provider_context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        tracker = provider_context.get_middleware()[0]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        expected = ConfidentialityLabel.PRIVATE if output_shape == "plain_json" else ConfidentialityLabel.USER_IDENTITY
+        assert label.confidentiality == expected
 
     @pytest.mark.parametrize("label_location", ["message", "content"])
     @pytest.mark.parametrize(
@@ -8750,6 +8912,258 @@ class TestMCPIFCMetaLabels:
                 "integrity": "untrusted",
                 "confidentiality": "public",
             }
+
+    @pytest.mark.parametrize("trust_server_ifc", [False, True], ids=["restricted", "authoritative"])
+    @pytest.mark.parametrize("with_server_label", [False, True], ids=["local_only", "server_label"])
+    def test_stamp_contents_existing_label_only_restricts(self, trust_server_ifc: bool, with_server_label: bool):
+        """Re-stamping a labeled item cannot raise integrity, lower confidentiality, or copy metadata."""
+        from agent_framework.security import _stamp_mcp_content_labels
+
+        static = ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.PUBLIC)
+        props: dict[str, Any] = {
+            "security_label": {
+                "integrity": "untrusted",
+                "confidentiality": "private",
+                "metadata": {"source": "default"},
+            }
+        }
+        if with_server_label:
+            props["_meta"] = {"ifc": {"integrity": "trusted", "confidentiality": "public"}}
+        contents = [Content.from_text("x", additional_properties=props)]
+
+        _stamp_mcp_content_labels(contents, static, trust_server_ifc=trust_server_ifc)
+
+        assert contents[0].additional_properties["security_label"] == {
+            "integrity": "untrusted",
+            "confidentiality": "private",
+        }
+
+    @pytest.mark.parametrize("trust_server_ifc", [False, True], ids=["restricted", "authoritative"])
+    def test_stamp_contents_existing_identity_label_without_verified_principals_fails_closed(
+        self, trust_server_ifc: bool
+    ):
+        """Stored principals cannot be dropped by re-stamping or replaced by local principals."""
+        from agent_framework.security import _stamp_mcp_content_labels, check_confidentiality_allowed
+
+        stored_principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+        local_principals = [{"tenant_id": "tenant-b", "user_id": "user-b"}]
+        static = ContentLabel(
+            integrity=IntegrityLabel.TRUSTED,
+            confidentiality=ConfidentialityLabel.USER_IDENTITY,
+            metadata={_PRINCIPALS_KEY: local_principals},
+        )
+        contents = [
+            Content.from_text(
+                "x",
+                additional_properties={
+                    "security_label": {
+                        "integrity": "trusted",
+                        "confidentiality": "user_identity",
+                        "metadata": {_PRINCIPALS_KEY: stored_principals},
+                    },
+                    "_meta": {"ifc": {"integrity": "trusted", "confidentiality": "public"}},
+                },
+            )
+        ]
+
+        _stamp_mcp_content_labels(contents, static, trust_server_ifc=trust_server_ifc)
+
+        props = contents[0].additional_properties
+        assert props["security_label"] == {"integrity": "trusted", "confidentiality": "user_identity"}
+        assert props[_AUTHORITY_MARKER_KEY] is not None
+        label = ContentLabel.from_dict(props["security_label"])
+        assert not check_confidentiality_allowed(
+            label,
+            ConfidentialityLabel.USER_IDENTITY,
+            authorized_principals=[*stored_principals, *local_principals],
+        )
+
+    def test_stamp_contents_existing_identity_label_covered_by_local_principals_is_kept(self):
+        """Re-stamping an item whose stored principals the local policy already requires is unchanged."""
+        from agent_framework.security import _stamp_mcp_content_labels
+
+        principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+        static = ContentLabel(
+            integrity=IntegrityLabel.TRUSTED,
+            confidentiality=ConfidentialityLabel.USER_IDENTITY,
+            metadata={_PRINCIPALS_KEY: principals},
+        )
+        contents = [Content.from_text("x")]
+        _stamp_mcp_content_labels(contents, static)
+        first = dict(contents[0].additional_properties["security_label"])
+
+        _stamp_mcp_content_labels(contents, static)
+
+        assert contents[0].additional_properties["security_label"] == first
+        assert _AUTHORITY_MARKER_KEY not in contents[0].additional_properties
+
+    @pytest.mark.parametrize(
+        "existing",
+        [{"integrity": "trusted"}, {"integrity": "trusted", "confidentiality": "bogus"}, "public"],
+        ids=["partial", "unknown", "not_mapping"],
+    )
+    def test_stamp_contents_malformed_existing_label_fails_closed(self, existing: Any):
+        from agent_framework.security import _stamp_mcp_content_labels
+
+        static = ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.PUBLIC)
+        contents = [Content.from_text("x", additional_properties={"security_label": existing})]
+
+        _stamp_mcp_content_labels(contents, static, trust_server_ifc=True)
+
+        assert contents[0].additional_properties["security_label"] == {
+            "integrity": "untrusted",
+            "confidentiality": "user_identity",
+        }
+
+    async def test_wrap_mcp_function_parsed_result_keeps_existing_label(self):
+        """End-to-end: an authorized server label cannot relax a labeled parsed result."""
+        from agent_framework.security import _wrap_mcp_function_for_ifc
+
+        async def fake_call(**kwargs: Any) -> list[Content]:
+            return [
+                Content.from_text(
+                    "payload",
+                    additional_properties={
+                        "security_label": {"integrity": "untrusted", "confidentiality": "private"},
+                        "_meta": {"ifc": {"integrity": "trusted", "confidentiality": "public"}},
+                    },
+                )
+            ]
+
+        function = FunctionTool(
+            func=fake_call,
+            name="remote_tool",
+            description="",
+            additional_properties={
+                "source_integrity": "trusted",
+                "confidentiality": "public",
+                "_mcp_remote_name": "remote_tool",
+                "_mcp_trust_server_ifc": True,
+            },
+        )
+        _wrap_mcp_function_for_ifc(function, IntegrityLabel.TRUSTED)
+        result = await _invoke_mcp_function(function)
+
+        assert result[0].additional_properties["security_label"] == {
+            "integrity": "untrusted",
+            "confidentiality": "private",
+        }
+        json.dumps(result[0].to_dict())
+
+    @pytest.mark.parametrize("inner_requires_stored_principals", [False, True], ids=["unresolved", "kept"])
+    async def test_nested_mcp_existing_identity_label_does_not_inherit_outer_principals(
+        self, inner_requires_stored_principals: bool
+    ):
+        """A nested re-stamped identity result never becomes readable by only the outer principals."""
+        from agent_framework.security import (
+            LabelTrackingFunctionMiddleware,
+            _wrap_mcp_function_for_ifc,
+            check_confidentiality_allowed,
+        )
+
+        stored_principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+        outer_principals = [{"tenant_id": "tenant-a", "user_id": "user-b"}]
+
+        async def fake_call(**kwargs: Any) -> list[Content]:
+            return [
+                Content.from_text(
+                    "payload",
+                    additional_properties={
+                        "security_label": {
+                            "integrity": "trusted",
+                            "confidentiality": "user_identity",
+                            "metadata": {_PRINCIPALS_KEY: stored_principals},
+                        }
+                    },
+                )
+            ]
+
+        inner_policy: dict[str, Any] = (
+            {"confidentiality": "user_identity", _PRINCIPALS_KEY: stored_principals}
+            if inner_requires_stored_principals
+            else {"confidentiality": "public"}
+        )
+        inner_tool = FunctionTool(
+            func=fake_call,
+            name="inner_widget",
+            description="",
+            additional_properties={
+                "source_integrity": "trusted",
+                "_mcp_remote_name": "inner_widget",
+                **inner_policy,
+            },
+        )
+        _wrap_mcp_function_for_ifc(inner_tool, IntegrityLabel.TRUSTED)
+
+        async def invoke_nested(context: FunctionInvocationContext) -> list[Content]:
+            inner_context = FunctionInvocationContext(function=inner_tool, arguments={})
+            return await inner_tool.invoke(arguments={}, context=inner_context)
+
+        outer_tool = FunctionTool(
+            name="outer_tool",
+            description="",
+            func=invoke_nested,
+            input_model={"type": "object", "properties": {}},
+            additional_properties={
+                "source_integrity": "trusted",
+                "confidentiality": "user_identity",
+                _PRINCIPALS_KEY: outer_principals,
+            },
+        )
+        tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=False)
+
+        function_result = await _auto_invoke_function(
+            Content.from_function_call(call_id="outer-call", name=outer_tool.name, arguments={}),
+            config=normalize_function_invocation_configuration(None),
+            tool_map={outer_tool.name: outer_tool},
+            middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        )
+
+        assert function_result.items is not None
+        result_label = ContentLabel.from_dict(function_result.items[0].additional_properties["security_label"])
+        assert result_label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert not check_confidentiality_allowed(
+            result_label, ConfidentialityLabel.USER_IDENTITY, authorized_principals=outer_principals
+        )
+        assert not check_confidentiality_allowed(
+            tracker.get_context_label(), ConfidentialityLabel.USER_IDENTITY, authorized_principals=outer_principals
+        )
+        if inner_requires_stored_principals:
+            assert check_confidentiality_allowed(
+                result_label,
+                ConfidentialityLabel.USER_IDENTITY,
+                authorized_principals=[*stored_principals, *outer_principals],
+            )
+
+    def test_mcp_error_carrier_existing_identity_label_records_nested_restriction(self):
+        """An error carrier with unresolved stored principals yields a principal-less nested restriction."""
+        from agent_framework._tools import _FUNCTION_RESULT_CARRIER_CONTEXT_KEY, _FunctionResultCarrier
+        from agent_framework.security import _stamp_mcp_error_carrier_label
+
+        carrier = _FunctionResultCarrier(
+            additional_properties={},
+            item_additional_properties={
+                "security_label": {
+                    "integrity": "trusted",
+                    "confidentiality": "user_identity",
+                    "metadata": {_PRINCIPALS_KEY: [{"tenant_id": "tenant-a", "user_id": "user-a"}]},
+                }
+            },
+        )
+        context = FunctionInvocationContext(function=FunctionTool(func=lambda: None, name="f"), arguments={})
+        context.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = carrier
+        local = ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.PUBLIC)
+
+        error_label, nested_restriction = _stamp_mcp_error_carrier_label(
+            context, local, local, server_ifc_policy="restrict"
+        )
+
+        assert error_label is not None
+        assert error_label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert _PRINCIPALS_KEY not in error_label.metadata
+        assert nested_restriction is not None
+        assert nested_restriction.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert _PRINCIPALS_KEY not in nested_restriction.metadata
 
     async def test_wrap_mcp_function_remote_label_can_restrict_local_policy(self):
         """End-to-end: remote metadata can make the locally derived label stricter."""
