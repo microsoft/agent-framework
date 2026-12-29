@@ -63,9 +63,29 @@ EOF without `message_stop`, or a non-cancellation stream error after a local cal
 Hosted/server-only calls and `pause_turn` retain their existing behavior. Streaming call deltas may already have been
 yielded; direct consumers must discard them when invalidation is raised.
 
+Other adapters raise the same signal only after they exposed a local actionable call and only for reasons that their
+provider defines as failed, flagged, or malformed output:
+
+- OpenAI Responses: a terminal response status of `failed` or `cancelled`, `incomplete_details.reason` of
+  `content_filter`, a function call item whose own status is `in_progress` or `incomplete`, or a stream that ends
+  without a terminal response event. A missing item status counts as complete. Shell call status reports execution,
+  not completeness, so it is not checked.
+- OpenAI Chat Completions: a `content_filter` finish reason on the choice that carries the call.
+- Bedrock: the `guardrail_intervened`, `content_filtered`, `malformed_tool_use`, and `malformed_model_output` stop
+  reasons.
+- Gemini: the `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `MALFORMED_FUNCTION_CALL`, and
+  `MALFORMED_RESPONSE` finish reasons.
+- Mistral: the `error` finish reason.
+
+The protocols do not always say which earlier output a content filter or guardrail allowed. Treating such a stop as
+invalidation is a framework safety policy: a filtered response is not trusted to start local side effects. Length-type
+reasons and reasons that are unknown to the adapter keep the default, so complete calls still execute.
+
 ### Consequences
 
 - Complete calls may execute under an enclosing `length` finish reason.
 - Anthropic local calls cannot execute after protocol evidence invalidates or fails to finalize them.
 - Direct streaming consumers receive an explicit discard signal without added buffering latency.
+- OpenAI Responses, OpenAI Chat Completions, Bedrock, Gemini, and Mistral local calls cannot execute after the listed
+  failure, filter, or malformed-output reasons.
 - Other provider adapters remain unchanged unless their own protocol defines equivalent invalidation semantics.

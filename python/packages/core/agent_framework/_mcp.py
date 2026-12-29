@@ -6,6 +6,8 @@ import asyncio
 import base64
 import json
 import logging
+import ntpath
+import os
 import re
 import sys
 import warnings
@@ -20,6 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from inspect import currentframe, isawaitable
+from pathlib import PureWindowsPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, TypeAlias, TypedDict, TypeVar, cast
 
 if sys.version_info >= (3, 13):
@@ -4362,6 +4365,37 @@ class MCPTool:
 # region: MCP Plugin Implementations
 
 
+def _resolve_windows_stdio_command(command: str) -> str:
+    """Resolve a bare command from fully qualified host PATH entries."""
+    directories = [
+        directory
+        for entry in os.environ.get("PATH", "").split(ntpath.pathsep)
+        if (directory := entry.strip().strip('"')) and PureWindowsPath(directory).is_absolute()
+    ]
+    pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"
+    extensions = tuple(
+        extension.rstrip(".")
+        for extension in pathext.split(ntpath.pathsep)
+        if extension.startswith(".") and not any(separator in extension for separator in "\\/:")
+    )
+    normalized_extensions = tuple(extension.upper() for extension in extensions)
+    # Match the SDK's suffix order and Windows which() rules without using its directory lookup.
+    for stem in (command, *(f"{command}{suffix}" for suffix in (".cmd", ".bat", ".exe", ".ps1"))):
+        names = [f"{stem}{extension}" for extension in extensions]
+        if stem.upper().endswith(normalized_extensions):
+            names = [stem] if sys.version_info < (3, 12) else [stem, *names]
+        for directory in directories:
+            for name in names:
+                candidate = ntpath.join(directory, name)
+                if os.path.isfile(candidate):
+                    return candidate
+
+    raise FileNotFoundError(
+        f"MCP stdio command {command!r} was not found in fully qualified directories on the host PATH. "
+        "Install the command on that PATH or pass a fully qualified executable path."
+    )
+
+
 class MCPStdioTool(MCPTool):
     """MCP tool for connecting to stdio-based MCP servers.
 
@@ -4441,6 +4475,8 @@ class MCPStdioTool(MCPTool):
             name: The name of the tool.
             command: The command to run for framework-owned stdio Client construction. Mutually exclusive
                 with ``mcp_client``. May be omitted when supplying ``mcp_client`` or the deprecated ``session``.
+                On Windows, bare names are resolved using only fully qualified directories on the host
+                ``PATH``. If no match is found, the connection fails. Explicit paths are passed to the SDK.
 
         Keyword Args:
             tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
@@ -4503,7 +4539,8 @@ class MCPStdioTool(MCPTool):
                 entries are ignored.
             additional_properties: Additional properties.
             args: The arguments to pass to the command.
-            env: The environment variables to set for the command.
+            env: The environment variables to set for the command. On Windows this does not change how bare
+                command names are resolved.
             encoding: The encoding to use for the command output.
             client: The chat client to use for sampling.
             sampling_approval_callback: Optional gate run before each server-initiated
@@ -4626,13 +4663,14 @@ class MCPStdioTool(MCPTool):
         Returns:
             An async context manager for the stdio client transport.
         """
-        if self.command is None:
+        command = self.command
+        if command is None:
             raise RuntimeError(
                 "Internal invariant violated: MCPStdioTool requires `command` to create a framework-owned Client."
             )
 
         args: dict[str, Any] = {
-            "command": self.command,
+            "command": command,
             "args": self.args,
             "env": self.env,
         }
@@ -4644,6 +4682,16 @@ class MCPStdioTool(MCPTool):
             from mcp.client.stdio import StdioServerParameters, stdio_client
         except ModuleNotFoundError as ex:
             raise ModuleNotFoundError("`mcp` is required to use `MCPStdioTool`. Please install `mcp`.") from ex
+
+        if sys.platform == "win32" and ntpath.basename(command) == command:
+
+            @asynccontextmanager
+            async def resolved_stdio_client() -> AsyncGenerator[Any]:
+                resolved = await asyncio.to_thread(_resolve_windows_stdio_command, command)
+                async with stdio_client(server=StdioServerParameters(**(args | {"command": resolved}))) as streams:
+                    yield streams
+
+            return resolved_stdio_client()
 
         return stdio_client(server=StdioServerParameters(**args))
 

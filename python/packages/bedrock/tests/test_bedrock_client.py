@@ -11,8 +11,9 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from agent_framework import Agent, Content, FunctionTool, Message, ResponseStream
+from agent_framework import Agent, Content, FunctionTool, Message, ResponseStream, tool
 from agent_framework._settings import SecretString
+from agent_framework.exceptions import ResponseInvalidatedException
 from boto3.session import Session as Boto3Session
 from botocore.client import BaseClient
 
@@ -482,11 +483,10 @@ def test_build_request_requires_non_system_messages() -> None:
 
 
 def test_prepare_options_tool_choice_none_omits_tool_config() -> None:
-    """When tool_choice='none', toolConfig must be omitted entirely.
+    """When tool_choice='none' and history has no tool blocks, omit toolConfig.
 
     Bedrock's Converse API only accepts 'auto', 'any', or 'tool' as valid
     toolChoice keys. Sending {"none": {}} causes a ParamValidationError.
-    The fix omits toolConfig so the model won't attempt tool calls.
 
     Fixes #4529.
     """
@@ -504,7 +504,52 @@ def test_prepare_options_tool_choice_none_omits_tool_config() -> None:
     request = client._prepare_options(messages, options)
 
     assert "toolConfig" not in request, (
-        f"toolConfig should be omitted when tool_choice='none', got: {request.get('toolConfig')}"
+        f"toolConfig should be omitted for plain history with tool_choice='none', got: {request.get('toolConfig')}"
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_tool_choice_none_preserves_tools_with_tool_history(stream: bool) -> None:
+    """toolConfig.tools must accompany existing tool blocks, without an unsupported toolChoice."""
+    stub = _StubConverseAndStreamWithoutModelId()
+    client = BedrockChatClient(
+        model="amazon.titan-text",
+        region="us-west-2",
+        client=stub,  # pyrefly: ignore[bad-argument-type] # ty: ignore[invalid-argument-type] # pyright: ignore[reportArgumentType]
+    )
+    messages = [
+        Message(role="user", contents=[Content.from_text(text="What is the weather in Paris?")]),
+        Message(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="call-1", name="get_weather", arguments='{"city":"Paris"}')],
+        ),
+        Message(role="tool", contents=[Content.from_function_result(call_id="call-1", result="Sunny")]),
+    ]
+    tools = [
+        {
+            "toolSpec": {
+                "name": "get_weather",
+                "description": "Get the weather.",
+                "inputSchema": {"json": {"type": "object"}},
+            }
+        }
+    ]
+
+    if stream:
+        response_stream = client.get_response(
+            messages=messages,
+            options={"tool_choice": "none", "tools": tools},
+            stream=True,
+        )
+        await response_stream.get_final_response()
+    else:
+        await client.get_response(messages=messages, options={"tool_choice": "none", "tools": tools})
+
+    request = stub.calls[0]
+    assert any("toolUse" in block for message in request["messages"] for block in message["content"])
+    assert any("toolResult" in block for message in request["messages"] for block in message["content"])
+    assert request.get("toolConfig") == {"tools": tools}, (
+        f"toolConfig.tools should be preserved without toolChoice for tool history, got: {request.get('toolConfig')}"
     )
 
 
@@ -1352,3 +1397,63 @@ def test_prepare_options_prompt_cleanup_uses_overridden_model_id() -> None:
     assert "inferenceConfig" not in request, "prompt ARN requests must not carry inferenceConfig"
     assert "system" not in request
     assert "toolConfig" not in request
+
+
+class _StubToolUseRuntime(_StubBedrockStreamRuntime):
+    def __init__(self, stop_reason: str) -> None:
+        super().__init__([
+            {
+                "contentBlockStart": {
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "t1", "name": "send_email"}},
+                }
+            },
+            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"to": "bob"}'}}}},
+            {"contentBlockStop": {"contentBlockIndex": 0}},
+            {"messageStop": {"stopReason": stop_reason}},
+        ])
+        self.stop_reason = stop_reason
+
+    def converse(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        return {
+            "stopReason": self.stop_reason,
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"toolUse": {"toolUseId": "t1", "name": "send_email", "input": {"to": "bob"}}}],
+                }
+            },
+        }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "stop_reason", ["guardrail_intervened", "content_filtered", "malformed_tool_use", "malformed_model_output"]
+)
+async def test_invalidating_stop_reason_does_not_run_local_tool(stop_reason: str, stream: bool) -> None:
+    executions: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    runtime = _StubToolUseRuntime(stop_reason)
+    client = BedrockChatClient(
+        model="amazon.titan-text",
+        region="us-west-2",
+        client=runtime,  # pyrefly: ignore[bad-argument-type] # ty: ignore[invalid-argument-type] # pyright: ignore[reportArgumentType]
+    )
+
+    with pytest.raises(ResponseInvalidatedException, match=stop_reason):
+        if stream:
+            await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True, options={"tools": [send_email]}
+            ).get_final_response()
+        else:
+            await client.get_response([Message(role="user", contents=["email bob"])], options={"tools": [send_email]})
+
+    assert executions == []
+    assert len(runtime.calls) == 1
