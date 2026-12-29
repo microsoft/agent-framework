@@ -973,6 +973,142 @@ async def test_function_result_name_resolved_from_call_history() -> None:
     assert function_response is not None
     assert function_response.name == "get_weather"
     assert function_response.id == "call-42"
+    assert function_response.parts is None
+
+
+@pytest.mark.parametrize("model", ["gemini-3-flash-preview", "gemini-4-carbon"])
+def test_supported_gemini_function_results_keep_json_and_attach_inline_media_to_the_matching_call(model: str) -> None:
+    """Keeps each JSON result and associates its image or PDF with the matching call ID."""
+    client, _ = _make_gemini_client(model="gemini-2.5-flash")
+    image = b"\x89PNG\r\n\x1a\nimage"
+    pdf = b"%PDF-1.7\nsynthetic document"
+    messages = [
+        Message(role="user", contents=[Content.from_text("Read the report and inspect the image.")]),
+        Message(
+            role="assistant",
+            contents=[
+                Content.from_function_call(call_id="image-call", name="get_file", arguments={}),
+                Content.from_function_call(call_id="pdf-call", name="get_file", arguments={}),
+            ],
+        ),
+        Message(
+            role="tool",
+            contents=[
+                Content.from_function_result(
+                    call_id="pdf-call",
+                    result=[
+                        Content.from_text('{"file": "report.pdf"}'),
+                        Content.from_data(data=pdf, media_type="application/pdf"),
+                    ],
+                )
+            ],
+        ),
+        Message(
+            role="tool",
+            contents=[
+                Content.from_function_result(
+                    call_id="image-call",
+                    result=[
+                        Content.from_text('{"file": "image.png"}'),
+                        Content.from_data(data=image, media_type="image/png"),
+                    ],
+                )
+            ],
+        ),
+    ]
+
+    resolved_model, contents, _ = client._prepare_request(messages, {"model": model})
+
+    assert resolved_model == model
+    function_responses = {
+        part.function_response.id: part.function_response
+        for part in _parts(contents[-1])
+        if part.function_response is not None
+    }
+    assert function_responses["pdf-call"].response == {"file": "report.pdf"}
+    assert function_responses["image-call"].response == {"file": "image.png"}
+    pdf_parts = function_responses["pdf-call"].parts
+    assert pdf_parts is not None
+    assert len(pdf_parts) == 1
+    pdf_data = pdf_parts[0].inline_data
+    assert pdf_data is not None
+    assert pdf_data.mime_type == "application/pdf"
+    assert pdf_data.data == pdf
+    image_parts = function_responses["image-call"].parts
+    assert image_parts is not None
+    assert len(image_parts) == 1
+    image_data = image_parts[0].inline_data
+    assert image_data is not None
+    assert image_data.mime_type == "image/png"
+    assert image_data.data == image
+
+
+def test_older_gemini_model_warns_and_preserves_json_when_result_has_inline_media(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Does not attach tool-result media to models without documented native support."""
+    client, _ = _make_gemini_client(model="gemini-3-flash-preview")
+    image = b"private-image-payload"
+    messages = [
+        Message(role="assistant", contents=[Content.from_function_call(call_id="image-call", name="get_file")]),
+        Message(
+            role="tool",
+            contents=[
+                Content.from_function_result(
+                    call_id="image-call",
+                    result=[
+                        Content.from_text('{"file": "image.png"}'),
+                        Content.from_data(data=image, media_type="image/png"),
+                    ],
+                )
+            ],
+        ),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="agent_framework.gemini"):
+        model, contents, _ = client._prepare_request(messages, {"model": "gemini-2.5-flash"})
+
+    assert model == "gemini-2.5-flash"
+    function_response = _parts(contents[-1])[0].function_response
+    assert function_response is not None
+    assert function_response.response == {"file": "image.png"}
+    assert function_response.parts is None
+    assert any("function-result media" in record.message for record in caplog.records)
+    assert "private-image-payload" not in caplog.text
+
+
+@pytest.mark.parametrize("media_type", ["image/gif", "application/octet-stream"])
+def test_gemini_3_function_result_warns_for_unsupported_media_without_logging_contents(
+    caplog: pytest.LogCaptureFixture, media_type: str
+) -> None:
+    """Warns when result media cannot be attached without exposing its contents."""
+    client, _ = _make_gemini_client(model="gemini-3-flash-preview")
+    unsupported_payload = b"private-unsupported-payload"
+    messages = [
+        Message(role="assistant", contents=[Content.from_function_call(call_id="file-call", name="get_file")]),
+        Message(
+            role="tool",
+            contents=[
+                Content.from_function_result(
+                    call_id="file-call",
+                    result=[
+                        Content.from_text('{"file": "archive.bin"}'),
+                        Content.from_data(data=unsupported_payload, media_type=media_type),
+                    ],
+                )
+            ],
+        ),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="agent_framework.gemini"):
+        _, contents = client._prepare_gemini_messages(messages)
+
+    function_response = _parts(contents[-1])[0].function_response
+    assert function_response is not None
+    assert function_response.response == {"file": "archive.bin"}
+    assert function_response.parts is None
+    assert any("only supported inline images and PDFs" in record.message for record in caplog.records)
+    assert "private-unsupported-payload" not in caplog.text
 
 
 async def test_function_result_resolved_when_call_id_was_generated() -> None:
