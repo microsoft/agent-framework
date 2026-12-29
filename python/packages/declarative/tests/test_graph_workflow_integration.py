@@ -27,12 +27,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 from agent_framework import InMemoryCheckpointStorage  # noqa: E402
+from agent_framework._workflows._checkpoint import WorkflowCheckpoint  # noqa: E402
+from agent_framework._workflows._runner_context import WorkflowMessage  # noqa: E402
 
 from agent_framework_declarative._workflows import (  # noqa: E402
     ActionTrigger,
     DeclarativeWorkflowBuilder,
 )
-from agent_framework_declarative._workflows._declarative_base import LoopControl  # noqa: E402
+from agent_framework_declarative._workflows._declarative_base import ConditionResult, LoopControl  # noqa: E402
 from agent_framework_declarative._workflows._factory import WorkflowFactory  # noqa: E402
 
 
@@ -438,6 +440,115 @@ actions:
 
 class TestGraphWorkflowCheckpointing:
     """Tests for checkpointing capabilities of graph-based workflows."""
+
+    async def test_empty_if_then_continues_without_changing_legacy_graph(self) -> None:
+        definition = {
+            "name": "empty_then_checkpoint_compat",
+            "actions": [
+                {"kind": "If", "id": "cond", "condition": "=true", "then": []},
+                {"kind": "SendActivity", "id": "after", "activity": {"text": "after"}},
+            ],
+        }
+        workflow = DeclarativeWorkflowBuilder(definition).build()
+
+        assert workflow.graph_signature_hash == "d2953ce9b755611ee104d3dcbe70b384c16700a83bd5cda6a697b12fd3fa9050"
+        assert set(workflow.executors) == {"_workflow_entry", "cond_eval", "cond_else_pass", "after"}
+        evaluator_edge = next(
+            edge
+            for group in workflow.edge_groups
+            for edge in group.edges
+            if edge.source_id == "cond_eval" and edge.target_id == "cond_else_pass"
+        )
+        assert await evaluator_edge.should_route(ConditionResult(matched=True, branch_index=0, value=True))
+        assert await evaluator_edge.should_route(ConditionResult(matched=False, branch_index=-1, value=None))
+
+        result = await workflow.run({})
+
+        assert result.get_outputs() == ["after"]
+
+    @pytest.mark.parametrize(
+        ("then", "else_actions"),
+        [
+            (None, []),
+            ([{"kind": "UnsupportedAction"}], []),
+            ([], None),
+            ([], [{"kind": "UnsupportedAction"}]),
+        ],
+        ids=["malformed-null-then", "unsupported-then-action", "malformed-null-else", "unsupported-else-action"],
+    )
+    async def test_malformed_or_unsupported_branch_is_not_treated_as_empty(self, then: Any, else_actions: Any) -> None:
+        definition = {
+            "actions": [
+                {"kind": "If", "id": "cond", "condition": "=true", "then": then},
+                {"kind": "SendActivity", "id": "after", "activity": {"text": "after"}},
+            ],
+        }
+        definition["actions"][0]["else"] = else_actions
+        workflow = DeclarativeWorkflowBuilder(definition, validate=False).build()
+        evaluator_edge = next(
+            edge
+            for group in workflow.edge_groups
+            for edge in group.edges
+            if edge.source_id == "cond_eval" and edge.target_id == "cond_else_pass"
+        )
+
+        assert not await evaluator_edge.should_route(ConditionResult(matched=True, branch_index=0, value=True))
+
+    async def test_resume_from_pre_fix_empty_then_checkpoint(self) -> None:
+        definition = {
+            "name": "empty_then_checkpoint_compat",
+            "actions": [
+                {"kind": "If", "id": "cond", "condition": "=true", "then": []},
+                {"kind": "SendActivity", "id": "after", "activity": {"text": "after"}},
+            ],
+        }
+        storage = InMemoryCheckpointStorage()
+        workflow = DeclarativeWorkflowBuilder(definition, checkpoint_storage=storage).build()
+        legacy_checkpoint = WorkflowCheckpoint(
+            workflow_name=workflow.name,
+            graph_signature_hash="d2953ce9b755611ee104d3dcbe70b384c16700a83bd5cda6a697b12fd3fa9050",
+            checkpoint_id="pre-fix-empty-then",
+            messages={
+                "cond_eval": [
+                    WorkflowMessage(
+                        data=ConditionResult(matched=True, branch_index=0, value=True),
+                        source_id="cond_eval",
+                    )
+                ]
+            },
+            state={
+                "_workflow_run_kwargs": {},
+                "_resolved_workflow_run_kwargs": {},
+                "_routed_workflow_run_kwargs": {},
+                "_executor_state": {
+                    "_workflow_entry": {},
+                    "cond_eval": {},
+                    "cond_else_pass": {},
+                    "after": {},
+                },
+                "_declarative_workflow_state": {
+                    "Agent": {},
+                    "Conversation": {"history": [], "messages": []},
+                    "Custom": {},
+                    "Inputs": {},
+                    "Local": {},
+                    "Outputs": {},
+                    "System": {
+                        "ConversationId": "legacy",
+                        "LastMessage": {"Id": "", "Text": ""},
+                        "LastMessageId": "",
+                        "LastMessageText": "",
+                        "conversations": {"legacy": {"id": "legacy", "messages": []}},
+                    },
+                },
+            },
+            iteration_count=2,
+        )
+        await storage.save(legacy_checkpoint)
+
+        result = await workflow.run(checkpoint_id=legacy_checkpoint.checkpoint_id)
+
+        assert result.get_outputs() == ["after"]
 
     def test_workflow_has_multiple_executors(self):
         """Test that graph-based workflow creates multiple executor nodes."""

@@ -2875,6 +2875,158 @@ async def test_agent_run_response_from_async_generator():
 # region Additional Coverage Tests for Serialization and Arithmetic Methods
 
 
+def test_text_content_add_offsets_right_content_coordinate_annotations() -> None:
+    left = Content.from_text(
+        "Rome; ",
+        annotations=[
+            {
+                "type": "citation",
+                "title": "left",
+                "annotated_regions": [{"type": "text_span", "start_index": 1, "end_index": 3}],
+            }
+        ],
+    )
+    right = Content.from_text(
+        "Oslo",
+        annotations=[
+            {
+                "type": "citation",
+                "title": "default-local",
+                "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
+            },
+            {
+                "type": "citation",
+                "title": "explicit-local",
+                "annotated_regions_coordinate_space": "content",
+                "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
+            },
+            {
+                "type": "citation",
+                "title": "source",
+                "annotated_regions_coordinate_space": "source",
+                "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
+            },
+        ],
+    )
+
+    combined = left + right
+
+    assert combined.text == "Rome; Oslo"
+    assert combined.annotations is not None
+    spans = {annotation["title"]: annotation["annotated_regions"][0] for annotation in combined.annotations}
+    assert spans["left"] == {"type": "text_span", "start_index": 1, "end_index": 3}
+    assert spans["default-local"] == {"type": "text_span", "start_index": 6, "end_index": 10}
+    assert spans["explicit-local"] == {"type": "text_span", "start_index": 6, "end_index": 10}
+    assert spans["source"] == {"type": "text_span", "start_index": 0, "end_index": 4}
+    assert combined.text[spans["default-local"]["start_index"] : spans["default-local"]["end_index"]] == "Oslo"
+    assert right.annotations is not None
+    assert right.annotations[0]["annotated_regions"][0]["start_index"] == 0
+
+
+def test_text_content_add_does_not_offset_replacement_annotations() -> None:
+    left = Content.from_text("discarded text")
+    right = Content.from_text(
+        "Oslo",
+        merge_mode="replace",
+        annotations=[
+            {
+                "type": "citation",
+                "title": "Oslo",
+                "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
+            }
+        ],
+    )
+
+    combined = left + right
+
+    assert combined.text == "Oslo"
+    assert combined.annotations is not None
+    assert combined.annotations[0]["annotated_regions"][0] == {
+        "type": "text_span",
+        "start_index": 0,
+        "end_index": 4,
+    }
+
+
+def test_text_content_add_does_not_offset_non_text_or_invalid_regions() -> None:
+    regions: list[Any] = [
+        {"type": "other_span", "start_index": 0, "end_index": 4},
+        {"type": "text_span", "start_index": -1, "end_index": 2},
+        {"type": "text_span", "start_index": 4, "end_index": 3},
+        {"type": "text_span", "start_index": False, "end_index": True},
+        {"type": "text_span", "start_index": 0.5, "end_index": 2.5},
+    ]
+    left = Content.from_text("Rome; ")
+    right = Content.from_text(
+        "Oslo",
+        annotations=cast(
+            Any,
+            [
+                {
+                    "type": "citation",
+                    "title": "malformed spans",
+                    "annotated_regions_coordinate_space": "content",
+                    "annotated_regions": regions,
+                }
+            ],
+        ),
+    )
+
+    combined = left + right
+
+    assert combined.annotations is not None
+    assert combined.annotations[0]["annotated_regions"] == regions
+
+
+@pytest.mark.parametrize(("right_text", "start", "end"), [("Oslo", 0, 5), ("", 1, 3), ("", 0, 0)])
+def test_text_content_add_does_not_offset_spans_without_right_text_to_annotate(
+    right_text: str, start: int, end: int
+) -> None:
+    right = Content.from_text(
+        right_text,
+        annotations=[
+            {
+                "type": "citation",
+                "annotated_regions": [{"type": "text_span", "start_index": start, "end_index": end}],
+            }
+        ],
+    )
+
+    combined = Content.from_text("Rome; ") + right
+
+    assert combined.text == "Rome; " + right_text
+    assert combined.annotations is not None
+    assert combined.annotations[0]["annotated_regions"][0] == {
+        "type": "text_span",
+        "start_index": start,
+        "end_index": end,
+    }
+
+
+def test_streaming_text_annotations_keep_accumulated_content_coordinates() -> None:
+    right_chunk = Content.from_text(
+        "Python docs",
+        annotations=[
+            {
+                "type": "citation",
+                "title": "Python",
+                "annotated_regions": [{"type": "text_span", "start_index": 4, "end_index": 10}],
+            }
+        ],
+    )
+    response = ChatResponse.from_updates([
+        ChatResponseUpdate(contents=[Content.from_text("See ")]),
+        ChatResponseUpdate(contents=[right_chunk]),
+    ])
+    combined = response.messages[0].contents[0]
+
+    assert combined.text == "See Python docs"
+    assert combined.annotations is not None
+    span = combined.annotations[0]["annotated_regions"][0]
+    assert (span["start_index"], span["end_index"]) == (4, 10)
+    assert combined.text[span["start_index"] : span["end_index"]] == "Python"
+
+
 def test_text_content_add_comprehensive_coverage():
     """Test TextContent __add__ method with various combinations to improve coverage."""
 

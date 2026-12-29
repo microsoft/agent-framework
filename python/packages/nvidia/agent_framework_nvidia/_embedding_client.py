@@ -203,6 +203,10 @@ class RawNvidiaEmbeddingClient(
             async_client=async_client,
             additional_properties=additional_properties,
         )
+        # This wrapper built the client from its resolved NVIDIA endpoint (or was given a
+        # pre-configured NVIDIA client), so its effective endpoint is part of this client's
+        # serializable configuration even though the OpenAI SDK client was supplied to super().
+        self.base_url = str(async_client.base_url)
         self._owns_client = owns_client
 
     async def close(self) -> None:
