@@ -871,10 +871,15 @@ async def test_pydantic_alias_choices_preserve_key_with_normalized_alternate_cho
     record = AliasChoicesRecord.model_validate({"legacy_id": "one", "text": "sample"})
 
     keys = await collection.upsert([record], generate_vectors=False)
-    restored = await collection.get(keys)
+    expected = [("key-one", "sample")]
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
 
     assert keys == ["key-one"]
-    assert [(item.id, item.text) for item in restored] == [("key-one", "sample")]
+    assert actual == expected, f"Expected normalized records {expected!r}, got {actual!r}"
 
 
 async def test_pydantic_uuid_key_round_trips_with_default_decoder() -> None:
