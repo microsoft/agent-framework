@@ -473,6 +473,22 @@ class TestResponsesRunHelpers:
 
         assert payload["output"][0]["content"] == [{"type": "refusal", "refusal": "I cannot help."}]
 
+    def test_responses_from_run_keeps_complete_function_call_status_in_length_limited_response(self) -> None:
+        # Clients treat an incomplete call item as invalidated output, so a parsed call must not inherit it.
+        result = AgentResponse(
+            messages=Message(
+                role="assistant",
+                contents=[Content.from_function_call("call_1", "lookup", arguments={"city": "Seattle"})],
+            ),
+            finish_reason="length",
+        )
+
+        payload = responses_from_run(result, response_id="resp_new")
+
+        assert payload["status"] == "incomplete"
+        assert payload["output"][0]["type"] == "function_call"
+        assert payload["output"][0]["status"] == "completed"
+
     def test_responses_from_run_preserves_message_boundaries(self) -> None:
         result = AgentResponse(
             messages=[

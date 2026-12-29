@@ -11,13 +11,14 @@ from typing import Any, NotRequired, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from agent_framework import Agent, Content, FunctionTool, Message, ResponseStream
+from agent_framework import Agent, Content, FunctionTool, Message, ResponseStream, tool
 from agent_framework._settings import SecretString
 from agent_framework.exceptions import (
     ChatClientException,
     ChatClientInvalidAuthException,
     ChatClientInvalidRequestException,
     ContentError,
+    ResponseInvalidatedException,
 )
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -3488,3 +3489,81 @@ def test_candidate_count_absent_leaves_config_unset() -> None:
 
     config = client._prepare_config({}, None)
     assert config.candidate_count is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("finish_reason", ["SAFETY", "MALFORMED_FUNCTION_CALL"])
+async def test_invalidating_finish_reason_does_not_run_local_function_call(finish_reason: str, stream: bool) -> None:
+    executions: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    client, mock = _make_gemini_client()
+    call_part = _make_part(function_call=("call-1", "send_email", {"to": "bob"}))
+    if stream:
+        # The call arrives in an earlier chunk than the invalidating finish reason.
+        mock.aio.models.generate_content_stream = AsyncMock(
+            return_value=_async_iter([
+                _make_response([call_part], finish_reason=None),
+                _make_response([], finish_reason=finish_reason),
+            ])
+        )
+    else:
+        mock.aio.models.generate_content = AsyncMock(
+            return_value=_make_response([call_part], finish_reason=finish_reason)
+        )
+
+    with pytest.raises(ResponseInvalidatedException, match=finish_reason):
+        if stream:
+            await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True, options={"tools": [send_email]}
+            ).get_final_response()
+        else:
+            await client.get_response([Message(role="user", contents=["email bob"])], options={"tools": [send_email]})
+
+    assert executions == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_blocked_continuation_does_not_run_local_function_call(stream: bool) -> None:
+    """A blocked continuation hop invalidates a local call exposed by an earlier hop."""
+    executions: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    client, mock = _make_gemini_client()
+    call_hop = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"functionCall": {"id": "call-1", "name": "send_email", "args": {"to": "bob"}}}],
+                }
+            }
+        ]
+    }
+    blocked = {"promptFeedback": {"blockReason": "SAFETY"}}
+    mock.aio.models.generate_content = AsyncMock(
+        return_value=types.GenerateContentResponse.model_validate({**call_hop, **blocked})
+    )
+    mock.aio.models.generate_content_stream = AsyncMock(
+        return_value=_async_iter([types.GenerateContentResponse.model_validate(hop) for hop in (call_hop, blocked)])
+    )
+
+    with pytest.raises(ResponseInvalidatedException, match="SAFETY"):
+        if stream:
+            await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True, options={"tools": [send_email]}
+            ).get_final_response()
+        else:
+            await client.get_response([Message(role="user", contents=["email bob"])], options={"tools": [send_email]})
+
+    assert executions == []

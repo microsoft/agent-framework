@@ -35,6 +35,7 @@ from agent_framework import (
     Content,
     ContextProvider,
     ContextProvidersMixin,
+    ContextWindowCompactionStrategy,
     ContinuationToken,
     Embedding,
     FunctionMiddleware,
@@ -5478,6 +5479,131 @@ async def _psc_run(agent: Agent[Any], text: str, session: AgentSession, *, strea
 
 
 # driver=True (the contract under test): persistence happens per service call
+
+
+@_psc_stream_params
+async def test_psc_reuses_compaction_without_appending_summaries(stream: bool) -> None:
+    """Keep the compacted model view separate from append-only history."""
+
+    class RoundTripHistory(_PscSpyHistoryProvider):
+        async def get_messages(
+            self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
+        ) -> list[Message]:
+            messages = await super().get_messages(session_id, state=state, **kwargs)
+            return [Message.from_dict(message.to_dict()) for message in messages]
+
+    tool_calls = 28
+    summaries_before_compaction: list[set[str]] = []
+    strategy = ContextWindowCompactionStrategy(max_context_window_tokens=200_000, max_output_tokens=64_000)
+
+    async def track_compaction(messages: list[Message]) -> bool:
+        summaries_before_compaction.append({
+            message.text for message in messages if message.text.startswith("[Tool results:")
+        })
+        return await strategy(messages)
+
+    @tool(name="look", approval_mode="never_require")
+    def look(n: int) -> str:
+        return f"result {n} " + "x" * 12_000
+
+    provider = RoundTripHistory()
+    script: list[tuple[str, ...]] = [("call", f"c{n}", "look", f'{{"n": {n}}}') for n in range(1, tool_calls + 1)]
+    script.append(("text", "done"))
+    client = _PscSpyChatClient(provider=provider, script=script)
+    agent = Agent(
+        client=client,
+        tools=[look],
+        compaction_strategy=track_compaction,
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+
+    assert await _psc_run(agent, "Do the work.", session, stream=stream) == "done"
+    assert client.saves_before_call == list(range(tool_calls + 1))
+    assert provider.save_calls == tool_calls + 1
+
+    final_request = client.received_messages[-1]
+    summaries = [message.text for message in final_request if message.text.startswith("[Tool results:")]
+    assert summaries
+    assert {
+        "summaries_are_unique": len(summaries) == len(set(summaries)),
+        "initial_request_is_present": any(
+            message.role == "user" and message.text == "Do the work." for message in final_request
+        ),
+    } == {"summaries_are_unique": True, "initial_request_is_present": True}
+    stored = await provider.get_messages(session.session_id)
+    assert sum(message.text == "Do the work." for message in stored) == 1
+    assert sum(content.type == "function_result" for message in stored for content in message.contents) == tool_calls
+    assert not any(message.text.startswith("[Tool results:") for message in stored)
+    assert not any(message.additional_properties.get(EXCLUDED_KEY) for message in stored)
+    assert summaries_before_compaction[-1], "previous summaries should be reused before compaction runs again"
+
+
+@_psc_stream_params
+async def test_psc_compaction_accepts_opaque_metadata(stream: bool) -> None:
+    """Model-only compaction must not require provider metadata to support deepcopy."""
+
+    class OpaqueMetadata:
+        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+            raise TypeError("opaque metadata does not support deepcopy")
+
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(provider=provider, script=[("text", "done")])
+    agent = Agent(
+        client=client,
+        compaction_strategy=TruncationStrategy(max_n=2, compact_to=2),
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    metadata = OpaqueMetadata()
+    await provider.save_messages(
+        session.session_id, [Message("assistant", ["prior"], additional_properties={"opaque": metadata})]
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=stream) == "done"
+    assert client.received_messages[0][0].additional_properties["opaque"] is metadata
+
+
+@_psc_stream_params
+async def test_psc_agent_trigger_does_not_mutate_appended_history(stream: bool) -> None:
+    """Keep consumed trigger metadata private across subsequent calls."""
+    strategy = AgentTriggeredCompactionStrategy(
+        TruncationStrategy(max_n=2, compact_to=2, preserve_first_user_group=True)
+    )
+
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        return "result"
+
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(
+        provider=provider,
+        script=[("call", "compact", strategy.tool.name, "{}"), ("call", "lookup", "lookup", "{}"), ("text", "done")],
+    )
+    agent = Agent(
+        client=client,
+        tools=[strategy.tool, lookup],
+        compaction_strategy=strategy,
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    await provider.save_messages(
+        session.session_id,
+        [Message("user", ["original task"]), Message("assistant", ["obsolete planning detail"])],
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=stream) == "done"
+    trigger = next(
+        content
+        for message in provider.stored_messages
+        for content in message.contents
+        if content.type == "function_call" and content.call_id == "compact"
+    )
+    assert "_agent_compaction_trigger_consumed" not in trigger.additional_properties
+    assert "obsolete planning detail" not in [message.text for message in client.received_messages[-1]]
 
 
 @_psc_stream_params

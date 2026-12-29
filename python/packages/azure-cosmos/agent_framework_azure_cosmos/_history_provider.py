@@ -153,10 +153,14 @@ class CosmosHistoryProvider(HistoryProvider):
         state: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> list[Message]:
-        """Retrieve stored messages for this session from Azure Cosmos DB."""
+        """Retrieve stored messages for this session from Azure Cosmos DB.
+
+        Raises:
+            ValueError: If ``session_id`` is ``None`` or empty.
+        """
         mark_feature_used(FeatureIndex.AZURE_COSMOS)
-        await self._ensure_container_proxy()
         session_key = self._session_partition_key(session_id)
+        await self._ensure_container_proxy()
 
         query = (
             "SELECT c.message FROM c "
@@ -194,13 +198,17 @@ class CosmosHistoryProvider(HistoryProvider):
         state: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        """Persist messages for this session to Azure Cosmos DB."""
+        """Persist messages for this session to Azure Cosmos DB.
+
+        Raises:
+            ValueError: If ``session_id`` is ``None`` or empty and ``messages`` is not empty.
+        """
         mark_feature_used(FeatureIndex.AZURE_COSMOS)
         if not messages:
             return
 
-        await self._ensure_container_proxy()
         session_key = self._session_partition_key(session_id)
+        await self._ensure_container_proxy()
         existing_messages = await self.get_messages(session_key, state=state, **kwargs)
         new_messages = filter_new_messages(existing_messages, messages)
 
@@ -226,9 +234,13 @@ class CosmosHistoryProvider(HistoryProvider):
             )
 
     async def clear(self, session_id: str | None) -> None:
-        """Clear all messages for a session from Azure Cosmos DB."""
-        await self._ensure_container_proxy()
+        """Clear all messages for a session from Azure Cosmos DB.
+
+        Raises:
+            ValueError: If ``session_id`` is ``None`` or empty.
+        """
         session_key = self._session_partition_key(session_id)
+        await self._ensure_container_proxy()
         query = "SELECT c.id FROM c WHERE c.session_id = @session_id AND c.source_id = @source_id"
         parameters: list[dict[str, object]] = [
             {"name": "@session_id", "value": session_key},
@@ -300,12 +312,6 @@ class CosmosHistoryProvider(HistoryProvider):
 
     @staticmethod
     def _session_partition_key(session_id: str | None) -> str:
-        if session_id:
-            return session_id
-
-        generated_session_id = str(uuid.uuid4())
-        logger.warning(
-            "Received empty session_id; generated temporary session id '%s' for Cosmos partition key.",
-            generated_session_id,
-        )
-        return generated_session_id
+        if not session_id:
+            raise ValueError("session_id must be a non-empty string")
+        return session_id

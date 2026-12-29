@@ -48,6 +48,7 @@ from ._sessions import (
     ServiceSessionId,
     SessionContext,
     _adopt_run_persistence_gate_claim,  # pyright: ignore[reportPrivateUsage]
+    _capture_file_history_states,  # pyright: ignore[reportPrivateUsage]
     _defer_run_persistence,  # pyright: ignore[reportPrivateUsage]
     _normalize_service_continuation,  # pyright: ignore[reportPrivateUsage]
     _run_identity_scope,  # pyright: ignore[reportPrivateUsage]
@@ -496,6 +497,7 @@ class ContextProvidersMixin:
         session: AgentSession | None,
         context: SessionContext,
         only_per_turn: bool = False,
+        file_history_states: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Run after_run on all context providers in reverse order.
 
@@ -512,9 +514,20 @@ class ContextProvidersMixin:
                 once-per-turn semantics (``after_run_once_per_turn``); used by
                 AgentLoopMiddleware when a loop ends. When False, those
                 providers are skipped while a loop iteration is in progress.
+            file_history_states: File history visibility states captured before deferral.
         """
-        if _defer_run_persistence(partial(self._run_after_providers, session=session, context=context)):
-            return
+        if file_history_states is None:
+            file_history_states = _capture_file_history_states(session, self.context_providers)
+            if _defer_run_persistence(
+                partial(
+                    self._run_after_providers,
+                    session=session,
+                    context=context,
+                    only_per_turn=only_per_turn,
+                    file_history_states=file_history_states,
+                )
+            ):
+                return
         provider_session = session
         if provider_session is None and self.context_providers:
             provider_session = AgentSession()
@@ -543,7 +556,11 @@ class ContextProvidersMixin:
                 agent=self,  # type: ignore[arg-type]
                 session=provider_session,
                 context=context,
-                state=provider_session.state.setdefault(provider.source_id, {}),
+                state=(
+                    file_history_states[provider.source_id]
+                    if provider.source_id in file_history_states
+                    else provider_session.state.setdefault(provider.source_id, {})
+                ),
             )
             if isinstance(provider, HistoryProvider) and provider.store_inputs:
                 from ._tools import (
@@ -681,6 +698,7 @@ class BaseAgent(SerializationMixin):
         session: AgentSession | None,
         context: SessionContext,
         only_per_turn: bool = False,
+        file_history_states: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Run after_run on context providers for agents without :class:`ContextProvidersMixin`.
 
@@ -700,6 +718,7 @@ class BaseAgent(SerializationMixin):
             session=session,
             context=context,
             only_per_turn=only_per_turn,
+            file_history_states=file_history_states,
         )
 
     def create_session(self, *, session_id: str | None = None) -> AgentSession:

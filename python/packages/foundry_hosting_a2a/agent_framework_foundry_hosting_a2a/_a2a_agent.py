@@ -515,8 +515,8 @@ class A2AHostServer(_FoundryA2AHost):
         agent_card: AgentCard,
         agent_session_store_provider: StoreProvider[SessionStore] | None = None,
         task_store: TaskStore | None = None,
-        allowed_oauth_consent_origins: Sequence[str] | None = None,
         interrupted_task_timeout_seconds: float | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         shutdown_grace_period_seconds: int | None = None,
         on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
@@ -550,11 +550,11 @@ class A2AHostServer(_FoundryA2AHost):
                 agent-specific session storage.
             task_store: Native A2A task store. Defaults to Foundry task storage when hosted and in-memory storage
                 locally. A supplied store remains application-owned.
-            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links sent to the caller.
-                Omission allows only ``DEFAULT_OAUTH_CONSENT_ORIGINS``; an empty sequence rejects all origins.
             interrupted_task_timeout_seconds: Seconds after which the SDK releases the in-process state of a task
                 that waits in ``input-required`` or ``auth-required``. A later message reloads the task from storage.
                 ``None`` keeps it until shutdown.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links sent to the caller.
+                Omission allows only ``DEFAULT_OAUTH_CONSENT_ORIGINS``; an empty sequence rejects all origins.
             shutdown_grace_period_seconds: Positive shutdown wait in seconds, passed to AgentServer as
                 ``graceful_shutdown_timeout``. Running turns may use most of it to finish before the SDK closes.
             on_shutdown: Optional sync or async callable run during graceful shutdown, before hosting closes its

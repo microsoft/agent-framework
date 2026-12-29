@@ -39,6 +39,7 @@ from agent_framework.exceptions import (
     ChatClientInvalidAuthException,
     ChatClientInvalidRequestException,
     ContentError,
+    ResponseInvalidatedException,
 )
 from agent_framework.observability import ChatTelemetryLayer
 from google import genai
@@ -269,6 +270,42 @@ _FINISH_REASON_MAP: dict[str, FinishReasonLiteral] = {
     "MALFORMED_FUNCTION_CALL": "tool_calls",
     "UNEXPECTED_TOOL_CALL": "tool_calls",
 }
+
+# Gemini finish reasons that flag the candidate content or report it as malformed. Local function calls from such a
+# candidate must not execute.
+_INVALIDATING_FINISH_REASONS: frozenset[str] = frozenset({
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "MALFORMED_FUNCTION_CALL",
+    "MALFORMED_RESPONSE",
+})
+
+
+def _has_local_function_call(contents: Sequence[Content]) -> bool:
+    return any(
+        content.type == "function_call" and not content.informational_only and not content.hosted
+        for content in contents
+    )
+
+
+def _raise_for_invalidating_response(response: types.GenerateContentResponse) -> None:
+    candidate = response.candidates[0] if response.candidates else None
+    finish_reason = candidate.finish_reason.name if candidate and candidate.finish_reason else None
+    if finish_reason in _INVALIDATING_FINISH_REASONS:
+        raise ResponseInvalidatedException(
+            f"Gemini invalidated partial response output with finish reason {finish_reason!r}; "
+            "local function calls must not execute."
+        )
+    # A blocked continuation can keep an earlier candidate without a finish reason, or arrive without a candidate.
+    if finish_reason is None and response.prompt_feedback and response.prompt_feedback.block_reason:
+        block_reason = response.prompt_feedback.block_reason
+        block_reason_name = getattr(block_reason, "name", block_reason)
+        raise ResponseInvalidatedException(
+            f"Gemini blocked the prompt with block reason {block_reason_name!r}; local function calls must not execute."
+        )
 
 
 class RawGeminiChatClient(
@@ -519,10 +556,16 @@ class RawGeminiChatClient(
                         # Once the server names a version, later chunks that omit it keep that version
                         # instead of reverting to the requested alias.
                         fallback_model = model
+                        local_call_exposed = False
                         async for chunk in response_stream:
                             if chunk.model_version:
                                 fallback_model = chunk.model_version
-                            yield self._process_chunk(chunk, fallback_model)
+                            update = self._process_chunk(chunk, fallback_model)
+                            if _has_local_function_call(update.contents):
+                                local_call_exposed = True
+                            if local_call_exposed:
+                                _raise_for_invalidating_response(chunk)
+                            yield update
                     finally:
                         aclose = getattr(response_stream, "aclose", None)
                         if aclose is not None:
@@ -1166,6 +1209,8 @@ class RawGeminiChatClient(
         candidate = response.candidates[0] if response.candidates else None
         parts: list[types.Part] = (candidate.content.parts or []) if candidate and candidate.content else []
         contents = self._parse_parts(parts)
+        if _has_local_function_call(contents):
+            _raise_for_invalidating_response(response)
         return ChatResponse(
             response_id=None,
             messages=[Message(role="assistant", contents=contents, raw_representation=candidate)],

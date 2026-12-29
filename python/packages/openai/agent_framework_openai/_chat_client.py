@@ -83,6 +83,7 @@ from agent_framework._types import (
 from agent_framework.exceptions import (
     ChatClientException,
     ChatClientInvalidRequestException,
+    ResponseInvalidatedException,
 )
 from agent_framework.observability import ChatTelemetryLayer
 from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
@@ -163,6 +164,79 @@ logger = logging.getLogger("agent_framework.openai")
 _MODEL_OUTPUT_KIND_KEY = "model_output_kind"
 _MODEL_OUTPUT_REFUSAL = "refusal"
 _TERMINAL_RESPONSE_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "incomplete", "cancelled"})
+_TERMINAL_RESPONSE_EVENT_TYPES: Final[frozenset[str]] = frozenset({
+    "response.completed",
+    "response.incomplete",
+    "response.failed",
+})
+
+
+def _has_local_function_call(contents: Sequence[Content]) -> bool:
+    return any(
+        content.type == "function_call" and not content.informational_only and not content.hosted
+        for content in contents
+    )
+
+
+def _responses_invalidation_reason(response: Any) -> str | None:
+    """Return why a terminal Responses API response invalidates its local calls, if it does.
+
+    A ``failed`` or ``cancelled`` response did not finish, and a function call item that is still ``in_progress`` or
+    ``incomplete`` was cut off. Shell call items are not checked here because their status reports whether the command
+    ran, not whether the call is complete. A content filter stop is treated as invalidation by policy because the
+    protocol does not say which earlier output items the filter allowed. Other ``incomplete`` responses, such as an
+    output token limit, keep their completed calls.
+    """
+    status = getattr(response, "status", None)
+    if status in ("failed", "cancelled"):
+        return f"the response {status}"
+    if getattr(getattr(response, "incomplete_details", None), "reason", None) == "content_filter":
+        return "a content filter stopped the response"
+    for item in getattr(response, "output", None) or ():
+        item_status = getattr(item, "status", None)
+        if getattr(item, "type", None) == "function_call" and item_status in ("in_progress", "incomplete"):
+            return f"a function call item is {item_status}"
+    return None
+
+
+class _ResponsesStreamInvalidationGuard:
+    """Raise ``ResponseInvalidatedException`` when a stream invalidates local calls it already exposed."""
+
+    def __init__(self) -> None:
+        self._local_call_exposed = False
+        self._terminal_seen = False
+
+    def observe(self, event: Any, update: ChatResponseUpdate) -> None:
+        if _has_local_function_call(update.contents):
+            self._local_call_exposed = True
+        event_type = getattr(event, "type", None)
+        if event_type in _TERMINAL_RESPONSE_EVENT_TYPES or (
+            event_type == "response.created" and event.response.status in _TERMINAL_RESPONSE_STATUSES
+        ):
+            self._terminal_seen = True
+            if self._local_call_exposed and (reason := _responses_invalidation_reason(event.response)) is not None:
+                raise ResponseInvalidatedException(
+                    f"OpenAI invalidated partial response output because {reason}; "
+                    "local function calls must not execute."
+                )
+
+    def finish(self) -> None:
+        if self._local_call_exposed and not self._terminal_seen:
+            raise ResponseInvalidatedException(
+                "OpenAI invalidated partial response output because the stream ended without a terminal event; "
+                "local function calls must not execute."
+            )
+
+
+def _raise_if_response_invalidated(response: Any, chat_response: ChatResponse) -> None:
+    if response.status not in _TERMINAL_RESPONSE_STATUSES:
+        return
+    if not any(_has_local_function_call(message.contents) for message in chat_response.messages):
+        return
+    if (reason := _responses_invalidation_reason(response)) is not None:
+        raise ResponseInvalidatedException(
+            f"OpenAI invalidated partial response output because {reason}; local function calls must not execute."
+        )
 
 
 class _OpenAIResponseStreamError(RuntimeError):
@@ -960,6 +1034,7 @@ class RawOpenAIChatClient(
 
             async def _stream() -> AsyncIterable[ChatResponseUpdate]:
                 nonlocal response_format, validated_options
+                invalidation_guard = _ResponsesStreamInvalidationGuard()
                 if continuation_token is not None:
                     # Resume a background streaming response by retrieving with stream=True
                     client = self.client
@@ -1005,7 +1080,9 @@ class RawOpenAIChatClient(
                                 )
                                 if served_model is not None:
                                     update.model = served_model
+                                invalidation_guard.observe(chunk, update)
                                 yield update
+                        invalidation_guard.finish()
                     except Exception as ex:
                         self._handle_request_error(ex)
                 else:
@@ -1029,11 +1106,13 @@ class RawOpenAIChatClient(
                             # surface the served-model header.
                             async with client.responses.stream(**run_options) as response:
                                 async for chunk in response:
-                                    yield self._parse_chunk_from_openai(
+                                    update = self._parse_chunk_from_openai(
                                         chunk,
                                         options=validated_options,
                                         function_call_ids=function_call_ids,
                                     )
+                                    invalidation_guard.observe(chunk, update)
+                                    yield update
                         else:
                             raw_create_response = await client.responses.with_raw_response.create(
                                 stream=True, **run_options
@@ -1049,7 +1128,9 @@ class RawOpenAIChatClient(
                                     )
                                     if served_model is not None:
                                         update.model = served_model
+                                    invalidation_guard.observe(chunk, update)
                                     yield update
+                        invalidation_guard.finish()
                     except Exception as ex:
                         self._handle_request_error(ex)
 
@@ -1072,6 +1153,7 @@ class RawOpenAIChatClient(
                 except Exception as ex:
                     self._handle_request_error(ex)
                 chat_response = self._parse_response_from_openai(response, options=validated_options)
+                _raise_if_response_invalidated(response, chat_response)
                 # See note above on ``raw_stream_response.headers``.
                 served_model = self._extract_served_model(getattr(raw_response, "headers", None))
                 if served_model is not None:
@@ -1097,6 +1179,7 @@ class RawOpenAIChatClient(
             except Exception as ex:
                 self._handle_request_error(ex)
             chat_response = self._parse_response_from_openai(response, options=validated_options)
+            _raise_if_response_invalidated(response, chat_response)
             # See note above on ``raw_stream_response.headers``.
             served_model = self._extract_served_model(getattr(raw_response, "headers", None))
             if served_model is not None:

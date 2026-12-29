@@ -270,12 +270,12 @@ class InvocationsHostServer(InvocationAgentServerHost):
         self,
         agent: AgentSource[Request],
         *,
-        openapi_spec: dict[str, Any] | None = None,
-        agent_session_store_provider: StoreProvider[SessionStore] | None = None,
-        allowed_oauth_consent_origins: Sequence[str] | None = None,
         parse_input: Callable[[Request], ParsedHostedAgentRequest[Any] | Awaitable[ParsedHostedAgentRequest[Any]]]
         | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
+        openapi_spec: dict[str, Any] | None = None,
+        agent_session_store_provider: StoreProvider[SessionStore] | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int | None = None,
         on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
@@ -294,17 +294,6 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 rejected; use `InvocationsWorkflowHostServer` with a native workflow factory instead.
 
         Keyword Args:
-            openapi_spec: Application OpenAPI specification forwarded to AgentServer.
-            agent_session_store_provider: Conversation session storage. Defaults to an
-                `AgentSessionStoreProvider` with the `agent_sessions` store: Foundry storage when hosted and
-                file-backed storage locally. With this default the host prefixes its storage keys with
-                `invocations/`, because `ResponsesHostServer` uses the same store name. A supplied provider
-                keeps unprefixed keys. Default stores expire 30 days after the last write.
-            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links in the requests
-                that the host sends to the caller. Omission allows only the known Foundry consent origins in
-                `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided sequence replaces them, and an empty sequence
-                rejects all origins. Entries are origins such as `"https://auth.example.com"`, or
-                `"https://*.example.com"` for any subdomain. A consent request with another link fails the turn.
             parse_input: Sync or async parser receiving the Starlette `Request` and returning a
                 `ParsedHostedAgentRequest`. Without a parser, accept a JSON object with either `messages`
                 (a string, a serialized Microsoft Agent Framework
@@ -322,6 +311,17 @@ class InvocationsHostServer(InvocationAgentServerHost):
             extra_fields: Policy for request fields the default parser does not consume: `"warn"` logs and
                 ignores them, `"ignore"` drops them silently, and `"error"` rejects the request with 400.
                 It has no effect when `parse_input` is supplied.
+            openapi_spec: Application OpenAPI specification forwarded to AgentServer.
+            agent_session_store_provider: Conversation session storage. Defaults to an
+                `AgentSessionStoreProvider` with the `agent_sessions` store: Foundry storage when hosted and
+                file-backed storage locally. With this default the host prefixes its storage keys with
+                `invocations/`, because `ResponsesHostServer` uses the same store name. A supplied provider
+                keeps unprefixed keys. Default stores expire 30 days after the last write.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links in the requests
+                that the host sends to the caller. Omission allows only the known Foundry consent origins in
+                `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided sequence replaces them, and an empty sequence
+                rejects all origins. Entries are origins such as `"https://auth.example.com"`, or
+                `"https://*.example.com"` for any subdomain. A consent request with another link fails the turn.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
