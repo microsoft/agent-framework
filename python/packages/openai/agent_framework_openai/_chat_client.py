@@ -172,7 +172,10 @@ _TERMINAL_RESPONSE_EVENT_TYPES: Final[frozenset[str]] = frozenset({
 
 
 def _has_local_function_call(contents: Sequence[Content]) -> bool:
-    return any(content.type == "function_call" and not content.informational_only for content in contents)
+    return any(
+        content.type == "function_call" and not content.informational_only and not content.hosted
+        for content in contents
+    )
 
 
 def _responses_invalidation_reason(response: Any) -> str | None:

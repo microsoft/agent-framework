@@ -694,7 +694,7 @@ class RawOpenAIChatCompletionClient(
                                     continue
                                 choice_index = content.additional_properties.get("tool_call_choice_index")
                                 tool_index = content.additional_properties.get("tool_call_index")
-                                if not content.informational_only:
+                                if not content.informational_only and not content.hosted:
                                     local_call_choices.add(choice_index if isinstance(choice_index, int) else None)
                                 if not isinstance(choice_index, int) or not isinstance(tool_index, int):
                                     continue
@@ -947,7 +947,8 @@ class RawOpenAIChatCompletionClient(
             if self.response_parser is not None:
                 contents = list(self.response_parser(choice.message, contents))
             if choice.finish_reason == "content_filter" and any(
-                content.type == "function_call" and not content.informational_only for content in contents
+                content.type == "function_call" and not content.informational_only and not content.hosted
+                for content in contents
             ):
                 raise ResponseInvalidatedException(_CONTENT_FILTER_INVALIDATION_MESSAGE)
             messages.append(Message(role="assistant", contents=contents))

@@ -208,7 +208,10 @@ _ERROR_INVALIDATION_MESSAGE = (
 
 
 def _has_local_function_call(contents: Sequence[Content]) -> bool:
-    return any(content.type == "function_call" and not content.informational_only for content in contents)
+    return any(
+        content.type == "function_call" and not content.informational_only and not content.hosted
+        for content in contents
+    )
 
 
 def _map_finish_reason(reason: Any) -> FinishReason | None:

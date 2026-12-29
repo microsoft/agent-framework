@@ -3649,3 +3649,33 @@ async def test_content_filtered_tool_call_does_not_run(openai_unit_test_env: dic
 
     assert executions == []
     assert create_mock.call_count == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_content_filter_does_not_invalidate_hosted_tool_call(
+    openai_unit_test_env: dict[str, str], stream: bool
+) -> None:
+    """A response_parser can mark calls as hosted; core never runs them locally, so the filter guard ignores them."""
+
+    def mark_hosted(_: Any, contents: list[Content]) -> list[Content]:
+        for content in contents:
+            if content.type == "function_call":
+                content.hosted = True
+        return list(contents)
+
+    client = OpenAIChatCompletionClient(response_parser=mark_hosted)
+
+    async def create(**kwargs: Any) -> Any:
+        if kwargs.get("stream"):
+            return _FakeAsyncStream(_tool_call_chunks("content_filter"))
+        return _tool_call_completion("content_filter")
+
+    with patch.object(client.client.chat.completions, "create", side_effect=create):
+        if stream:
+            response = await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True
+            ).get_final_response()
+        else:
+            response = await client.get_response([Message(role="user", contents=["email bob"])])
+
+    assert response.finish_reason == "content_filter"

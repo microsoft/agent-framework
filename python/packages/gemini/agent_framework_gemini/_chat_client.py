@@ -272,15 +272,26 @@ _INVALIDATING_FINISH_REASONS: frozenset[str] = frozenset({
 
 
 def _has_local_function_call(contents: Sequence[Content]) -> bool:
-    return any(content.type == "function_call" and not content.informational_only for content in contents)
+    return any(
+        content.type == "function_call" and not content.informational_only and not content.hosted
+        for content in contents
+    )
 
 
-def _raise_for_invalidating_finish_reason(candidate: types.Candidate | None) -> None:
+def _raise_for_invalidating_response(response: types.GenerateContentResponse) -> None:
+    candidate = response.candidates[0] if response.candidates else None
     finish_reason = candidate.finish_reason.name if candidate and candidate.finish_reason else None
     if finish_reason in _INVALIDATING_FINISH_REASONS:
         raise ResponseInvalidatedException(
             f"Gemini invalidated partial response output with finish reason {finish_reason!r}; "
             "local function calls must not execute."
+        )
+    # A blocked continuation can keep an earlier candidate without a finish reason, or arrive without a candidate.
+    if finish_reason is None and response.prompt_feedback and response.prompt_feedback.block_reason:
+        block_reason = response.prompt_feedback.block_reason
+        block_reason_name = getattr(block_reason, "name", block_reason)
+        raise ResponseInvalidatedException(
+            f"Gemini blocked the prompt with block reason {block_reason_name!r}; local function calls must not execute."
         )
 
 
@@ -540,7 +551,7 @@ class RawGeminiChatClient(
                             if _has_local_function_call(update.contents):
                                 local_call_exposed = True
                             if local_call_exposed:
-                                _raise_for_invalidating_finish_reason(chunk.candidates[0] if chunk.candidates else None)
+                                _raise_for_invalidating_response(chunk)
                             yield update
                     finally:
                         aclose = getattr(response_stream, "aclose", None)
@@ -1140,7 +1151,7 @@ class RawGeminiChatClient(
         parts: list[types.Part] = (candidate.content.parts or []) if candidate and candidate.content else []
         contents = self._parse_parts(parts)
         if _has_local_function_call(contents):
-            _raise_for_invalidating_finish_reason(candidate)
+            _raise_for_invalidating_response(response)
         return ChatResponse(
             response_id=None,
             messages=[Message(role="assistant", contents=contents, raw_representation=candidate)],
