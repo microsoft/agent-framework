@@ -1986,13 +1986,16 @@ class AgentMiddlewareLayer:
         **kwargs: Any,
     ) -> None:
         middleware_sequence = _copy_middleware_sequence(middleware) if middleware is not None else None
-        middleware_list = categorize_middleware(middleware_sequence)
-        self.agent_middleware = middleware_list["agent"]
         self._cached_agent_middleware_pipeline: AgentMiddlewarePipeline | None = None
         super().__init__(*args, **kwargs)
         # Store middleware after the wrapped agent initializes, so any agent class can use this layer.
+        # Keep middleware the wrapped constructor installed itself, after the caller's middleware.
         # AgentMiddlewareLayer.run() reads it on every run, so assigning or mutating it later takes effect.
+        installed = getattr(self, "middleware", None)
+        if installed:
+            middleware_sequence = [*(middleware_sequence or []), *installed]
         self.middleware: list[MiddlewareTypes] | None = middleware_sequence
+        self.agent_middleware = categorize_middleware(middleware_sequence)["agent"]
         # Note: We intentionally don't extend client's middleware lists here.
         # Chat and function middleware is passed to the chat client at runtime via kwargs
         # in AgentMiddlewareLayer.run(), where it's properly combined with run-level middleware.

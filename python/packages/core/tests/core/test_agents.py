@@ -22,6 +22,7 @@ from agent_framework import (
     GROUP_ANNOTATION_KEY,
     GROUP_TOKEN_COUNT_KEY,
     Agent,
+    AgentContext,
     AgentResponse,
     AgentResponseUpdate,
     AgentSession,
@@ -69,7 +70,7 @@ from agent_framework import (
 )
 from agent_framework._agents import _get_tool_name, _merge_options, _sanitize_agent_name
 from agent_framework._mcp import MCPTool, _build_prefixed_mcp_name, _normalize_mcp_name
-from agent_framework._middleware import FunctionInvocationContext
+from agent_framework._middleware import AgentMiddlewareLayer, FunctionInvocationContext
 from agent_framework._tools import (
     _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY,
     _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY,
@@ -1850,7 +1851,10 @@ async def test_base_agent_as_tool_works_without_middleware_attribute() -> None:
 
     class NoMiddlewareAgent(BaseAgent):
         def run(self, messages: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
-            raise AssertionError("not called")
+            async def _updates() -> AsyncIterable[AgentResponseUpdate]:
+                yield AgentResponseUpdate(contents=[Content.from_text(f"echo: {messages}")], role="assistant")
+
+            return ResponseStream(_updates(), finalizer=AgentResponse.from_updates)
 
     agent = NoMiddlewareAgent(name="NoMiddleware")
     del agent.middleware
@@ -1858,7 +1862,35 @@ async def test_base_agent_as_tool_works_without_middleware_attribute() -> None:
     with pytest.warns(DeprecationWarning, match="as_tool"):
         tool = agent.as_tool()  # ty: ignore[deprecated]
 
+    # The middleware lookup happens on invocation, so invoke the tool.
+    result = await tool.invoke(arguments={"task": "hi"})
+
     assert tool.name == "NoMiddleware"
+    assert result[0].text == "echo: hi"
+
+
+async def test_agent_middleware_layer_keeps_middleware_installed_by_wrapped_agent() -> None:
+    """AgentMiddlewareLayer combines caller middleware with middleware the wrapped agent installs."""
+
+    async def caller_middleware(context: AgentContext, call_next: Any) -> None:
+        await call_next()
+
+    async def required_middleware(context: AgentContext, call_next: Any) -> None:
+        await call_next()
+
+    class PolicyAgent(BaseAgent):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.middleware = [required_middleware]
+
+        def run(self, messages: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
+            raise AssertionError("not called")
+
+    class LayeredPolicyAgent(AgentMiddlewareLayer, PolicyAgent):  # type: ignore[misc]  # ty: ignore[incompatible-method-override]
+        pass
+
+    assert LayeredPolicyAgent().middleware == [required_middleware]
+    assert LayeredPolicyAgent(middleware=[caller_middleware]).middleware == [caller_middleware, required_middleware]
 
 
 async def test_base_agent_legacy_context_providers_and_middleware_are_deprecated() -> None:
