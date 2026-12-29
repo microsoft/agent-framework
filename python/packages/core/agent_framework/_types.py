@@ -2079,23 +2079,20 @@ class Content:
     def _add_text_content(self, other: Content) -> Content:
         """Add two TextContent instances, adjusting right-side local citation coordinates.
 
-        Direct addition concatenates independent contents, so right-side spans in content
-        coordinates move by the left text length. Streaming producers can already provide
-        accumulated coordinates, so ``_merge_content_run`` intentionally does not apply
-        this adjustment.
+        Direct addition concatenates independent contents, so spans within the right text
+        move by the left text length when they use content coordinates. Streaming producers
+        can already provide accumulated coordinates, so ``_merge_content_run`` intentionally
+        does not apply this adjustment.
         """
-        annotations = _combine_annotations(self.annotations, other.annotations)
-        if other.merge_mode != "replace" and other.annotations is not None and self.text:
-            annotations = [
-                *(self.annotations or ()),
-                *(_offset_content_annotations(other.annotations, len(self.text)) or ()),
-            ]
+        right_annotations = other.annotations
+        if other.merge_mode != "replace" and right_annotations is not None and self.text and other.text:
+            right_annotations = _offset_content_annotations(right_annotations, len(self.text), len(other.text))
 
         return Content(
             "text",
             text=other.text if other.merge_mode == "replace" else self.text + other.text,  # type: ignore[attr-defined, operator]
             merge_mode=other.merge_mode,
-            annotations=annotations,
+            annotations=_combine_annotations(self.annotations, right_annotations),
             additional_properties=_combine_additional_props(self.additional_properties, other.additional_properties),
             raw_representation=_combine_raw_representations(self.raw_representation, other.raw_representation),
         )
@@ -2365,13 +2362,11 @@ def _combine_annotations(
 
 
 def _offset_content_annotations(
-    annotations: Sequence[Annotation] | None,
+    annotations: Sequence[Annotation],
     offset: int,
-) -> Sequence[Annotation] | None:
-    """Shift valid local text spans without changing their source annotations."""
-    if annotations is None or offset == 0:
-        return annotations
-
+    text_length: int,
+) -> Sequence[Annotation]:
+    """Shift local spans within the right operand without mutating its annotations."""
     shifted_annotations: list[Annotation] = []
     for annotation in annotations:
         if annotation.get("annotated_regions_coordinate_space", "content") != "content":
@@ -2392,12 +2387,7 @@ def _offset_content_annotations(
                     continue
                 start_index = region.get("start_index")
                 end_index = region.get("end_index")
-                if (
-                    type(start_index) is int
-                    and type(end_index) is int
-                    and start_index >= 0
-                    and end_index >= start_index
-                ):
+                if type(start_index) is int and type(end_index) is int and 0 <= start_index <= end_index <= text_length:
                     shifted_regions[index] = {
                         **region,
                         "start_index": start_index + offset,

@@ -2978,9 +2978,34 @@ def test_text_content_add_does_not_offset_non_text_or_invalid_regions() -> None:
     assert combined.annotations[0]["annotated_regions"] == regions
 
 
+@pytest.mark.parametrize(("right_text", "start", "end"), [("Oslo", 0, 5), ("", 1, 3), ("", 0, 0)])
+def test_text_content_add_does_not_offset_spans_without_right_text_to_annotate(
+    right_text: str, start: int, end: int
+) -> None:
+    right = Content.from_text(
+        right_text,
+        annotations=[
+            {
+                "type": "citation",
+                "annotated_regions": [{"type": "text_span", "start_index": start, "end_index": end}],
+            }
+        ],
+    )
+
+    combined = Content.from_text("Rome; ") + right
+
+    assert combined.text == "Rome; " + right_text
+    assert combined.annotations is not None
+    assert combined.annotations[0]["annotated_regions"][0] == {
+        "type": "text_span",
+        "start_index": start,
+        "end_index": end,
+    }
+
+
 def test_streaming_text_annotations_keep_accumulated_content_coordinates() -> None:
     right_chunk = Content.from_text(
-        "Python",
+        "Python docs",
         annotations=[
             {
                 "type": "citation",
@@ -2995,7 +3020,7 @@ def test_streaming_text_annotations_keep_accumulated_content_coordinates() -> No
     ])
     combined = response.messages[0].contents[0]
 
-    assert combined.text == "See Python"
+    assert combined.text == "See Python docs"
     assert combined.annotations is not None
     span = combined.annotations[0]["annotated_regions"][0]
     assert (span["start_index"], span["end_index"]) == (4, 10)
