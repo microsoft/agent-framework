@@ -474,9 +474,14 @@ class BedrockChatClient(
                 logger.warning("allowed_tools is not supported by Bedrock; the setting will be ignored")
             match tool_mode.get("mode"):
                 case "none":
-                    # Bedrock doesn't support toolChoice "none".
-                    # Omit toolConfig entirely so the model won't attempt tool calls.
-                    tool_config = None
+                    # Bedrock doesn't support toolChoice "none". Keep toolConfig.tools only
+                    # when the conversation already contains tool blocks, which require it.
+                    if not any(
+                        "toolUse" in block or "toolResult" in block
+                        for message in conversation
+                        for block in message["content"]
+                    ):
+                        tool_config = None
                 case "auto":
                     if tool_config and "tools" in tool_config:
                         tool_config["toolChoice"] = {"auto": {}}
