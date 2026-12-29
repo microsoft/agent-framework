@@ -584,16 +584,16 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         workflow: WorkflowSource[ResponsesRequest],
         *,
         parse_input: Callable[[ResponsesRequest], WorkflowTurn[Any] | Awaitable[WorkflowTurn[Any]]],
-        prefix: str = "",
-        response_store: ResponseProviderProtocol | None = None,
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
+        response_store: ResponseProviderProtocol | None = None,
         reclaim_superseded_state: bool = False,
         max_stored_output_bytes: int = DEFAULT_MAX_STORED_OUTPUT_BYTES,
+        background_recovery: bool = False,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
+        prefix: str = "",
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
         on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
-        background_recovery: bool = False,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -613,10 +613,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         Keyword Args:
             parse_input: Sync or async parser of this turn's `ResponsesRequest`. Return a typed
                 `WorkflowTurn(input=...)` or a complete batch of validated pending `responses`.
-            prefix: URL prefix for Responses routes.
-            response_store: Backend for caller-facing Responses persistence, not the wire-level `store` flag.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
+            response_store: Backend for caller-facing Responses persistence, not the wire-level `store` flag.
             reclaim_superseded_state: Delete the workflow records and checkpoints of earlier turns, defaulting
                 to `False`. With `False` every turn's state stays until the store's expiry, so the state of
                 one conversation or response chain grows with each turn. With `True` each turn deletes the
@@ -628,10 +627,16 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 holds output items, not stream deltas. A turn that passes the limit still completes and
                 the caller receives its full output; the record then keeps no output, so background
                 recovery of that response fails. The response store is not limited by this setting.
+            background_recovery: Permit SDK recovery of eligible stored background responses, defaulting
+                to `False`. Recovery resumes from workflow checkpoints; it does not enable inner provider
+                background or guarantee recovery or exactly-once effects. The SDK's
+                `set_resilient_tasks_enabled` setting controls the process-wide Invocations task runtime;
+                Responses hosts use this option independently. Framework-generated SDK options keep steering disabled.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission allows
                 only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
                 sequence replaces them, and an empty sequence rejects all origins. Entries are origins
                 such as `"https://auth.example.com"`, or `"https://*.example.com"` for any subdomain.
+            prefix: URL prefix for Responses routes.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
@@ -641,11 +646,6 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             on_shutdown: Optional sync or async callable run during graceful shutdown, after the SDK
                 drains in-flight responses. Handlers registered later with `shutdown_handler` run after it.
                 A failing handler is logged and does not prevent later handlers.
-            background_recovery: Permit SDK recovery of eligible stored background responses, defaulting
-                to `False`. Recovery resumes from workflow checkpoints; it does not enable inner provider
-                background or guarantee recovery or exactly-once effects. The SDK's
-                `set_resilient_tasks_enabled` setting controls the process-wide Invocations task runtime;
-                Responses hosts use this option independently. Framework-generated SDK options keep steering disabled.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
