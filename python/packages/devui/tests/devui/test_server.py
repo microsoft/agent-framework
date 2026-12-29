@@ -638,7 +638,7 @@ def test_non_ascii_presented_auth_token_returns_401(presented_token: bytes):
     app = _server_with_mock_agent(auth_token="s3cret").get_app()
 
     with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
-        response = client.get("/v1/entities", headers={"Authorization": b"Bearer " + presented_token})
+        response = client.get("/v1/entities", headers=[(b"Authorization", b"Bearer " + presented_token)])
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "invalid_token"
@@ -658,9 +658,9 @@ def test_wrong_ascii_auth_token_returns_401():
 def test_ascii_auth_token_still_uses_constant_time_comparison(monkeypatch: pytest.MonkeyPatch):
     """Supported ASCII credentials continue through secrets.compare_digest."""
     original_compare_digest = secrets.compare_digest
-    compared: list[tuple[str | bytes, str | bytes]] = []
+    compared: list[tuple[str, str]] = []
 
-    def compare_digest(left: str | bytes, right: str | bytes) -> bool:
+    def compare_digest(left: str, right: str) -> bool:
         compared.append((left, right))
         return original_compare_digest(left, right)
 
