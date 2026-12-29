@@ -2077,16 +2077,25 @@ class Content:
         raise ContentError(f"Addition not supported for content type: {self.type}")
 
     def _add_text_content(self, other: Content) -> Content:
-        """Add two TextContent instances.
+        """Add two TextContent instances, adjusting right-side local citation coordinates.
 
-        Keep the merge rules here in sync with ``_merge_content_run``, which
-        folds a run of chunks in one pass without calling ``__add__``.
+        Direct addition concatenates independent contents, so right-side spans in content
+        coordinates move by the left text length. Streaming producers can already provide
+        accumulated coordinates, so ``_merge_content_run`` intentionally does not apply
+        this adjustment.
         """
+        annotations = _combine_annotations(self.annotations, other.annotations)
+        if other.merge_mode != "replace" and other.annotations is not None and self.text:
+            annotations = [
+                *(self.annotations or ()),
+                *(_offset_content_annotations(other.annotations, len(self.text)) or ()),
+            ]
+
         return Content(
             "text",
             text=other.text if other.merge_mode == "replace" else self.text + other.text,  # type: ignore[attr-defined, operator]
             merge_mode=other.merge_mode,
-            annotations=_combine_annotations(self.annotations, other.annotations),
+            annotations=annotations,
             additional_properties=_combine_additional_props(self.additional_properties, other.additional_properties),
             raw_representation=_combine_raw_representations(self.raw_representation, other.raw_representation),
         )
@@ -2353,6 +2362,52 @@ def _combine_annotations(
     if other_annotations is None:
         return self_annotations
     return [*self_annotations, *other_annotations]
+
+
+def _offset_content_annotations(
+    annotations: Sequence[Annotation] | None,
+    offset: int,
+) -> Sequence[Annotation] | None:
+    """Shift valid local text spans without changing their source annotations."""
+    if annotations is None or offset == 0:
+        return annotations
+
+    shifted_annotations: list[Annotation] = []
+    for annotation in annotations:
+        if annotation.get("annotated_regions_coordinate_space", "content") != "content":
+            shifted_annotations.append(annotation)
+            continue
+
+        shifted_annotation = dict(annotation)
+        regions = shifted_annotation.get("annotated_regions")
+        if isinstance(regions, Sequence) and not isinstance(regions, (str, bytes, bytearray)):
+            region_values = cast(Sequence[Any], regions)
+            shifted_regions: list[Any] = list(region_values)
+            regions_shifted = False
+            for index, raw_region in enumerate(region_values):
+                if not isinstance(raw_region, Mapping):
+                    continue
+                region = cast(Mapping[str, Any], raw_region)
+                if region.get("type") != "text_span":
+                    continue
+                start_index = region.get("start_index")
+                end_index = region.get("end_index")
+                if (
+                    type(start_index) is int
+                    and type(end_index) is int
+                    and start_index >= 0
+                    and end_index >= start_index
+                ):
+                    shifted_regions[index] = {
+                        **region,
+                        "start_index": start_index + offset,
+                        "end_index": end_index + offset,
+                    }
+                    regions_shifted = True
+            if regions_shifted:
+                shifted_annotation["annotated_regions"] = shifted_regions
+        shifted_annotations.append(cast(Annotation, shifted_annotation))
+    return shifted_annotations
 
 
 # endregion
@@ -2854,14 +2909,15 @@ def _merge_function_call_content(message: Message, content: Content) -> None:
 def _merge_content_run(run: list[Content], type_str: Literal["text", "text_reasoning"]) -> Content:
     """Fold a collected run of same-type contents in one pass.
 
-    The result matches folding the run with repeated ``+=``: the earliest chunk
-    wins per additional-property key, annotations concatenate in order, and raw
-    representations flatten into one list (left untouched when a single chunk
-    carries the only value). The run head's own raw representation is dropped,
-    matching the old path whose initial ``deepcopy`` discards it
-    (``_SHALLOW_COPY_FIELDS``). The head's nested values are deep-copied for the
-    same reason, so mutating the source head after the fold cannot leak into
-    the aggregate.
+    The earliest chunk wins per additional-property key, annotations concatenate
+    in order, and raw representations flatten into one list (left untouched when
+    a single chunk carries the only value). For text content, streamed span
+    annotations already use coordinates in the accumulated text, so this fold
+    does not shift them as direct ``Content.__add__`` does for independent
+    operands. The run head's own raw representation is dropped, matching the old
+    path whose initial ``deepcopy`` discards it (``_SHALLOW_COPY_FIELDS``). The
+    head's nested values are deep-copied for the same reason, so mutating the
+    source head after the fold cannot leak into the aggregate.
     """
     head = run[0]
     merged_props: dict[str, Any] = deepcopy(head.additional_properties)
