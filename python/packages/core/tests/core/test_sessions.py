@@ -1733,19 +1733,6 @@ class TestFileSessionStore:
 
 
 class TestInMemoryHistoryProvider:
-    async def test_replace_messages_includes_filtered_history(self) -> None:
-        provider = InMemoryHistoryProvider(skip_excluded=True)
-        hidden = Message("assistant", ["archived"], additional_properties={"_excluded": True})
-        visible = Message("user", ["question"])
-        reply = Message("assistant", ["answer"])
-        state: dict[str, Any] = {}
-        await provider.save_messages("session", [hidden, visible], state=state)
-
-        await provider.replace_messages("session", lambda stored: [*stored, reply], state=state)
-
-        assert state["messages"] == [hidden, visible, reply]
-        assert await provider.get_messages("session", state=state) == [visible, reply]
-
     async def test_empty_state_returns_no_messages(self) -> None:
         provider = InMemoryHistoryProvider()
         session = AgentSession()
@@ -2001,40 +1988,6 @@ def _damage_last_history_record(
 
 
 class TestFileHistoryProvider:
-    @pytest.mark.parametrize("serialization_format", ["json", "msgpack"])
-    async def test_replace_messages_keeps_filtered_history_and_original_on_failure(
-        self, tmp_path: Path, serialization_format: Literal["json", "msgpack"]
-    ) -> None:
-        provider = FileHistoryProvider(tmp_path, serialization_format=serialization_format, skip_excluded=True)
-        hidden = Message("assistant", ["archived"], additional_properties={"_excluded": True})
-        visible = Message("user", ["question"])
-        await provider.save_messages("session", [hidden, visible])
-        reply = Message("assistant", ["answer"])
-        await provider.replace_messages("session", lambda stored: [*stored, reply])
-
-        reopened = FileHistoryProvider(tmp_path, serialization_format=serialization_format)
-        assert [message.text for message in await provider.get_messages("session")] == ["question", "answer"]
-        assert [message.text for message in await reopened.get_messages("session")] == [
-            "archived",
-            "question",
-            "answer",
-        ]
-
-        with (
-            patch.object(
-                Message, "to_dict", autospec=True, side_effect=[visible.to_dict(), ValueError("serialization failed")]
-            ),
-            pytest.raises(ValueError, match="serialization failed"),
-        ):
-            await provider.replace_messages("session", lambda stored: stored[1:])
-
-        assert [message.text for message in await reopened.get_messages("session")] == [
-            "archived",
-            "question",
-            "answer",
-        ]
-        assert len(await asyncio.to_thread(lambda: list(tmp_path.iterdir()))) == 1
-
     def test_is_marked_experimental(self) -> None:
         assert FileHistoryProvider.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert FileHistoryProvider.__feature_id__ == ExperimentalFeature.FILE_HISTORY.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]

@@ -22,7 +22,6 @@ import json
 import logging
 import math
 import os
-import tempfile
 import threading
 import time
 import uuid
@@ -64,6 +63,7 @@ from .exceptions import ChatClientInvalidRequestException, ChatClientInvalidResp
 
 if TYPE_CHECKING:
     from ._agents import SupportsAgentRun
+    from ._compaction import CompactionStrategy, TokenizerProtocol
     from ._middleware import MiddlewareTypes
 
 
@@ -591,8 +591,6 @@ class SessionContext:
         self.metadata: dict[str, Any] = metadata or {}
         self._compaction_inputs: dict[int, tuple[Message, tuple[tuple[str, Message], ...] | None]] = {}
         self._compacted_message_order: tuple[tuple[str, Message], ...] = ()
-        self._history_roots: dict[str, list[tuple[Message, Message]]] = {}
-        self._history_replacements: dict[str, Callable[[Sequence[Message], Sequence[Message]], Sequence[Message]]] = {}
 
     @property
     def response(self) -> AgentResponse | None:
@@ -947,13 +945,11 @@ def _approval_controls_to_keep(messages: Sequence[Message]) -> set[int]:
     }
 
 
-def _filter_approval_control_messages(
-    messages: Sequence[Message], *, retained_indices: list[int] | None = None
-) -> list[Message]:
+def _filter_approval_control_messages(messages: Sequence[Message]) -> list[Message]:
     """Remove resolved approval controls while preserving pending occurrences."""
     controls_to_keep: set[int] | None = None
     filtered_messages: list[Message] = []
-    for index, message in enumerate(messages):
+    for message in messages:
         if not message.contents:
             continue
         # Look for controls while building the output. Ordinary messages need neither
@@ -963,8 +959,6 @@ def _filter_approval_control_messages(
                 break
         else:
             filtered_messages.append(message)
-            if retained_indices is not None:
-                retained_indices.append(index)
             continue
 
         # A later result can settle an earlier request, so resolve the full history on the first control.
@@ -978,8 +972,6 @@ def _filter_approval_control_messages(
         ]
         if not filtered_contents:
             continue
-        if retained_indices is not None:
-            retained_indices.append(index)
         if len(filtered_contents) == len(message.contents):
             filtered_messages.append(message)
             continue
@@ -1046,11 +1038,7 @@ class HistoryProvider(ContextProvider):
 
     Subclasses only need to implement ``get_messages()`` and ``save_messages()``.
     The default ``before_run``/``after_run`` handle loading and storing based on
-    configuration flags. Override them for custom behavior. Providers can opt in
-    to persisting in-run compaction of loaded history with per-service-call
-    persistence by implementing ``replace_messages()``. Without that operation,
-    the provider keeps the append path and cannot persist exclusions of loaded
-    records. Write-only and load-only providers do not need the operation.
+    configuration flags. Override them for custom behavior.
 
     Normal :class:`Message` history requires no custom registration because
     Agent Framework registers ``Message`` for session persistence. If a history
@@ -1136,32 +1124,6 @@ class HistoryProvider(ContextProvider):
         """
         ...
 
-    async def replace_messages(
-        self,
-        session_id: str | None,
-        transform: Callable[[Sequence[Message]], Sequence[Message]],
-        *,
-        state: dict[str, Any] | None = None,
-    ) -> None:
-        """Atomically transform the full stored history for one session.
-
-        Unlike :meth:`get_messages`, the input to ``transform`` includes records
-        hidden by load filters. The callback must not mutate its input and must
-        return the complete replacement in storage order. Implementations must
-        serialize the read, transform, and write against other local writes.
-
-        Args:
-            session_id: Session whose history to replace.
-            transform: Synchronous callback returning the replacement history.
-
-        Keyword Args:
-            state: Provider-scoped session state, if used by this provider.
-
-        Raises:
-            NotImplementedError: If the provider does not support atomic replacement.
-        """
-        raise NotImplementedError(f"{type(self).__name__} does not support atomic history replacement.")
-
     def _get_context_messages_to_store(self, context: SessionContext) -> list[Message]:
         """Get context messages that should be stored based on configuration."""
         if not self.store_context_messages:
@@ -1185,13 +1147,7 @@ class HistoryProvider(ContextProvider):
             loaded_history = {}
             context.metadata[_LOADED_HISTORY_MESSAGES_CONTEXT_KEY] = loaded_history
         cast(dict[str, list[Message]], loaded_history)[self.source_id] = list(history)
-        start = len(context.context_messages.get(self.source_id, ()))
         context.extend_messages(self, history)
-        copies = context.context_messages.get(self.source_id, [])[start:]
-        context._history_roots[self.source_id] = list(zip(history, copies, strict=True))  # pyright: ignore[reportPrivateUsage]
-        # Reconciliation must not modify an in-memory record before persistence is allowed.
-        for message in copies:
-            _detach_compaction_annotation(message)
 
     async def after_run(
         self,
@@ -1225,12 +1181,7 @@ class HistoryProvider(ContextProvider):
             ):
                 output_messages = _without_deferred_workflow_function_results(output_messages)
             messages_to_store.extend(output_messages)
-        replacement = context._history_replacements.get(self.source_id)  # pyright: ignore[reportPrivateUsage]
-        if replacement is not None:
-            await self.replace_messages(
-                context.session_id, lambda stored: replacement(stored, messages_to_store), state=state
-            )
-        elif messages_to_store:
+        if messages_to_store:
             await self.save_messages(context.session_id, messages_to_store, state=state)
         continuation_present, continuation_identity = _get_service_continuation(context)
         loaded = _loaded_history_messages(context, self.source_id)
@@ -1684,77 +1635,6 @@ def _split_service_call_messages(messages: Sequence[Message]) -> tuple[list[Mess
     return input_messages, context_messages
 
 
-def _detach_compaction_annotation(message: Message) -> None:
-    """Keep mutable compaction metadata independent of the persisted record."""
-    from ._compaction import GROUP_ANNOTATION_KEY
-
-    annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
-    if isinstance(annotation, dict):
-        message.additional_properties[GROUP_ANNOTATION_KEY] = annotation.copy()
-
-
-def _compaction_state(message: Message) -> tuple[Any, Any, Any]:
-    from ._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY, GROUP_ANNOTATION_KEY, SUMMARIZED_BY_SUMMARY_ID_KEY
-
-    properties = message.additional_properties
-    annotation = properties.get(GROUP_ANNOTATION_KEY)
-    return (
-        properties.get(EXCLUDED_KEY),
-        properties.get(EXCLUDE_REASON_KEY),
-        cast(dict[str, Any], annotation).get(SUMMARIZED_BY_SUMMARY_ID_KEY) if isinstance(annotation, dict) else None,
-    )
-
-
-def _with_compaction_state(stored: Message, compacted: Message) -> Message:
-    """Transfer compaction metadata without persisting attribution or content rewrites."""
-    from ._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY, GROUP_ANNOTATION_KEY
-
-    updated = copy.copy(stored)
-    updated.message_id = compacted.message_id
-    updated.additional_properties = stored.additional_properties.copy()
-    for key in (EXCLUDED_KEY, EXCLUDE_REASON_KEY, GROUP_ANNOTATION_KEY):
-        if key in compacted.additional_properties:
-            updated.additional_properties[key] = compacted.additional_properties[key]
-        else:
-            updated.additional_properties.pop(key, None)
-    _detach_compaction_annotation(updated)
-    return updated
-
-
-def _replace_compacted_records(
-    stored: Sequence[Message],
-    appended: Sequence[Message],
-    *,
-    loaded: Sequence[Message],
-    updates: Mapping[int, Message],
-    insertions: Mapping[int, Sequence[Message]],
-    inserted_identities: set[int],
-) -> list[Message]:
-    """Map the loaded snapshot back into full storage without dropping hidden records."""
-    retained_indices: list[int] = []
-    visible = _filter_approval_control_messages(stored, retained_indices=retained_indices)
-    expected = [message.to_dict() for message in loaded]
-    positions: list[int] = []
-    for index, message in zip(retained_indices, visible, strict=True):
-        if len(positions) < len(expected) and message.to_dict() == expected[len(positions)]:
-            positions.append(index)
-    if len(positions) != len(expected):
-        raise RuntimeError("Stored history changed before compaction could be persisted.")
-
-    replacement: list[Message] = []
-    visible_indices = {index: offset for offset, index in enumerate(positions)}
-    for index, message in enumerate(stored):
-        offset = visible_indices.get(index)
-        if offset is not None:
-            replacement.extend(insertions.get(offset, ()))
-            if offset in updates:
-                message = _with_compaction_state(message, updates[offset])
-        replacement.append(message)
-    new_messages = [message for message in appended if id(message) not in inserted_identities]
-    replacement.extend(filter_new_messages(replacement, new_messages))
-    return replacement
-
-
 def enqueue_messages(session: AgentSession, messages: AgentRunInputs) -> None:
     """Enqueue messages for the next model call in the given session.
 
@@ -1926,6 +1806,65 @@ class MessageInjectionMiddleware(ChatMiddleware):
         )
 
 
+class _PerCallCompactionView:
+    """Keep a compacted copy of an unchanged, ordered prefix for this run."""
+
+    def __init__(self, history_sources: set[str]) -> None:
+        self._history_sources = history_sources
+        self._keys: list[tuple[str | None, Any]] = []
+        self._messages: list[Message] = []
+        self._strategy: CompactionStrategy | None = None
+        self._tokenizer: TokenizerProtocol | None = None
+
+    def __call__(
+        self, messages: Sequence[Message], strategy: CompactionStrategy, tokenizer: TokenizerProtocol | None
+    ) -> list[Message]:
+        from ._compaction import GROUP_ANNOTATION_KEY
+
+        keys: list[tuple[str | None, Any]] = []
+        for message in messages:
+            detached = copy.copy(message)
+            detached.additional_properties = dict(message.additional_properties)
+            attribution = detached.additional_properties.pop("_attribution", None)
+            keys.append((_history_messages_fingerprint([detached]), copy.deepcopy(attribution)))
+
+        prior_count = len(self._keys)
+        reuse = (
+            strategy is self._strategy
+            and tokenizer is self._tokenizer
+            and prior_count <= len(keys)
+            and all(
+                old_key is not None
+                and old_key == key
+                and (
+                    old_attribution == attribution
+                    or (
+                        old_attribution is None
+                        and isinstance(attribution, dict)
+                        and cast(dict[str, Any], attribution).get("source_id") in self._history_sources
+                        and not cast(dict[str, Any], attribution).get("origin_session_ids")
+                    )
+                )
+                for (old_key, old_attribution), (key, attribution) in zip(self._keys, keys)
+            )
+        )
+        working = list(self._messages) if reuse else []
+        for message in messages[prior_count if reuse else 0 :]:
+            detached = copy.copy(message)
+            detached.additional_properties = dict(message.additional_properties)
+            annotation = detached.additional_properties.get(GROUP_ANNOTATION_KEY)
+            if isinstance(annotation, dict):
+                detached.additional_properties[GROUP_ANNOTATION_KEY] = dict(cast(dict[str, Any], annotation))
+            if detached.message_id is None:
+                detached.message_id = uuid.uuid4().hex
+            working.append(detached)
+        self._keys = keys
+        self._messages = working
+        self._strategy = strategy
+        self._tokenizer = tokenizer
+        return working
+
+
 class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
     """Persist local chat history after each service call when history is framework-managed.
 
@@ -1970,6 +1909,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         self._service_stores_history = service_stores_history
         self._prepared_context = prepared_context
         self._service_continuation_option_names = tuple(service_continuation_option_names)
+        self._compaction_view = _PerCallCompactionView({provider.source_id for provider in providers})
         self._merged_provider_tool_names: set[str] = set()
         self._merged_provider_instructions: set[str] = set()
         if prepared_context is not None:
@@ -2023,82 +1963,6 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         service_call_context.input_messages = input_messages
         service_call_context.context_messages = context_messages
         service_call_context._compacted_message_order = ()  # pyright: ignore[reportPrivateUsage]
-
-    def _capture_compacted_history(
-        self,
-        service_call_context: SessionContext,
-        chat_context: ChatContext,
-        baseline: Sequence[Message],
-        before: Mapping[int, tuple[Any, Any, Any]],
-    ) -> None:
-        """Reconcile against the loaded copies before saving the finalized call."""
-        from ._compaction import _reconcile_compaction_summaries  # pyright: ignore[reportPrivateUsage]
-
-        working = chat_context.messages
-        if not any(_compaction_state(message) != before.get(id(message), (None, None, None)) for message in working):
-            return
-        baseline_ids = {id(message) for message in baseline}
-        baseline_by_attribution = {
-            id(attribution): message
-            for message in baseline
-            if (attribution := message.additional_properties.get("_attribution")) is not None
-        }
-        for provider in self._providers:
-            if type(provider).replace_messages is HistoryProvider.replace_messages or not (
-                provider.store_inputs or provider.store_outputs or provider.store_context_messages
-            ):
-                continue
-            pairs = service_call_context._history_roots.get(provider.source_id, ())  # pyright: ignore[reportPrivateUsage]
-            loaded = [original for original, _ in pairs]
-            offsets = {
-                id(current): index
-                for index, (_, attributed) in enumerate(pairs)
-                if (current := baseline_by_attribution.get(id(attributed.additional_properties.get("_attribution"))))
-                is not None
-            }
-            if not offsets:
-                continue
-            roots = [
-                message
-                for message in baseline
-                if id(message) in offsets
-                or (provider.store_inputs and "_attribution" not in message.additional_properties)
-            ]
-            root_ids = {id(message) for message in roots}
-            # Existing summaries from other providers are not candidates for this provider.
-            candidates = [
-                message for message in working if id(message) not in baseline_ids and id(message) not in root_ids
-            ]
-            _reconcile_compaction_summaries(
-                roots,
-                candidates,
-                root_ids,
-                message_replacements=chat_context._message_replacements,  # pyright: ignore[reportPrivateUsage]
-            )
-            updates: dict[int, Message] = {}
-            insertions: dict[int, list[Message]] = {}
-            pending: list[Message] = []
-            inserted_identities: set[int] = set()
-            for message in roots:
-                if id(message) not in root_ids:
-                    pending.append(message)
-                    continue
-                offset = offsets.get(id(message))
-                if offset is not None:
-                    if pending:
-                        insertions[offset] = [copy.deepcopy(summary) for summary in pending]
-                        inserted_identities.update(map(id, pending))
-                    if _compaction_state(message) != _compaction_state(loaded[offset]):
-                        updates[offset] = _with_compaction_state(loaded[offset], message)
-                pending.clear()
-            if updates or insertions:
-                service_call_context._history_replacements[provider.source_id] = partial(  # pyright: ignore[reportPrivateUsage]
-                    _replace_compacted_records,
-                    loaded=loaded,
-                    updates=updates,
-                    insertions=insertions,
-                    inserted_identities=inserted_identities,
-                )
 
     async def _persist_service_call_response(
         self,
@@ -2205,8 +2069,6 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         service_call_context: SessionContext,
         chat_context: ChatContext,
         response: ChatResponse,
-        baseline: Sequence[Message],
-        before_compaction: Mapping[int, tuple[Any, Any, Any]],
     ) -> ChatResponse:
         """Persist a model response and apply the local follow-up sentinel when needed."""
         if (
@@ -2231,8 +2093,6 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 "instead."
             )
 
-        if not self._service_stores_history:
-            self._capture_compacted_history(service_call_context, chat_context, baseline, before_compaction)
         self._capture_finalized_messages(service_call_context, chat_context.messages)
         effective_options = dict(chat_context.options or {})
         if response.conversation_id is not None and not is_local_history_conversation_id(response.conversation_id):
@@ -2288,22 +2148,11 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 context.messages = service_call_context.get_messages(include_input=True)
                 self._merge_provider_context(context, service_call_context)
             self._strip_local_conversation_id(context)
+            from ._clients import BaseChatClient
 
-        baseline = list(context.messages)
-        if not self._service_stores_history and (
-            context.kwargs.get("compaction_strategy") is not None
-            or getattr(context.client, "compaction_strategy", None) is not None
-        ):
-            # Positional fallback IDs from the compactor can collide with records
-            # hidden by load filters. Give this call's visible records durable IDs.
-            for message in baseline:
-                if not message.message_id:
-                    message.message_id = uuid.uuid4().hex
-        before_compaction = (
-            {id(message): _compaction_state(message) for message in baseline}
-            if not self._service_stores_history
-            else {}
-        )
+            if isinstance(context.client, BaseChatClient):
+                context.kwargs["_per_call_compaction_view"] = self._compaction_view
+
         await call_next()
 
         if context.result is None:
@@ -2317,8 +2166,6 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                     service_call_context=service_call_context,
                     chat_context=context,
                     response=response,
-                    baseline=baseline,
-                    before_compaction=before_compaction,
                 )
             )
             return
@@ -2329,8 +2176,6 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
             service_call_context=service_call_context,
             chat_context=context,
             response=context.result,
-            baseline=baseline,
-            before_compaction=before_compaction,
         )
 
 
@@ -2856,29 +2701,16 @@ class InMemoryHistoryProvider(HistoryProvider):
         if new_messages:
             state["messages"] = [*existing, *new_messages]
 
-    async def replace_messages(
-        self,
-        session_id: str | None,
-        transform: Callable[[Sequence[Message]], Sequence[Message]],
-        *,
-        state: dict[str, Any] | None = None,
-    ) -> None:
-        """Transform the unfiltered session history without yielding between read and write."""
-        mark_feature_used(FeatureIndex.CORE_IN_MEMORY_HISTORY_PROVIDER)
-        if state is not None:
-            state["messages"] = list(transform(tuple(state.get("messages", []))))
-
 
 @experimental(feature_id=ExperimentalFeature.FILE_HISTORY)
 class FileHistoryProvider(HistoryProvider):
-    """File-backed history provider that stores one history file per session.
+    """File-backed history provider that stores one append-only file per session.
 
     JSON Lines is the default: each message is one JSON object per line.
     Pass ``serialization_format="msgpack"`` to store length-prefixed binary
     MessagePack records instead. Both formats use :mod:`msgspec` by default.
     The custom ``dumps`` and ``loads`` constructor arguments remain available
     for JSON Lines compatibility but are deprecated.
-    Appends and atomic replacements are serialized within the process.
 
     Security posture:
         Persisted history is stored as plaintext JSONL or binary MessagePack on
@@ -3060,43 +2892,6 @@ class FileHistoryProvider(HistoryProvider):
 
         async with async_lock:
             await asyncio.to_thread(_append_messages)
-
-    async def replace_messages(
-        self,
-        session_id: str | None,
-        transform: Callable[[Sequence[Message]], Sequence[Message]],
-        *,
-        state: dict[str, Any] | None = None,
-    ) -> None:
-        """Transform the unfiltered session history and atomically replace its file."""
-        mark_feature_used(FeatureIndex.CORE_FILE_HISTORY_PROVIDER)
-        file_path = self._session_file_path(session_id)
-        is_json = self.serialization_format == "json"
-
-        def replace_history() -> None:
-            with self._session_write_lock(file_path):
-                read_messages = self._read_json_messages if is_json else self._read_msgpack_messages
-                existing = read_messages(file_path) if file_path.exists() else []
-                replacement = transform(tuple(existing))
-                temporary_path: Path | None = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=file_path.parent, prefix=".maf-history-", delete=False) as out:
-                        temporary_path = Path(out.name)
-                        record = bytearray()
-                        for message in replacement:
-                            if is_json:
-                                out.write(self._serialize_json_message(message).encode("utf-8") + b"\n")
-                            else:
-                                self._encode_msgpack_record(message, record)
-                                out.write(len(record).to_bytes(self._MSGPACK_RECORD_HEADER_BYTES, "big"))
-                                out.write(record)
-                    _replace_session_file(temporary_path, file_path)
-                finally:
-                    if temporary_path is not None:
-                        temporary_path.unlink(missing_ok=True)
-
-        async with self._session_async_write_lock(file_path):
-            await asyncio.to_thread(replace_history)
 
     def _encode_msgpack_record(self, message: Message, record: bytearray) -> None:
         """Encode ``message`` into ``record`` and reject it if the reader would refuse the record."""

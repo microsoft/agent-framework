@@ -1139,14 +1139,7 @@ Given a situation where a compaction strategy is known, the following would need
 
 #### Compaction on existing storage
 
-ADR-0016's `HistoryProvider.save_messages()` is an **append** operation — `after_run` collects new messages and appends them to storage.
-
-For in-run compaction with per-service-call persistence, the in-memory and file providers also support an
-opt-in `replace_messages()` operation. It applies a transform to the full stored history under the same
-write boundary as an append. This lets the framework insert a summary next to its source messages, update
-their exclusions, and append the new call's messages together without discarding records hidden by a load
-filter. The proposals below describe the original alternatives; the implemented operation takes a transform
-rather than an already-filtered transcript.
+ADR-0016's `HistoryProvider.save_messages()` is an **append** operation — `after_run` collects the new messages from the current invocation and appends them to storage. There is no built-in way to **replace** the full stored history with a compacted version.
 
 For compaction on existing storage (and pre-write compaction that rewrites history), we need a way to overwrite rather than append. Two options:
 

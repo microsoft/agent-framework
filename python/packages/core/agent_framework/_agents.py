@@ -2068,7 +2068,6 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             prepared_context._compacted_message_order = (  # pyright: ignore[reportPrivateUsage]
                 session_context._compacted_message_order  # pyright: ignore[reportPrivateUsage]
             )
-            prepared_context._history_roots = session_context._history_roots.copy()  # pyright: ignore[reportPrivateUsage]
             session_context.metadata[_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY] = prepared_context
 
         # Merge provider-contributed tools into chat_options
