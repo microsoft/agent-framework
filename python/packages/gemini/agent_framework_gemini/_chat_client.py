@@ -32,7 +32,7 @@ from agent_framework import (
 )
 from agent_framework._settings import SecretString
 from agent_framework._telemetry import mark_feature_used
-from agent_framework._types import _get_data_bytes  # type: ignore[reportPrivateUsage]
+from agent_framework._types import _get_data_bytes, _get_data_bytes_as_str  # type: ignore[reportPrivateUsage]
 from agent_framework.exceptions import (
     AgentFrameworkException,
     ChatClientException,
@@ -94,6 +94,19 @@ def _wrap_gemini_error(ex: Exception) -> ChatClientException:
         if isinstance(code, int) and 400 <= code < 500:
             return ChatClientInvalidRequestException(f"Invalid Gemini request: {ex}", inner_exception=ex)
     return ChatClientException(f"Gemini chat request failed: {ex}", inner_exception=ex)
+
+
+def _supports_multimodal_function_responses(model: str | None) -> bool:
+    """Return whether the configured Gemini model documents multimodal function responses."""
+    model_name = (model or "").rsplit("/", 1)[-1].casefold()
+    if not model_name.startswith("gemini-"):
+        return False
+
+    major_version = model_name.removeprefix("gemini-").split("-", 1)[0].split(".", 1)[0]
+    return major_version.isdecimal() and int(major_version) >= 3
+
+
+_GEMINI_FUNCTION_RESPONSE_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 
 # region Options & Settings
@@ -574,7 +587,7 @@ class RawGeminiChatClient(
         if not model:
             raise ValueError("Gemini model is required. Set via model parameter or GOOGLE_MODEL environment variable.")
 
-        system_instruction, contents = self._prepare_gemini_messages(messages)
+        system_instruction, contents = self._prepare_gemini_messages(messages, model=model)
         if call_instructions := options.get("instructions"):
             system_instruction = (
                 f"{call_instructions}\n{system_instruction}" if system_instruction else call_instructions
@@ -582,16 +595,20 @@ class RawGeminiChatClient(
 
         return model, contents, self._prepare_config(options, system_instruction)
 
-    def _prepare_gemini_messages(self, messages: Sequence[Message]) -> tuple[str | None, list[types.Content]]:
+    def _prepare_gemini_messages(
+        self, messages: Sequence[Message], *, model: str | None = None
+    ) -> tuple[str | None, list[types.Content]]:
         """Convert framework messages to Gemini contents and extract system instruction.
 
         Args:
             messages: The full conversation history as framework Message objects.
+            model: The resolved model for this request, or None to use the client default.
 
         Returns:
             A tuple of (system_instruction_text, contents_list). System messages are extracted
             into the instruction string; tool results are grouped into user-role content blocks.
         """
+        model = model if model is not None else self.model
         system_parts: list[str] = []
         contents: list[types.Content] = []
         # Maps call_id to function name so function_result parts can include the required name field.
@@ -612,7 +629,7 @@ class RawGeminiChatClient(
 
             if message.role == "tool":
                 for content in message.contents:
-                    part = self._convert_function_result(content, call_id_to_name)
+                    part = self._convert_function_result(content, call_id_to_name, model)
                     if part is not None:
                         pending_tool_parts.append(part)
                 continue
@@ -795,12 +812,14 @@ class RawGeminiChatClient(
         self,
         content: Content,
         call_id_to_name: dict[str, str],
+        model: str | None,
     ) -> types.Part | None:
         """Convert a function_result Content to a Gemini FunctionResponse Part.
 
         Args:
             content: The framework Content object, expected to be of type ``function_result``.
             call_id_to_name: Mapping of call IDs to function names, used to resolve the required name field.
+            model: The resolved model for the request, used to check native media support.
 
         Returns:
             A Gemini Part containing a FunctionResponse, or None if the content type is not
@@ -829,11 +848,51 @@ class RawGeminiChatClient(
             return None
 
         response = self._coerce_to_dict(content.result)
+        response_parts: list[types.FunctionResponsePart] = []
+        for item in content.items or ():
+            if item.type == "text":
+                continue
+            if item.type not in ("data", "uri"):
+                logger.warning("Skipping unsupported function-result content for Gemini")
+                continue
+            if not _supports_multimodal_function_responses(model):
+                logger.warning(
+                    "Skipping function-result media for Gemini: the configured model does not support "
+                    "multimodal function responses"
+                )
+                continue
+
+            try:
+                encoded_data = _get_data_bytes_as_str(item)
+                raw_bytes = base64.b64decode(encoded_data, validate=True) if encoded_data else None
+            except (ContentError, ValueError):
+                logger.warning("Skipping function-result media for Gemini: inline data is not valid base64")
+                continue
+            if not raw_bytes:
+                logger.warning("Skipping function-result media for Gemini: only inline data is supported")
+                continue
+
+            media_type = item.media_type or detect_media_type_from_base64(data_bytes=raw_bytes)
+            if not media_type:
+                logger.warning("Skipping function-result media for Gemini: media type could not be determined")
+                continue
+            media_type = media_type.split(";", 1)[0].strip().lower()
+            if not (media_type in _GEMINI_FUNCTION_RESPONSE_IMAGE_MIME_TYPES or media_type == "application/pdf"):
+                logger.warning(
+                    "Skipping function-result media for Gemini: only supported inline images and PDFs are supported"
+                )
+                continue
+
+            response_parts.append(
+                types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(mime_type=media_type, data=raw_bytes))
+            )
+
         return types.Part(
             function_response=types.FunctionResponse(
                 id=content.call_id,
                 name=name,
                 response=response,
+                parts=response_parts or None,
             )
         )
 
