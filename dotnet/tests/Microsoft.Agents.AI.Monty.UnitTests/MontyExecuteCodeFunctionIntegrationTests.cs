@@ -370,6 +370,26 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
     }
 
     [Fact]
+    public async Task CancellationStopsTheWorkerWhenPipeCleanupRunsFirstAsync()
+    {
+        // Arrange
+        MontyTestRuntime.Require();
+        await using var worker = new MontyProcess(
+            MontyRuntimeResolver.ResolveMontyExecutable(null), new(), NullLogger.Instance, "subprocess");
+        using var process = Process.GetProcessById(worker.Id);
+        using var cancellation = new CancellationTokenSource();
+        using var termination = new MontyProcess.TerminationRegistration(worker, cancellation.Token);
+        // Callbacks run in reverse order. Model the pipe completing and disposing its scope first.
+        using var pipeCleanup = cancellation.Token.Register(termination.Dispose);
+
+        // Act
+        await cancellation.CancelAsync();
+
+        // Assert
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
     public async Task ExecuteCode_SharesOneSleepBudgetAcrossSyncAndAsyncCallsAsync()
     {
         // Arrange

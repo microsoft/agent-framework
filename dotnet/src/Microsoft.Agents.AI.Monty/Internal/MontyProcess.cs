@@ -57,7 +57,7 @@ internal sealed class MontyProcess : IAsyncDisposable
 
         BinaryPrimitives.WriteUInt32LittleEndian(this._header, (uint)length);
         this._header[sizeof(uint)] = tag.GetValueOrDefault();
-        using var registration = this.TerminateOnCancellation(cancellationToken);
+        using var registration = new TerminationRegistration(this, cancellationToken);
         var stream = this._process.StandardInput.BaseStream;
         await stream.WriteAsync(this._header.AsMemory(0, tag.HasValue ? 5 : 4), cancellationToken).ConfigureAwait(false);
         await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
@@ -66,7 +66,7 @@ internal sealed class MontyProcess : IAsyncDisposable
 
     public async Task<byte[]> ReadAsync(CancellationToken cancellationToken)
     {
-        using var registration = this.TerminateOnCancellation(cancellationToken);
+        using var registration = new TerminationRegistration(this, cancellationToken);
         var stream = this._process.StandardOutput.BaseStream;
         await stream.ReadExactlyAsync(this._header.AsMemory(0, sizeof(uint)), cancellationToken).ConfigureAwait(false);
         uint length = BinaryPrimitives.ReadUInt32LittleEndian(this._header);
@@ -119,10 +119,6 @@ internal sealed class MontyProcess : IAsyncDisposable
         }
     }
 
-    // Some redirected pipes do not interrupt an in-progress read/write on cancellation.
-    private CancellationTokenRegistration TerminateOnCancellation(CancellationToken token) =>
-        token.UnsafeRegister(static state => ((MontyProcess)state!).Terminate(), this);
-
     private void Terminate()
     {
         try
@@ -135,6 +131,27 @@ internal sealed class MontyProcess : IAsyncDisposable
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
         {
             this._logger.ProcessCleanupFailed(this.Id, ex.GetType().Name);
+        }
+    }
+
+    // Some redirected pipes do not interrupt an in-progress read/write on cancellation.
+    internal readonly struct TerminationRegistration(MontyProcess process, CancellationToken token) : IDisposable
+    {
+        private readonly CancellationTokenRegistration _registration =
+            token.UnsafeRegister(static state => ((MontyProcess)state!).Terminate(), process);
+
+        public void Dispose()
+        {
+            if (!this._registration.Unregister())
+            {
+                // Wait for the callback if it is already running.
+                this._registration.Dispose();
+            }
+            else if (token.IsCancellationRequested)
+            {
+                // The pipe completed cancellation before our callback ran, and we just removed it.
+                process.Terminate();
+            }
         }
     }
 }
