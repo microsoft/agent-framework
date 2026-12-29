@@ -619,10 +619,12 @@ class DeclarativeWorkflowBuilder:
         # Create then branch
         then_actions = action_def.get("then", action_def.get("actions", []))
         then_entry = self._create_executors_for_actions(then_actions, builder, branch_context)
+        empty_then = isinstance(then_actions, list) and not then_actions
 
         # Create else branch
         else_actions = action_def.get("else", [])
         else_entry = self._create_executors_for_actions(else_actions, builder, branch_context) if else_actions else None
+        empty_else = isinstance(else_actions, list) and not else_actions
         else_passthrough = None
         if not else_entry:
             # No else branch - create a passthrough for continuation when condition is false
@@ -652,7 +654,10 @@ class DeclarativeWorkflowBuilder:
             builder.add_edge(
                 source=evaluator,
                 target=else_passthrough,
-                condition=lambda msg: isinstance(msg, ConditionResult) and msg.branch_index == ELSE_BRANCH_INDEX,
+                condition=lambda msg: (
+                    isinstance(msg, ConditionResult)
+                    and (msg.branch_index == ELSE_BRANCH_INDEX or (empty_then and empty_else and msg.branch_index == 0))
+                ),
             )
 
         # Get branch exit executors for later wiring to successor
