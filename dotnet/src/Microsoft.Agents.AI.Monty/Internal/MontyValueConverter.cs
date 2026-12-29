@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
+using Google.Protobuf;
 using Microsoft.Extensions.AI;
 using Monty.V1;
 
@@ -193,6 +194,13 @@ internal static class MontyValueConverter
                 if (value.TryGetInt64(out long integer))
                 {
                     node.Int = integer;
+                }
+                else if (value.TryGetUInt64(out ulong unsigned))
+                {
+                    node.Bigint = new BigInt
+                    {
+                        Magnitude = ByteString.CopyFrom(new BigInteger(unsigned).ToByteArray(isUnsigned: true, isBigEndian: true)),
+                    };
                 }
                 else if (value.TryGetDouble(out double number) && double.IsFinite(number))
                 {

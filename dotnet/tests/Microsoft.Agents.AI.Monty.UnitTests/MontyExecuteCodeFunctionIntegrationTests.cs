@@ -74,6 +74,24 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
     }
 
     [Fact]
+    public async Task ExecuteCode_PreservesUnsignedToolResultsAboveInt64Async()
+    {
+        // Arrange
+        MontyTestRuntime.Require();
+        var function = CreateFunction(AIFunctionFactory.Create(
+            () => new[] { (ulong)long.MaxValue + 1, ulong.MaxValue }, name: "read_ids"));
+
+        // Act
+        var result = await RunAsync(function, """
+            first, last = await read_ids()
+            print(first, last, last - first)
+            """);
+
+        // Assert
+        Assert.Equal("9223372036854775808 18446744073709551615 9223372036854775807", GetResultText(result).Trim());
+    }
+
+    [Fact]
     public async Task ExecuteCode_InvokesHostToolsConcurrentlyAsync()
     {
         // Arrange
@@ -698,6 +716,43 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
         // Assert
         Assert.Equal("/data/a", Assert.Single(result.OfType<DataContent>()).AdditionalProperties!["path"]);
         Assert.Single(result.OfType<TextContent>(), item => item.Text.Contains("[files omitted:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ExecuteCode_EmptyAppendsCaptureOnlyNewlyCreatedFilesAsync()
+    {
+        // Arrange
+        MontyTestRuntime.RequireHostMount();
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            File.WriteAllText(Path.Combine(root.FullName, "existing"), "original");
+            var function = new MontyExecuteCodeFunction(new() { WorkspaceRoot = root.FullName });
+
+            // Act
+            var result = await RunAsync(function, """
+                from pathlib import Path
+                open("existing", "a").write("")
+                open("existing", "ab").write(b"")
+                text = open("text", "a")
+                binary = open("binary", "ab")
+                Path("text").unlink()
+                Path("binary").unlink()
+                text.write("")
+                binary.write(b"")
+                """);
+
+            // Assert
+            var files = result.OfType<DataContent>().ToDictionary(
+                file => Assert.IsType<string>(file.AdditionalProperties!["path"]), StringComparer.Ordinal);
+            Assert.Equal(2, files.Count);
+            Assert.True(files["/input/text"].Data.IsEmpty);
+            Assert.True(files["/input/binary"].Data.IsEmpty);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
     }
 
     [Fact]

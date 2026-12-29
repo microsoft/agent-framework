@@ -373,17 +373,21 @@ fn pending_change(
     if !find_mount(&path, mounts).is_some_and(|mount| mount.capture_writes) {
         return Ok(None);
     }
+    // Even an empty append creates the file if it disappeared after open.
+    let mut exists = || predicate(table, Op::Exists(raw.into()));
     Ok(match call {
         Op::WriteText(_) | Op::WriteBytes(_) | Op::CreateExclusive(_) => {
             Some(Change::Write(path.into_owned()))
         }
-        Op::AppendText(a) if !a.data.is_empty() => Some(Change::Write(path.into_owned())),
-        Op::AppendBytes(a) if !a.data.is_empty() => Some(Change::Write(path.into_owned())),
-        Op::WriteBytesAt(a) if !a.data.is_empty() => Some(Change::Write(path.into_owned())),
-        Op::Open(a) if a.mode.truncate() => Some(Change::Write(path.into_owned())),
-        Op::Open(a) if a.mode.is_append() && !predicate(table, Op::Exists(a.path.clone()))? => {
+        Op::AppendText(a) if !a.data.is_empty() || !exists()? => {
             Some(Change::Write(path.into_owned()))
         }
+        Op::AppendBytes(a) if !a.data.is_empty() || !exists()? => {
+            Some(Change::Write(path.into_owned()))
+        }
+        Op::WriteBytesAt(a) if !a.data.is_empty() => Some(Change::Write(path.into_owned())),
+        Op::Open(a) if a.mode.truncate() => Some(Change::Write(path.into_owned())),
+        Op::Open(a) if a.mode.is_append() && !exists()? => Some(Change::Write(path.into_owned())),
         Op::Unlink(_) => Some(Change::Remove(path.into_owned())),
         Op::Rename(a) => {
             let dst = normalize_virtual_path(&a.dst);
