@@ -765,10 +765,15 @@ async def test_pydantic_vector_decode_preserves_nested_dataclass_validation_conf
     record = Record(id="one", metadata=_NestedValidationConfigDataclass(display_name="Shown"))
 
     keys = await collection.upsert([record], generate_vectors=False)
-    restored = await collection.get(keys)
+    expected = [("one", "Shown")]
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.metadata.display_name) for item in restored]
+    except ValidationError as error:
+        actual = f"{type(error).__name__}: {error}"
 
     assert keys == ["one"]
-    assert restored[0].metadata.display_name == "Shown"
+    assert actual == expected, f"Expected nested dataclass values {expected!r}, got {actual!r}"
 
 
 def test_pydantic_non_alias_key_normalization_keeps_existing_decoder_behavior() -> None:
@@ -834,10 +839,15 @@ async def test_pydantic_alias_choices_preserve_key_after_legacy_input_normalizat
     record = AliasChoicesRecord.model_validate({"legacy_id": "one", "text": "sample"})
 
     keys = await collection.upsert([record], generate_vectors=False)
-    restored = await collection.get(keys)
+    expected = [("key-one", "sample")]
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
 
     assert keys == ["key-one"]
-    assert [(item.id, item.text) for item in restored] == [("key-one", "sample")]
+    assert actual == expected, f"Expected normalized records {expected!r}, got {actual!r}"
 
 
 async def test_pydantic_alias_choices_preserve_key_with_normalized_alternate_choice() -> None:
