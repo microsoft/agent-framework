@@ -15,6 +15,7 @@ import pytest
 from agent_framework._types import (
     AgentResponseUpdate,
     Content,
+    UsageDetails,
 )
 
 # Import real workflow event classes - NOT mocks!
@@ -448,6 +449,29 @@ async def test_usage_accumulation_is_isolated_between_requests(mapper: MessageMa
     for request, usage in updates:
         update = create_test_agent_update([usage])
         assert await mapper.convert_event(update, request) == []
+
+    first_response = await mapper.aggregate_to_response([], first_request)
+    second_response = await mapper.aggregate_to_response([], second_request)
+
+    assert first_response.usage is not None
+    assert first_response.usage.total_tokens == 25
+    assert second_response.usage is not None
+    assert second_response.usage.total_tokens == 7
+
+
+async def test_usage_replacement_snapshots_are_detached_from_producer_data(mapper: MessageMapper) -> None:
+    """Reusing a producer-owned usage mapping cannot mutate an earlier request's snapshot."""
+    first_request = AgentFrameworkRequest(metadata={"entity_id": "first"}, input="first", stream=True)
+    second_request = AgentFrameworkRequest(metadata={"entity_id": "second"}, input="second", stream=True)
+    usage_details: UsageDetails = {"input_token_count": 25, "output_token_count": 0, "total_token_count": 25}
+
+    first_update = create_test_agent_update([Content.from_usage(usage_details, merge_mode="replace")])
+    assert await mapper.convert_event(first_update, first_request) == []
+
+    usage_details["input_token_count"] = 7
+    usage_details["total_token_count"] = 7
+    second_update = create_test_agent_update([Content.from_usage(usage_details, merge_mode="replace")])
+    assert await mapper.convert_event(second_update, second_request) == []
 
     first_response = await mapper.aggregate_to_response([], first_request)
     second_response = await mapper.aggregate_to_response([], second_request)
