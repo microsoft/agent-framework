@@ -1819,8 +1819,6 @@ class _PerCallCompactionView:
     def __call__(
         self, messages: Sequence[Message], strategy: CompactionStrategy, tokenizer: TokenizerProtocol | None
     ) -> list[Message]:
-        from ._compaction import GROUP_ANNOTATION_KEY
-
         keys: list[tuple[str | None, Any]] = []
         for message in messages:
             detached = copy.copy(message)
@@ -1851,10 +1849,10 @@ class _PerCallCompactionView:
         working = list(self._messages) if reuse else []
         for message in messages[prior_count if reuse else 0 :]:
             detached = copy.copy(message)
-            detached.additional_properties = dict(message.additional_properties)
-            annotation = detached.additional_properties.get(GROUP_ANNOTATION_KEY)
-            if isinstance(annotation, dict):
-                detached.additional_properties[GROUP_ANNOTATION_KEY] = dict(cast(dict[str, Any], annotation))
+            detached.additional_properties = copy.deepcopy(message.additional_properties)
+            detached.contents = [copy.copy(content) for content in message.contents]
+            for content in detached.contents:
+                content.additional_properties = copy.deepcopy(content.additional_properties)
             if detached.message_id is None:
                 detached.message_id = uuid.uuid4().hex
             working.append(detached)

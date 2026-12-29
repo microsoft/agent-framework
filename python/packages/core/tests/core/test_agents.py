@@ -5442,6 +5442,46 @@ async def test_psc_reuses_compaction_without_appending_summaries(stream: bool) -
 
 
 @_psc_stream_params
+async def test_psc_agent_trigger_does_not_mutate_appended_history(stream: bool) -> None:
+    """Keep consumed trigger metadata private across subsequent calls."""
+    strategy = AgentTriggeredCompactionStrategy(
+        TruncationStrategy(max_n=2, compact_to=2, preserve_first_user_group=True)
+    )
+
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        return "result"
+
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(
+        provider=provider,
+        script=[("call", "compact", strategy.tool.name, "{}"), ("call", "lookup", "lookup", "{}"), ("text", "done")],
+    )
+    agent = Agent(
+        client=client,
+        tools=[strategy.tool, lookup],
+        compaction_strategy=strategy,
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    await provider.save_messages(
+        session.session_id,
+        [Message("user", ["original task"]), Message("assistant", ["obsolete planning detail"])],
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=stream) == "done"
+    trigger = next(
+        content
+        for message in provider.stored_messages
+        for content in message.contents
+        if content.type == "function_call" and content.call_id == "compact"
+    )
+    assert "_agent_compaction_trigger_consumed" not in trigger.additional_properties
+    assert "obsolete planning detail" not in [message.text for message in client.received_messages[-1]]
+
+
+@_psc_stream_params
 async def test_psc_flag_on_store_false_persists_after_each_service_call(stream: bool) -> None:
     """Mode A (flag on, service does not store): function-call turn is persisted before the final call."""
     provider = _PscSpyHistoryProvider()
