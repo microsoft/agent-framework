@@ -39,6 +39,7 @@ from agent_framework.exceptions import (
     ChatClientInvalidAuthException,
     ChatClientInvalidRequestException,
     ChatClientInvalidResponseException,
+    ResponseInvalidatedException,
 )
 from agent_framework.observability import ChatTelemetryLayer
 from mistralai.client import Mistral
@@ -198,6 +199,16 @@ _FINISH_REASON_MAP: dict[str, FinishReasonLiteral] = {
     "model_length": "length",
     "tool_calls": "tool_calls",
 }
+
+
+# Mistral reports ``error`` when generation stopped because of an error, so its tool calls are not reliable.
+_ERROR_INVALIDATION_MESSAGE = (
+    "Mistral invalidated partial response output with finish reason 'error'; local function calls must not execute."
+)
+
+
+def _has_local_function_call(contents: Sequence[Content]) -> bool:
+    return any(content.type == "function_call" and not content.informational_only for content in contents)
 
 
 def _map_finish_reason(reason: Any) -> FinishReason | None:
@@ -452,10 +463,16 @@ class RawMistralChatClient(
                 mark_feature_used(FeatureIndex.MISTRAL)
                 request.setdefault("http_headers", {"User-Agent": get_user_agent()})
                 tool_calls = _StreamedToolCalls()
+                local_call_exposed = False
                 try:
                     async with await self.client.chat.stream_async(**request) as response:
                         async for event in response:
-                            yield self._parse_chunk(event.data, tool_calls)
+                            update = self._parse_chunk(event.data, tool_calls)
+                            if _has_local_function_call(update.contents):
+                                local_call_exposed = True
+                            if local_call_exposed and update.finish_reason == "error":
+                                raise ResponseInvalidatedException(_ERROR_INVALIDATION_MESSAGE)
+                            yield update
                     if remaining := tool_calls.flush_all():
                         yield ChatResponseUpdate(contents=remaining, role="assistant")
                 except MistralError as ex:
@@ -801,6 +818,8 @@ class RawMistralChatClient(
         choice = response.choices[0] if response.choices else None
         contents = self._parse_message_contents(choice.message) if choice and choice.message else []
         finish_reason = _map_finish_reason(choice.finish_reason) if choice else None
+        if finish_reason == "error" and _has_local_function_call(contents):
+            raise ResponseInvalidatedException(_ERROR_INVALIDATION_MESSAGE)
         return ChatResponse(
             response_id=response.id,
             messages=[Message(role="assistant", contents=contents, raw_representation=choice)],
