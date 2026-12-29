@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import secrets
 import sys
 import tempfile
 from collections.abc import AsyncGenerator
@@ -610,6 +611,67 @@ def _server_with_mock_agent(**kwargs) -> DevServer:
     server = DevServer(**kwargs)
     server.set_pending_entities([MockAgent(id="mock", name="Mock", response_text="hi")])
     return server
+
+
+@pytest.mark.parametrize("configured_token_source", ["argument", "environment"])
+def test_non_ascii_configured_auth_token_fails_early_without_disclosing_secret(
+    configured_token_source: str, monkeypatch: pytest.MonkeyPatch
+):
+    """Configured bearer tokens must stay ASCII and errors must not reveal their value."""
+    secret = "local-sécret"
+    monkeypatch.delenv("DEVUI_AUTH_TOKEN", raising=False)
+    if configured_token_source == "environment":
+        monkeypatch.setenv("DEVUI_AUTH_TOKEN", secret)
+
+    with pytest.raises(ValueError, match="ASCII") as error:
+        if configured_token_source == "argument":
+            DevServer(auth_token=secret)
+        else:
+            DevServer()
+
+    assert secret not in str(error.value)
+
+
+@pytest.mark.parametrize("presented_token", [b"s\xc3\xa9cret", b"s\xc3\xabcret"])
+def test_non_ascii_presented_auth_token_returns_401(presented_token: bytes):
+    """Unsupported bearer credentials are rejected normally instead of raising from compare_digest."""
+    app = _server_with_mock_agent(auth_token="s3cret").get_app()
+
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        response = client.get("/v1/entities", headers={"Authorization": b"Bearer " + presented_token})
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_token"
+
+
+def test_wrong_ascii_auth_token_returns_401():
+    """Wrong ASCII credentials retain the existing invalid-token response."""
+    app = _server_with_mock_agent(auth_token="s3cret").get_app()
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/v1/entities", headers={"Authorization": "Bearer wrong"})
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_token"
+
+
+def test_ascii_auth_token_still_uses_constant_time_comparison(monkeypatch: pytest.MonkeyPatch):
+    """Supported ASCII credentials continue through secrets.compare_digest."""
+    original_compare_digest = secrets.compare_digest
+    compared: list[tuple[str | bytes, str | bytes]] = []
+
+    def compare_digest(left: str | bytes, right: str | bytes) -> bool:
+        compared.append((left, right))
+        return original_compare_digest(left, right)
+
+    monkeypatch.setattr("agent_framework_devui._server.secrets.compare_digest", compare_digest)
+    app = _server_with_mock_agent(auth_token="s3cret").get_app()
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/v1/entities", headers={"Authorization": "Bearer s3cret"})
+
+    assert response.status_code == 200
+    assert compared == [("s3cret", "s3cret")]
 
 
 def test_streaming_response_does_not_hardcode_acao_header():
