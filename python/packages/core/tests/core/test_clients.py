@@ -720,7 +720,7 @@ async def test_secure_agent_reuses_live_compaction_summaries(
 
     assert response.messages[-1].text == "Done"
     assert executed == ["Paris"]
-    first, second = [call.kwargs["messages"] for call in model.call_args_list]
+    first, second = (call.kwargs["messages"] for call in model.call_args_list)
     first_summary = next(message for message in first if _is_tool_result_summary(message))
     assert any(message.text == first_summary.text for message in second)
 
