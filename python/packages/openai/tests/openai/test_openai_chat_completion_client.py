@@ -1985,6 +1985,29 @@ def test_prepare_user_message_mixed_content_preserves_order(
     ]
 
 
+def test_prepare_user_message_with_audio_keeps_parts_separate(
+    openai_unit_test_env: dict[str, str],
+) -> None:
+    """Supported audio keeps a mixed user turn on the per-content serialization path."""
+    client = OpenAIChatCompletionClient()
+    # A mono 8-bit PCM WAV with eight silent samples.
+    wav_base64 = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQgAAACAgICAgICAgA=="
+    message = Message(
+        role="user",
+        contents=[
+            Content.from_text("Describe these inputs"),
+            Content.from_uri(uri="https://example.com/image.png", media_type="image/png"),
+            Content.from_uri(uri=f"data:audio/wav;base64,{wav_base64}", media_type="audio/wav"),
+        ],
+    )
+
+    assert client._prepare_message_for_openai(message) == [
+        {"role": "user", "content": "Describe these inputs"},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]},
+        {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": wav_base64, "format": "wav"}}]},
+    ]
+
+
 def test_prepare_user_message_text_only_parts_keep_existing_shape(
     openai_unit_test_env: dict[str, str],
 ) -> None:
