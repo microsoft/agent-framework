@@ -26,6 +26,9 @@ from agent_framework.security import (
     LabelTrackingFunctionMiddleware,
     PolicyEnforcementFunctionMiddleware,
 )
+from local_shell_test_helpers import (  # type: ignore[import-not-found]  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]  # ty: ignore[import-not-found]
+    SimulatedWindowsPowerShell,
+)
 
 from agent_framework_tools._feature_usage import FeatureIndex
 from agent_framework_tools.shell import LocalShellTool, ShellCommandError, ShellDecision, ShellPolicy, ShellResult
@@ -1105,52 +1108,13 @@ async def test_persistent_queued_command_restarts_after_session_recovery(failure
 async def test_windows_powershell_timeout_or_overflow_uses_hard_cleanup_and_recovers(
     command: str, timeout: float, timed_out: bool
 ) -> None:
-    from agent_framework_tools.shell import _session
-    from agent_framework_tools.shell._session import ShellSession
-
-    class SimulatedWindowsPowerShell(ShellSession):
-        async def start(self) -> None:
-            is_pwsh = self._is_pwsh
-            self._is_pwsh = False
-            try:
-                await super().start()
-            finally:
-                self._is_pwsh = is_pwsh
-
-        def _build_script(self, command: str, sentinel: str) -> str:
-            if command == "hang":
-                return "printf 'before-timeout\\n'; while :; do sleep 0.05; done\n"
-            if command == "overflow":
-                return "printf 'before-timeout\\n'; while :; do printf tick; done\n"
-            is_pwsh = self._is_pwsh
-            self._is_pwsh = False
-            try:
-                return super()._build_script(command, sentinel)
-            finally:
-                self._is_pwsh = is_pwsh
-
-        async def _interrupt_current_command(self) -> None:
-            raise AssertionError("Windows PowerShell timeouts must not send CTRL_BREAK_EVENT")
-
-        async def _run_locked(
-            self,
-            command: str,
-            *,
-            timeout: float | None,
-            max_stdout_bytes: int | None = None,
-            drain_stderr: bool = True,
-        ) -> ShellResult:
-            windows = patch.object(_session, "sys", SimpleNamespace(platform="win32"))
-            with windows if command in {"hang", "overflow"} else nullcontext():
-                return await super()._run_locked(
-                    command, timeout=timeout, max_stdout_bytes=max_stdout_bytes, drain_stderr=drain_stderr
-                )
-
     async with SimulatedWindowsPowerShell(["/bin/sh"], max_stdout_bytes=256) as session:
         original_process = session._proc
         assert original_process is not None
         session._is_pwsh = True
         started = time.monotonic()
+        first: ShellResult | BaseException
+        recovered: ShellResult | BaseException
         first, recovered = await asyncio.gather(
             session.run(command, timeout=timeout),
             session.run("printf recovered", timeout=10.0),
@@ -1194,10 +1158,14 @@ async def test_persistent_powershell_timeout_preserves_output_and_recovers(
     )
     async with LocalShellTool(
         mode="persistent",
-        shell=[shell_path],
+        shell=[shell_path, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
         approval_mode="never_require",
         acknowledge_unsafe=True,
     ) as tool:
+        readiness = await tool.run("[Console]::WriteLine('ready')", timeout=10.0)
+        assert readiness.exit_code == 0
+        assert readiness.stdout.strip() == "ready"
+
         session = tool._session
         assert session is not None
         original_process = session._proc
