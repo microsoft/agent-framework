@@ -39,7 +39,7 @@ from typing import (
 
 import msgspec
 from pydantic import AliasChoices, AliasPath, BaseModel, TypeAdapter
-from pydantic.errors import PydanticSchemaGenerationError
+from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
 from typing_extensions import TypedDict, TypeVar
 
 from ._clients import SupportsGetEmbeddings
@@ -593,21 +593,36 @@ def _default_vector_model_decoder(
             validate_by_name = record_type.model_config.get("populate_by_name")
         if validate_by_name is None:
             validate_by_name = not validate_by_alias
-        key_annotation = model_fields[key_name].annotation if key_name is not None else None
-        try:
-            key_adapter = (
-                TypeAdapter(key_annotation if key_annotation is not None else Any) if key_name is not None else None
-            )
-        except PydanticSchemaGenerationError:
-            # Some arbitrary Pydantic key types rely on model-level configuration that
-            # TypeAdapter cannot reproduce. Keep those models usable without the
-            # optional stored-key normalization check.
-            key_adapter = None
+
+        def contains_model(annotation: Any) -> bool:
+            if get_origin(annotation) is Annotated:
+                return contains_model(get_args(annotation)[0])
+            try:
+                if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+                    return True
+            except TypeError:
+                pass
+            return any(contains_model(argument) for argument in get_args(annotation))
+
+        has_nested_model = any(contains_model(field.annotation) for field in model_fields.values())
         try:
             model_validate_parameters: Mapping[str, Parameter] = signature(record_type.model_validate).parameters
         except (TypeError, ValueError):
             model_validate_parameters = {}
         supports_validation_flags = {"by_alias", "by_name"}.issubset(model_validate_parameters)
+        can_apply_validation_flags = supports_validation_flags and not has_nested_model
+
+        key_field = model_fields[key_name] if key_name in fields_with_alias_choices else None
+        try:
+            key_adapter = (
+                TypeAdapter(key_field.rebuild_annotation(), config=record_type.model_config)
+                if key_field is not None
+                else None
+            )
+        except (PydanticSchemaGenerationError, PydanticUserError):
+            # Keep models usable when the optional adapter cannot reproduce the field's
+            # effective validation configuration.
+            key_adapter = None
 
         def accepts_field_name(name: str) -> bool:
             if validate_by_name:
@@ -625,51 +640,52 @@ def _default_vector_model_decoder(
             return field.alias is None or field.alias == name
 
         alias_owners: dict[str, set[str]] = {}
-        if validate_by_alias:
-            for name, field in model_fields.items():
-                validation_alias = field.validation_alias
-                if isinstance(validation_alias, str):
-                    aliases = (validation_alias,)
-                elif isinstance(validation_alias, AliasChoices):
-                    aliases = tuple(alias for alias in validation_alias.choices if isinstance(alias, str))
-                    aliases += tuple(
-                        alias.path[0]
-                        for alias in validation_alias.choices
-                        if isinstance(alias, AliasPath) and len(alias.path) == 1 and isinstance(alias.path[0], str)
-                    )
-                elif isinstance(validation_alias, AliasPath):
-                    aliases = (
-                        (validation_alias.path[0],)
-                        if len(validation_alias.path) == 1 and isinstance(validation_alias.path[0], str)
-                        else ()
-                    )
-                elif isinstance(field.alias, str):
-                    aliases = (field.alias,)
-                else:
-                    aliases = ()
+        for name, field in model_fields.items():
+            validation_alias = field.validation_alias
+            if can_apply_validation_flags and not validate_by_alias:
+                aliases = ()
+            elif isinstance(validation_alias, str):
+                aliases = (validation_alias,)
+            elif isinstance(validation_alias, AliasChoices):
+                aliases = tuple(alias for alias in validation_alias.choices if isinstance(alias, str))
+                aliases += tuple(
+                    alias.path[0]
+                    for alias in validation_alias.choices
+                    if isinstance(alias, AliasPath) and len(alias.path) == 1 and isinstance(alias.path[0], str)
+                )
+            elif isinstance(validation_alias, AliasPath):
+                aliases = (
+                    (validation_alias.path[0],)
+                    if len(validation_alias.path) == 1 and isinstance(validation_alias.path[0], str)
+                    else ()
+                )
+            elif isinstance(field.alias, str):
+                aliases = (field.alias,)
+            else:
+                aliases = ()
 
-                for alias in aliases:
-                    other_fields = alias_owners.get(alias, set()) - {name}
-                    if fields_with_alias_choices and (
-                        alias != name
-                        and alias in model_fields
-                        and (name in fields_with_alias_choices or alias in fields_with_alias_choices)
-                        and accepts_field_name(alias)
-                    ):
-                        raise ValueError(
-                            f"Pydantic vector model {record_type.__name__!r} has ambiguous validation aliases "
-                            f"between fields {name!r} and {alias!r}."
-                        )
-                    if (
-                        fields_with_alias_choices
-                        and other_fields
-                        and (name in fields_with_alias_choices or other_fields & fields_with_alias_choices)
-                    ):
-                        raise ValueError(
-                            f"Pydantic vector model {record_type.__name__!r} has ambiguous validation alias "
-                            f"{alias!r} for fields {', '.join(sorted(other_fields | {name}))}."
-                        )
-                    alias_owners.setdefault(alias, set()).add(name)
+            for alias in aliases:
+                other_fields = alias_owners.get(alias, set()) - {name}
+                if fields_with_alias_choices and (
+                    alias != name
+                    and alias in model_fields
+                    and (name in fields_with_alias_choices or alias in fields_with_alias_choices)
+                    and accepts_field_name(alias)
+                ):
+                    raise ValueError(
+                        f"Pydantic vector model {record_type.__name__!r} has ambiguous validation aliases "
+                        f"between fields {name!r} and {alias!r}."
+                    )
+                if (
+                    fields_with_alias_choices
+                    and other_fields
+                    and (name in fields_with_alias_choices or other_fields & fields_with_alias_choices)
+                ):
+                    raise ValueError(
+                        f"Pydantic vector model {record_type.__name__!r} has ambiguous validation alias "
+                        f"{alias!r} for fields {', '.join(sorted(other_fields | {name}))}."
+                    )
+                alias_owners.setdefault(alias, set()).add(name)
 
         def validation_name(name: str) -> str:
             field = model_fields[name]
@@ -725,13 +741,11 @@ def _default_vector_model_decoder(
 
         def decode_pydantic(value: Mapping[str, Any]) -> Any:
             validation_value = {validation_name(name): value[name] for name in model_fields if name in value}
-            if supports_validation_flags:
-                restored = record_type.model_validate(
+            if can_apply_validation_flags:
+                return record_type.model_validate(
                     validation_value, by_alias=validate_by_alias, by_name=validate_by_name
                 )
-            else:
-                restored = record_type.model_validate(validation_value)
-            return restored
+            return record_type.model_validate(validation_value)
 
         return decode_pydantic, key_adapter.validate_python if key_adapter is not None else None
     if is_dataclass(record_type) or issubclass(record_type, msgspec.Struct):
@@ -1312,8 +1326,9 @@ class _VectorStoreRecordHandler(Generic[KeyT, ModelT]):
         key_validator = self._model_registration.key_validator
         key_name = self.definition.key_name
         if key_validator is not None and key_name in logical_record:
-            stored_key = key_validator(logical_record[key_name])
-            if getattr(restored, key_name) != stored_key:
+            stored_key = logical_record[key_name]
+            restored_key = getattr(restored, key_name)
+            if restored_key != stored_key and restored_key != key_validator(stored_key):
                 raise ValueError(
                     f"Pydantic vector decoder for {self.record_type.__name__!r} changed the stored key field "
                     f"{key_name!r} during validation; supply a custom decoder for models that normalize key values."

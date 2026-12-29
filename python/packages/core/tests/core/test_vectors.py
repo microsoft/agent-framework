@@ -9,6 +9,7 @@ from collections.abc import AsyncIterable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, dataclass, field
 from decimal import Decimal
+from enum import Enum
 from typing import Annotated, Any, ClassVar, Literal, TypeVar, cast
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -84,6 +85,15 @@ with warnings.catch_warnings():
         text: Annotated[str, VectorStoreField("data", storage_name="body", is_full_text_indexed=True)]
         vector: RecordVector = None
         category: str = "general"
+
+
+class _NestedValidationConfigModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    display_name: str = PydanticField(alias="displayName")
+
+
+class _AliasEnumKey(Enum):
+    ONE = "one"
 
 
 class MockEmbeddingClient(BaseEmbeddingClient):
@@ -721,6 +731,42 @@ async def test_pydantic_aliases_round_trip_by_field_name() -> None:
     assert restored.id == "one"
 
 
+async def test_pydantic_vector_decode_preserves_nested_model_validation_config() -> None:
+    @vectorstoremodel(collection_name="nested_validation_config")
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+        metadata: Annotated[_NestedValidationConfigModel, VectorStoreField("data")]
+
+    collection = InMemoryCollection(Record)
+    await collection.ensure_collection_exists()
+    record = Record(id="one", metadata=_NestedValidationConfigModel(display_name="Shown"))
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert restored[0].metadata.display_name == "Shown"
+
+
+def test_pydantic_non_alias_key_normalization_keeps_existing_decoder_behavior() -> None:
+    @vectorstoremodel
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+
+        @model_validator(mode="before")
+        @classmethod
+        def normalize_key(cls, value: Any) -> Any:
+            if isinstance(value, dict) and isinstance(value.get("id"), str):
+                value = dict(value)
+                value["id"] = value["id"].strip().lower()
+            return value
+
+    handler = VectorStoreRecordHandler(Record)
+    restored = handler.deserialize({"id": " ONE "})
+
+    assert restored.id == "one"
+
+
 @pytest.mark.parametrize(("input_alias", "key"), [("record_id", "one"), ("document_id", "two")])
 async def test_pydantic_alias_choices_preserve_keys_through_upsert_and_get(input_alias: str, key: str) -> None:
     @vectorstoremodel(collection_name="alias_choices")
@@ -856,13 +902,38 @@ def test_pydantic_integer_key_accepts_text_store_string_representation() -> None
     assert restored == IntegerRecord(id=1, text="integer")
 
 
-def test_pydantic_arbitrary_key_type_registers_without_type_adapter() -> None:
+async def test_pydantic_enum_key_preserves_effective_model_config() -> None:
+    @vectorstoremodel(collection_name="pydantic_enum_key_config")
+    class EnumRecord(BaseModel):
+        model_config = ConfigDict(use_enum_values=True)
+        id: Annotated[_AliasEnumKey, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(EnumRecord)
+    await collection.ensure_collection_exists()
+    record = EnumRecord.model_validate({"legacy_id": _AliasEnumKey.ONE, "text": "enum"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+    restored_native_key = collection.deserialize({"id": _AliasEnumKey.ONE, "text": "enum"})
+
+    assert keys == ["one"]
+    assert restored[0].id == "one"
+    assert restored_native_key is not None
+    assert restored_native_key.id == "one"
+
+
+def test_pydantic_arbitrary_key_type_registers_with_model_configuration() -> None:
     class CustomKey:
         pass
 
     class ArbitraryKeyRecord(BaseModel):
         model_config = ConfigDict(arbitrary_types_allowed=True)
-        id: Annotated[CustomKey, VectorStoreField("key")]
+        id: Annotated[CustomKey, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "id")
+        )
 
     register_vectorstoremodel(
         ArbitraryKeyRecord,
@@ -873,7 +944,10 @@ def test_pydantic_arbitrary_key_type_registers_without_type_adapter() -> None:
 async def test_pydantic_upsert_tool_accepts_normalized_key_input() -> None:
     @vectorstoremodel(collection_name="pydantic_upsert_tool_normalized_key")
     class NormalizedRecord(BaseModel):
-        id: Annotated[str, VectorStoreField("key")]
+        model_config = ConfigDict(populate_by_name=True)
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "id")
+        )
         text: Annotated[str, VectorStoreField("data")]
 
         @model_validator(mode="before")
