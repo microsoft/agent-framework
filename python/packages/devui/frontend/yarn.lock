@@ -382,19 +382,19 @@
   dependencies:
     "@radix-ui/react-primitive" "2.2.4"
 
-"@radix-ui/react-checkbox@^1.4.4":
-  version "1.4.4"
-  resolved "https://registry.yarnpkg.com/@radix-ui/react-checkbox/-/react-checkbox-1.4.4.tgz#ae21f47d3c4497231790b047ad0752cb4c230400"
-  integrity sha512-ag1tPzdksOkmsmcCrR1Id8n+8eU59GzSguLT9WjT8DEobgCI5t2f3RS8rsZ4buQnRXRx2+Jttgwc+9uf0rlwXQ==
+"@radix-ui/react-checkbox@^1.4.6":
+  version "1.4.6"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-checkbox/-/react-checkbox-1.4.6.tgz#668c08121693770d34a1402b9eeb8027c0f4b1b0"
+  integrity sha512-MwS4x/8INXsamsEZ9wTf2N/eGGi8hctgXm0e1CuJOqSHwHFvBv/ddAGihK3FH4yEsqPyYwARs9e/z3Fho+jF6g==
   dependencies:
     "@radix-ui/react-compose-refs" "1.1.7"
     "@radix-ui/react-context" "1.3.2"
-    "@radix-ui/react-presence" "1.1.13"
-    "@radix-ui/react-primitive" "2.2.3"
-    "@radix-ui/react-use-controllable-state" "1.3.3"
+    "@radix-ui/react-presence" "1.1.15"
+    "@radix-ui/react-primitive" "2.2.4"
+    "@radix-ui/react-use-controllable-state" "1.3.4"
     "@radix-ui/react-use-is-hydrated" "0.1.5"
-    "@radix-ui/react-use-size" "1.1.7"
-    "@radix-ui/utils" "0.0.5"
+    "@radix-ui/react-use-size" "1.1.8"
+    "@radix-ui/utils" "0.0.6"
 
 "@radix-ui/react-collection@1.2.0":
   version "1.2.0"
@@ -658,13 +658,6 @@
   integrity sha512-Z7/atlkab36Z8hm+V8zYc79r0W+tiOB1o0tun1By94JyadkekLQmtEAnBSP9XKXBNQsStoStS4+gX10JpS5akA==
   dependencies:
     "@radix-ui/react-use-layout-effect" "1.1.4"
-
-"@radix-ui/react-presence@1.1.13":
-  version "1.1.13"
-  resolved "https://registry.yarnpkg.com/@radix-ui/react-presence/-/react-presence-1.1.13.tgz#cf08996ef5ef0a789214a6e526c5a32ce87edc97"
-  integrity sha512-+a0yHItzfR+mFM/N1G1LYyEXajSVL2g7tRXkhsITErBOQlvy+ggor3bT7NEBywnXtPTI23ifPmrpvzavV2BAxg==
-  dependencies:
-    "@radix-ui/react-use-layout-effect" "1.1.6"
 
 "@radix-ui/react-presence@1.1.14":
   version "1.1.14"
@@ -939,13 +932,6 @@
   integrity sha512-V1McDQkMGzgivwqdu7u96APs7oi0Jvj9LTzgq3WWrDZqxWdAqU9yZnZQqk5OizGFR8badUQwZsrlao7MOlWYOA==
   dependencies:
     "@radix-ui/react-use-layout-effect" "1.1.4"
-
-"@radix-ui/react-use-size@1.1.7":
-  version "1.1.7"
-  resolved "https://registry.yarnpkg.com/@radix-ui/react-use-size/-/react-use-size-1.1.7.tgz#fd07f60605ff34fb07159f65e6ad9a42fc03bf2d"
-  integrity sha512-SVU8lpdEaNRFgItlPb+/jP5EJ9+bFGGlntsHEPipVa2eDWX2am1SFBBJz0gC6ICEApimGOwdgQAPNngPae9/KA==
-  dependencies:
-    "@radix-ui/react-use-layout-effect" "1.1.6"
 
 "@radix-ui/react-use-size@1.1.8":
   version "1.1.8"
