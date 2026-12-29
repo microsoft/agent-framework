@@ -98,6 +98,11 @@ class _NestedValidationConfigDataclass:
     display_name: str = PydanticField(alias="displayName")
 
 
+@dataclass
+class _NestedValidationConfigWrapper:
+    inner: _NestedValidationConfigModel
+
+
 class _AliasEnumKey(Enum):
     ONE = "one"
 
@@ -774,6 +779,31 @@ async def test_pydantic_vector_decode_preserves_nested_dataclass_validation_conf
 
     assert keys == ["one"]
     assert actual == expected, f"Expected nested dataclass values {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_vector_decode_preserves_nested_model_config_through_dataclass() -> None:
+    @vectorstoremodel(collection_name="nested_model_through_dataclass")
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+        metadata: Annotated[_NestedValidationConfigWrapper, VectorStoreField("data")]
+
+    collection = InMemoryCollection(Record)
+    await collection.ensure_collection_exists()
+    record = Record(
+        id="one",
+        metadata=_NestedValidationConfigWrapper(inner=_NestedValidationConfigModel(display_name="Shown")),
+    )
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [("one", "Shown")]
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.metadata.inner.display_name) for item in restored]
+    except ValidationError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["one"]
+    assert actual == expected, f"Expected nested model values {expected!r}, got {actual!r}"
 
 
 def test_pydantic_non_alias_key_normalization_keeps_existing_decoder_behavior() -> None:
