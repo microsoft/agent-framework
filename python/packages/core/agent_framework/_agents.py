@@ -687,12 +687,14 @@ class BaseAgent(SerializationMixin):
         Deprecated compatibility path for agent classes, including older published provider packages,
         that call this method on BaseAgent. Remove in the next major version.
         """
-        warnings.warn(
-            "BaseAgent._run_after_providers is deprecated and will be removed in the next major version. "
-            "Add ContextProvidersMixin to the agent class, or upgrade the package that provides the agent.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+        # Warn only when providers are configured, so older agents that call this on every run stay quiet.
+        if getattr(self, "context_providers", None):
+            warnings.warn(
+                "BaseAgent._run_after_providers is deprecated and will be removed in the next major version. "
+                "Add ContextProvidersMixin to the agent class, or upgrade the package that provides the agent.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         await ContextProvidersMixin._run_after_providers(  # pyright: ignore[reportPrivateUsage]
             cast("ContextProvidersMixin", self),
             session=session,

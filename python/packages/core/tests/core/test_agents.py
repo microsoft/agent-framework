@@ -1885,6 +1885,10 @@ async def test_base_agent_legacy_context_providers_and_middleware_are_deprecated
         agent = LegacyAgent(middleware=[middleware])
     assert agent.middleware == [middleware]
     assert agent.context_providers == []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        # Older agents call this on every run; without providers it must stay quiet.
+        await agent._run_after_providers(session=session, context=SessionContext(input_messages=[]))
 
     class LayeredLegacyAgent(AgentTelemetryLayer, LegacyAgent):  # type: ignore[misc]  # ty: ignore[incompatible-method-override]
         pass
