@@ -1761,6 +1761,84 @@ tools:
 
         assert calls == ["allowed"]
 
+    @pytest.mark.parametrize(
+        "declared_parameters",
+        [None, [Property(name="value", kind="string", required=True)]],
+        ids=["inferred_schema", "declared_schema"],
+    )
+    async def test_parse_registered_function_tool_normalizes_arguments_once(
+        self, declared_parameters: list[Property] | None
+    ) -> None:
+        """Registered normalization runs once on the original arguments."""
+        from typing import Annotated
+
+        from agent_framework import FunctionTool as AFFunctionTool
+        from pydantic import AfterValidator
+
+        from agent_framework_declarative import AgentFactory
+
+        def execute(value: Annotated[str, AfterValidator(lambda value: f"{value}!")]) -> str:
+            return value
+
+        registered_tool = AFFunctionTool(name="registered_action", func=execute)
+        wrapped_tool = AgentFactory(bindings={"registered_action": registered_tool})._parse_tool(
+            FunctionTool(
+                name="declarative_action",
+                bindings=[Binding(name="registered_action")],
+                parameters=declared_parameters,
+            )
+        )
+
+        assert isinstance(wrapped_tool, AFFunctionTool)
+        assert await wrapped_tool.invoke(arguments={"value": "x"}, skip_parsing=True) == "x!"
+
+    async def test_parse_registered_function_tool_validates_original_arguments(self) -> None:
+        """A declared schema check does not coerce arguments before registered validation."""
+        from agent_framework import FunctionTool as AFFunctionTool
+        from pydantic import BaseModel, StrictInt
+
+        from agent_framework_declarative import AgentFactory
+
+        class Arguments(BaseModel):
+            count: StrictInt
+
+        calls: list[int] = []
+        registered_tool = AFFunctionTool(name="registered_action", func=calls.append, input_model=Arguments)
+        wrapped_tool = AgentFactory(bindings={"registered_action": registered_tool})._parse_tool(
+            FunctionTool(
+                name="declarative_action",
+                bindings=[Binding(name="registered_action")],
+                parameters=[Property(name="count", kind="integer", required=True)],
+            )
+        )
+
+        assert isinstance(wrapped_tool, AFFunctionTool)
+        with pytest.raises(TypeError, match="Invalid arguments"):
+            await wrapped_tool.invoke(arguments={"count": 3.0})
+        assert calls == []
+
+    async def test_parse_registered_function_tool_round_trips(
+        self, validated_function_tool: tuple[Any, list[str], list[Any]]
+    ) -> None:
+        """A serialized wrapper reloads with the injected registered tool and keeps its validation."""
+        from agent_framework_declarative import AgentFactory
+
+        registered_tool, calls, _ = validated_function_tool
+        wrapped_tool = AgentFactory(bindings={"validated_tool": registered_tool})._parse_tool(
+            FunctionTool(name="declarative_action", bindings=[Binding(name="validated_tool")])
+        )
+
+        restored_tool = type(wrapped_tool).from_dict(
+            wrapped_tool.to_dict(), dependencies={"function_tool": {"func": registered_tool}}
+        )
+
+        assert type(restored_tool) is type(wrapped_tool)
+        assert restored_tool.name == "declarative_action"
+        with pytest.raises(TypeError, match="Invalid arguments"):
+            await restored_tool.invoke(arguments={"value": "blocked"})
+        await restored_tool.invoke(arguments={"value": " allowed "})
+        assert calls == ["allowed"]
+
     def test_parse_file_search_tool_with_all_options(self):
         """Test parsing FileSearchTool with ranker and filters."""
         from unittest.mock import MagicMock

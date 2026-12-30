@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, ClassVar, Literal, TypedDict, cast
 
 import yaml
 from agent_framework import (
@@ -136,15 +136,21 @@ class ProviderLookupError(DeclarativeLoaderError):
 
 
 class _RegisteredFunctionTool(AFFunctionTool):
-    """Declarative function tool that also applies the registered tool's argument validation."""
+    """Declarative function tool that applies the bound registered tool's argument validation."""
 
-    def __init__(self, *, registered_tool: AFFunctionTool, **kwargs: Any) -> None:
+    TYPE: ClassVar[str] = "function_tool"
+
+    def __init__(self, **kwargs: Any) -> None:
+        if not isinstance(kwargs.get("func"), AFFunctionTool):
+            raise TypeError("A registered FunctionTool must be supplied as 'func'.")
         super().__init__(**kwargs)
-        self._registered_tool = registered_tool
 
     def _prepare_arguments(self, arguments: Any) -> dict[str, Any]:
-        prepared_arguments = super()._prepare_arguments(arguments)
-        return self._registered_tool._prepare_arguments(prepared_arguments)
+        # A declared YAML schema is checked but not forwarded, so the registered tool
+        # validates and normalizes the original arguments exactly once.
+        if self._schema_supplied:
+            super()._prepare_arguments(arguments)
+        return cast(AFFunctionTool, self.func)._prepare_arguments(arguments)
 
 
 @experimental(feature_id=ExperimentalFeature.DECLARATIVE_AGENTS)
@@ -800,7 +806,7 @@ class AgentFactory:
                     "result_parser": result_parser,
                 }
                 if registered_tool is not None:
-                    return _RegisteredFunctionTool(registered_tool=registered_tool, **tool_kwargs)
+                    return _RegisteredFunctionTool(**tool_kwargs)
                 return AFFunctionTool(**tool_kwargs)
             case WebSearchTool():
                 result: dict[str, Any] = {"type": "web_search_preview"}
