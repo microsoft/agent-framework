@@ -9,14 +9,17 @@ from collections.abc import AsyncIterable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, dataclass, field
 from decimal import Decimal
+from enum import Enum
 from typing import Annotated, Any, ClassVar, Literal, TypeVar, cast
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import msgspec
 import pytest
-from pydantic import BaseModel
+from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic import Field as PydanticField
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic_core import core_schema
 
 from agent_framework import (
     DISTANCE_FUNCTION_DIRECTION_HELPER,
@@ -84,6 +87,35 @@ with warnings.catch_warnings():
         text: Annotated[str, VectorStoreField("data", storage_name="body", is_full_text_indexed=True)]
         vector: RecordVector = None
         category: str = "general"
+
+
+class _NestedValidationConfigModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    display_name: str = PydanticField(alias="displayName")
+
+
+@pydantic_dataclass(config=ConfigDict(populate_by_name=True))
+class _NestedValidationConfigDataclass:
+    display_name: str = PydanticField(alias="displayName")
+
+
+@dataclass
+class _NestedValidationConfigWrapper:
+    inner: _NestedValidationConfigModel
+
+
+class _AliasEnumKey(Enum):
+    ONE = "one"
+
+
+class _NormalizedCoreSchemaKey(str):
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        return core_schema.no_info_after_validator_function(
+            lambda value: cls(value.strip().lower()),
+            handler(str),
+            serialization=core_schema.to_string_ser_schema(),
+        )
 
 
 class MockEmbeddingClient(BaseEmbeddingClient):
@@ -719,6 +751,716 @@ async def test_pydantic_aliases_round_trip_by_field_name() -> None:
     assert serialized == {"id": "one"}
     assert isinstance(restored, AliasedRecord)
     assert restored.id == "one"
+
+
+async def test_pydantic_vector_decode_preserves_nested_model_validation_config() -> None:
+    @vectorstoremodel(collection_name="nested_validation_config")
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+        metadata: Annotated[_NestedValidationConfigModel, VectorStoreField("data")]
+
+    collection = InMemoryCollection(Record)
+    await collection.ensure_collection_exists()
+    record = Record(id="one", metadata=_NestedValidationConfigModel.model_construct(display_name="Shown"))
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert restored[0].metadata.display_name == "Shown"
+
+
+async def test_pydantic_vector_decode_preserves_nested_dataclass_validation_config() -> None:
+    @vectorstoremodel(collection_name="nested_dataclass_validation_config")
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+        metadata: Annotated[_NestedValidationConfigDataclass, VectorStoreField("data")]
+
+    collection = InMemoryCollection(Record)
+    await collection.ensure_collection_exists()
+    record = Record(id="one", metadata=_NestedValidationConfigDataclass(displayName="Shown"))
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [("one", "Shown")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.metadata.display_name) for item in restored]
+    except ValidationError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["one"]
+    assert actual == expected, f"Expected nested dataclass values {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_vector_decode_preserves_nested_model_config_through_dataclass() -> None:
+    @vectorstoremodel(collection_name="nested_model_through_dataclass")
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+        metadata: Annotated[_NestedValidationConfigWrapper, VectorStoreField("data")]
+
+    collection = InMemoryCollection(Record)
+    await collection.ensure_collection_exists()
+    record = Record(
+        id="one",
+        metadata=_NestedValidationConfigWrapper(
+            inner=_NestedValidationConfigModel.model_construct(display_name="Shown")
+        ),
+    )
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [("one", "Shown")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.metadata.inner.display_name) for item in restored]
+    except ValidationError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["one"]
+    assert actual == expected, f"Expected nested model values {expected!r}, got {actual!r}"
+
+
+def test_pydantic_non_alias_key_normalization_keeps_existing_decoder_behavior() -> None:
+    @vectorstoremodel
+    class Record(BaseModel):
+        id: Annotated[str, VectorStoreField("key")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and isinstance(value.get("id"), str):
+                value = dict(value)
+                value["id"] = value["id"].strip().lower()
+            return value
+
+    handler = VectorStoreRecordHandler(Record)
+    restored = cast(Record, handler.deserialize({"id": " ONE "}))
+
+    assert restored.id == "one"
+
+
+@pytest.mark.parametrize(("input_alias", "key"), [("record_id", "one"), ("document_id", "two")])
+async def test_pydantic_alias_choices_preserve_keys_through_upsert_and_get(input_alias: str, key: str) -> None:
+    @vectorstoremodel(collection_name="alias_choices")
+    class AliasChoicesRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("record_id", "document_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    record = AliasChoicesRecord.model_validate({input_alias: key, "text": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [(key, "sample")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except ValidationError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == [key]
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_alias_choices_preserve_key_after_legacy_input_normalization() -> None:
+    @vectorstoremodel(collection_name="alias_choices_normalized_key")
+    class AliasChoicesRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(validation_alias=AliasChoices("legacy_id", "id"))
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_legacy_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and "legacy_id" in value:
+                value = dict(value)
+                value["id"] = f"key-{value.pop('legacy_id')}"
+            return value
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    record = AliasChoicesRecord.model_validate({"legacy_id": "one", "text": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [("key-one", "sample")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["key-one"]
+    assert actual == expected, f"Expected normalized records {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_alias_choices_preserve_key_with_normalized_alternate_choice() -> None:
+    @vectorstoremodel(collection_name="alias_choices_changed_key")
+    class AliasChoicesRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_legacy_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and "legacy_id" in value:
+                value = dict(value)
+                value["record_id"] = f"key-{value.pop('legacy_id')}"
+            return value
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    record = AliasChoicesRecord.model_validate({"legacy_id": "one", "text": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [("key-one", "sample")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["key-one"]
+    assert actual == expected, f"Expected normalized records {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_alias_choices_reject_key_changed_by_validator_when_adapter_rejects_stored_key() -> None:
+    @vectorstoremodel(collection_name="alias_choices_invalid_stored_key")
+    class AliasChoicesRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id"),
+            pattern=r"^key-",
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and isinstance(value.get("id"), str):
+                value = dict(value)
+                value["id"] = f"key-{value['id']}"
+            return value
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    legacy_record = AliasChoicesRecord.model_construct(id="raw-one", text="sample")
+    await collection.upsert([legacy_record], generate_vectors=False)
+
+    expected = "ValueError: Pydantic vector decoder for 'AliasChoicesRecord' changed the stored key field 'id'"
+    try:
+        await collection.get(["raw-one"])
+        actual = "record returned"
+    except ValueError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert actual.startswith(expected), f"Expected {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_alias_choices_reject_key_changed_by_annotated_validator() -> None:
+    @vectorstoremodel(collection_name="alias_choices_transformed_key")
+    class AliasChoicesRecord(BaseModel):
+        id: Annotated[str, AfterValidator(lambda value: f"key-{value}"), VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    record = AliasChoicesRecord.model_validate({"legacy_id": "one", "text": "sample"})
+    keys = await collection.upsert([record], generate_vectors=False)
+
+    expected = "ValueError: Pydantic vector decoder for 'AliasChoicesRecord' changed the stored key field 'id'"
+    try:
+        await collection.get(keys)
+        actual = "record returned"
+    except ValueError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["key-one"]
+    assert actual.startswith(expected), f"Expected {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_alias_choices_reject_key_changed_by_model_config() -> None:
+    @vectorstoremodel(collection_name="alias_choices_model_config_key")
+    class AliasChoicesRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True, str_strip_whitespace=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    legacy_record = AliasChoicesRecord.model_construct(id=" one ", text="sample")
+    keys = await collection.upsert([legacy_record], generate_vectors=False)
+
+    expected = "ValueError: Pydantic vector decoder for 'AliasChoicesRecord' changed the stored key field 'id'"
+    try:
+        await collection.get(keys)
+        actual = "record returned"
+    except ValueError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == [" one "]
+    assert actual.startswith(expected), f"Expected {expected!r}, got {actual!r}"
+
+
+def test_pydantic_alias_choices_reject_key_changed_by_custom_key_core_schema() -> None:
+    @vectorstoremodel(collection_name="alias_choices_custom_key_schema")
+    class AliasChoicesRecord(BaseModel):
+        id: Annotated[_NormalizedCoreSchemaKey, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    with pytest.raises(ValueError, match="changed the stored key field 'id'"):
+        collection.deserialize({"id": " ONE ", "text": "sample"})
+
+
+async def test_pydantic_alias_choices_stored_read_retries_name_choice_after_key_rewrite() -> None:
+    @vectorstoremodel(collection_name="alias_choices_retry_name_choice")
+    class AliasChoicesRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(validation_alias=AliasChoices("id", "record_id"))
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_logical_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and "id" in value:
+                value = dict(value)
+                value["id"] = f"key-{value['id']}"
+            return value
+
+    expected = [("key-one", "sample")]
+    keys: Sequence[str] = []
+    actual: list[tuple[str, str]] | str
+    try:
+        collection = InMemoryCollection(AliasChoicesRecord)
+        await collection.ensure_collection_exists()
+        record = AliasChoicesRecord.model_construct(id="key-one", text="sample")
+        keys = await collection.upsert([record], generate_vectors=False)
+        restored = cast(list[AliasChoicesRecord], await collection.get(keys))[0]
+        actual = [(restored.id, restored.text)]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["key-one"]
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_alias_choices_stored_read_retries_after_initial_validation_error() -> None:
+    @vectorstoremodel(collection_name="alias_choices_retry_validation_error")
+    class AliasChoicesRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def convert_numeric_legacy_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and "legacy_id" in value:
+                raw_key = value["legacy_id"]
+                if not isinstance(raw_key, int):
+                    raise ValueError("legacy_id must be numeric")
+                value = dict(value)
+                value["record_id"] = f"key-{value.pop('legacy_id')}"
+            return value
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    record = AliasChoicesRecord.model_validate({"legacy_id": 1, "text": "sample"})
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [("key-1", "sample")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = cast(list[AliasChoicesRecord], await collection.get(keys))[0]
+        actual = [(restored.id, restored.text)]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == ["key-1"]
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_uuid_key_round_trips_with_default_decoder() -> None:
+    @vectorstoremodel(collection_name="pydantic_uuid_key")
+    class UUIDRecord(BaseModel):
+        id: Annotated[UUID, VectorStoreField("key")]
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection: InMemoryCollection[UUID, UUIDRecord] = InMemoryCollection(UUIDRecord)
+    await collection.ensure_collection_exists()
+    record_id = uuid4()
+    record = UUIDRecord(id=record_id, text="uuid")
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = cast(list[UUIDRecord], await collection.get(keys))
+
+    assert keys == [str(record_id)]
+    assert [(item.id, item.text) for item in restored] == [(record_id, "uuid")]
+    assert collection.deserialize({"id": record_id, "text": "uuid"}) == record
+
+
+def test_pydantic_integer_key_accepts_text_store_string_representation() -> None:
+    @vectorstoremodel(collection_name="pydantic_integer_key")
+    class IntegerRecord(BaseModel):
+        id: Annotated[int, VectorStoreField("key")]
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection: InMemoryCollection[int, IntegerRecord] = InMemoryCollection(IntegerRecord)
+    restored = collection.deserialize({"id": "1", "text": "integer"})
+
+    assert restored == IntegerRecord(id=1, text="integer")
+
+
+async def test_pydantic_enum_key_preserves_effective_model_config() -> None:
+    @vectorstoremodel(collection_name="pydantic_enum_key_config")
+    class EnumRecord(BaseModel):
+        model_config = ConfigDict(use_enum_values=True)
+        id: Annotated[_AliasEnumKey, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(EnumRecord)
+    await collection.ensure_collection_exists()
+    record = EnumRecord.model_validate({"legacy_id": _AliasEnumKey.ONE, "text": "enum"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = cast(list[EnumRecord], await collection.get(keys))
+    restored_native_key = cast(EnumRecord, collection.deserialize({"id": _AliasEnumKey.ONE, "text": "enum"}))
+
+    assert keys == ["one"]
+    assert restored[0].id == "one"
+    assert restored_native_key.id == "one"
+
+
+def test_pydantic_arbitrary_key_type_registers_with_model_configuration() -> None:
+    class CustomKey:
+        pass
+
+    class ArbitraryKeyRecord(BaseModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        id: Annotated[CustomKey, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "id")
+        )
+
+    register_vectorstoremodel(
+        ArbitraryKeyRecord,
+        definition=VectorStoreCollectionDefinition([VectorStoreField("key", name="id")]),
+    )
+
+
+async def test_pydantic_upsert_tool_accepts_normalized_key_input() -> None:
+    @vectorstoremodel(collection_name="pydantic_upsert_tool_normalized_key")
+    class NormalizedRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(validation_alias=AliasChoices("legacy_id", "id"))
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and isinstance(value.get("id"), str):
+                value = dict(value)
+                value["id"] = value["id"].strip().lower()
+            return value
+
+    collection = InMemoryCollection(NormalizedRecord)
+    await collection.ensure_collection_exists()
+    tool = create_upsert_tool(collection, generate_vectors=False)
+
+    result = await tool.invoke(
+        arguments={"records": [{"id": " ONE ", "text": "sample"}]},
+        skip_parsing=True,
+    )
+    restored = await collection.get(["one"])
+
+    assert result == {"keys": ["one"]}
+    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
+
+
+async def test_pydantic_upsert_tool_preserves_existing_normalized_alias_key() -> None:
+    @vectorstoremodel(collection_name="pydantic_upsert_tool_normalized_alias_key")
+    class NormalizedRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_legacy_key(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and "legacy_id" in value:
+                value = dict(value)
+                value["record_id"] = f"key-{value.pop('legacy_id')}"
+            return value
+
+    collection = InMemoryCollection(NormalizedRecord)
+    await collection.ensure_collection_exists()
+    existing = NormalizedRecord.model_validate({"legacy_id": "one", "text": "old"})
+    await collection.upsert([existing], generate_vectors=False)
+    tool = create_upsert_tool(collection, generate_vectors=False)
+
+    result = await tool.invoke(
+        arguments={"records": [{"id": "key-one", "text": "updated"}]},
+        skip_parsing=True,
+    )
+    assert result == {"keys": ["key-one"]}
+
+    restored = await collection.get(["key-one"])
+    assert [(item.id, item.text) for item in restored] == [("key-one", "updated")]
+
+
+async def test_pydantic_alias_choices_use_field_names_when_populate_by_name_is_enabled() -> None:
+    @vectorstoremodel(collection_name="alias_choices_by_name")
+    class AliasChoicesRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("record_id", "document_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    record = AliasChoicesRecord.model_validate({"id": "one", "text": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
+
+
+async def test_pydantic_string_alias_uses_alias_when_it_overlaps_another_field_name() -> None:
+    @vectorstoremodel(collection_name="string_alias_name_overlap")
+    class AliasedRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(alias="text")
+        text: Annotated[str, VectorStoreField("data")] = PydanticField(alias="body")
+
+    collection = InMemoryCollection(AliasedRecord)
+    await collection.ensure_collection_exists()
+    record = AliasedRecord.model_validate({"text": "one", "body": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    expected = [("one", "sample")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except ValidationError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
+
+
+async def test_pydantic_alias_choices_allow_unaccepted_logical_name_overlap() -> None:
+    @vectorstoremodel(collection_name="alias_choices_unaccepted_name_overlap")
+    class AliasedRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(validation_alias=AliasChoices("text", "legacy_id"))
+        text: Annotated[str, VectorStoreField("data")] = PydanticField(alias="body")
+
+    collection = InMemoryCollection(AliasedRecord)
+    await collection.ensure_collection_exists()
+    record = AliasedRecord.model_validate({"text": "one", "body": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
+
+
+async def test_pydantic_string_alias_preserves_existing_normalization_behavior() -> None:
+    @vectorstoremodel(collection_name="string_alias_normalization")
+    class AliasedRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(alias="record_id")
+        text: Annotated[str, VectorStoreField("data")]
+
+        @model_validator(mode="before")  # type: ignore[misc]
+        @classmethod
+        def normalize_legacy_name(cls, value: Any) -> Any:  # type: ignore[operator]
+            if isinstance(value, dict) and "id" in value and "record_id" not in value:
+                value = dict(value)
+                value["id"] = f"legacy-{value['id']}"
+            return value
+
+    collection = InMemoryCollection(AliasedRecord)
+    await collection.ensure_collection_exists()
+    record = AliasedRecord.model_validate({"record_id": "one", "text": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
+
+
+@pytest.mark.skipif(
+    "validate_by_alias" not in ConfigDict.__annotations__,
+    reason="validate_by_alias was added after Pydantic 2.10",
+)
+async def test_pydantic_alias_choices_disable_alias_validation_without_overwriting_names() -> None:
+    @vectorstoremodel(collection_name="alias_choices_alias_disabled")
+    class AliasedRecord(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("record_id", "legacy_id")
+        )
+        text: Annotated[str, VectorStoreField("data")] = PydanticField(alias="id", default="missing")
+
+    collection = InMemoryCollection(AliasedRecord)
+    await collection.ensure_collection_exists()
+    record = AliasedRecord.model_validate({"id": "one", "text": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
+
+
+@pytest.mark.skipif(
+    "validate_by_alias" not in ConfigDict.__annotations__,
+    reason="validate_by_alias was added after Pydantic 2.10",
+)
+async def test_pydantic_alias_choices_respect_effective_populate_by_name_settings() -> None:
+    @vectorstoremodel(collection_name="alias_choices_effective_name_settings")
+    class AliasedRecord(BaseModel):
+        model_config = ConfigDict(validate_by_name=True, validate_by_alias=False, populate_by_name=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("record_id", "legacy_id")
+        )
+        text: Annotated[str, VectorStoreField("data")] = PydanticField(alias="id", default="missing")
+
+    expected = [("one", "sample")]
+    keys: Sequence[str] = []
+    actual: list[tuple[str, str]] | str
+    try:
+        collection = InMemoryCollection(AliasedRecord)
+        await collection.ensure_collection_exists()
+        record = AliasedRecord.model_construct(id="one", text="sample")
+        keys = await collection.upsert([record], generate_vectors=False)
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except ValueError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
+
+
+@pytest.mark.skipif(
+    "validate_by_name" not in ConfigDict.__annotations__,
+    reason="validate_by_name and validate_by_alias were added after Pydantic 2.10",
+)
+@pytest.mark.parametrize(
+    ("model_config", "input_name"),
+    [
+        (ConfigDict(validate_by_name=True, validate_by_alias=False), "id"),
+        (ConfigDict(validate_by_name=False, validate_by_alias=True), "document_id"),
+    ],
+)
+async def test_pydantic_alias_choices_respect_validate_by_name_and_alias_settings(
+    model_config: ConfigDict,
+    input_name: str,
+) -> None:
+    config = model_config
+
+    @vectorstoremodel(collection_name="alias_choices_name_only")
+    class AliasChoicesRecord(BaseModel):
+        model_config = config
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("record_id", "document_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    record = AliasChoicesRecord.model_validate({input_name: "one", "text": "sample"})
+
+    keys = await collection.upsert([record], generate_vectors=False)
+    restored = await collection.get(keys)
+
+    assert keys == ["one"]
+    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
+
+
+def test_pydantic_alias_choices_reject_overlapping_input_names() -> None:
+    class AmbiguousAliasChoicesRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("record_id", "shared")
+        )
+        text: Annotated[str, VectorStoreField("data")] = PydanticField(
+            validation_alias=AliasChoices("shared", "document_text")
+        )
+
+    try:
+        vectorstoremodel(AmbiguousAliasChoicesRecord)
+        actual = "registration succeeded"
+    except ValueError as error:
+        actual = f"registration rejected: {error}"
+
+    assert actual.startswith("registration rejected:") and "ambiguous" in actual, (
+        f"Expected ambiguous registration to be rejected, got {actual!r}"
+    )
+
+
+def test_pydantic_alias_choices_reject_overlapping_alternates_with_name_validation() -> None:
+    class AlternateAliasCollisionRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "shared")
+        )
+        text: Annotated[str, VectorStoreField("data")] = PydanticField(
+            validation_alias=AliasChoices("document_text", "shared")
+        )
+
+    try:
+        vectorstoremodel(AlternateAliasCollisionRecord)
+        actual = "registration succeeded"
+    except ValueError as error:
+        actual = f"registration rejected: {error}"
+
+    assert actual.startswith("registration rejected:") and "ambiguous" in actual, (
+        f"Expected alternate aliases to be rejected, got {actual!r}"
+    )
+
+
+def test_pydantic_alias_choices_reject_field_name_collisions() -> None:
+    class FieldNameCollisionRecord(BaseModel):
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(validation_alias=AliasChoices("text", "record_id"))
+        text: Annotated[str, VectorStoreField("data")]
+
+    try:
+        vectorstoremodel(FieldNameCollisionRecord)
+        actual = "registration succeeded"
+    except ValueError as error:
+        actual = f"registration rejected: {error}"
+
+    assert actual.startswith("registration rejected:") and "ambiguous" in actual, (
+        f"Expected an alias-to-field-name collision to be rejected, got {actual!r}"
+    )
 
 
 async def test_collection_serializes_records_and_generates_vectors() -> None:

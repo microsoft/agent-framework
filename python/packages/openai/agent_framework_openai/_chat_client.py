@@ -178,20 +178,43 @@ def _has_local_function_call(contents: Sequence[Content]) -> bool:
     )
 
 
+def _has_blocked_azure_content_filter(response: Any) -> bool:
+    """Return whether an Azure Responses extension explicitly marks a filter result blocked."""
+    content_filters: Any = getattr(response, "content_filters", None)
+    if not isinstance(content_filters, Sequence) or isinstance(content_filters, (str, bytes, bytearray)):
+        model_extra = getattr(response, "model_extra", None)
+        content_filters = None
+        if isinstance(model_extra, Mapping):
+            content_filters = cast(Mapping[str, Any], model_extra).get("content_filters")
+    if not isinstance(content_filters, Sequence) or isinstance(content_filters, (str, bytes, bytearray)):
+        return False
+
+    for content_filter in cast(Sequence[Any], content_filters):
+        if isinstance(content_filter, Mapping):
+            blocked: Any = cast(Mapping[str, Any], content_filter).get("blocked")
+        else:
+            blocked = getattr(content_filter, "blocked", None)
+        if blocked is True:
+            return True
+    return False
+
+
 def _responses_invalidation_reason(response: Any) -> str | None:
     """Return why a terminal Responses API response invalidates its local calls, if it does.
 
     A ``failed`` or ``cancelled`` response did not finish, and a function call item that is still ``in_progress`` or
     ``incomplete`` was cut off. Shell call items are not checked here because their status reports whether the command
-    ran, not whether the call is complete. A content filter stop is treated as invalidation by policy because the
-    protocol does not say which earlier output items the filter allowed. Other ``incomplete`` responses, such as an
-    output token limit, keep their completed calls.
+    ran, not whether the call is complete. A content filter stop, including an explicit Azure blocked entry, is
+    treated as invalidation by policy because the protocol does not say which earlier output items the filter allowed.
+    Other ``incomplete`` responses, such as an output token limit, keep their completed calls.
     """
     status = getattr(response, "status", None)
     if status in ("failed", "cancelled"):
         return f"the response {status}"
     if getattr(getattr(response, "incomplete_details", None), "reason", None) == "content_filter":
         return "a content filter stopped the response"
+    if _has_blocked_azure_content_filter(response):
+        return "an Azure content filter blocked the response"
     for item in getattr(response, "output", None) or ():
         item_status = getattr(item, "status", None)
         if getattr(item, "type", None) == "function_call" and item_status in ("in_progress", "incomplete"):
@@ -3863,6 +3886,8 @@ class RawOpenAIChatClient(
             return FinishReason("length")
         if getattr(response, "status", None) != "completed":
             return None
+        if _has_blocked_azure_content_filter(response):
+            return FinishReason("content_filter")
         if any(
             getattr(item, "type", None) in ("function_call", "computer_call")
             for item in getattr(response, "output", ())

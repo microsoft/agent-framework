@@ -60,6 +60,7 @@ from agent_framework.exceptions import (
 from agent_framework.security import SecureAgentConfig
 from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
 from openai.types.responses import (
+    Response,
     ResponseComputerToolCall,
     ResponseComputerToolCallOutputItem,
     ResponseContentPartDoneEvent,
@@ -11136,6 +11137,107 @@ def test_get_finish_reason_from_openai_response(
     assert finish_reason == expected_finish_reason
 
 
+@pytest.mark.parametrize(
+    ("content_filters", "output_type", "expected_finish_reason"),
+    [
+        ([{"blocked": True, "source_type": "completion"}], None, "content_filter"),
+        ([{"blocked": True, "source_type": "prompt"}], None, "content_filter"),
+        (
+            [
+                {"blocked": False, "source_type": "prompt"},
+                {"blocked": True, "source_type": "completion"},
+            ],
+            None,
+            "content_filter",
+        ),
+        (
+            [
+                {"blocked": False, "source_type": "prompt"},
+                {"blocked": False, "source_type": "completion"},
+            ],
+            None,
+            "stop",
+        ),
+        ([{"blocked": "true", "source_type": "completion"}], None, "stop"),
+        ([{"blocked": True, "source_type": "completion"}], "function_call", "content_filter"),
+    ],
+)
+def test_get_finish_reason_from_openai_response_uses_blocked_content_filters(
+    content_filters: list[dict[str, Any]],
+    output_type: str | None,
+    expected_finish_reason: str,
+) -> None:
+    """Only explicit Azure blocks change a completed response's finish reason."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    mock_response = MagicMock()
+    mock_response.status = "completed"
+    mock_response.incomplete_details = None
+    mock_response.output = [MagicMock(type=output_type)] if output_type is not None else []
+    mock_response.model_extra = {"content_filters": content_filters}
+
+    finish_reason = client._get_finish_reason_from_openai_response(mock_response)
+
+    assert finish_reason == expected_finish_reason
+
+
+def test_get_finish_reason_reads_azure_content_filters_from_sdk_model_extra() -> None:
+    """The OpenAI SDK preserves Azure's undocumented response extension in model_extra."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = Response.model_validate(
+        {
+            "id": "resp_filtered",
+            "object": "response",
+            "created_at": 1,
+            "model": "test-model",
+            "status": "completed",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "content_filters": [{"blocked": True, "source_type": "completion"}],
+        }
+    )
+
+    assert client._get_finish_reason_from_openai_response(response) == "content_filter"
+
+
+def test_get_finish_reason_reads_direct_azure_content_filters_attribute() -> None:
+    """A direct extension attribute remains supported if the SDK exposes one."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = MagicMock()
+    response.status = "completed"
+    response.incomplete_details = None
+    response.output = []
+    response.content_filters = [{"blocked": True, "source_type": "completion"}]
+    response.model_extra = None
+
+    assert client._get_finish_reason_from_openai_response(response) == "content_filter"
+
+
+@pytest.mark.parametrize(
+    "model_extra",
+    [
+        None,
+        {},
+        {"content_filters": None},
+        {"content_filters": "not-an-array"},
+        {"content_filters": [None, "not-an-entry", {"blocked": 1}]},
+    ],
+)
+def test_get_finish_reason_from_openai_response_ignores_missing_or_malformed_content_filters(
+    model_extra: Any,
+) -> None:
+    """Missing or malformed provider metadata must not turn a normal stop into a block."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    mock_response = MagicMock()
+    mock_response.status = "completed"
+    mock_response.incomplete_details = None
+    mock_response.output = []
+    mock_response.model_extra = model_extra
+
+    assert client._get_finish_reason_from_openai_response(mock_response) == "stop"
+
+
 def test_parse_response_from_openai_sets_finish_reason() -> None:
     """Test that non-streaming Responses API completions include a finish reason."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
@@ -11149,10 +11251,14 @@ def test_parse_response_from_openai_sets_finish_reason() -> None:
     mock_response.usage = None
     mock_response.status = "completed"
     mock_response.incomplete_details = None
+    content_filters = [{"blocked": True, "source_type": "completion"}]
+    mock_response.model_extra = {"content_filters": content_filters}
 
     response = client._parse_response_from_openai(mock_response, options={})  # type: ignore[arg-type]
 
-    assert response.finish_reason == "stop"
+    assert response.finish_reason == "content_filter"
+    assert response.raw_representation is mock_response
+    assert cast(Any, response.raw_representation).model_extra["content_filters"] == content_filters
 
 
 @pytest.mark.parametrize(
@@ -11191,6 +11297,29 @@ def test_streaming_terminal_response_sets_finish_reason(
 
     assert update.finish_reason == expected_finish_reason
     assert _get_operation_state(update) == "terminal"
+
+
+def test_streaming_terminal_response_maps_azure_block_and_preserves_raw_event() -> None:
+    """Azure content-filter blocks are surfaced at stream completion with the provider event intact."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    mock_event = MagicMock()
+    mock_event.type = "response.completed"
+    mock_event.response.id = "resp_filtered"
+    mock_event.response.conversation = None
+    mock_event.response.model = "test-model"
+    mock_event.response.created_at = 1000000000
+    mock_event.response.usage = None
+    mock_event.response.status = "completed"
+    mock_event.response.incomplete_details = None
+    mock_event.response.output = []
+    content_filters = [{"blocked": True, "source_type": "completion"}]
+    mock_event.response.model_extra = {"content_filters": content_filters}
+
+    update = client._parse_chunk_from_openai(mock_event, options={}, function_call_ids={})
+
+    assert update.finish_reason == "content_filter"
+    assert update.raw_representation is mock_event
+    assert cast(Any, update.raw_representation).response.model_extra["content_filters"] == content_filters
 
 
 @pytest.mark.parametrize(
@@ -11263,31 +11392,6 @@ def _completed_response_event(response_id: str, output_type: str) -> MagicMock:
     event.response.incomplete_details = None
     event.response.output = [MagicMock(type=output_type)]
     return event
-
-
-def _completed_response(response_id: str, output_type: str) -> MagicMock:
-    response = MagicMock()
-    response.id = response_id
-    response.conversation = None
-    response.model = "test-model"
-    response.created_at = 1_700_000_000
-    response.usage = None
-    response.status = "completed"
-    response.incomplete_details = None
-    response.metadata = {}
-    if output_type == "function_call":
-        item = MagicMock(
-            type="function_call", call_id="call_1", arguments='{"to": "bob"}', id="fc_1", status="completed"
-        )
-        item.name = "send_email"
-    else:
-        item = MagicMock(
-            type="message", content=[MagicMock(type="output_text", text="Email sent.", annotations=[], logprobs=None)]
-        )
-    response.output = [item]
-    response.parse = MagicMock(return_value=response)
-    response.headers = {}
-    return response
 
 
 async def test_streaming_resume_with_tools_runs_the_tool_once() -> None:
@@ -11385,7 +11489,10 @@ async def test_fides_rejects_background_resume_without_authoritative_state(strea
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_resume_with_tools_runs_the_tool_once_when_middleware_replaces_options(stream: bool) -> None:
+async def test_resume_with_tools_runs_the_tool_once_when_middleware_replaces_options(
+    stream: bool,
+    terminal_response_factory: Callable[[str, str, str, str | None, str, list[dict[str, Any]] | None], MagicMock],
+) -> None:
     """Chat middleware may replace the options for the service call; the tool loop must still drop the token."""
     from agent_framework import ChatContext, ChatMiddleware
 
@@ -11433,8 +11540,16 @@ async def test_resume_with_tools_runs_the_tool_once_when_middleware_replaces_opt
             ])
         )
     else:
-        retrieve = AsyncMock(side_effect=lambda *args, **kwargs: _completed_response("resp_bg", "function_call"))
-        create = AsyncMock(side_effect=lambda *args, **kwargs: _completed_response("resp_next", "message"))
+        retrieve = AsyncMock(
+            side_effect=lambda *args, **kwargs: terminal_response_factory(
+                "resp_bg", "function_call", "completed", None, "completed", None
+            )
+        )
+        create = AsyncMock(
+            side_effect=lambda *args, **kwargs: terminal_response_factory(
+                "resp_next", "message", "completed", None, "completed", None
+            )
+        )
 
     client = OpenAIChatClient(model="test-model", api_key="test-key", middleware=[ReplaceOptions()])
     client.function_invocation_configuration["max_iterations"] = 4
@@ -12523,16 +12638,6 @@ async def test_prepare_options_prompt_cache_options_guarded_on_old_openai(monkey
 # region Provider-invalidated responses
 
 
-def _terminal_function_call_response(
-    status: str, *, incomplete_reason: str | None = None, call_status: str = "completed"
-) -> MagicMock:
-    response = _completed_response("resp_terminal", "function_call")
-    response.status = status
-    response.incomplete_details = MagicMock(reason=incomplete_reason) if incomplete_reason else None
-    response.output[0].status = call_status
-    return response
-
-
 def _send_email_tool(executions: list[str]) -> Any:
     @tool(approval_mode="never_require")
     def send_email(to: str) -> str:
@@ -12544,21 +12649,26 @@ def _send_email_tool(executions: list[str]) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("status", "incomplete_reason", "call_status"),
+    ("status", "incomplete_reason", "call_status", "azure_content_filters"),
     [
-        ("failed", None, "completed"),
-        ("cancelled", None, "completed"),
-        ("incomplete", "content_filter", "completed"),
-        ("incomplete", "max_output_tokens", "incomplete"),
+        ("failed", None, "completed", None),
+        ("cancelled", None, "completed", None),
+        ("incomplete", "content_filter", "completed", None),
+        ("incomplete", "max_output_tokens", "incomplete", None),
+        ("completed", None, "completed", [{"blocked": True, "source_type": "completion"}]),
     ],
 )
 async def test_invalidating_terminal_response_does_not_run_local_calls(
-    status: str, incomplete_reason: str | None, call_status: str
+    status: str,
+    incomplete_reason: str | None,
+    call_status: str,
+    azure_content_filters: list[dict[str, Any]] | None,
+    terminal_response_factory: Callable[[str, str, str, str | None, str, list[dict[str, Any]] | None], MagicMock],
 ) -> None:
     executions: list[str] = []
     create = AsyncMock(
-        return_value=_terminal_function_call_response(
-            status, incomplete_reason=incomplete_reason, call_status=call_status
+        return_value=terminal_response_factory(
+            "resp_terminal", "function_call", status, incomplete_reason, call_status, azure_content_filters
         )
     )
     client = OpenAIChatClient(model="test-model", api_key="test-key")
@@ -12575,12 +12685,53 @@ async def test_invalidating_terminal_response_does_not_run_local_calls(
     assert create.await_count == 1
 
 
-async def test_completed_call_in_length_limited_response_still_runs() -> None:
+async def test_streamed_local_call_is_invalidated_by_azure_content_filter() -> None:
+    executions: list[str] = []
+    function_call_added = MagicMock()
+    function_call_added.type = "response.output_item.added"
+    function_call_added.output_index = 0
+    function_call_added.item.type = "function_call"
+    function_call_added.item.call_id = "call_1"
+    function_call_added.item.name = "send_email"
+    arguments_delta = MagicMock()
+    arguments_delta.type = "response.function_call_arguments.delta"
+    arguments_delta.output_index = 0
+    arguments_delta.item_id = "fc_1"
+    arguments_delta.delta = '{"to": "bob"}'
+    terminal_event = _completed_response_event("resp_filtered", "function_call")
+    terminal_event.response.status = "completed"
+    terminal_event.response.model_extra = {
+        "content_filters": [{"blocked": True, "source_type": "completion"}]
+    }
+    create = AsyncMock(return_value=_FakeAsyncEventStream([function_call_added, arguments_delta, terminal_event]))
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ResponseInvalidatedException, match="OpenAI invalidated"),
+    ):
+        stream = client.get_response(
+            [Message(role="user", contents=["email bob"])],
+            stream=True,
+            options={"tools": [_send_email_tool(executions)]},
+        )
+        async for _ in stream:
+            pass
+
+    assert executions == []
+    assert create.await_count == 1
+
+
+async def test_completed_call_in_length_limited_response_still_runs(
+    terminal_response_factory: Callable[[str, str, str, str | None, str, list[dict[str, Any]] | None], MagicMock],
+) -> None:
     executions: list[str] = []
     create = AsyncMock(
         side_effect=[
-            _terminal_function_call_response("incomplete", incomplete_reason="max_output_tokens"),
-            _completed_response("resp_next", "message"),
+            terminal_response_factory(
+                "resp_terminal", "function_call", "incomplete", "max_output_tokens", "completed", None
+            ),
+            terminal_response_factory("resp_next", "message", "completed", None, "completed", None),
         ]
     )
     client = OpenAIChatClient(model="test-model", api_key="test-key")
