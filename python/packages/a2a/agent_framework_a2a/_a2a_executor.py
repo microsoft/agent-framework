@@ -2,8 +2,9 @@
 
 import base64
 import logging
+import threading
 import uuid
-from asyncio import CancelledError, Lock
+from asyncio import CancelledError, Lock, get_running_loop
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, cast
@@ -30,6 +31,21 @@ from ._feature_usage import FeatureIndex
 from ._utils import get_uri_data
 
 logger = logging.getLogger("agent_framework.a2a")
+
+_SESSION_LOCKS: WeakValueDictionary[tuple[int, int, str], Lock] = WeakValueDictionary()
+_SESSION_LOCKS_GUARD = threading.Lock()
+
+
+def _session_lock(session_store: SessionStore, session_id: str) -> Lock:
+    """Return the process-local turn lock for a stored session."""
+    key = (id(session_store), id(get_running_loop()), session_id)
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(key)
+        if lock is None:
+            lock = Lock()
+            _SESSION_LOCKS[key] = lock
+        return lock
+
 
 # Key in ``SendMessageRequest.metadata`` that carries forwarded ``function_invocation_kwargs`` and ``client_kwargs``.
 AGENT_FRAMEWORK_METADATA_KEY = "agent_framework"
@@ -65,8 +81,9 @@ class A2AExecutor(AgentExecutor):
     ``session_id_resolver`` that derives an opaque key from trusted server-side caller identity
     and the A2A context ID. The resolver is required with persistence; the executor never uses
     the caller-controlled context ID as an unscoped store key. Turns sharing a resolved key are
-    serialized within this executor instance. Deployments sharing a store across executor
-    instances or processes must provide their own distributed turn coordination.
+    serialized across executor instances that share the same store in this process and event
+    loop. Deployments sharing a store across processes or event loops must provide their own
+    turn coordination.
 
     Example:
         .. code-block:: python
@@ -197,7 +214,6 @@ class A2AExecutor(AgentExecutor):
             raise ValueError("session_store and session_id_resolver must be configured together.")
         self._session_store = session_store
         self._session_id_resolver = session_id_resolver
-        self._session_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
 
     @override
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -260,7 +276,7 @@ class A2AExecutor(AgentExecutor):
                     raise RuntimeError("A session ID resolver is required when session persistence is enabled.")
                 session_id = resolver(context.call_context, task.context_id)
                 SessionStore.validate_session_id(session_id)
-                session_lock = self._session_locks.setdefault(session_id, Lock())
+                session_lock = _session_lock(session_store, session_id)
                 async with session_lock:
                     session = await session_store.get(session_id)
                     if session is None:

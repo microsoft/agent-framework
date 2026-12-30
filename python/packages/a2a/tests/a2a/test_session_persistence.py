@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any
 
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
@@ -17,11 +19,82 @@ from a2a.types import (
     SendMessageRequest,
 )
 from a2a.types import Message as A2AMessage
-from a2a_executor_persistence_test_helpers import RecordingChatClient
-from agent_framework import Agent, InMemoryHistoryProvider, SessionStore
+from agent_framework import (
+    Agent,
+    BaseChatClient,
+    ChatOptions,
+    ChatResponse,
+    ChatResponseUpdate,
+    Content,
+    InMemoryHistoryProvider,
+    Message,
+    ResponseStream,
+    SessionStore,
+)
 from pytest import mark, raises
 
 from agent_framework_a2a import A2AExecutor
+
+
+class RecordingChatClient(BaseChatClient[ChatOptions[Any]]):
+    """A local chat client that records each request and returns a fixed response."""
+
+    def __init__(
+        self,
+        *,
+        block_first_response: bool = False,
+        fail_calls: set[int] | None = None,
+        cancel_calls: set[int] | None = None,
+    ) -> None:
+        super().__init__()
+        self.calls: list[list[tuple[str, str]]] = []
+        self.block_first_response = block_first_response
+        self.fail_calls = fail_calls or set()
+        self.cancel_calls = cancel_calls or set()
+        self.first_response_started = asyncio.Event()
+        self.release_first_response = asyncio.Event()
+        if not block_first_response:
+            self.release_first_response.set()
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool = False,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Any:
+        del options, kwargs
+        self.calls.append([(message.role, message.text) for message in messages])
+        call_number = len(self.calls)
+        response_id = f"response-{call_number}"
+
+        async def _wait_or_fail() -> None:
+            if call_number == 1 and self.block_first_response:
+                self.first_response_started.set()
+                await self.release_first_response.wait()
+            if call_number in self.cancel_calls:
+                raise asyncio.CancelledError
+            if call_number in self.fail_calls:
+                raise RuntimeError("controlled local test failure")
+
+        if stream:
+
+            async def _stream() -> AsyncIterator[ChatResponseUpdate]:
+                await _wait_or_fail()
+                yield ChatResponseUpdate(
+                    role="assistant",
+                    contents=[Content.from_text(text="ok")],
+                    response_id=response_id,
+                )
+
+            return ResponseStream(_stream(), finalizer=ChatResponse.from_updates)
+
+        async def _response() -> ChatResponse:
+            await _wait_or_fail()
+            return ChatResponse(messages=[Message(role="assistant", contents=["ok"])], response_id=response_id)
+
+        return _response()
 
 
 def _session_id_resolver(call_context: ServerCallContext, context_id: str) -> str:
@@ -240,15 +313,16 @@ async def test_unsuccessful_turn_does_not_replace_last_persisted_session(cancel:
 
 
 async def test_overlapping_turns_for_one_session_are_serialized() -> None:
-    """The second turn loads the first turn's stored snapshot instead of racing it."""
+    """Executors sharing a store serialize the same session's turns."""
     client = RecordingChatClient(block_first_response=True)
     agent = Agent(client=client, name="session-test", context_providers=[InMemoryHistoryProvider()])
-    executor = A2AExecutor(
-        agent,
-        session_store=SessionStore(),
-        session_id_resolver=_session_id_resolver,
+    session_store = SessionStore()
+    handler = _request_handler(
+        A2AExecutor(agent, session_store=session_store, session_id_resolver=_session_id_resolver)
     )
-    handler = _request_handler(executor)
+    second_handler = _request_handler(
+        A2AExecutor(agent, session_store=session_store, session_id_resolver=_session_id_resolver)
+    )
 
     first = asyncio.create_task(
         _send(
@@ -262,7 +336,7 @@ async def test_overlapping_turns_for_one_session_are_serialized() -> None:
     await asyncio.wait_for(client.first_response_started.wait(), timeout=1)
     second = asyncio.create_task(
         _send(
-            handler,
+            second_handler,
             principal="alice",
             context_id="conversation-1",
             message_id="message-2",
@@ -277,7 +351,7 @@ async def test_overlapping_turns_for_one_session_are_serialized() -> None:
         await asyncio.gather(first, second)
 
     await _send(
-        handler,
+        second_handler,
         principal="alice",
         context_id="conversation-1",
         message_id="message-3",
