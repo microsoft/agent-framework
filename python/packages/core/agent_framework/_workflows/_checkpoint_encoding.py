@@ -10,8 +10,9 @@ This hybrid approach provides:
 When ``allowed_types`` is supplied to :func:`decode_checkpoint_value`, a
 ``RestrictedUnpickler`` is used that limits which classes may be instantiated
 during deserialization.  The default built-in safe set covers common Python
-value types (primitives, datetime, uuid, ...), all ``agent_framework`` and
-``agent_framework_orchestrations`` internal types, and all ``openai.types``
+value types (primitives, datetime, uuid, ...), the ``agent_framework`` and
+``agent_framework_orchestrations`` data types defined in those packages (runtime objects such as executors,
+workflows, agents, tools and checkpoint storage are excluded), and all ``openai.types``
 types.  Callers can extend the set by passing additional ``"module:qualname"``
 strings.
 
@@ -51,6 +52,7 @@ import base64
 import io
 import logging
 import pickle  # nosec  # ruff:ignore[suspicious-pickle-import]
+import zoneinfo
 from enum import EnumMeta
 from typing import Any, cast
 
@@ -100,12 +102,30 @@ _FRAMEWORK_MODULE_PREFIXES = (
 # Module prefix for OpenAI SDK types that are always allowed
 _OPENAI_MODULE_PREFIX = "openai.types."
 
+# Runtime objects (executors, workflows, agents, tools, checkpoint storage) are never checkpoint data, so they
+# are not reconstructible through the automatic framework prefix. Matched against a class's MRO so subclasses
+# are covered; types listed explicitly through ``allowed_types`` are unaffected.
+_BLOCKED_RUNTIME_BASE_KEYS: frozenset[str] = frozenset({
+    "agent_framework._workflows._executor:Executor",
+    "agent_framework._workflows._workflow:Workflow",
+    "agent_framework._workflows._workflow_builder:WorkflowBuilder",
+    "agent_framework._workflows._checkpoint:CheckpointStorage",
+    "agent_framework._workflows._checkpoint:InMemoryCheckpointStorage",
+    "agent_framework._workflows._checkpoint:FileCheckpointStorage",
+    "agent_framework._agents:BaseAgent",
+    "agent_framework._tools:FunctionTool",
+    "agent_framework._mcp:MCPTool",
+    "agent_framework._workflows._functional:FunctionalWorkflow",
+})
+
 # Module-level helpers remain blocked even when their package prefix is otherwise auto-allowed.
 _BLOCKED_FRAMEWORK_GLOBAL_KEYS: frozenset[str] = frozenset({
     "agent_framework._workflows._checkpoint_encoding:_RestrictedUnpickler",
     "agent_framework._workflows._checkpoint_encoding:_base64_to_unpickle",
     "agent_framework._workflows._checkpoint_encoding:decode_checkpoint_value",
     "agent_framework._workflows._checkpoint_encoding:encode_checkpoint_value",
+    "agent_framework._workflows._checkpoint_encoding:ZoneInfo",
+    "agent_framework._workflows._checkpoint_encoding:_ZONEINFO_TYPE",
 })
 
 # Built-in globals considered safe for checkpoint deserialization.
@@ -169,6 +189,10 @@ _RESTRICTED_TYPE_GLOBAL_KEYS: frozenset[str] = frozenset({
     "__builtin__:type",
 })
 
+_ZONEINFO_UNPICKLE_ATTRIBUTE = "_unpickle"
+_ZONEINFO_TYPE = zoneinfo.ZoneInfo
+_ZONEINFO_UNPICKLE_DESCRIPTOR = _ZONEINFO_TYPE.__dict__["_unpickle"]
+
 
 def _restricted_type(*args: Any, **kwargs: Any) -> Any:
     """Restrict ``type`` to its introspective one-argument form over a non-class value.
@@ -226,6 +250,23 @@ def _is_unpopulated_enum(resolved: type) -> bool:
     return isinstance(resolved, EnumMeta) and len(resolved) == 0
 
 
+def _is_defined_under_allowed_prefix(resolved: type) -> bool:
+    """Return True if ``resolved`` is defined (not merely imported) in an auto-allowed package.
+
+    Pickle names a class by its defining module, so a legitimate checkpoint never reaches a class through a
+    re-export. Judging ``resolved.__module__`` rather than the module name in the pickle stream stops a stdlib
+    or third-party class that a framework module happens to import from being admitted by the package prefix.
+    """
+    return resolved.__module__.startswith(_FRAMEWORK_MODULE_PREFIXES) or resolved.__module__.startswith(
+        _OPENAI_MODULE_PREFIX
+    )
+
+
+def _is_blocked_runtime_type(resolved: type) -> bool:
+    """Return True if ``resolved`` is, or derives from, a framework runtime class."""
+    return any(_type_to_key(base) in _BLOCKED_RUNTIME_BASE_KEYS for base in resolved.__mro__)
+
+
 class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-usage]
     """Unpickler that restricts which classes may be instantiated.
 
@@ -246,8 +287,7 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
         return (
             type_key in _BUILTIN_ALLOWED_TYPE_KEYS
             or type_key in self._allowed_types
-            or resolved.__module__.startswith(_FRAMEWORK_MODULE_PREFIXES)
-            or resolved.__module__.startswith(_OPENAI_MODULE_PREFIX)
+            or (_is_defined_under_allowed_prefix(resolved) and not _is_blocked_runtime_type(resolved))
         )
 
     def _restricted_getattr(self, obj: Any, name: str) -> Any:
@@ -263,6 +303,18 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
                     f"Checkpoint deserialization blocked for nested type '{type_key}'. "
                     f"Include the nested type in 'allowed_types' before loading the checkpoint."
                 )
+            return resolved
+
+        # ZoneInfo.__reduce__ uses this bound classmethod reconstruction hook.
+        # Permit only this exact stdlib type and hook when ZoneInfo is explicitly allowlisted.
+        if (
+            obj is _ZONEINFO_TYPE
+            and name == _ZONEINFO_UNPICKLE_ATTRIBUTE
+            and self._is_allowed_type(obj)
+            and getattr(resolved, "__self__", None) is _ZONEINFO_TYPE
+            and getattr(resolved, "__name__", None) == _ZONEINFO_UNPICKLE_ATTRIBUTE
+            and _ZONEINFO_TYPE.__dict__.get(_ZONEINFO_UNPICKLE_ATTRIBUTE) is _ZONEINFO_UNPICKLE_DESCRIPTOR
+        ):
             return resolved
 
         # enum.pickle_by_enum_name reconstructs a member with getattr(EnumClass, member_name).
@@ -324,6 +376,17 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
                 # way calling a metaclass does.
                 raise pickle.UnpicklingError(
                     f"Checkpoint deserialization blocked for unpopulated Enum class '{type_key}'."
+                )
+            if not _is_defined_under_allowed_prefix(resolved):
+                # A framework module can import a stdlib or third-party class; the package prefix only
+                # covers classes the framework itself defines.
+                raise pickle.UnpicklingError(
+                    f"Checkpoint deserialization blocked for class '{type_key}' defined outside the allowed packages."
+                )
+            if _is_blocked_runtime_type(resolved):
+                raise pickle.UnpicklingError(
+                    f"Checkpoint deserialization blocked for runtime class '{type_key}'. "
+                    f"Runtime objects are not checkpoint data."
                 )
             return resolved
 

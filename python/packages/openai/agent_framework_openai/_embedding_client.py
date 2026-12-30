@@ -235,11 +235,13 @@ class RawOpenAIEmbeddingClient(
         self.model: str | None = resolved_model.strip() if isinstance(resolved_model, str) and resolved_model else None
 
         # Store configuration for serialization
-        self.org_id = settings.get("org_id")
-        self.base_url = settings.get("base_url")
-        self.azure_endpoint = settings.get("endpoint")
-        self.api_version = settings.get("api_version")
-        if default_headers:
+        self.org_id = settings.get("org_id") if async_client is None else None
+        self.base_url = settings.get("base_url") if async_client is None else None
+        self.azure_endpoint = settings.get("endpoint") if async_client is None else None
+        self.api_version = settings.get("api_version") if async_client is None else None
+        if async_client is not None:
+            self.default_headers = None
+        elif default_headers:
             self.default_headers: dict[str, Any] | None = {
                 k: v for k, v in default_headers.items() if k != USER_AGENT_KEY
             }

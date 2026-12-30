@@ -2,14 +2,17 @@
 
 import base64
 import logging
+import threading
 import uuid
-from asyncio import CancelledError
-from collections.abc import Mapping, Sequence
+from asyncio import CancelledError, Lock, create_task, get_running_loop, shield
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, cast
+from weakref import WeakValueDictionary
 
 from a2a.helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Part, TaskState
@@ -17,15 +20,50 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentSession,
     Message,
+    SessionStore,
     SupportsAgentRun,
 )
 from agent_framework._telemetry import mark_feature_used
+from agent_framework.observability import OBSERVABILITY_SETTINGS
 from typing_extensions import override
 
 from ._feature_usage import FeatureIndex
 from ._utils import get_uri_data
 
 logger = logging.getLogger("agent_framework.a2a")
+
+_SESSION_LOCKS: WeakValueDictionary[tuple[int, int, str], Lock] = WeakValueDictionary()
+_SESSION_LOCKS_GUARD = threading.Lock()
+
+
+def _session_lock(session_store: SessionStore, session_id: str) -> Lock:
+    """Return the process-local turn lock for a stored session."""
+    key = (id(session_store), id(get_running_loop()), session_id)
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(key)
+        if lock is None:
+            lock = Lock()
+            _SESSION_LOCKS[key] = lock
+        return lock
+
+
+async def _save_session(session_store: SessionStore, session_id: str, session: AgentSession) -> None:
+    """Keep an initiated write under the caller's turn lock until it settles."""
+    save = create_task(session_store.set(session_id, session))
+    cancellation: CancelledError | None = None
+    try:
+        while not save.done():
+            try:
+                await shield(save)
+            except CancelledError as exc:
+                # Cancelling the store's await need not stop its underlying write.
+                # Keep draining even if the executor is cancelled more than once.
+                cancellation = exc
+        save.result()
+    finally:
+        if cancellation is not None:
+            raise cancellation
+
 
 # Key in ``SendMessageRequest.metadata`` that carries forwarded ``function_invocation_kwargs`` and ``client_kwargs``.
 AGENT_FRAMEWORK_METADATA_KEY = "agent_framework"
@@ -49,12 +87,24 @@ class A2AExecutor(AgentExecutor):
 
     The A2AExecutor bridges AI agents built with the agent_framework library and the A2A protocol,
     enabling structured agent execution with event-driven communication. It handles execution
-    contexts, delegates history management to the agent's session, and converts agent
-    responses into A2A protocol events.
+    contexts, creates or restores agent sessions, and delegates history management to the
+    agent's session and context providers. It converts agent responses into A2A protocol events.
 
     The executor supports executing an Agent or WorkflowAgent. It provides comprehensive
     error handling with task status updates and supports various content types including text,
     binary data, and URI-based content.
+
+    Session state is stateless by default, as it is when no ``session_store`` is provided.
+    To persist complete sessions across requests, provide a ``session_store`` and a
+    ``session_id_resolver`` that derives an opaque key from trusted server-side caller identity
+    and the A2A context ID. The resolver is required with persistence; the executor never uses
+    the caller-controlled context ID as an unscoped store key. Turns sharing a resolved key are
+    serialized across executor instances that share the same ``SessionStore`` object in this
+    process and event loop. Other store objects, even when backed by the same data store, and
+    deployments sharing a store across processes or event loops require external turn
+    coordination. Only successful runs start a snapshot save. If cancellation arrives during
+    a save, the turn lock is held until the save settles even if the SDK reports cancellation
+    earlier. The snapshot may include the completed turn.
 
     Example:
         .. code-block:: python
@@ -128,6 +178,8 @@ class A2AExecutor(AgentExecutor):
         run_kwargs: Mapping[str, Any] | None = None,
         accepted_function_invocation_kwargs: Sequence[str] | None = None,
         accepted_client_kwargs: Sequence[str] | None = None,
+        session_store: SessionStore | None = None,
+        session_id_resolver: Callable[[ServerCallContext, str], str] | None = None,
     ):
         """Initialize the A2AExecutor with the specified agent.
 
@@ -144,13 +196,22 @@ class A2AExecutor(AgentExecutor):
                 ``client_kwargs``. Authorized separately from ``accepted_function_invocation_kwargs``,
                 so opting into a tool-context key does not also let the caller inject it into the
                 chat client. Defaults to accepting nothing.
+            session_store: Optional storage for complete agent session snapshots. When omitted,
+                each request receives a fresh session and existing stateless behavior is preserved.
+            session_id_resolver: Required with ``session_store``. Resolves an opaque storage key
+                from the trusted A2A server call context and the client-provided conversation ID.
+                It must include the authenticated caller scope (or a deliberately isolated
+                anonymous scope); A2A context IDs alone do not establish ownership. Resolver
+                failures fail the A2A task; reject unauthorized calls in host middleware when
+                an HTTP authorization response is required.
 
         Framework-owned names (for example ``stream``, ``messages``, ``options`` and ``session``) and
         names starting with an underscore are rejected in both allowlists.
 
         Raises:
-            ValueError: If run_kwargs contains 'session' or 'stream', or an accepted kwargs allowlist
-                contains a framework-owned name.
+            ValueError: If run_kwargs contains 'session' or 'stream', an accepted kwargs allowlist
+                contains a framework-owned name, or session persistence is configured without both
+                a store and a caller-scoped session ID resolver.
         """
         super().__init__()
         self._agent: SupportsAgentRun = agent
@@ -172,6 +233,10 @@ class A2AExecutor(AgentExecutor):
             "function_invocation_kwargs": frozenset(accepted_function_invocation_kwargs or ()),
             "client_kwargs": frozenset(accepted_client_kwargs or ()),
         }
+        if (session_store is None) != (session_id_resolver is None):
+            raise ValueError("session_store and session_id_resolver must be configured together.")
+        self._session_store = session_store
+        self._session_id_resolver = session_id_resolver
 
     @override
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -223,24 +288,55 @@ class A2AExecutor(AgentExecutor):
         try:
             await updater.start_work()
 
-            session = self._agent.create_session(session_id=task.context_id)
-
             run_kwargs = self._build_run_kwargs(context)
-            if self._stream:
-                await self._run_stream(query, session, updater, run_kwargs)
+            session_store = self._session_store
+            if session_store is None:
+                session = self._agent.create_session(session_id=task.context_id)
+                await self._run_agent(query, session, updater, run_kwargs)
             else:
-                await self._run(query, session, updater, run_kwargs)
+                resolver = self._session_id_resolver
+                if resolver is None:
+                    raise RuntimeError("A session ID resolver is required when session persistence is enabled.")
+                session_id = resolver(context.call_context, task.context_id)
+                SessionStore.validate_session_id(session_id)
+                session_lock = _session_lock(session_store, session_id)
+                async with session_lock:
+                    session = await session_store.get(session_id)
+                    if session is None:
+                        session = self._agent.create_session(session_id=session_id)
+                    await self._run_agent(query, session, updater, run_kwargs)
+                    await _save_session(session_store, session_id, session)
 
             # Mark as complete
             await updater.complete()
         except CancelledError:
             await updater.update_status(state=TaskState.TASK_STATE_CANCELED)
         except Exception as e:
-            logger.exception("A2AExecutor encountered an error during execution.", exc_info=e)
+            logger.error(
+                "A2AExecutor encountered an error during execution (task_id=%s, error_type=%s).",
+                task.id,
+                type(e).__name__,
+                exc_info=e if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED else None,
+            )
             await updater.update_status(
                 state=TaskState.TASK_STATE_FAILED,
-                message=updater.new_agent_message([Part(text=str(e))]),
+                # Do not use str(e) here: it can expose sensitive internal details to remote callers.
+                # Exception details are logged server-side only when sensitive data logging is enabled.
+                message=updater.new_agent_message([Part(text="Agent execution failed.")]),
             )
+
+    async def _run_agent(
+        self,
+        query: Any,
+        session: AgentSession,
+        updater: TaskUpdater,
+        run_kwargs: Mapping[str, Any],
+    ) -> None:
+        """Run one agent turn and publish its result without changing session ownership."""
+        if self._stream:
+            await self._run_stream(query, session, updater, run_kwargs)
+        else:
+            await self._run(query, session, updater, run_kwargs)
 
     def _build_run_kwargs(self, context: RequestContext) -> dict[str, Any]:
         """Merge the accepted request kwargs under the configured ``run_kwargs``."""

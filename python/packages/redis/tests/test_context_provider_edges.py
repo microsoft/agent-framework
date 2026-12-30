@@ -151,6 +151,27 @@ async def test_ensure_index_validates_existing_schema_before_create(
     assert provider._index_initialized is True
 
 
+@pytest.mark.parametrize("borrowed_index", [False, True])
+async def test_existing_index_schema_checks_reuse_active_client(
+    mock_index: AsyncMock,
+    patch_index: MagicMock,
+    borrowed_index: bool,
+) -> None:
+    mock_index.exists.return_value = True
+    provider = RedisContextProvider(user_id="user-1", redis_index=mock_index if borrowed_index else None)
+    existing_index = MagicMock()
+    existing_index.schema.to_dict.return_value = provider.schema_dict
+    patch_index.from_existing = AsyncMock(return_value=existing_index)
+
+    await provider._ensure_index()
+
+    # Both the pre-create and post-create checks must use the index's connection.
+    assert patch_index.from_existing.await_count == 2
+    for lookup in patch_index.from_existing.await_args_list:
+        assert lookup.kwargs["redis_client"] is mock_index.client
+        assert lookup.kwargs.get("redis_url") is None
+
+
 async def test_ensure_index_validates_before_overwriting_compatible_index(
     mock_index: AsyncMock,
     patch_index: MagicMock,  # noqa: ARG001

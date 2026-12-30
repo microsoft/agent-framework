@@ -36,7 +36,7 @@ from agent_framework import (
 from agent_framework._settings import SecretString, load_settings
 from agent_framework._telemetry import get_user_agent, mark_feature_used
 from agent_framework._types import _get_data_bytes
-from agent_framework.exceptions import ChatClientInvalidResponseException
+from agent_framework.exceptions import ChatClientInvalidResponseException, ResponseInvalidatedException
 from agent_framework.observability import ChatTelemetryLayer
 from boto3.session import Session as Boto3Session
 from botocore.client import BaseClient
@@ -232,6 +232,30 @@ FINISH_REASON_MAP: dict[str, FinishReasonLiteral] = {
     "tool_use": "tool_calls",
 }
 
+# Bedrock stop reasons that invalidate local tool calls: a guardrail or content filter replaced or stopped the
+# output, or Bedrock reports the tool call or model output as malformed.
+_INVALIDATING_STOP_REASONS: frozenset[str] = frozenset({
+    "guardrail_intervened",
+    "content_filtered",
+    "malformed_tool_use",
+    "malformed_model_output",
+})
+
+
+def _has_local_function_call(contents: Sequence[Content]) -> bool:
+    return any(
+        content.type == "function_call" and not content.informational_only and not content.hosted
+        for content in contents
+    )
+
+
+def _raise_for_invalidating_stop_reason(stop_reason: Any) -> None:
+    if stop_reason in _INVALIDATING_STOP_REASONS:
+        raise ResponseInvalidatedException(
+            f"Bedrock invalidated partial response output with stop reason {stop_reason!r}; "
+            "local function calls must not execute."
+        )
+
 
 class BedrockSettings(TypedDict, total=False):
     """Bedrock configuration settings pulled from environment variables or .env files."""
@@ -411,11 +435,17 @@ class BedrockChatClient(
                 event_iterator = iter(events)
                 tool_call_ids: dict[int, str] = {}
                 reasoning_blocks: dict[int, _StreamedReasoningBlock] = {}
+                local_call_exposed = False
                 try:
                     while (event := await asyncio.to_thread(next, event_iterator, None)) is not None:
-                        if update := self._process_converse_stream_event(
+                        update = self._process_converse_stream_event(
                             event, request["modelId"], tool_call_ids, reasoning_blocks
-                        ):
+                        )
+                        if update is not None and _has_local_function_call(update.contents):
+                            local_call_exposed = True
+                        if local_call_exposed and (message_stop := event.get("messageStop")):
+                            _raise_for_invalidating_stop_reason(message_stop.get("stopReason"))
+                        if update:
                             yield update
                 finally:
                     events.close()
@@ -474,9 +504,14 @@ class BedrockChatClient(
                 logger.warning("allowed_tools is not supported by Bedrock; the setting will be ignored")
             match tool_mode.get("mode"):
                 case "none":
-                    # Bedrock doesn't support toolChoice "none".
-                    # Omit toolConfig entirely so the model won't attempt tool calls.
-                    tool_config = None
+                    # Bedrock doesn't support toolChoice "none". Keep toolConfig.tools only
+                    # when the conversation already contains tool blocks, which require it.
+                    if not any(
+                        "toolUse" in block or "toolResult" in block
+                        for message in conversation
+                        for block in message["content"]
+                    ):
+                        tool_config = None
                 case "auto":
                     if tool_config and "tools" in tool_config:
                         tool_config["toolChoice"] = {"auto": {}}
@@ -779,10 +814,13 @@ class BedrockChatClient(
         message = output.get("message") or {}
         content_blocks = message.get("content") or []
         contents = self._parse_message_contents(content_blocks)
+        stop_reason = output.get("completionReason") or response.get("stopReason")
+        if _has_local_function_call(contents):
+            _raise_for_invalidating_stop_reason(stop_reason)
         chat_message = Message(role="assistant", contents=contents, raw_representation=message)
         usage_source = response.get("usage") or output.get("usage")
         usage_details = self._parse_usage(usage_source)
-        finish_reason = self._map_finish_reason(output.get("completionReason") or response.get("stopReason"))
+        finish_reason = self._map_finish_reason(stop_reason)
         response_id = response.get("responseId") or message.get("id")
         model = response.get("modelId") or output.get("modelId") or model or self.model
         return ChatResponse(

@@ -44,7 +44,11 @@ from agent_framework import (
     prepend_agent_framework_to_user_agent,
 )
 from agent_framework._telemetry import mark_feature_used
-from agent_framework._types import AgentRunInputs, _set_operation_state  # pyright: ignore[reportPrivateUsage]
+from agent_framework._types import (
+    AgentRunInputs,
+    _copy_operation_state,  # pyright: ignore[reportPrivateUsage]
+    _set_operation_state,  # pyright: ignore[reportPrivateUsage]
+)
 from agent_framework.exceptions import AgentInvalidRequestException
 from agent_framework.observability import AgentTelemetryLayer
 from google.protobuf.json_format import MessageToDict
@@ -690,7 +694,38 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
 
         all_updates: list[AgentResponseUpdate] = []
         seen_user_input_request_ids: set[str] = set()
+        emitted_message_ids_by_task: dict[str, set[str]] = {}
+        emitted_unscoped_message_ids: set[str] = set()
         streamed_artifact_ids_by_task: dict[str, set[str]] = {}
+        artifact_ids_by_task: dict[str, set[str]] = {}
+        # Working snapshots intentionally emit no public message ID. Track their
+        # content in the current aggregation group separately from durable IDs.
+        working_message_ids: set[tuple[str, str]] = set()
+        group_message_id: str | None = None
+        group_role: str | None = None
+
+        def append_update(update: AgentResponseUpdate, working_id: tuple[str, str] | None = None) -> None:
+            nonlocal group_message_id, group_role
+            if update.contents or update.role is not None or update.message_id is not None:
+                # Match the role/ID grouping used by AgentResponse.from_updates.
+                new_group = bool(
+                    (update.message_id and group_message_id and update.message_id != group_message_id)
+                    or (update.role and group_role and update.role != group_role)
+                )
+                if new_group:
+                    working_message_ids.clear()
+                    group_message_id = None
+                    group_role = None
+                elif update.merge_mode == "replace":
+                    for task_id, message_id in working_message_ids:
+                        emitted_message_ids_by_task[task_id].discard(message_id)
+                    working_message_ids.clear()
+                group_message_id = update.message_id or group_message_id
+                group_role = update.role or group_role or "assistant"
+                if working_id is not None:
+                    working_message_ids.add(working_id)
+            all_updates.append(update)
+
         last_task_id: str | None = None
         last_context_id: str | None = None
         last_task_state: TaskState | None = None
@@ -704,10 +739,32 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 # Process A2A Message
                 msg = item.message
                 self._validate_context(session, msg.context_id)
+                message_task_id = msg.task_id or last_task_id
+                emitted_message_ids = (
+                    emitted_message_ids_by_task.setdefault(message_task_id, set())
+                    if message_task_id
+                    else emitted_unscoped_message_ids
+                )
                 if msg.context_id:
                     last_context_id = msg.context_id
-                contents = self._parse_contents_from_a2a(msg.parts, merge_mode="replace")
                 metadata = MessageToDict(msg.metadata) if msg.metadata else None
+                if msg.message_id and (
+                    msg.message_id in emitted_message_ids
+                    or (not msg.task_id and msg.message_id in emitted_unscoped_message_ids)
+                ):
+                    if metadata:
+                        update = AgentResponseUpdate(
+                            contents=[],
+                            additional_properties=_a2a_metadata_properties(metadata),
+                            raw_representation=msg,
+                        )
+                        if all_updates:
+                            update.continuation_token = all_updates[-1].continuation_token
+                            _copy_operation_state(all_updates[-1], update)
+                        append_update(update)
+                        yield update
+                    continue
+                contents = self._parse_contents_from_a2a(msg.parts, merge_mode="replace")
                 update = AgentResponseUpdate(
                     contents=contents,
                     role="assistant" if msg.role == A2ARole.ROLE_AGENT else "user",
@@ -717,8 +774,10 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                     additional_properties=_a2a_metadata_properties(metadata),
                     raw_representation=msg,
                 )
-                all_updates.append(update)
+                append_update(update)
                 yield update
+                if msg.message_id:
+                    emitted_message_ids.add(msg.message_id)
             elif payload_type == "task":
                 task = item.task
                 self._validate_context(session, task.context_id)
@@ -726,27 +785,61 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 if task.context_id:
                     last_context_id = task.context_id
                 last_task_state = task.status.state
+                known_artifact_ids = artifact_ids_by_task.setdefault(task.id, set())
+                if task.status.state in TERMINAL_TASK_STATES:
+                    known_artifact_ids.update(artifact.artifact_id for artifact in task.artifacts)
                 updates = self._updates_from_task(
                     task,
                     background=background,
                     emit_intermediate=emit_intermediate,
                     input_request_occurrence_id=input_request_occurrence_id,
                     streamed_artifact_ids=streamed_artifact_ids_by_task.get(task.id),
+                    known_artifact_ids=known_artifact_ids,
+                    emitted_message_ids=(
+                        emitted_message_ids_by_task.setdefault(task.id, set()) | emitted_unscoped_message_ids
+                    ),
                 )
                 updates = self._deduplicate_user_input_request_updates(updates, seen_user_input_request_ids)
+                working_id = None
+                if emit_intermediate and task.status.state in IN_PROGRESS_TASK_STATES:
+                    message_id = task.status.message.message_id
+                    if message_id and any(update.contents for update in updates):
+                        if message_id not in emitted_message_ids_by_task[task.id]:
+                            working_id = (task.id, message_id)
+                        emitted_message_ids_by_task[task.id].add(message_id)
                 if task.status.state in TERMINAL_TASK_STATES:
                     streamed_artifact_ids_by_task.pop(task.id, None)
                     # If the terminal Task has no content, flush accumulated updates
                     if not updates or all(not u.contents for u in updates):
                         pending = pending_updates_by_task.pop(task.id, [])
                         for update in pending:
-                            all_updates.append(update)
+                            append_update(update)
                             yield update
                     else:
                         pending_updates_by_task.pop(task.id, None)
                 for update in updates:
-                    all_updates.append(update)
+                    append_update(update, working_id)
                     yield update
+                if task.status.state in TERMINAL_TASK_STATES:
+                    protocol_messages = [task.status.message]
+                    if task.history and not task.artifacts:
+                        protocol_messages.append(task.history[-1])
+                    for message in protocol_messages:
+                        if not message.message_id:
+                            continue
+                        public_id = (
+                            f"message:{message.message_id}"
+                            if message.message_id in known_artifact_ids
+                            else message.message_id
+                        )
+                        if any(
+                            update.contents
+                            and update.message_id == public_id
+                            and update.message_id not in known_artifact_ids
+                            for update in updates
+                        ):
+                            emitted_message_ids_by_task[task.id].add(message.message_id)
+                            working_message_ids.discard((task.id, message.message_id))
             elif payload_type == "status_update":
                 status_event = item.status_update
                 self._validate_context(session, status_event.context_id)
@@ -758,29 +851,42 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                     status_event,
                     background=background,
                     input_request_occurrence_id=input_request_occurrence_id,
+                    emitted_message_ids=(
+                        emitted_message_ids_by_task.setdefault(status_event.task_id, set())
+                        | emitted_unscoped_message_ids
+                    ),
+                    artifact_ids=artifact_ids_by_task.get(status_event.task_id),
                 )
                 updates = self._deduplicate_user_input_request_updates(updates, seen_user_input_request_ids)
+                if (
+                    status_event.status.HasField("message")
+                    and status_event.status.message.message_id
+                    and any(update.contents for update in updates)
+                ):
+                    emitted_message_ids_by_task.setdefault(status_event.task_id, set()).add(
+                        status_event.status.message.message_id
+                    )
                 is_terminal = status_event.status.state in TERMINAL_TASK_STATES
                 is_input_required = status_event.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
                 if emit_intermediate:
                     for update in updates:
-                        all_updates.append(update)
+                        append_update(update)
                         yield update
                 elif is_terminal or is_input_required:
                     if updates and any(update.contents for update in updates):
                         # Terminal/input-required event with content — discard accumulated intermediates
                         pending_updates_by_task.pop(status_event.task_id, None)
                         for update in updates:
-                            all_updates.append(update)
+                            append_update(update)
                             yield update
                     elif is_terminal:
                         # Terminal event with no content — flush accumulated updates before its metadata marker.
                         pending = pending_updates_by_task.pop(status_event.task_id, [])
                         for update in pending:
-                            all_updates.append(update)
+                            append_update(update)
                             yield update
                         for update in updates:
-                            all_updates.append(update)
+                            append_update(update)
                             yield update
                 else:
                     # Non-streaming intermediate: accumulate for later
@@ -797,11 +903,11 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 # content (files, data).  Track IDs so that a subsequent
                 # terminal Task doesn't duplicate the same artifacts.
                 if updates:
-                    streamed_artifact_ids_by_task.setdefault(artifact_event.task_id, set()).add(
-                        artifact_event.artifact.artifact_id
-                    )
+                    artifact_id = artifact_event.artifact.artifact_id
+                    streamed_artifact_ids_by_task.setdefault(artifact_event.task_id, set()).add(artifact_id)
+                    artifact_ids_by_task.setdefault(artifact_event.task_id, set()).add(artifact_id)
                 for update in updates:
-                    all_updates.append(update)
+                    append_update(update)
                     yield update
             else:
                 raise NotImplementedError(f"Unsupported StreamResponse payload: {payload_type}")
@@ -887,6 +993,8 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         emit_intermediate: bool = False,
         input_request_occurrence_id: str | None = None,
         streamed_artifact_ids: set[str] | None = None,
+        emitted_message_ids: set[str] | None = None,
+        known_artifact_ids: set[str] | None = None,
     ) -> list[AgentResponseUpdate]:
         """Convert an A2A Task into AgentResponseUpdate(s).
 
@@ -922,27 +1030,61 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
 
         if status.state in TERMINAL_TASK_STATES:
             task_messages = self._parse_messages_from_task(task)
-            if task.artifacts and streamed_artifact_ids:
-                task_messages = [
-                    message
-                    for message in task_messages
-                    if getattr(message.raw_representation, "artifact_id", None) not in streamed_artifact_ids
-                ]
-            if task_messages:
-                updates = [
+            artifact_ids = {artifact.artifact_id for artifact in task.artifacts}
+            artifact_ids.update(known_artifact_ids or ())
+            status_metadata = (
+                MessageToDict(status.message.metadata) if status.HasField("message") and status.message.metadata else {}
+            )
+            terminal_metadata = {**(task_metadata or {}), **status_metadata} or None
+            updates: list[AgentResponseUpdate] = []
+            has_deduplicated_message = False
+            emitted_status_message = False
+            for message in task_messages:
+                raw_message = message.raw_representation
+                message_id = message.message_id
+                is_status_message = False
+                if isinstance(raw_message, Artifact):
+                    message_id = raw_message.artifact_id
+                    if streamed_artifact_ids and message_id in streamed_artifact_ids:
+                        continue
+                elif isinstance(raw_message, A2AMessage):
+                    if message_id and emitted_message_ids and message_id in emitted_message_ids:
+                        has_deduplicated_message = True
+                        terminal_metadata = {
+                            **message.additional_properties,
+                            **(terminal_metadata or {}),
+                        } or None
+                        continue
+                    is_status_message = raw_message is status.message or bool(
+                        message_id and message_id == status.message.message_id
+                    )
+                    emitted_status_message |= is_status_message
+                    if message_id and message_id in artifact_ids:
+                        message_id = f"message:{message_id}"
+                updates.append(
                     AgentResponseUpdate(
                         contents=message.contents,
                         role=message.role,
                         response_id=task.id,
-                        message_id=getattr(message.raw_representation, "artifact_id", None),
+                        message_id=message_id,
                         additional_properties=_a2a_metadata_properties({
                             **message.additional_properties,
                             **(task_metadata or {}),
+                            **(status_metadata if is_status_message else {}),
                         }),
                         raw_representation=task,
                     )
-                    for message in task_messages
-                ]
+                )
+            if has_deduplicated_message or (status_metadata and not emitted_status_message):
+                updates.append(
+                    AgentResponseUpdate(
+                        contents=[],
+                        response_id=task.id,
+                        additional_properties=_a2a_metadata_properties(terminal_metadata),
+                        raw_representation=task,
+                    )
+                )
+            if updates:
                 _set_operation_state(updates[-1], "terminal")
                 return updates
             if task.artifacts:
@@ -954,7 +1096,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                             contents=[],
                             role="assistant",
                             response_id=task.id,
-                            additional_properties=_a2a_metadata_properties(task_metadata),
+                            additional_properties=_a2a_metadata_properties(terminal_metadata),
                             raw_representation=task,
                         ),
                         "terminal",
@@ -966,7 +1108,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                         contents=[],
                         role="assistant",
                         response_id=task.id,
-                        additional_properties=_a2a_metadata_properties(task_metadata),
+                        additional_properties=_a2a_metadata_properties(terminal_metadata),
                         raw_representation=task,
                     ),
                     "terminal",
@@ -1027,6 +1169,8 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         *,
         background: bool = False,
         input_request_occurrence_id: str | None = None,
+        emitted_message_ids: set[str] | None = None,
+        artifact_ids: set[str] | None = None,
     ) -> list[AgentResponseUpdate]:
         """Convert A2A task update events into streaming AgentResponseUpdates."""
         if isinstance(update_event, TaskArtifactUpdateEvent):
@@ -1108,6 +1252,21 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             ]
 
         message = update_event.status.message
+        if message.message_id and emitted_message_ids and message.message_id in emitted_message_ids:
+            message_meta = MessageToDict(message.metadata) if message.metadata else {}
+            merged_metadata = {**message_meta, **event_meta} or None
+            return [
+                _with_operation_state(
+                    AgentResponseUpdate(
+                        contents=[],
+                        response_id=update_event.task_id,
+                        continuation_token=None,
+                        additional_properties=_a2a_metadata_properties(merged_metadata),
+                        raw_representation=update_event,
+                    ),
+                    "terminal",
+                )
+            ]
         contents = self._parse_contents_from_a2a(message.parts, merge_mode="replace")
         if not contents:
             if not background:
@@ -1128,6 +1287,11 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             ]
         msg_meta = MessageToDict(message.metadata) if message.metadata else {}
         merged_metadata = {**msg_meta, **event_meta} or None
+        message_id = (
+            f"message:{message.message_id}"
+            if message.message_id and artifact_ids and message.message_id in artifact_ids
+            else message.message_id
+        )
 
         return [
             _with_operation_state(
@@ -1135,7 +1299,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                     contents=contents,
                     role="assistant" if message.role == A2ARole.ROLE_AGENT else "user",
                     response_id=update_event.task_id,
-                    message_id=message.message_id,
+                    message_id=message_id,
                     merge_mode="replace",
                     continuation_token=continuation_token,
                     additional_properties=_a2a_metadata_properties(merged_metadata),
@@ -1371,7 +1535,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         return contents
 
     def _parse_messages_from_task(self, task: Task) -> list[Message]:
-        """Parse A2A Task artifacts into Messages with ASSISTANT role."""
+        """Parse Task artifacts, history, and supplemental status content into Messages."""
         messages: list[Message] = []
 
         if task.artifacts:
@@ -1386,10 +1550,48 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 Message(
                     role="assistant" if history_item.role == A2ARole.ROLE_AGENT else "user",
                     contents=contents,
+                    message_id=history_item.message_id or None,
                     additional_properties=history_metadata,
                     raw_representation=history_item,
                 )
             )
+
+        if task.status.HasField("message") and task.status.message.parts:
+            status_message = task.status.message
+            status_metadata = MessageToDict(status_message.metadata) if status_message.metadata else None
+            matching_history_item = next(
+                (
+                    history_item
+                    for history_item in task.history
+                    if status_message.message_id and history_item.message_id == status_message.message_id
+                ),
+                None,
+            )
+            matching_history = next(
+                (
+                    message
+                    for message in messages
+                    if isinstance(message.raw_representation, A2AMessage)
+                    and status_message.message_id
+                    and message.raw_representation.message_id == status_message.message_id
+                ),
+                None,
+            )
+            history_metadata = None
+            if matching_history_item and matching_history_item.metadata:
+                history_metadata = MessageToDict(matching_history_item.metadata)
+            if matching_history is not None:
+                matching_history.additional_properties.update(status_metadata or {})
+            else:
+                messages.append(
+                    Message(
+                        role="assistant" if status_message.role == A2ARole.ROLE_AGENT else "user",
+                        contents=self._parse_contents_from_a2a(status_message.parts),
+                        message_id=status_message.message_id or None,
+                        additional_properties={**(history_metadata or {}), **(status_metadata or {})} or None,
+                        raw_representation=status_message,
+                    )
+                )
 
         return messages
 

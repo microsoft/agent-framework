@@ -16,6 +16,8 @@ going. It serves two common patterns through a single configurable class:
    into the next iteration's input. Set ``fresh_context=True`` to restart each pass from the
    original task plus the progress log (with a session attached, the session is also snapshotted
    before the loop and restored between iterations so no accumulated history leaks back in).
+   ``FileHistoryProvider`` keeps its append-only records but exposes the pre-loop transcript plus
+   the final iteration as visible history after the loop.
    ``max_iterations`` bounds the loop as a safety cap.
 2. A chat-client judge (via :meth:`AgentLoopMiddleware.with_judge`) - a second chat client decides
    whether the user's original request has been answered. By default it uses a :class:`JudgeVerdict`
@@ -40,7 +42,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import AsyncExitStack
 from copy import copy
 from functools import partial
-from typing import TYPE_CHECKING, Any, Self, TypeAlias
+from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
 
 from pydantic import BaseModel, Field
 
@@ -49,7 +51,7 @@ from .._agents import (
 )
 from .._feature_stage import ExperimentalFeature, experimental
 from .._middleware import AgentContext, AgentMiddleware, MiddlewareTermination
-from .._sessions import SessionContext
+from .._sessions import FileHistoryProvider, SessionContext
 from .._types import (
     LOOP_INJECTED_MESSAGE_PROPERTY,
     AgentResponse,
@@ -386,6 +388,8 @@ class AgentLoopMiddleware(AgentMiddleware):
                 session is snapshotted once before the loop and restored to that pre-loop baseline
                 before each subsequent iteration, so the local transcript and any service-side
                 conversation id are reset too and the agent does not re-read the accumulated history.
+                ``FileHistoryProvider`` retains every append-only file record, while session state
+                selects the pre-loop transcript plus the final iteration as visible history.
                 In-loop working-state mutations are discarded; pre-loop state is preserved; continuity
                 is carried only by the progress log.
             return_final_only: Controls what a non-streaming run returns. When ``False`` (default),
@@ -487,8 +491,9 @@ class AgentLoopMiddleware(AgentMiddleware):
             fresh_context: When ``True``, each iteration restarts from the original input messages
                 (plus the injected progress log and judge feedback) instead of accumulating the prior
                 conversation; an attached session is snapshotted before the loop and restored to that
-                baseline between iterations. See :meth:`__init__` for the full semantics. Defaults to
-                ``False``.
+                baseline between iterations. ``FileHistoryProvider`` retains every append-only file
+                record, while session state selects the pre-loop transcript plus the final iteration as
+                visible history. See :meth:`__init__` for the full semantics. Defaults to ``False``.
             budget: Optional per-invocation budget for the wrapped agent. The judge's own usage
                 does not count toward token or cost limits.
         """
@@ -529,11 +534,35 @@ class AgentLoopMiddleware(AgentMiddleware):
         # next run reloads the local transcript or re-threads the service-side conversation and the
         # model still sees the accumulated history. Snapshot the session once here (the pre-loop
         # baseline) and restore it before each subsequent iteration so every pass starts clean.
-        snapshot = context.session.to_dict() if self.fresh_context and context.session is not None else None
         if context.stream:
-            self._process_streaming(context, call_next, original_messages, snapshot)
+            self._process_streaming(context, call_next, original_messages)
         else:
+            snapshot = await self._snapshot_fresh_context(context)
             await self._process_non_streaming(context, call_next, original_messages, snapshot)
+
+    async def _snapshot_fresh_context(self, context: AgentContext) -> dict[str, Any] | None:
+        """Capture the session and pin the visible file records before any iteration writes."""
+        session = context.session
+        if not self.fresh_context or session is None:
+            return None
+        # Serialize first: a failing codec must not leave partially initialized history state.
+        snapshot = session.to_dict()
+        snapshot_state = cast(dict[str, Any], snapshot["state"])
+        initial_ranges: list[tuple[str, list[list[int]]]] = []
+        for provider in getattr(context.agent, "context_providers", []):
+            if isinstance(provider, FileHistoryProvider) and provider.load_messages:
+                ranges = await provider._initial_visible_history_ranges(  # pyright: ignore[reportPrivateUsage]
+                    session.session_id, session.state.get(provider.source_id, {})
+                )
+                if ranges is not None:
+                    initial_ranges.append((provider.source_id, ranges))
+        # Existing ranges already describe the enclosing pass for a nested loop. Restoring this
+        # snapshot branches from that view, and the final pass's ranges remain live on exit.
+        for source_id, ranges in initial_ranges:
+            key = FileHistoryProvider._VISIBLE_HISTORY_RANGES_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+            snapshot_state.setdefault(source_id, {})[key] = [item.copy() for item in ranges]
+            session.state.setdefault(source_id, {})[key] = ranges
+        return snapshot
 
     @staticmethod
     def _has_pending_approval_request(result: AgentResponse | None) -> bool:
@@ -737,7 +766,6 @@ class AgentLoopMiddleware(AgentMiddleware):
         context: AgentContext,
         call_next: Callable[[], Awaitable[None]],
         original_messages: list[Message],
-        snapshot: dict[str, Any] | None,
     ) -> None:
         final_result: AgentResponse | None = None
         budget_report: LoopBudgetSnapshot | None = None
@@ -756,6 +784,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                     additional_properties={_LOOP_EXIT_REASON_KEY: reason, _LOOP_BUDGET_KEY: budget.snapshot()}
                 )
                 return
+            snapshot = await self._snapshot_fresh_context(context)
 
             dispatched = False
 

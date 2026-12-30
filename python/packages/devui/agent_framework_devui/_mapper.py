@@ -1612,7 +1612,10 @@ class MessageMapper:
 
         # Accumulate for final Response.usage
         request_id = context.get("request_id", "default")
-        self._usage_accumulator[request_id] = add_usage_details(self._usage_accumulator.get(request_id), details)
+        if getattr(content, "merge_mode", None) == "replace":
+            self._usage_accumulator[request_id] = details.copy()
+        else:
+            self._usage_accumulator[request_id] = add_usage_details(self._usage_accumulator.get(request_id), details)
 
         logger.debug(f"Accumulated usage for {request_id}: {self._usage_accumulator[request_id]}")
 

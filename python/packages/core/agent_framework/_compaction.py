@@ -59,10 +59,9 @@ _SKILL_CONTEXT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"load_skill", "rea
 
 logger = logging.getLogger("agent_framework")
 
-# Record actual inputs only during provider compaction, not in serialized message annotations.
-_SUMMARY_INPUTS: ContextVar[dict[int, tuple[Message, tuple[Message, ...]]] | None] = ContextVar(
-    "_SUMMARY_INPUTS", default=None
-)
+# Record live inputs during compaction, not in serialized message annotations.
+_SummaryInputs: TypeAlias = dict[int, tuple[Message, tuple[Message, ...]]]
+_SUMMARY_INPUTS: ContextVar[_SummaryInputs | None] = ContextVar("_SUMMARY_INPUTS", default=None)
 
 
 def _record_summary_inputs(summary: Message, inputs: Iterable[Message]) -> None:
@@ -1844,6 +1843,7 @@ class TruncationStrategy:
         tokenizer: TokenizerProtocol | None = None,
         preserve_system: bool = True,
         preserve_first_user_group: bool = False,
+        preserve_latest_user_group: bool = False,
     ) -> None:
         """Create a truncation strategy.
 
@@ -1857,6 +1857,9 @@ class TruncationStrategy:
                 non-system groups are eligible for exclusion.
             preserve_first_user_group: When True, the earliest user group
                 remains included along with the minimum retained group.
+            preserve_latest_user_group: When True, the latest user group
+                remains included if it is already included, along with the
+                minimum retained group. Defaults to False.
         """
         if max_n <= 0:
             raise ValueError("max_n must be greater than 0.")
@@ -1869,6 +1872,7 @@ class TruncationStrategy:
         self.tokenizer = tokenizer
         self.preserve_system = preserve_system
         self.preserve_first_user_group = preserve_first_user_group
+        self.preserve_latest_user_group = preserve_latest_user_group
 
     async def __call__(self, messages: list[Message]) -> bool:
         ordered_group_ids = _ordered_group_ids_from_annotations(messages)
@@ -1891,6 +1895,14 @@ class TruncationStrategy:
             )
             if first_user_group_id is not None:
                 protected_ids.add(first_user_group_id)
+        if self.preserve_latest_user_group:
+            included_group_ids = set(_included_group_ids(messages, ordered_group_ids))
+            latest_user_group_id = next(
+                (group_id for group_id in reversed(ordered_group_ids) if kinds.get(group_id) == "user"),
+                None,
+            )
+            if latest_user_group_id is not None and latest_user_group_id in included_group_ids:
+                protected_ids.add(latest_user_group_id)
         protected_ids.update(_minimum_retained_group_ids(messages, ordered_group_ids, kinds))
 
         changed = False
@@ -3015,6 +3027,7 @@ class ContextWindowCompactionStrategy:
         truncation_threshold: float = DEFAULT_TRUNCATION_THRESHOLD,
         keep_last_tool_call_groups: int = 4,
         preserve_first_user_group: bool = False,
+        preserve_latest_user_group: bool = False,
     ) -> None:
         """Create a context-window compaction strategy.
 
@@ -3035,6 +3048,9 @@ class ContextWindowCompactionStrategy:
                 collapsed into summaries. Defaults to 4.
             preserve_first_user_group: Whether destructive truncation preserves
                 the earliest user group. Defaults to False.
+            preserve_latest_user_group: Whether destructive truncation preserves
+                the latest user group when it is still included. Defaults to
+                False.
 
         Raises:
             ValueError: If thresholds are out of range or inconsistent.
@@ -3072,6 +3088,7 @@ class ContextWindowCompactionStrategy:
             compact_to=tool_eviction_tokens,
             tokenizer=resolved_tokenizer,
             preserve_first_user_group=preserve_first_user_group,
+            preserve_latest_user_group=preserve_latest_user_group,
         )
 
     async def __call__(self, messages: list[Message]) -> bool:

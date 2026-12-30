@@ -42,6 +42,7 @@ from azure.core.exceptions import ResourceNotFoundError
 from azure.identity import AzureCliCredential
 from azure.identity.aio import AzureCliCredential as AsyncAzureCliCredential
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+from pydantic import BaseModel
 
 from agent_framework_foundry._agent import (
     FoundryAgent,
@@ -1037,6 +1038,36 @@ def test_foundry_agent_chat_client_init() -> None:
     assert client.agent_name == "test-agent"
 
 
+def test_foundry_agent_filtered_function_invocation_skips_structured_parse() -> None:
+    """The Foundry agent's outer finalizer must preserve filtered output."""
+
+    class StructuredOutput(BaseModel):
+        location: str
+
+    mock_project = MagicMock()
+    mock_project.get_openai_client.return_value = MagicMock()
+    client = _FoundryAgentChatClient(project_client=mock_project, agent_name="test-agent")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle')],
+                finish_reason="content_filter",
+            )
+        ],
+        response_format=StructuredOutput,
+    )
+
+    assert response.finish_reason == "content_filter"
+    actual_error: Exception | None = None
+    try:
+        value = response.value
+    except Exception as ex:
+        actual_error = ex
+        value = None
+    assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
+    assert value is None
+
+
 def test_foundry_agent_chat_client_init_uses_explicit_parameters() -> None:
     signature = inspect.signature(_FoundryAgentChatClient.__init__)
 
@@ -1084,21 +1115,28 @@ def test_raw_foundry_agent_init_creates_client() -> None:
     assert cast(Any, agent.client).agent_name == "test-agent"
 
 
-def test_raw_foundry_agent_init_passes_default_headers_to_client() -> None:
+async def test_raw_foundry_agent_init_passes_default_headers_to_client() -> None:
     """Test that RawFoundryAgent passes default_headers to the underlying client."""
 
-    mock_project = MagicMock()
-    mock_project.get_openai_client.return_value = MagicMock()
+    mock_project = MagicMock(spec=["get_openai_client"])
+    mock_openai_client = AsyncOpenAI(api_key="test-key")
+    mock_project.get_openai_client.return_value = mock_openai_client
     default_headers = {"x-ms-user-isolation-key": "user-1"}
 
-    RawFoundryAgent(
-        project_client=mock_project,
-        agent_name="hosted-agent",
-        default_headers=default_headers,
-    )
+    try:
+        agent = RawFoundryAgent(
+            project_client=mock_project,
+            agent_name="hosted-agent",
+            default_headers=default_headers,
+        )
 
-    mock_project.get_openai_client.assert_called_once()
-    assert mock_project.get_openai_client.call_args.kwargs["default_headers"] == default_headers
+        mock_project.get_openai_client.assert_called_once()
+        assert mock_project.get_openai_client.call_args.kwargs["default_headers"] == default_headers
+        client = cast(RawFoundryAgentChatClient, agent.client)
+        assert client.default_headers == default_headers
+        assert client.to_dict()["default_headers"] == default_headers
+    finally:
+        await mock_openai_client.close()
 
 
 def test_foundry_agent_init_passes_default_headers_to_client() -> None:

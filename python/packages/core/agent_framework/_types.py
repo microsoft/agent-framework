@@ -2021,6 +2021,8 @@ class Content:
             remaining["outputs"] = cls._from_serialized_value(single_output)
         if (tool_output := remaining.get("output")) and isinstance(tool_output, list):
             remaining["output"] = [cls._from_serialized_value(item) for item in cast(list[Any], tool_output)]
+        elif isinstance(tool_output, dict):
+            remaining["output"] = cls._from_serialized_value(tool_output)
 
         return cls(
             type=content_type,
@@ -2077,16 +2079,22 @@ class Content:
         raise ContentError(f"Addition not supported for content type: {self.type}")
 
     def _add_text_content(self, other: Content) -> Content:
-        """Add two TextContent instances.
+        """Add two TextContent instances, adjusting right-side local citation coordinates.
 
-        Keep the merge rules here in sync with ``_merge_content_run``, which
-        folds a run of chunks in one pass without calling ``__add__``.
+        Direct addition concatenates independent contents, so spans within the right text
+        move by the left text length when they use content coordinates. Streaming producers
+        can already provide accumulated coordinates, so ``_merge_content_run`` intentionally
+        does not apply this adjustment.
         """
+        right_annotations = other.annotations
+        if other.merge_mode != "replace" and right_annotations is not None and self.text and other.text:
+            right_annotations = _offset_content_annotations(right_annotations, len(self.text), len(other.text))
+
         return Content(
             "text",
             text=other.text if other.merge_mode == "replace" else self.text + other.text,  # type: ignore[attr-defined, operator]
             merge_mode=other.merge_mode,
-            annotations=_combine_annotations(self.annotations, other.annotations),
+            annotations=_combine_annotations(self.annotations, right_annotations),
             additional_properties=_combine_additional_props(self.additional_properties, other.additional_properties),
             raw_representation=_combine_raw_representations(self.raw_representation, other.raw_representation),
         )
@@ -2285,7 +2293,7 @@ class Content:
         return self.arguments  # type: ignore[return-value]
 
 
-def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails:  # pyright: ignore[reportUnusedFunction]
+def _with_unreported_counts(usage: UsageDetails, unmeasured: set[str]) -> UsageDetails:
     """Return ``usage`` with the never-reported counts in ``unmeasured`` restored to ``None``."""
     if not unmeasured.intersection(usage):
         return usage
@@ -2299,19 +2307,22 @@ def _add_usage_with_provenance(
 ) -> UsageDetails:
     """Add usage like ``add_usage_details`` and update which counts were never reported.
 
-    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps the keys
-    whose combined value is zero only because no addend reported a count, so metering can tell an
-    unknown count from a real zero without changing the public totals.
+    ``add_usage_details`` turns unreported (``None``) counts into zero. ``unmeasured`` keeps keys
+    whose combined value is incomplete because at least one addend explicitly reported ``None``, so
+    metering can fall back to input and output counts rather than treating a partial total as complete.
     """
     previous_usage = previous or UsageDetails()
     incoming_usage = incoming or UsageDetails()
     combined = add_usage_details(previous_usage, incoming_usage)
     unmeasured.intersection_update(combined)
     for key in combined:
-        if incoming_usage.get(key) is not None:
-            unmeasured.discard(key)
-        elif previous_usage.get(key) is None:
+        if key in unmeasured or (
+            (key in previous_usage and previous_usage.get(key) is None)
+            or (key in incoming_usage and incoming_usage.get(key) is None)
+        ):
             unmeasured.add(key)
+        else:
+            unmeasured.discard(key)
     return combined
 
 
@@ -2350,6 +2361,45 @@ def _combine_annotations(
     if other_annotations is None:
         return self_annotations
     return [*self_annotations, *other_annotations]
+
+
+def _offset_content_annotations(
+    annotations: Sequence[Annotation],
+    offset: int,
+    text_length: int,
+) -> Sequence[Annotation]:
+    """Shift local spans within the right operand without mutating its annotations."""
+    shifted_annotations: list[Annotation] = []
+    for annotation in annotations:
+        if annotation.get("annotated_regions_coordinate_space", "content") != "content":
+            shifted_annotations.append(annotation)
+            continue
+
+        shifted_annotation = dict(annotation)
+        regions = shifted_annotation.get("annotated_regions")
+        if isinstance(regions, Sequence) and not isinstance(regions, (str, bytes, bytearray)):
+            region_values = cast(Sequence[Any], regions)
+            shifted_regions: list[Any] = list(region_values)
+            regions_shifted = False
+            for index, raw_region in enumerate(region_values):
+                if not isinstance(raw_region, Mapping):
+                    continue
+                region = cast(Mapping[str, Any], raw_region)
+                if region.get("type") != "text_span":
+                    continue
+                start_index = region.get("start_index")
+                end_index = region.get("end_index")
+                if type(start_index) is int and type(end_index) is int and 0 <= start_index <= end_index <= text_length:
+                    shifted_regions[index] = {
+                        **region,
+                        "start_index": start_index + offset,
+                        "end_index": end_index + offset,
+                    }
+                    regions_shifted = True
+            if regions_shifted:
+                shifted_annotation["annotated_regions"] = shifted_regions
+        shifted_annotations.append(cast(Annotation, shifted_annotation))
+    return shifted_annotations
 
 
 # endregion
@@ -2862,14 +2912,15 @@ def _merge_function_call_content(message: Message, content: Content) -> None:
 def _merge_content_run(run: list[Content], type_str: Literal["text", "text_reasoning"]) -> Content:
     """Fold a collected run of same-type contents in one pass.
 
-    The result matches folding the run with repeated ``+=``: the earliest chunk
-    wins per additional-property key, annotations concatenate in order, and raw
-    representations flatten into one list (left untouched when a single chunk
-    carries the only value). The run head's own raw representation is dropped,
-    matching the old path whose initial ``deepcopy`` discards it
-    (``_SHALLOW_COPY_FIELDS``). The head's nested values are deep-copied for the
-    same reason, so mutating the source head after the fold cannot leak into
-    the aggregate.
+    The earliest chunk wins per additional-property key, annotations concatenate
+    in order, and raw representations flatten into one list (left untouched when
+    a single chunk carries the only value). For text content, streamed span
+    annotations already use coordinates in the accumulated text, so this fold
+    does not shift them as direct ``Content.__add__`` does for independent
+    operands. The run head's own raw representation is dropped, matching the old
+    path whose initial ``deepcopy`` discards it (``_SHALLOW_COPY_FIELDS``). The
+    head's nested values are deep-copied for the same reason, so mutating the
+    source head after the fold cannot leak into the aggregate.
     """
     head = run[0]
     merged_props: dict[str, Any] = deepcopy(head.additional_properties)
@@ -4095,7 +4146,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
         created_at=response.created_at,
         finish_reason=cast(FinishReasonLiteral | FinishReason | None, response.finish_reason),
         usage_details=response.usage_details,
-        response_format=response_format,
+        response_format=None if response.finish_reason == "content_filter" else response_format,
         continuation_token=response.continuation_token,
         raw_representation=response,
         additional_properties=response.additional_properties,
@@ -4301,15 +4352,19 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
 
     Each inner stream (for example one agent run) restarts its cumulative ``replace`` usage snapshots. Once an
     inner stream completes, later ``replace`` snapshots are rebased onto the usage of the completed inner streams,
-    so a consumer that honors ``replace`` keeps that earlier usage. ``append`` usage passes through unchanged, and
-    the first inner stream is never changed.
+    so a consumer that honors ``replace`` keeps that earlier usage. Append usage is converted to cumulative
+    ``replace`` usage after earlier inner streams have completed, while the first inner stream is unchanged.
 
     Call ``project`` for every update the outer stream yields and ``complete_inner_stream`` after each inner stream.
     """
 
     def __init__(self) -> None:
         self._completed_usage: UsageDetails | None = None
-        self._inner_usage: UsageDetails | None = None
+        self._completed_unmeasured_counts: set[str] = set()
+        self._inner_replace_usage: UsageDetails | None = None
+        self._inner_replace_unmeasured_counts: set[str] = set()
+        self._inner_append_usage: UsageDetails | None = None
+        self._inner_append_unmeasured_counts: set[str] = set()
 
     def project(self, update: _UsageUpdateT) -> _UsageUpdateT:
         """Return ``update`` with its ``replace`` usage rebased onto completed inner streams, without mutating it."""
@@ -4318,16 +4373,75 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
             if content.type != "usage":
                 continue
             if content.merge_mode == "replace":
-                self._inner_usage = deepcopy(content.usage_details)
+                self._inner_replace_usage = deepcopy(content.usage_details)
+                self._inner_replace_unmeasured_counts = {
+                    key for key, value in (content.usage_details or {}).items() if value is None
+                }
+                self._inner_append_usage = None
+                self._inner_append_unmeasured_counts.clear()
             else:
-                self._inner_usage = add_usage_details(self._inner_usage, content.usage_details)
-            if self._completed_usage is None or content.merge_mode != "replace":
+                previous_append_usage = (
+                    _with_unreported_counts(
+                        self._inner_append_usage,
+                        self._inner_append_unmeasured_counts,
+                    )
+                    if self._inner_append_usage is not None
+                    else None
+                )
+                self._inner_append_usage = _add_usage_with_provenance(
+                    previous_append_usage, self._inner_append_unmeasured_counts, content.usage_details
+                )
+            if self._completed_usage is None:
                 continue
-            if projected_contents is None:
-                projected_contents = list(update.contents)
-            projected_content = shallow_copy(content)
-            projected_content.usage_details = add_usage_details(self._completed_usage, content.usage_details)
-            projected_contents[index] = projected_content
+            completed_usage = _with_unreported_counts(self._completed_usage, set(self._completed_unmeasured_counts))
+            if content.merge_mode == "replace":
+                if projected_contents is None:
+                    projected_contents = list(update.contents)
+                projected_content = shallow_copy(content)
+                projected_unmeasured_counts = set(self._completed_unmeasured_counts)
+                projected_usage = _add_usage_with_provenance(
+                    completed_usage, projected_unmeasured_counts, content.usage_details
+                )
+                projected_content.usage_details = _with_unreported_counts(projected_usage, projected_unmeasured_counts)
+                projected_contents[index] = projected_content
+            else:
+                if self._inner_replace_usage is None:
+                    cumulative_inner_usage = (
+                        _with_unreported_counts(
+                            self._inner_append_usage,
+                            set(self._inner_append_unmeasured_counts),
+                        )
+                        if self._inner_append_usage is not None
+                        else None
+                    )
+                else:
+                    cumulative_inner_unmeasured_counts = set(self._inner_replace_unmeasured_counts)
+                    append_usage = (
+                        _with_unreported_counts(
+                            self._inner_append_usage,
+                            set(self._inner_append_unmeasured_counts),
+                        )
+                        if self._inner_append_usage is not None
+                        else None
+                    )
+                    cumulative_inner_usage = _add_usage_with_provenance(
+                        self._inner_replace_usage,
+                        cumulative_inner_unmeasured_counts,
+                        append_usage,
+                    )
+                    cumulative_inner_usage = _with_unreported_counts(
+                        cumulative_inner_usage, cumulative_inner_unmeasured_counts
+                    )
+                projected_unmeasured_counts = set(self._completed_unmeasured_counts)
+                projected_usage = _add_usage_with_provenance(
+                    completed_usage, projected_unmeasured_counts, cumulative_inner_usage
+                )
+                if projected_contents is None:
+                    projected_contents = list(update.contents)
+                projected_content = shallow_copy(content)
+                projected_content.merge_mode = "replace"
+                projected_content.usage_details = _with_unreported_counts(projected_usage, projected_unmeasured_counts)
+                projected_contents[index] = projected_content
         if projected_contents is None:
             return update
         projected_update = shallow_copy(update)
@@ -4336,9 +4450,34 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
 
     def complete_inner_stream(self) -> None:
         """Fold the usage of the current inner stream into the completed usage."""
-        if self._inner_usage is not None:
-            self._completed_usage = add_usage_details(self._completed_usage, self._inner_usage)
-        self._inner_usage = None
+        if self._inner_replace_usage is None:
+            inner_usage = self._inner_append_usage
+            inner_unmeasured_counts = set(self._inner_append_unmeasured_counts)
+        else:
+            inner_unmeasured_counts = set(self._inner_replace_unmeasured_counts)
+            append_usage = (
+                _with_unreported_counts(
+                    self._inner_append_usage,
+                    set(self._inner_append_unmeasured_counts),
+                )
+                if self._inner_append_usage is not None
+                else None
+            )
+            inner_usage = _add_usage_with_provenance(self._inner_replace_usage, inner_unmeasured_counts, append_usage)
+        if inner_usage is not None:
+            completed_usage = (
+                _with_unreported_counts(self._completed_usage, set(self._completed_unmeasured_counts))
+                if self._completed_usage is not None
+                else None
+            )
+            inner_usage = _with_unreported_counts(inner_usage, inner_unmeasured_counts)
+            self._completed_usage = _add_usage_with_provenance(
+                completed_usage, self._completed_unmeasured_counts, inner_usage
+            )
+        self._inner_replace_usage = None
+        self._inner_replace_unmeasured_counts.clear()
+        self._inner_append_usage = None
+        self._inner_append_unmeasured_counts.clear()
 
 
 # Type variables for ResponseStream

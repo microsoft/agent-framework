@@ -59,6 +59,7 @@ from ._truncate import (
 from ._types import ShellResult
 
 _SHUTDOWN_GRACE = 2.0
+_HARD_SHUTDOWN_GRACE = 0.2
 # Covers shell startup files, which run before the type probe.
 _DETECT_TIMEOUT = 30.0
 # Stderr tail included in the detection error so unsupported shells are explained.
@@ -279,8 +280,8 @@ class ShellSession:
         finally:
             self._close_generation += 1
 
-    async def _close_process(self) -> None:
-        """Stop the process without invalidating commands queued for recovery."""
+    async def _close_process(self, *, hard: bool = False) -> None:
+        """Stop the shell, optionally killing its process tree without a graceful shell exit."""
         async with self._lifecycle_lock:
             proc = self._proc
             self._proc = None
@@ -288,6 +289,9 @@ class ShellSession:
                 await self._cancel_readers()
                 return
             try:
+                if hard:
+                    await kill_process_tree(proc, grace=_HARD_SHUTDOWN_GRACE)
+                    return
                 if proc.stdin is not None and not proc.stdin.is_closing():
                     try:
                         proc.stdin.write(b"exit\n")
@@ -461,18 +465,26 @@ class ShellSession:
                 exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=timeout)
             except TimeoutError:
                 timed_out = True
-                await self._interrupt_current_command()
-                try:
-                    exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=_SHUTDOWN_GRACE)
-                except (TimeoutError, RuntimeError, _SentinelOverflow):
-                    await self._close_process()
+                if sys.platform == "win32" and self._is_pwsh:
+                    # CTRL_BREAK enters PowerShell's debugger instead of stopping the command.
+                    await self._close_process(hard=True)
                     exit_code = 124
-                if sys.platform == "win32":
-                    await self._close_process()
+                else:
+                    await self._interrupt_current_command()
+                    try:
+                        exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=_SHUTDOWN_GRACE)
+                    except (TimeoutError, RuntimeError, _SentinelOverflow):
+                        await self._close_process()
+                        exit_code = 124
+                    if sys.platform == "win32":
+                        await self._close_process()
             except _SentinelOverflow:
                 overflow = True
-                await self._interrupt_current_command()
-                await self._close_process()
+                if sys.platform == "win32" and self._is_pwsh:
+                    await self._close_process(hard=True)
+                else:
+                    await self._interrupt_current_command()
+                    await self._close_process()
                 exit_code = -1
 
             if drain_stderr:
@@ -515,7 +527,7 @@ class ShellSession:
                 # earlier command is still there when a cmdlet-only command
                 # runs. Snapshot it instead of clearing it: the variable stays
                 # readable by the user's own commands, which persistent mode is
-                # meant to preserve, and a value that differs afterwards can
+                # meant to preserve, and a different object afterwards can
                 # only have been written by this command.
                 " $__af_last = $LASTEXITCODE;"
                 " try {"
@@ -529,7 +541,12 @@ class ShellSession:
                 # $? has to be read on the very next statement: anything else
                 # in between overwrites it.
                 "   $__af_ok = $?;"
-                "   if ($LASTEXITCODE -ne $__af_last) { $__af_rc = $LASTEXITCODE }"
+                # Compare by reference, not by value: every native exit stores
+                # a newly boxed int, so a command that fails with the same code
+                # as the previous one still counts as a change. A value
+                # comparison would miss it, and $? cannot catch it either,
+                # because it reflects Invoke-Expression, which succeeded.
+                "   if (-not [object]::ReferenceEquals($LASTEXITCODE, $__af_last)) { $__af_rc = $LASTEXITCODE }"
                 "   elseif (-not $__af_ok) { $__af_rc = 1 }"
                 " } catch {"
                 "   [Console]::Error.WriteLine($_.ToString());"
