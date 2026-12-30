@@ -409,9 +409,9 @@ security contexts:
   If the calling context is UNTRUSTED or PRIVATE, the delegated agent's own
   tools are checked against that label. A later delegated agent in the same
   tool call also inherits the labels of the agents that ran before it.
-- The result of the delegating tool combines the delegated agent's final
-  context label. Integrity and confidentiality that the delegated agent picked
-  up cannot be lost on the way back.
+- The delegating tool's result label combines the delegated agent's final
+  context label, including any integrity or confidentiality that the delegated
+  agent picked up.
 
 When `propagate_session=True` and both agents use the same `source_id`, they
 already share one FIDES scope, so no extra linking is applied. In that case the
@@ -422,6 +422,19 @@ approvals, and confidentiality checks are separate. Give the agents distinct
 `source_id` values whenever the delegated agent must enforce restrictions that
 only the delegating arguments carry.
 
+Scope sharing also determines which FIDES state the agents share:
+
+- With `propagate_session=True` and the same `source_id`, both agents read and
+  write one FIDES state: context label, hidden variables, audit log, and
+  pending approvals.
+- With distinct `source_id` values, the FIDES state is separate, but other
+  application state in the forwarded session is still shared.
+- With `propagate_session=False`, the delegated agent uses a session that is
+  private to that invocation.
+
+FIDES scope settings control label tracking. They are not a session isolation
+mechanism.
+
 Linking depends on when the delegated run starts:
 
 - A run that starts while the delegating tool call is still open, including a
@@ -429,11 +442,17 @@ Linking depends on when the delegated run starts:
 - A result that a later tool call retrieves, for example a background agent's
   output, does not automatically carry the delegated agent's final label.
   Declare `confidentiality` and `source_integrity` on that retrieving tool's
-  `additional_properties`.
+  `additional_properties`. FIDES does not check these declarations against the
+  delegated agent's actual labels, so choose values at least as restrictive as
+  anything the delegated agent could read.
 
 Delegated agents that use the label tracking middleware without
 `SecureAgentConfig` are not linked; declare the same properties on the
 delegating tool when that path must carry labels.
+
+Only the paths described above are linked. Treat any other path that returns
+delegated agent output to the caller as unlabeled, and declare labels on the
+tool that returns it.
 
 ### 3. Per-Item Embedded Labels
 
