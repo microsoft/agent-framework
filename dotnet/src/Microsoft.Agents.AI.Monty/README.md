@@ -106,9 +106,15 @@ The provider snapshots tools and mounts for each run. Duplicate names and virtua
 replace earlier registrations. Executions with direct writable mounts take turns on the
 same provider or standalone function. Sequential nested calls share their caller's turn.
 Concurrent nested writes or overlapping access from the parent are rejected. Independent
-providers and other processes do **not** coordinate. Do not share writable directories
-between unrelated callers. Captures track successful guest operations, not a scan of changes
-made by other processes.
+providers and other processes do **not** coordinate. Captures track successful guest
+operations, not a scan of changes made by other processes.
+
+> [!WARNING]
+> Cancellation and timeouts can stop the native Monty worker but cannot forcibly stop
+> .NET host tools. The provider can release the workspace while a tool is still running.
+> If the tool ignores cancellation, it can modify files during the next execution, even
+> on the same provider. Make host tools honor cancellation. Give unrelated callers
+> separate writable workspaces.
 
 ## Approval, limits and trust
 
@@ -123,8 +129,7 @@ Keep sensitive side-effecting operations as direct tools when they require per-c
 Approval is enforced by an approval-aware agent loop, not by calling `InvokeAsync` directly.
 Mounts do not request approval. Never mount secrets, application files, or configuration.
 Treat guest output as untrusted. Host tools run with the agent's authority: authorize each
-operation, validate inputs, and honor cancellation. Cancellation can terminate the native
-processes but cannot stop a noncooperative .NET callback or undo its side effects.
+operation, validate inputs, and honor cancellation. Cancellation does not undo side effects.
 
 Defaults include a 30-second parent timeout, a 30-second feed and 5-second turn, 64 MiB of
 guest memory, 128 suspensions, 16 pending calls, and a 2 MiB frame. The parent timeout

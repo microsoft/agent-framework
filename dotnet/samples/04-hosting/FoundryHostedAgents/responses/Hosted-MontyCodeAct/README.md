@@ -52,6 +52,13 @@ execution, not a storage quota. Never mount `$HOME`, credentials, application fi
 `$HOME/.checkpoints`. Keep the local server on loopback: all local callers share one
 workspace and the sample does not authenticate them.
 
+> [!WARNING]
+> Cancelling a request or reaching the timeout can stop Monty but cannot forcibly stop
+> .NET host tools. If you add a tool that writes reports, make it honor cancellation.
+> Otherwise, it could overwrite a report after the next request starts in the same session.
+> Use separate Foundry sessions for unrelated callers. If you override the workspace path,
+> give each session its own writable directory.
+
 Only a trusted operator should set `MONTY_WORKSPACE_HOST_PATH`. Use an absolute, private
 directory accessible to the app, never a path supplied by a user or model. The sample
 rejects symbolic links anywhere in this path and overlap with checkpoints or the app. An override

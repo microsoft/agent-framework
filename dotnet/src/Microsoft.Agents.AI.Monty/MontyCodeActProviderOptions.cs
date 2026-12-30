@@ -55,6 +55,7 @@ public sealed class MontyCodeActProviderOptions
     /// </summary>
     /// <remarks>
     /// Writes persist on the host and changed files can be returned to the model.
+    /// A host tool that ignores cancellation can still write here during the next execution.
     /// Never point this at an application, configuration, or shared user directory.
     /// </remarks>
     public string? WorkspaceRoot { get; set; }
@@ -96,6 +97,9 @@ public sealed class MontyCodeActProviderOptions
     /// <remarks>
     /// This timeout kills the Monty worker if the complete protocol exchange takes too long,
     /// including time spent waiting for writable workspace access and host tools.
+    /// A timeout or cancellation cannot forcibly stop .NET host tools. The provider can release
+    /// the workspace while a tool is still running. Ensure tools honor cancellation and use
+    /// separate writable workspaces for unrelated callers.
     /// </remarks>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
 

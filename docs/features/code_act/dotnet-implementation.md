@@ -153,8 +153,11 @@ using `monty-fs`. `MontyFileMount` supports read-only, read-write, overlay and p
 mounts. `WorkspaceRoot` maps a dedicated directory read-write at `/input` unless explicitly
 overridden. On macOS, host-backed mounts cannot have nested mounts. Runs using a writable
 host directory take turns on the same provider. `RequestTimeout` includes the wait. Sequential
-reentrant calls share the turn; concurrent nested access is rejected. Separate providers
-do not coordinate. Direct writes persist on failure; overlays and private memory do not.
+reentrant calls share the turn; concurrent nested access is rejected. After cancellation
+or a timeout, the provider can release the workspace before a .NET host tool stops.
+The tool can still write during the next run. Separate providers do not coordinate.
+Use separate writable directories for unrelated callers. Direct writes persist on failure;
+overlays and private memory do not.
 
 The result is a list of `AIContent`: text for stdout, stderr and the JSON final expression,
 and `DataContent` for captured files with the virtual path in `AdditionalProperties["path"]`.

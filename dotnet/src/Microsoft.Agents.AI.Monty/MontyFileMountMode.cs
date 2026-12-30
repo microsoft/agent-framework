@@ -15,6 +15,10 @@ public enum MontyFileMountMode
     /// <summary>
     /// Reads and writes operate directly on the mounted host directory.
     /// </summary>
+    /// <remarks>
+    /// Do not share the directory between unrelated callers. After cancellation or a timeout,
+    /// a host tool that ignores cancellation can still modify files during the next execution.
+    /// </remarks>
     ReadWrite,
 
     /// <summary>

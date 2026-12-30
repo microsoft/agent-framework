@@ -29,6 +29,8 @@ if (string.IsNullOrWhiteSpace(model))
 // under this directory. Changes persist even when the program fails. Never mount $HOME,
 // credentials, application binaries, or $HOME/.checkpoints. Use Overlay for scratch edits.
 // Only the operator may set this path; never derive it from a prompt or tool arguments.
+// Give unrelated callers separate workspaces. A .NET tool that ignores cancellation
+// can still write here after a timeout, even while the next request runs.
 var workspace = PrepareWorkspace();
 builder.Services.AddSingleton(services => new MontyCodeActProvider(new MontyCodeActProviderOptions
 {
