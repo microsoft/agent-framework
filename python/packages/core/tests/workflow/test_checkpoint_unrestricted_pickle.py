@@ -26,7 +26,7 @@ import types
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -829,7 +829,7 @@ def test_restricted_decode_blocks_build_on_resolved_non_class_global():
             allowed_types=frozenset(),
         )
 
-    assert not hasattr(copyreg._reconstructor, "_checkpoint_build_probe")  # pyright: ignore[reportPrivateUsage]
+    assert not hasattr(cast(Any, copyreg)._reconstructor, "_checkpoint_build_probe")
 
 
 def test_restricted_decode_blocks_skip_parsing_singleton_factory():
@@ -865,7 +865,7 @@ def test_restricted_decode_resolves_extension_codes_through_allowlist(
     try:
         resolved = getattr(importlib.import_module(module), name)
         if warm_cache:
-            copyreg._extension_cache[_TEST_EXTENSION_CODE] = resolved  # pyright: ignore[reportPrivateUsage]
+            cast(Any, copyreg)._extension_cache[_TEST_EXTENSION_CODE] = resolved
         payload = build_on_extension_pickle(_TEST_EXTENSION_CODE, "_checkpoint_build_probe")
 
         with pytest.raises(WorkflowCheckpointException, match=match):
