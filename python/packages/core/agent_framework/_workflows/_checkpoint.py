@@ -16,7 +16,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Sequence, TypeAlias, TypeVar, cast
 
 from ..exceptions import WorkflowCheckpointException
 
@@ -208,6 +208,31 @@ class CheckpointStorage(Protocol):
         ...
 
 
+class _CheckpointOrdering(Protocol):
+    """Fields required to order checkpoints without validating their payloads."""
+
+    @property
+    def checkpoint_id(self) -> CheckpointID: ...
+
+    @property
+    def previous_checkpoint_id(self) -> CheckpointID | None: ...
+
+    @property
+    def timestamp(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointMetadata:
+    """Ordering metadata read from a checkpoint's plain JSON envelope."""
+
+    checkpoint_id: CheckpointID
+    timestamp: str
+    previous_checkpoint_id: CheckpointID | None
+
+
+_CheckpointOrderingT = TypeVar("_CheckpointOrderingT", bound=_CheckpointOrdering)
+
+
 def _parse_checkpoint_timestamp(timestamp: str) -> datetime:
     """Parse an ISO 8601 timestamp string into a timezone-aware UTC datetime for comparison."""
     dt = datetime.fromisoformat(timestamp)
@@ -216,7 +241,7 @@ def _parse_checkpoint_timestamp(timestamp: str) -> datetime:
     return dt
 
 
-def _select_latest_checkpoint(checkpoints: list[WorkflowCheckpoint]) -> WorkflowCheckpoint:
+def _select_latest_checkpoint(checkpoints: Sequence[_CheckpointOrderingT]) -> _CheckpointOrderingT:
     """Return the latest checkpoint, resolving timestamp ties through the lineage chain.
 
     Checkpoints taken at the same superstep boundary can share a timestamp. Among the
@@ -920,7 +945,7 @@ class FileCheckpointStorage:
             # Keep each encoded snapshot alongside its metadata. This lets us select
             # before unpickling and then decode the exact bytes that were inspected,
             # without a second read that could race with replacement or deletion.
-            candidates: list[tuple[WorkflowCheckpoint, dict[str, Any]]] = []
+            candidates: list[tuple[_CheckpointMetadata, dict[str, Any]]] = []
             storage_root = self.storage_path.resolve()
             for file_path in self.storage_path.glob("*.json"):
                 try:
@@ -946,12 +971,22 @@ class FileCheckpointStorage:
                 encoded_checkpoint = cast(dict[str, Any], encoded_checkpoint)
                 if encoded_checkpoint.get("workflow_name") != workflow_name:
                     continue
-                try:
-                    checkpoint_metadata = WorkflowCheckpoint.from_dict(encoded_checkpoint)
-                except WorkflowCheckpointException as ex:
+                checkpoint_id = encoded_checkpoint.get("checkpoint_id")
+                timestamp = encoded_checkpoint.get("timestamp")
+                previous_checkpoint_id = encoded_checkpoint.get("previous_checkpoint_id")
+                if (
+                    not isinstance(checkpoint_id, str)
+                    or not isinstance(timestamp, str)
+                    or (previous_checkpoint_id is not None and not isinstance(previous_checkpoint_id, str))
+                ):
                     raise WorkflowCheckpointException(
-                        f"Failed to read checkpoint metadata for workflow {workflow_name} from {file_path}: {ex}"
-                    ) from ex
+                        f"Failed to read ordering metadata for workflow {workflow_name} from {file_path}."
+                    )
+                checkpoint_metadata = _CheckpointMetadata(
+                    checkpoint_id=checkpoint_id,
+                    timestamp=timestamp,
+                    previous_checkpoint_id=previous_checkpoint_id,
+                )
                 candidates.append((checkpoint_metadata, encoded_checkpoint))
 
             if not candidates:

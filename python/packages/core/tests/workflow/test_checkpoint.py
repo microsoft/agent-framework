@@ -1927,6 +1927,78 @@ async def test_file_checkpoint_storage_get_latest_does_not_decode_older_checkpoi
     assert latest.checkpoint_id == newer.checkpoint_id
 
 
+async def test_file_checkpoint_storage_get_latest_ignores_older_missing_nonordering_field(tmp_path: Path) -> None:
+    from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_value
+
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+        state={"stage": "newer"},
+    )
+
+    # Model an older persisted row with corrupt checkpoint payload metadata that is
+    # unrelated to ordering. The newer valid row should still be selectable.
+    encoded_older = encode_checkpoint_value(older.to_dict())
+    del encoded_older["graph_signature_hash"]
+    (tmp_path / "older.json").write_text(json.dumps(encoded_older), encoding="utf-8")
+    await storage.save(newer)
+
+    latest = None
+    error = None
+    try:
+        latest = await storage.get_latest(workflow_name="test-workflow")
+    except WorkflowCheckpointException as ex:
+        error = ex
+
+    assert error is None, f"expected checkpoint id 'newer', got {type(error).__name__}: {error}"
+    assert latest is not None
+    assert latest.checkpoint_id == newer.checkpoint_id
+
+
+async def test_file_checkpoint_storage_get_latest_raises_when_newest_missing_nonordering_field(tmp_path: Path) -> None:
+    from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_value
+
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+    )
+    await storage.save(older)
+    encoded_newer = encode_checkpoint_value(newer.to_dict())
+    del encoded_newer["graph_signature_hash"]
+    (tmp_path / "newer.json").write_text(json.dumps(encoded_newer), encoding="utf-8")
+
+    latest = None
+    error = None
+    try:
+        latest = await storage.get_latest(workflow_name="test-workflow")
+    except WorkflowCheckpointException as ex:
+        error = ex
+
+    assert error is not None, (
+        "expected WorkflowCheckpointException for newest checkpoint, "
+        f"got checkpoint id {latest.checkpoint_id if latest is not None else None!r}"
+    )
+    assert "graph_signature_hash" in str(error)
+
+
 async def test_file_checkpoint_storage_get_latest_surfaces_invalid_matching_timestamp(tmp_path: Path) -> None:
     storage = FileCheckpointStorage(tmp_path)
     older = WorkflowCheckpoint(
