@@ -7,7 +7,7 @@ from __future__ import annotations
 from agent_framework._evaluation import EvalItemResult, EvalResults, EvalScoreResult
 
 
-def rubric_results(
+def _rubric_results(
     *scores_per_item: list[EvalScoreResult],
     sub_results: dict[str, EvalResults] | None = None,
 ) -> EvalResults:
