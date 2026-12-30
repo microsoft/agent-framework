@@ -12,7 +12,7 @@ import itertools
 import json
 import warnings
 import zipfile
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, ClassVar, cast
@@ -3435,7 +3435,9 @@ class TestDynamicMCPSkillLoadApproval:
         ]
 
     @asynccontextmanager
-    async def _agent(self, chat_client: Any, auto_approval_rules: Any = ()) -> AsyncIterator[tuple[Any, list[str]]]:
+    async def _agent(
+        self, chat_client: Any, auto_approval_rules: Any = ()
+    ) -> AsyncGenerator[tuple[Any, list[str]]]:
         from mcp.extensions.skills.client import SkillsClientExtension
         from mcp.extensions.skills.types import ListSkillsResult
 
