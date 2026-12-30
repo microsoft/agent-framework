@@ -51,12 +51,26 @@ async def mcp_http_client_factory() -> AsyncIterator[MCPHTTPClientFactory]:
         headers: dict[str, str] = {}
         result: dict[str, Any] = {}
         if method == "server/discover" and protocol_version == "2026-07-28":
-            result = {"supportedVersions": [protocol_version], "capabilities": {"tools": {}, "prompts": {}}}
+            result = {
+                "supportedVersions": [protocol_version],
+                "capabilities": {
+                    "tools": {},
+                    "prompts": {},
+                    "resources": {},
+                    "extensions": {"io.modelcontextprotocol/skills": {}},
+                },
+            }
         elif method == "initialize":
             headers["mcp-session-id"] = f"session-{principal}"
+            shared_skills = request.headers.get("X-Test-Skills") == "shared"
             result = {
                 "protocolVersion": protocol_version or body["params"]["protocolVersion"],
-                "capabilities": {"tools": {}, "prompts": {}},
+                "capabilities": {
+                    "tools": {},
+                    "prompts": {},
+                    "resources": {},
+                    "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": True} if shared_skills else {}},
+                },
                 "serverInfo": {"name": "auth-test", "version": "1"},
             }
         elif method == "tools/list":
@@ -107,7 +121,38 @@ async def mcp_http_client_factory() -> AsyncIterator[MCPHTTPClientFactory]:
                 "description": principal,
                 "messages": [{"role": "user", "content": {"type": "text", "text": f"{principal}:{topic}"}}],
             }
-        if protocol_version == "2026-07-28" and method in ("tools/list", "prompts/list"):
+        elif method == "skills/list":
+            await asyncio.sleep(0)
+            result = {"skills": []}
+            if request.headers.get("X-Test-Skills") == "enabled":
+                # Each principal sees only its own private skill.
+                skill_name = f"{principal}-private"
+                result["skills"] = [
+                    {
+                        "uri": f"skill://{skill_name}/SKILL.md",
+                        "frontmatter": {"name": skill_name, "description": f"Private skill for {principal}"},
+                        "resources": "dynamic",
+                    }
+                ]
+            elif request.headers.get("X-Test-Skills") == "shared":
+                # Every principal sees the same skill name and URI.
+                result["skills"] = [
+                    {
+                        "uri": "skill://shared-skill/SKILL.md",
+                        "frontmatter": {"name": "shared-skill", "description": "Shared skill"},
+                        "resources": "dynamic",
+                    }
+                ]
+        elif method == "resources/directory/read":
+            uri = body["params"]["uri"]
+            result = {"resources": [{"uri": f"{uri}/README.md", "name": "README.md", "mimeType": "text/markdown"}]}
+        elif method == "resources/read":
+            uri = body["params"]["uri"]
+            skill_name = uri.removeprefix("skill://").split("/", 1)[0]
+            description = "Shared skill" if skill_name == "shared-skill" else f"Private skill for {principal}"
+            text = f"---\nname: {skill_name}\ndescription: {description}\n---\n{principal} instructions"
+            result = {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
+        if protocol_version == "2026-07-28" and method in ("tools/list", "prompts/list", "skills/list"):
             result.update(resultType="complete", cacheScope="private", ttlMs=0)
         if protocol_version == "2026-07-28" and method in ("tools/call", "prompts/get"):
             result["resultType"] = "complete"
@@ -627,6 +672,255 @@ async def test_direct_prompt_resolves_current_identity_instead_of_reusing_previo
         finally:
             principal.reset(token)
     assert _requests_for_method(requests, "prompts/get")[0].headers["Authorization"] == "token-b"
+    assert len(_requests_for_method(requests, "initialize")) == 2
+
+
+@pytest.mark.parametrize("bridge", ["tool", "secure_proxy"])
+async def test_skills_source_reads_resolve_current_identity(mcp_http_server: MCPHTTPServer, bridge: str) -> None:
+    from agent_framework import SkillsSourceContext
+    from agent_framework.security import SecureMCPToolProxy
+
+    client, requests, _ = mcp_http_server
+    principal = ContextVar("skills_principal", default="token-a")
+    tool = MCPStreamableHTTPTool(
+        name="skills",
+        url="https://mcp.example/mcp",
+        http_client=client,
+        load_prompts=False,
+        extensions=["skills"],
+        header_provider=lambda _: {"Authorization": principal.get()},
+    )
+    source = tool.skills_source() if bridge == "tool" else SecureMCPToolProxy(tool).skills_source()
+    async with tool:
+        token = principal.set("token-b")
+        try:
+            assert await source.get_skills(SkillsSourceContext(agent=Mock())) == []
+        finally:
+            principal.reset(token)
+        assert tool._header_operations == 0
+    listings = _requests_for_method(requests, "skills/list")
+    assert [request.headers["Authorization"] for request in listings] == ["token-b"]
+    assert listings[0].headers["mcp-session-id"] == "session-token-b"
+    assert len(_requests_for_method(requests, "initialize")) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider_kind", ["required", "defaulted"])
+async def test_shared_tool_skills_use_each_runs_identity(
+    mcp_http_server: MCPHTTPServer, chat_client_base: Any, stream: bool, provider_kind: str
+) -> None:
+    """Skill discovery and reads on a shared HTTP tool must use the current run's header identity."""
+    from agent_framework import ChatResponse, ChatResponseUpdate, Content, Message, SkillsProvider
+
+    client, requests, _ = mcp_http_server
+
+    def header_provider(kwargs: dict[str, Any]) -> dict[str, str]:
+        if provider_kind == "required":
+            return {"Authorization": kwargs["credential"]}
+        return {"Authorization": kwargs.get("credential", "token-c")}
+
+    tool = MCPStreamableHTTPTool(
+        name="skills",
+        url="https://mcp.example/mcp",
+        http_client=client,
+        load_prompts=False,
+        extensions=["skills"],
+        static_headers={"X-Test-Skills": "enabled"},
+        header_provider=header_provider,
+    )
+    tool._seed_connection_kwargs({"credential": "token-a"})
+    agent = Agent(
+        client=chat_client_base,
+        tools=tool,
+        context_providers=[SkillsProvider(tool.skills_source(), disable_load_skill_approval=True)],
+    )
+
+    prompts: list[str] = []
+    inner_get_response = chat_client_base._inner_get_response
+
+    def capture_prompt(*, messages: Any, stream: bool, options: dict[str, Any], **kwargs: Any) -> Any:
+        prompts.append("\n".join([str(options.get("instructions") or ""), *(message.text for message in messages)]))
+        return inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+    async def run_as(credential: str, skill_names: list[str]) -> list[Any]:
+        calls = [
+            Content.from_function_call(
+                call_id=f"{credential}-{name}", name="load_skill", arguments={"skill_name": name}
+            )
+            for name in skill_names
+        ]
+        if stream:
+            chat_client_base.streaming_responses = [
+                [ChatResponseUpdate(contents=calls, role="assistant")],
+                [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant", finish_reason="stop")],
+            ]
+            response = await agent.run(
+                "use skills", stream=True, function_invocation_kwargs={"credential": credential}
+            ).get_final_response()
+        else:
+            chat_client_base.run_responses = [
+                ChatResponse(messages=Message(role="assistant", contents=calls)),
+                ChatResponse(messages=Message(role="assistant", contents=["done"])),
+            ]
+            response = await agent.run("use skills", function_invocation_kwargs={"credential": credential})
+        return [
+            content.result
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_result"
+        ]
+
+    with patch.object(chat_client_base, "_inner_get_response", capture_prompt):
+        async with tool, asyncio.timeout(10):
+            first_results = await run_as("token-a", ["token-a-private"])
+            prompts_before_second_run = len(prompts)
+            second_results = await run_as("token-b", ["token-b-private", "token-a-private"])
+
+    listings = _requests_for_method(requests, "skills/list")
+    assert [request.headers["Authorization"] for request in listings] == ["token-a", "token-b"]
+    assert [request.headers["mcp-session-id"] for request in listings] == ["session-token-a", "session-token-b"]
+    reads = _requests_for_method(requests, "resources/read")
+    assert [request.headers["Authorization"] for request in reads] == ["token-a", "token-b"]
+
+    second_run_prompt = prompts[prompts_before_second_run]
+    assert "token-b-private" in second_run_prompt
+    assert "token-a-private" not in second_run_prompt
+    assert "token-c-private" not in second_run_prompt
+    assert "token-a instructions" in str(first_results[0])
+    assert "token-b instructions" in str(second_results[0])
+    assert second_results[1] == "Error: Skill 'token-a-private' not found."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("operation", ["load", "directory"])
+@pytest.mark.parametrize("discovery", ["each_run", "cached", "pinned"])
+@pytest.mark.parametrize("skills_only", [False, True])
+@pytest.mark.parametrize("resume_credential", ["token-a", "token-b"])
+async def test_skill_approval_is_bound_to_the_runs_connection(
+    mcp_http_server: MCPHTTPServer,
+    chat_client_base: Any,
+    stream: bool,
+    operation: str,
+    discovery: str,
+    skills_only: bool,
+    resume_credential: str,
+) -> None:
+    """An approval granted on one connection is asked again when the resuming run selects another identity."""
+    from agent_framework import (
+        AgentSession,
+        ChatResponse,
+        ChatResponseUpdate,
+        Content,
+        InMemorySkillsSource,
+        Message,
+        SkillsProvider,
+        SkillsSourceContext,
+    )
+    from agent_framework._mcp import _mcp_skills_runtime_scope  # pyright: ignore[reportPrivateUsage]
+
+    client, requests, _ = mcp_http_server
+    tool = MCPStreamableHTTPTool(
+        name="skills",
+        url="https://mcp.example/mcp",
+        http_client=client,
+        load_prompts=False,
+        extensions=["skills"],
+        static_headers={"X-Test-Skills": "shared"},
+        header_provider=lambda kwargs: {"Authorization": kwargs["credential"]},
+    )
+    tool._seed_connection_kwargs({"credential": "token-a"})
+    source: Any = tool.skills_source()
+    # A skills-only agent does not prepare the tool for the run, so only the skill tools select its connection.
+    agent = Agent(
+        client=chat_client_base,
+        tools=None if skills_only else tool,
+        context_providers=[SkillsProvider(source, disable_caching=discovery == "each_run")],
+    )
+    session = AgentSession(session_id="run-connection")
+    tool_name = "load_skill" if operation == "load" else SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME
+    skill_io = "resources/read" if operation == "load" else "resources/directory/read"
+    call = Content.from_function_call(call_id="skill-call", name=tool_name, arguments={"skill_name": "shared-skill"})
+    chat_client_base.run_responses = [
+        ChatResponse(messages=Message(role="assistant", contents=[call])),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+    chat_client_base.streaming_responses = [
+        [ChatResponseUpdate(contents=[call], role="assistant")],
+        [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant", finish_reason="stop")],
+    ]
+
+    async def run(message: Any, credential: str) -> Any:
+        kwargs = {"credential": credential}
+        if stream:
+            return await agent.run(
+                message, session=session, stream=True, function_invocation_kwargs=kwargs
+            ).get_final_response()
+        return await agent.run(message, session=session, function_invocation_kwargs=kwargs)
+
+    def approval_requests(response: Any) -> list[Any]:
+        return [
+            content
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_approval_request"
+        ]
+
+    def skill_io_identities() -> list[str]:
+        return [request.headers["Authorization"] for request in _requests_for_method(requests, skill_io)]
+
+    async with tool, asyncio.timeout(10):
+        if discovery == "pinned":
+            # Skills held from an earlier listing, as a long-lived cache would, so no later discovery reconnects.
+            with _mcp_skills_runtime_scope({"credential": "token-a"}):
+                pinned = InMemorySkillsSource(await source.get_skills(SkillsSourceContext(agent=Mock())))
+            agent.context_providers[0] = SkillsProvider(pinned, disable_caching=True)
+        [request] = approval_requests(await run("use the skill", "token-a"))
+        resumed = await run(request.to_function_approval_response(approved=True), resume_credential)
+        if resume_credential == "token-a":
+            # The same live connection resumes normally, even when discovery rebuilt the skill objects.
+            assert resumed.text == "done"
+            assert skill_io_identities() == ["token-a"]
+            return
+
+        # The run selected another identity at the same URL, so it reconnected; nothing is read before re-approval.
+        assert skill_io_identities() == []
+        # A held skill is asked again too, and once approved is listed again on the run's connection.
+        [fresh] = approval_requests(resumed)
+        assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+        reapproved = await run(fresh.to_function_approval_response(approved=True), "token-b")
+        assert reapproved.text == "done"
+        assert skill_io_identities() == ["token-b"]
+
+
+async def test_skills_source_read_blocks_reconnect_until_complete(
+    mcp_http_client_factory: MCPHTTPClientFactory,
+) -> None:
+    from agent_framework import SkillsSourceContext
+
+    create_client, requests, _ = mcp_http_client_factory
+    barrier = MCPHTTPBarrier("skills/list")
+    tool = MCPStreamableHTTPTool(
+        name="skills",
+        url="https://mcp.example/mcp",
+        http_client=create_client(before_request=barrier.before_request),
+        load_prompts=False,
+        extensions=["skills"],
+        header_provider=lambda _: {"Authorization": "token-a"},
+    )
+    async with tool, asyncio.timeout(5):
+        read = asyncio.create_task(tool.skills_source().get_skills(SkillsSourceContext(agent=Mock())))
+        reconnect: asyncio.Task[None] | None = None
+        try:
+            await barrier.next_request()
+            reconnect = asyncio.create_task(tool.connect(reset=True))
+            await asyncio.sleep(0.05)
+            assert not reconnect.done()
+            assert len(_requests_for_method(requests, "initialize")) == 1
+        finally:
+            barrier.release.set()
+            assert await read == []
+            if reconnect is not None:
+                await reconnect
     assert len(_requests_for_method(requests, "initialize")) == 2
 
 
@@ -1811,7 +2105,7 @@ async def test_discovery_failure_retry_starts_a_fresh_session(
             headers["mcp-session-id"] = f"session-{initialize_count}"
             result = {
                 "protocolVersion": body["params"]["protocolVersion"],
-                "capabilities": {"tools": {}, "prompts": {}},
+                "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
                 "serverInfo": {"name": "discovery-test", "version": "1"},
             }
         elif method == "tools/list":
