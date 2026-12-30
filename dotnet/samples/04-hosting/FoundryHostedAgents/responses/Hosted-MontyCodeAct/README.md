@@ -43,7 +43,8 @@ bridge and captured file counts. Debug events also show the four host calls.
 
 The guest sees `/workspace`. Locally this maps to `$HOME/.hosted-monty-codeact`. In the
 hosted container it maps to `/home/session/workspace` on Foundry's per-session disk.
-The sample creates the targets file only if it is missing.
+The sample seeds the targets file only if its path is unused. If a previous session left
+a directory or link there, startup leaves it intact. Restore a regular targets file before analysis.
 
 **Generated code can read, overwrite, rename or delete every file under this directory.**
 `ReadWrite` changes persist even if the program fails. The 1 MiB write budget is per
@@ -52,7 +53,8 @@ execution, not a storage quota. Never mount `$HOME`, credentials, application fi
 workspace and the sample does not authenticate them.
 
 Only a trusted operator should set `MONTY_WORKSPACE_HOST_PATH`. Use an absolute, private
-directory accessible to the app, never a path supplied by a user or model. An override
+directory accessible to the app, never a path supplied by a user or model. The sample
+rejects symbolic links anywhere in this path and overlap with checkpoints or the app. An override
 outside the session home does not inherit Foundry's session persistence or isolation.
 Use `ReadOnly` for inputs or `Overlay` for disposable edits.
 

@@ -14,8 +14,11 @@ using Microsoft.Extensions.AI;
 
 // Never load .env or application settings from a writable session directory.
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = args, ContentRootPath = AppContext.BaseDirectory });
-var endpoint = Environment.GetEnvironmentVariable("FOUNDRY_PROJECT_ENDPOINT")
-    ?? throw new InvalidOperationException("FOUNDRY_PROJECT_ENDPOINT is not set.");
+if (!Uri.TryCreate(Environment.GetEnvironmentVariable("FOUNDRY_PROJECT_ENDPOINT"), UriKind.Absolute, out var endpoint)
+    || endpoint.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(endpoint.Host))
+{
+    throw new InvalidOperationException("FOUNDRY_PROJECT_ENDPOINT must be an absolute HTTPS URL.");
+}
 var model = Environment.GetEnvironmentVariable("FOUNDRY_MODEL");
 if (string.IsNullOrWhiteSpace(model))
 {
@@ -48,7 +51,7 @@ builder.Services.AddSingleton(services => new MontyCodeActProvider(new MontyCode
 
 // DefaultAzureCredential is convenient for development. In production use a specific
 // credential such as ManagedIdentityCredential to avoid unintended credential probing.
-var project = new AIProjectClient(new Uri(endpoint), new DefaultAzureCredential());
+var project = new AIProjectClient(endpoint, new DefaultAzureCredential());
 builder.AddFoundryResponses(services => project.AsAIAgent(new ChatClientAgentOptions
 {
     Name = Environment.GetEnvironmentVariable("AGENT_NAME") ?? "hosted-monty-codeact",
@@ -101,16 +104,29 @@ static DirectoryInfo PrepareWorkspace()
     // Foundry isolates /home/session per session. A local server has no per-caller isolation.
     string folder = string.Equals(home, "/home/session", StringComparison.Ordinal) ? "workspace" : ".hosted-monty-codeact";
     string path = string.IsNullOrWhiteSpace(configured) ? Path.Combine(home, folder) : configured;
-    var workspace = new DirectoryInfo(path);
-    if (!Path.IsPathFullyQualified(path) || workspace.Parent is null || workspace.LinkTarget is not null ||
-        string.Equals(Path.TrimEndingDirectorySeparator(workspace.FullName), Path.TrimEndingDirectorySeparator(Path.GetFullPath(home)), StringComparison.Ordinal))
+    if (!Path.IsPathFullyQualified(path) || !Path.IsPathFullyQualified(home))
     {
-        throw new InvalidOperationException("Use an absolute, dedicated workspace directory, not a link, $HOME or a filesystem root.");
+        throw new InvalidOperationException("Use absolute paths for HOME and the workspace.");
+    }
+
+    var workspace = new DirectoryInfo(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+    if (workspace.Parent is null || Overlaps(workspace.FullName, Path.GetFullPath(Path.Combine(home, ".checkpoints"))) ||
+        Overlaps(workspace.FullName, Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory)))
+    {
+        throw new InvalidOperationException("Use a dedicated workspace separate from the application, $HOME and its checkpoints.");
+    }
+    for (DirectoryInfo? current = workspace; current is not null; current = current.Parent)
+    {
+        if (current.LinkTarget is not null)
+        {
+            throw new InvalidOperationException("The workspace path must not contain symbolic links.");
+        }
     }
 
     workspace.Create();
     string targets = Path.Combine(workspace.FullName, "quarterly_targets.json");
-    if (!File.Exists(targets))
+    // A previous session can leave a directory or dangling link here. Leave it untouched.
+    if (!Path.Exists(targets) && new FileInfo(targets).LinkTarget is null)
     {
         // Never overwrite an existing session file or follow a link while seeding the workspace.
         using var stream = new FileStream(targets, FileMode.CreateNew, FileAccess.Write);
@@ -123,6 +139,14 @@ static DirectoryInfo PrepareWorkspace()
     }
 
     return workspace;
+
+    static bool Overlaps(string left, string right)
+    {
+        var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        return string.Equals(left, right, comparison)
+            || left.StartsWith(right + Path.DirectorySeparatorChar, comparison)
+            || right.StartsWith(left + Path.DirectorySeparatorChar, comparison);
+    }
 }
 
 [Description("Get sales for north or west. Returns region and orders with product, units, unit_price, unit_cost.")]

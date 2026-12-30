@@ -8,7 +8,6 @@ RUN dotnet restore \
 # Use the installer and locked bridge from the exact package the application restored.
 FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS native
 COPY --from=build /monty-package /monty-package
-ARG MONTY_RUNTIME_WHEEL
 RUN bash /monty-package/native/install.sh /native
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:482bca7e7729e4a3231f67968b91a9ae167943e8d9f1c9b3e8f4ec0216c3afeb
