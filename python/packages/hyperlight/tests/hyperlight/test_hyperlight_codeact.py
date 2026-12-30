@@ -2024,7 +2024,7 @@ def test_execute_code_tool_replaces_and_removes_equivalent_ipv6_targets() -> Non
         ("https://", "HTTP\\(S\\) URLs or hosts"),
         ("ftp://api.example.com", "HTTP\\(S\\) URLs or hosts"),
         ("https://api.example.com:65536", "valid host and port"),
-        ("https://[2001:db8::1]invalid:8443", "valid IPv6 address"),
+        ("https://[2001:db8::1]invalid:8443", "valid host and port"),
         ("https://user@api.example.com", "credentials"),
         ("https://api.example.com/report?", "queries"),
         ("https://api.example.com/report#top", "fragments"),
