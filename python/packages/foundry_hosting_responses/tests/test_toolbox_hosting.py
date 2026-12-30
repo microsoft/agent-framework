@@ -2015,6 +2015,7 @@ async def test_toolbox_skills_and_run_preparation_use_the_same_runtime_headers()
         load = next(tool for tool in tools if tool.name == "load_skill")
         context = FunctionInvocationContext(function=load, arguments={}, kwargs=kwargs)
         result = await load.invoke(arguments={"skill_name": "loopback-skill"}, context=context)
+        assert result[0].text is not None
         assert "Body" in result[0].text
         assert [r.headers["x-test-identity"] for r in server.requests_for("resources/read")] == ["run"]
         assert [r.headers["x-test-identity"] for r in server.requests_for("initialize")] == ["ambient", "run"]
