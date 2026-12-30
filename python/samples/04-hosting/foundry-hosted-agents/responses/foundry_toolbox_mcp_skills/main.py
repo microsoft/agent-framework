@@ -50,8 +50,11 @@ def create_agent(*, request: ResponsesRequest) -> Agent:
                 cleanup.push_async_callback(self.project_client.close)
                 cleanup.push_async_callback(self.client.close)
 
+    # One Toolbox per request: listed skills stay bound to the MCP session that listed them, and a
+    # shared Toolbox reconnects when another request's call ID differs, invalidating those skills.
     # tools= connects the MCP session; context_providers= reads skills from that same session.
-    toolbox = FoundryToolbox(credential, load_tools=False)
+    # extensions=["skills"] registers the MCP Skills extension, which skill discovery requires.
+    toolbox = FoundryToolbox(credential, load_tools=False, extensions=["skills"])
     skills_provider = toolbox.as_skills_provider(disable_load_skill_approval=True)
     client = RequestClient(
         project_endpoint=endpoint,

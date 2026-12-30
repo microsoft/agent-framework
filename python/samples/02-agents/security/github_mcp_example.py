@@ -6,7 +6,7 @@ This sample connects an agent directly to the remote GitHub MCP URL
 (`https://api.githubcopilot.com/mcp/`) while enforcing IFC/FIDES security
 locally in your process.
 
-The key idea: wrap the remote MCP URL with `SecureMCPToolProxy(...)` so MCP
+The key idea: wrap the remote MCP tool with `SecureMCPToolProxy(...)` so MCP
 tools and MCP Skills use the same local IFC policy. This lets the security
 middleware inspect results, apply IFC labels, hide untrusted content, and
 enforce policies before the agent uses server data.
@@ -32,7 +32,7 @@ from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 
 import uvicorn
-from agent_framework import Agent, SkillsProvider
+from agent_framework import Agent, MCPStreamableHTTPTool, SkillsProvider
 from agent_framework.foundry import FoundryChatClient
 from agent_framework.security import IntegrityLabel, SecureAgentConfig, SecureMCPToolProxy
 from agent_framework_devui._server import DevServer
@@ -65,14 +65,18 @@ async def main() -> None:
     quarantine_client = FoundryChatClient(model="gpt-4o-mini", credential=credential)
 
     async with AsyncExitStack() as stack:
-        # Wrap the remote MCP URL as local tools so FIDES can label inputs/outputs
-        # and enforce policy checks before tool data is used by the agent.
+        # Wrap the remote MCP tool so FIDES can label inputs/outputs and enforce
+        # policy checks before tool data is used by the agent. extensions=["skills"]
+        # registers the MCP Skills extension, which skills_source() requires.
         secure_github = await stack.enter_async_context(
             SecureMCPToolProxy(
-                url=MCP_URL,
-                headers={"Authorization": f"Bearer {github_pat}", **MCP_HEADERS},
-                name="GitHub",
-                description="GitHub MCP server over Streamable HTTP",
+                MCPStreamableHTTPTool(
+                    name="GitHub",
+                    url=MCP_URL,
+                    description="GitHub MCP server over Streamable HTTP",
+                    static_headers={"Authorization": f"Bearer {github_pat}", **MCP_HEADERS},
+                    extensions=["skills"],
+                ),
                 # This is the local MCP result baseline. It is explicit tool
                 # policy, so it takes precedence over SecureAgentConfig's
                 # default_integrity for these MCP functions.
@@ -85,9 +89,9 @@ async def main() -> None:
         )
         print(f"Connected to MCP URL: {MCP_URL} ({len(secure_github.tools)} tools loaded)")
 
-        # Reuse the secured connection for MCP Skills. Each SKILL.md, resource,
-        # or archive read applies its own _meta.ifc label after final parsing.
-        # A server without skill://index.json simply contributes no skills.
+        # Reuse the secured connection for MCP Skills. Each SKILL.md or resource
+        # read applies its own _meta.ifc label after final parsing. A server that
+        # does not advertise the MCP Skills extension contributes no skills.
         skills_provider = SkillsProvider(secure_github.skills_source())
 
         # SecureAgentConfig is a context provider that applies the IFC/FIDES policy:

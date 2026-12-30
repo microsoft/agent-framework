@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from ._skills import (
         MCPSkillsSource,
         MCPSkillsSourceOptions,
+        _MCPSkillsOperationScope,  # pyright: ignore[reportPrivateUsage]
         _SkillResultAdapterFactory,  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -789,11 +790,7 @@ def _mcp_tool_result_meta(
 
 def _capture_mcp_result(owner: object, mcp_type: Any) -> None:
     runtime_context = _mcp_tool_runtime_context.get()
-    capture = (
-        runtime_context.result_capture
-        if runtime_context is not None and runtime_context.owner is owner
-        else None
-    )
+    capture = runtime_context.result_capture if runtime_context is not None and runtime_context.owner is owner else None
     if capture is not None:
         capture.record(mcp_type)
 
@@ -947,7 +944,7 @@ class _ClientMCPConnection:
             from mcp.extensions.skills.client import SkillsClientExtension
             from mcp.extensions.skills.types import EXTENSION_ID
         except ImportError:
-            # Supported MCP SDK releases without the Skills extension can only use the legacy index.
+            # MCP SDK releases without the Skills extension cannot list skills.
             return None
 
         server_extensions = self._client.server_capabilities.extensions
@@ -1012,7 +1009,7 @@ class _SessionMCPConnection:
         return await self._session.read_resource(uri)
 
     def skills_extension(self) -> SkillsClient | None:
-        """ClientSession connections have no extension support and use the legacy skills index."""
+        """ClientSession connections have no extension support."""
         return None
 
 
@@ -1728,15 +1725,15 @@ class MCPTool:
         carry this tool's ``name`` as their server identity and stay bound to the
         Client they were listed on.
 
-        Discovery uses ``skills/list`` only when the Client registered the SDK
-        ``SkillsClientExtension()`` extension and the server advertises it. Framework-created
-        Clients register it when the tool is created with
-        ``extensions=["skills"]``; a caller-supplied ``mcp_client`` must
-        already include it. A deprecated caller-owned ``ClientSession`` uses only the
-        legacy ``skill://index.json`` index.
+        Discovery uses only ``skills/list``: the Client must register the SDK
+        ``SkillsClientExtension()`` extension and the server must advertise it; otherwise the
+        source logs a warning and returns no skills. A tool that creates its own
+        Client must be created with ``extensions=["skills"]``; a caller-supplied
+        ``mcp_client`` must already include it. A deprecated caller-owned
+        ``ClientSession`` is not supported.
 
         Args:
-            options: Discovery, resource, and archive limits for the source. Defaults
+            options: Discovery and resource limits for the source. Defaults
                 to ``MCPSkillsSourceOptions()``. The tool owns the connection and
                 server label.
 
@@ -1744,6 +1741,8 @@ class MCPTool:
             An :class:`MCPSkillsSource` for use with :class:`SkillsProvider`.
 
         Raises:
+            ValueError: If this tool creates its own Client without
+                ``extensions=["skills"]``.
             RuntimeError: When the source is read while this tool is disconnected.
 
         Examples:
@@ -1765,12 +1764,24 @@ class MCPTool:
     ) -> MCPSkillsSource:
         from ._skills import MCPSkillsSource
 
+        connection = self._connection
+        framework_owned = connection is None or connection.is_framework_owned
+        if framework_owned and "skills" not in self._extensions:
+            raise ValueError(
+                f"MCP tool '{self.name}' cannot provide MCP Skills without the Skills extension. "
+                'Construct the tool with `extensions=["skills"]`.'
+            )
+
         return MCPSkillsSource(
             server_label=self.name,
             options=options,
             _result_adapter_factory=result_adapter_factory,
             _connection_provider=self._current_skills_connection,
+            _operation_scope=self._skills_operation_scope(),
         )
+
+    def _skills_operation_scope(self) -> _MCPSkillsOperationScope | None:
+        return None
 
     def _current_skills_connection(self) -> _MCPConnection:
         connection = self._connection
@@ -1867,9 +1878,7 @@ class MCPTool:
 
         runtime_context = _mcp_tool_runtime_context.get()
         capture = (
-            runtime_context.result_capture
-            if runtime_context is not None and runtime_context.owner is self
-            else None
+            runtime_context.result_capture if runtime_context is not None and runtime_context.owner is self else None
         )
         if capture is not None:
             capture.prepare_security_meta(mcp_type)
@@ -5698,9 +5707,7 @@ class MCPStreamableHTTPTool(MCPTool):
         """
         runtime_context = _mcp_tool_runtime_context.get()
         header_kwargs = (
-            runtime_context.runtime_kwargs
-            if runtime_context is not None and runtime_context.owner is self
-            else kwargs
+            runtime_context.runtime_kwargs if runtime_context is not None and runtime_context.owner is self else kwargs
         )
         headers = self._effective_headers(header_kwargs)
         with self._http_headers(headers, header_kwargs):

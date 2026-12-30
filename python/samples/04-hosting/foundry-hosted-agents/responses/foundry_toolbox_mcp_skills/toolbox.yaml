@@ -28,7 +28,7 @@ tools:
   - type: code_interpreter
     container: { type: auto }
     name: code_interpreter
-# Agent Skills discovered over MCP via skill://index.json.
+# Agent Skills discovered over MCP through the Skills extension (skills/list).
 skills:
   - name: support-style       # follows the skill's default version
   - name: escalation-policy   # follows the skill's default version

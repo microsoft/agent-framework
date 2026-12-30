@@ -21,7 +21,6 @@ from agent_framework import (
     Content,
     DeduplicatingSkillsSource,
     FunctionTool,
-    MCPSkillsSource,
     MCPSkillsSourceOptions,
     MCPStreamableHTTPTool,
     Skill,
@@ -57,9 +56,9 @@ if TYPE_CHECKING:
 
     from agent_framework import SkillFrontmatter
     from agent_framework._mcp import MCPSpecificApproval
+    from agent_framework._skills import _MCPSkillsOperationScope  # pyright: ignore[reportPrivateUsage]
     from azure.core.credentials import AccessToken, TokenCredential
     from azure.core.credentials_async import AsyncTokenCredential
-    from mcp.client.session import ClientSession
     from mcp.types import CallToolResult, Prompt, ReadResourceResult
     from opentelemetry import context as otel_context
     from pydantic import AnyUrl
@@ -335,6 +334,14 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     Toolbox skill-resource operations retain their own request headers. Operations
     with identical effective headers and platform user identity may overlap; identity changes wait for active
     operations before reconnecting. Owned HTTP clients reject response cookies and close after their MCP session.
+
+    ``as_skills_provider()`` scopes its discovery cache to that header identity.
+    ``skills_source()`` does not cache discovery; applications that add their own
+    cache must isolate it by identity and avoid sharing retained skills across callers.
+    Extension-listed skills stay bound to the MCP Client that listed them, so they are
+    valid only for the header identity they were listed under: after another identity
+    reconnects the Toolbox, re-list them. For concurrent hosted requests, construct one
+    Toolbox per request so one request's reconnect cannot invalidate another's skills.
 
     Endpoint configuration does not authenticate inbound requests. The hosting platform
     owns validation of the request context used for local principal partitioning.
@@ -838,16 +845,25 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
     async def _read_resource(self, uri: AnyUrl) -> ReadResourceResult:
         """Read a Toolbox resource under the current platform-header identity."""
+        async with self._toolbox_skills_operation():
+            return await self._require_connection().read_resource(str(uri))
+
+    @override
+    def _skills_operation_scope(self) -> _MCPSkillsOperationScope:
+        return self._toolbox_skills_operation
+
+    @asynccontextmanager
+    async def _toolbox_skills_operation(self) -> AsyncGenerator[None]:
         headers = self._effective_resource_headers()
         connection = self._connection
         if not headers and connection is not None and not connection.is_framework_owned:
             if get_request_context().user_id != self._toolbox_principal:
                 raise ToolExecutionException("A caller-supplied Toolbox session cannot change principal.")
-            return await connection.read_resource(str(uri))
+            yield
+            return
         with self._http_headers(headers):
             async with self._http_operation():
-                connection = self._require_connection()
-                return await connection.read_resource(str(uri))
+                yield
 
     def _effective_resource_headers(self) -> dict[str, str]:
         """Resolve headers for a resource operation without caller runtime kwargs."""
@@ -880,18 +896,18 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         disable_load_skill_approval: bool = False,
         disable_read_skill_resource_approval: bool = False,
         disable_run_skill_script_approval: bool = False,
-        archive_resource_extensions: tuple[str, ...] | None = None,
-        archive_resource_search_depth: int | None = None,
-        archive_max_file_count: int | None = None,
-        archive_max_size_bytes: int | None = None,
-        archive_max_uncompressed_size_bytes: int | None = None,
+        max_discovery_items: int | None = 1_000,
+        mcp_skill_discovery_timeout: int | None = 10,
+        max_skill_resources: int | None = None,
+        max_skill_size_bytes: int | None = None,
     ) -> SkillsProvider:
         """Return a :class:`~agent_framework.SkillsProvider` backed by this toolbox.
 
-        A Foundry toolbox can serve Agent Skills (SEP-2640) over MCP. This discovers
-        them from the well-known ``skill://index.json`` resource on the toolbox's MCP
-        session and exposes them through a provider you can pass to an agent via
-        ``context_providers=[...]``.
+        A Foundry toolbox can serve Agent Skills over MCP. They are discovered only
+        through the MCP Skills extension (``skills/list``): construct the Toolbox with
+        ``extensions=["skills"]``, and the Toolbox server must advertise the extension.
+        When the server does not advertise it, a warning is logged and no skills are
+        discovered.
 
         A custom Toolbox ``header_provider`` used with skills must resolve from
         ambient state such as a closure or :class:`~contextvars.ContextVar`.
@@ -903,22 +919,18 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         the agent via ``tools=`` -- set ``load_tools=False`` if you want skills only
         and no tools -- or by entering it as an ``async with`` context manager.
 
-        Skills served as ``archive`` entries (a packaged ZIP) are downloaded and
-        unpacked **in memory** and served like file-based skills; nothing is written to
-        disk. The ``archive_*`` keyword arguments configure that behavior; see
-        :class:`~agent_framework.MCPSkillsSourceOptions` for their full semantics. Any
-        left as ``None`` fall back to the ``MCPSkillsSourceOptions`` defaults.
-
         Keyword Args:
             source_id: Unique identifier for the provider instance.
             instruction_template: Custom system-prompt template for advertising
                 skills; see :class:`~agent_framework.SkillsProvider`.
             disable_caching: When ``True``, re-query the toolbox on every agent run,
-                re-reading ``skill://index.json`` each time. When ``False`` (the
+                re-querying the server each time. When ``False`` (the
                 default), the toolbox's skill discovery is cached while the effective
                 platform-header identity is unchanged. Changing the call ID discards
-                the previous cache before discovery so skill bodies and archive
-                resources loaded for one caller are not reused by another.
+                the previous cache before discovery so skill bodies and
+                resources loaded for one caller are not reused by another, and so
+                extension-listed skills, which stay bound to the listing Client,
+                are re-listed for the new identity.
             cache_refresh_interval: Optional duration after which the cached skill
                 discovery is considered stale and re-read from the toolbox on the next
                 agent run. Useful when a toolbox's attached skills change over the
@@ -934,64 +946,68 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 provider's ``read_skill_resource`` tool with
                 ``approval_mode="never_require"``. Set this alongside
                 ``disable_load_skill_approval`` for an unattended agent that reads
-                archive-skill resources. Defaults to ``False``.
+                skill resources. Defaults to ``False``.
             disable_run_skill_script_approval: When ``True``, register the provider's
                 ``run_skill_script`` tool with ``approval_mode="never_require"``.
                 Defaults to ``False``.
-            archive_resource_extensions: Allowed file extensions for resources
-                discovered in archive skills. ``None`` uses the default set.
-            archive_resource_search_depth: Maximum depth to search for resource files
-                within each archive skill. ``None`` uses the default.
-            archive_max_file_count: Maximum number of files that may be extracted from
-                a single archive skill (DoS guard). ``None`` uses the default.
-            archive_max_size_bytes: Maximum size, in bytes, of a downloaded archive
-                skill resource. ``None`` uses the default.
-            archive_max_uncompressed_size_bytes: Maximum total uncompressed size, in
-                bytes, of all files extracted from a single archive skill
-                (decompression-bomb guard). ``None`` uses the default.
+            max_discovery_items: Maximum skills published from an extension listing.
+                Defaults to 1,000; ``None`` disables the cap. The SDK fetches all
+                pages before the cap is applied.
+            mcp_skill_discovery_timeout: Maximum whole seconds for fetching the complete
+                extension ``skills/list`` catalog. Defaults to 10; ``None`` disables
+                the timeout.
+            max_skill_resources: Maximum resources per extension-listed skill.
+                ``None`` uses the source default.
+            max_skill_size_bytes: Maximum combined resource size per extension-listed
+                skill. ``None`` uses the source default.
 
         Returns:
             A :class:`~agent_framework.SkillsProvider` that advertises and loads the
             toolbox's skills.
 
         Raises:
-            ValueError: If an ``archive_*`` limit is invalid; see
+            ValueError: If the Toolbox was not constructed with ``extensions=["skills"]``,
+                or if a discovery or resource limit is invalid; see
                 :class:`~agent_framework.MCPSkillsSourceOptions`.
 
         Examples:
             .. code-block:: python
 
-                toolbox = FoundryToolbox(credential, load_tools=False)
-                agent = Agent(
-                    client=FoundryChatClient(credential=credential),
-                    # ``tools=toolbox`` connects the MCP session; ``load_tools=False``
-                    # keeps its tools hidden so only its skills are surfaced.
-                    tools=toolbox,
-                    # ``disable_load_skill_approval`` lets the hosted agent load
-                    # skills without an approval round-trip (no AgentSession needed).
-                    context_providers=[toolbox.as_skills_provider(disable_load_skill_approval=True)],
-                    default_options={"store": False},
-                )
-                await ResponsesHostServer(agent).run_async()
+
+
+                def create_agent() -> Agent:
+                    # Listed skills stay bound to the Client that listed them, so build
+                    # one Toolbox per request rather than sharing it across requests.
+                    toolbox = FoundryToolbox(credential, load_tools=False, extensions=["skills"])
+                    return Agent(
+                        client=FoundryChatClient(credential=credential),
+                        # ``tools=toolbox`` connects the MCP session; ``load_tools=False``
+                        # keeps its tools hidden so only its skills are surfaced.
+                        tools=toolbox,
+                        # ``disable_load_skill_approval`` lets the hosted agent load
+                        # skills without an approval round-trip (no AgentSession needed).
+                        context_providers=[toolbox.as_skills_provider(disable_load_skill_approval=True)],
+                        default_options={"store": False},
+                    )
+
+
+                await ResponsesHostServer(agent=create_agent).run_async()
         """
-        # Forward only explicitly-set archive options so unset ones fall back to the
-        # MCPSkillsSourceOptions defaults (avoids duplicating those defaults here).
-        archive_options: dict[str, Any] = {}
-        if archive_resource_extensions is not None:
-            archive_options["archive_resource_extensions"] = archive_resource_extensions
-        if archive_resource_search_depth is not None:
-            archive_options["archive_resource_search_depth"] = archive_resource_search_depth
-        if archive_max_file_count is not None:
-            archive_options["archive_max_file_count"] = archive_max_file_count
-        if archive_max_size_bytes is not None:
-            archive_options["archive_max_size_bytes"] = archive_max_size_bytes
-        if archive_max_uncompressed_size_bytes is not None:
-            archive_options["archive_max_uncompressed_size_bytes"] = archive_max_uncompressed_size_bytes
+        source_options: dict[str, Any] = {
+            "max_discovery_items": max_discovery_items,
+            "mcp_skill_discovery_timeout": mcp_skill_discovery_timeout,
+        }
+        if max_skill_resources is not None:
+            source_options["max_skill_resources"] = max_skill_resources
+        if max_skill_size_bytes is not None:
+            source_options["max_skill_size_bytes"] = max_skill_size_bytes
 
         # SkillsProvider won't auto-cache a caller source, so compose a bounded
         # single-identity cache here. Replacing (rather than keying) the cache on
         # identity changes avoids retaining one bucket per high-cardinality call ID.
-        source: SkillsSource = _FoundryToolboxSkillsSource(self, options=MCPSkillsSourceOptions(**archive_options))
+        # The live connection is part of the identity because listed skills stay
+        # bound to the Client that listed them, even after a same-header reconnect.
+        source: SkillsSource = _FoundryToolboxSkillsSource(self.skills_source(MCPSkillsSourceOptions(**source_options)))
         if not disable_caching:
             source = DeduplicatingSkillsSource(
                 _FoundryToolboxCachingSkillsSource(
@@ -1000,6 +1016,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                         *self._resource_identity(),
                         ("generation", str(self._transport_generation)),
                     ),
+                    connection_provider=lambda: self._connection,
                     refresh_interval=cache_refresh_interval,
                 )
             )
@@ -1013,115 +1030,119 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         )
 
 
-class _FoundryToolboxResourceSession:
-    """Expose identity-scoped resource reads through a session-like adapter."""
+class _FoundryToolboxIdentityGuard:
+    """Bind discovered skills to the request principal that listed them."""
 
-    def __init__(self, toolbox: FoundryToolbox) -> None:
-        self._toolbox = toolbox
+    def __init__(self) -> None:
         self._principal = get_request_context().user_id
 
     def check_identity(self) -> None:
         if self._principal != get_request_context().user_id:
             raise ToolExecutionException("Toolbox skills cannot be reused under a different caller identity.")
 
-    async def read_resource(self, uri: AnyUrl) -> ReadResourceResult:
-        self.check_identity()
-        return await self._toolbox._read_resource(uri)  # pyright: ignore[reportPrivateUsage]
-
 
 class _FoundryToolboxSkillResource(SkillResource):
-    def __init__(self, resource: SkillResource, session: _FoundryToolboxResourceSession) -> None:
+    def __init__(self, resource: SkillResource, guard: _FoundryToolboxIdentityGuard) -> None:
         super().__init__(name=resource.name, description=resource.description)
         self._resource = resource
-        self._session = session
+        self._guard = guard
 
     @property
     def _result_adapter(self) -> Any:
         return getattr(self._resource, "_result_adapter", None)
 
     async def read(self, **kwargs: Any) -> Any:
-        self._session.check_identity()
+        self._guard.check_identity()
         return await self._resource.read(**kwargs)
 
 
 class _FoundryToolboxSkill(Skill):
     """Guard both remote reads and content already materialized in memory."""
 
-    def __init__(self, skill: Skill, session: _FoundryToolboxResourceSession) -> None:
+    def __init__(self, skill: Skill, guard: _FoundryToolboxIdentityGuard) -> None:
         self._skill = skill
-        self._session = session
+        self._guard = guard
 
     @property
     def frontmatter(self) -> SkillFrontmatter:
-        self._session.check_identity()
+        self._guard.check_identity()
         return self._skill.frontmatter
+
+    @property
+    def server_name(self) -> str | None:
+        return cast("str | None", getattr(self._skill, "server_name", None))
+
+    @property
+    def skill_uri(self) -> str | None:
+        return cast("str | None", getattr(self._skill, "skill_uri", None))
+
+    @property
+    def requires_fresh_approval(self) -> bool:
+        return getattr(self._skill, "requires_fresh_approval", False) is True
+
+    @property
+    def _approval_origin(self) -> str | None:
+        return cast("str | None", getattr(self._skill, "_approval_origin", None))
+
+    async def _current_approval_origin(self) -> str | None:
+        current_origin = getattr(self._skill, "_current_approval_origin", None)
+        return cast("str | None", await current_origin()) if current_origin is not None else None
 
     @property
     def _result_adapter(self) -> Any:
         return getattr(self._skill, "_result_adapter", None)
 
     async def get_content(self) -> str:
-        self._session.check_identity()
+        self._guard.check_identity()
         return await self._skill.get_content()
 
     async def get_resource(self, name: str) -> SkillResource | None:
-        self._session.check_identity()
+        self._guard.check_identity()
         resource = await self._skill.get_resource(name)
-        return _FoundryToolboxSkillResource(resource, self._session) if resource is not None else None
+        return _FoundryToolboxSkillResource(resource, self._guard) if resource is not None else None
+
+
+class _FoundryToolboxSkillsSource(SkillsSource):
+    """Bind skills discovered from a :class:`FoundryToolbox` to the listing caller identity."""
+
+    def __init__(self, source: SkillsSource) -> None:
+        self._source = source
+
+    async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
+        guard = _FoundryToolboxIdentityGuard()
+        skills = await self._source.get_skills(context)
+        return [_FoundryToolboxSkill(skill, guard) for skill in skills]
 
 
 class _FoundryToolboxCachingSkillsSource(SkillsSource):
-    """Cache skills only while the effective Toolbox header identity is unchanged."""
+    """Cache skills only while the Toolbox caller identity and live connection are unchanged."""
 
     def __init__(
         self,
         source: SkillsSource,
         *,
         identity_provider: Callable[[], tuple[tuple[str, str | None], ...]],
+        connection_provider: Callable[[], object | None],
         refresh_interval: timedelta | None,
     ) -> None:
         self._source = source
         self._identity_provider = identity_provider
+        self._connection_provider = connection_provider
         self._refresh_interval = refresh_interval
         self._lock = asyncio.Lock()
         self._identity: tuple[tuple[str, str | None], ...] | None = None
+        self._connection: object | None = None
         self._cache: CachingSkillsSource | None = None
 
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
         identity = self._identity_provider()
         async with self._lock:
-            if self._cache is None or identity != self._identity:
+            connection = self._connection_provider()
+            if self._cache is None or identity != self._identity or connection is not self._connection:
                 self._identity = identity
                 self._cache = CachingSkillsSource(self._source, refresh_interval=self._refresh_interval)
-            return await self._cache.get_skills(context)
-
-
-class _FoundryToolboxSkillsSource(SkillsSource):
-    """Discovers skills from a connected :class:`FoundryToolbox` MCP session.
-
-    The toolbox's MCP ``session`` is established lazily when the toolbox connects
-    (via the agent or an ``async with`` block) and is **replaced** with a new
-    object whenever the toolbox reconnects. Skills are therefore bound to an
-    identity-scoped resource adapter that resolves the current session while
-    holding a Toolbox operation lease, so cached skills keep using the live
-    session instead of a closed one.
-    """
-
-    def __init__(self, toolbox: FoundryToolbox, *, options: MCPSkillsSourceOptions | None = None) -> None:
-        self._toolbox = toolbox
-        self._options = options
-
-    def _resource_session_provider(self) -> ClientSession:
-        """Return a session-compatible adapter that scopes each resource read."""
-        return cast("ClientSession", _FoundryToolboxResourceSession(self._toolbox))
-
-    async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
-        # Hand the source a provider (not a fixed session) so every resource read
-        # resolves the current caller identity and survives a reconnect that swaps
-        # the underlying session.
-        resource_session = _FoundryToolboxResourceSession(self._toolbox)
-        skills = await MCPSkillsSource(
-            session_provider=lambda: cast("ClientSession", resource_session),
-            options=self._options,
-        ).get_skills(context)
-        return [_FoundryToolboxSkill(skill, resource_session) for skill in skills]
+            skills = await self._cache.get_skills(context)
+            # Record the connection that served the listing; a header-driven reconnect
+            # inside the operation scope may have replaced the one observed above.
+            self._connection = self._connection_provider()
+            return skills
