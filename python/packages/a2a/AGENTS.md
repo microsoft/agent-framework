@@ -54,6 +54,8 @@ app = Starlette(
 )
 ```
 
+A hosted `WorkflowAgent` is bound to the first A2A context it serves, because its `AgentExecutor` instances keep conversation state between runs. Requests from other contexts fail. Create the workflow, its executors, and the `A2AExecutor` for each context.
+
 ## Import Path
 
 ```python

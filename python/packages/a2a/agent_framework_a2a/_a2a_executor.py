@@ -24,8 +24,22 @@ from typing_extensions import override
 
 from ._feature_usage import FeatureIndex
 from ._utils import get_uri_data
+from ._workflow_ownership import claim_workflow_agent, workflow_agent_tools
 
 logger = logging.getLogger("agent_framework.a2a")
+
+CONTEXT_CONFLICT_MESSAGE = "This workflow agent is bound to a different A2A context."
+CONTEXT_CONFLICT_LOG_MESSAGE = (
+    "Workflow agent %r holds an AgentExecutor or AgentSession that already serves a different A2A context. "
+    "An AgentExecutor keeps the conversation and approval state of one context between runs, so serving another "
+    "context would expose that state. Create the workflow, its AgentExecutor instances, the WorkflowAgent, and the "
+    "A2AExecutor for each A2A context, or host an agent that keeps its state in the session A2AExecutor passes to it."
+)
+_WORKFLOW_TOOL_MESSAGE = "A2AExecutor does not support a WorkflowAgent exposed as a tool."
+_WORKFLOW_TOOL_GUIDANCE = (
+    "Remove these tools, host the workflow directly, "
+    "or build a new workflow inside the tool function for each invocation."
+)
 
 # Key in ``SendMessageRequest.metadata`` that carries forwarded ``function_invocation_kwargs`` and ``client_kwargs``.
 AGENT_FRAMEWORK_METADATA_KEY = "agent_framework"
@@ -55,6 +69,14 @@ class A2AExecutor(AgentExecutor):
     The executor supports executing an Agent or WorkflowAgent. It provides comprehensive
     error handling with task status updates and supports various content types including text,
     binary data, and URI-based content.
+
+    Each A2A context gets its own ``AgentSession``. A ``WorkflowAgent`` does not pass that session to the
+    executors inside its workflow, and each ``AgentExecutor`` keeps one session between runs. The executor
+    therefore binds the ``AgentExecutor`` instances of a hosted workflow, and the sessions they hold, to the
+    first A2A context that runs them. A request in any other context fails before the workflow runs. To serve
+    several contexts with a workflow, create the workflow, its executors, and the ``A2AExecutor`` for each context.
+
+    Configured tools created by ``WorkflowAgent.as_tool()`` are not supported, including on nested agents.
 
     Example:
         .. code-block:: python
@@ -149,8 +171,8 @@ class A2AExecutor(AgentExecutor):
         names starting with an underscore are rejected in both allowlists.
 
         Raises:
-            ValueError: If run_kwargs contains 'session' or 'stream', or an accepted kwargs allowlist
-                contains a framework-owned name.
+            ValueError: If run_kwargs contains 'session' or 'stream', an accepted kwargs allowlist
+                contains a framework-owned name, or a configured tool wraps a WorkflowAgent.
         """
         super().__init__()
         self._agent: SupportsAgentRun = agent
@@ -172,6 +194,10 @@ class A2AExecutor(AgentExecutor):
             "function_invocation_kwargs": frozenset(accepted_function_invocation_kwargs or ()),
             "client_kwargs": frozenset(accepted_client_kwargs or ()),
         }
+        tool_names = workflow_agent_tools(self._agent, self._run_kwargs)
+        if tool_names:
+            names = ", ".join(repr(name) for name in tool_names)
+            raise ValueError(f"{_WORKFLOW_TOOL_MESSAGE} Unsupported tools: {names}. {_WORKFLOW_TOOL_GUIDANCE}")
 
     @override
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -219,6 +245,28 @@ class A2AExecutor(AgentExecutor):
 
         updater = TaskUpdater(event_queue, task.id, context.context_id)
         await updater.submit()
+
+        tool_names = workflow_agent_tools(self._agent, self._run_kwargs)
+        if tool_names:
+            logger.error(
+                "%s Unsupported tools: %s. %s",
+                _WORKFLOW_TOOL_MESSAGE,
+                ", ".join(repr(name) for name in tool_names),
+                _WORKFLOW_TOOL_GUIDANCE,
+            )
+            await updater.update_status(
+                state=TaskState.TASK_STATE_FAILED,
+                message=updater.new_agent_message([Part(text=_WORKFLOW_TOOL_MESSAGE)]),
+            )
+            return
+
+        if not claim_workflow_agent(self._agent, task.context_id):
+            logger.error(CONTEXT_CONFLICT_LOG_MESSAGE, getattr(self._agent, "name", None))
+            await updater.update_status(
+                state=TaskState.TASK_STATE_FAILED,
+                message=updater.new_agent_message([Part(text=CONTEXT_CONFLICT_MESSAGE)]),
+            )
+            return
 
         try:
             await updater.start_work()
