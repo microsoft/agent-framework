@@ -1159,7 +1159,11 @@ class FunctionTool(SerializationMixin):
         "_result_postprocessor",
     }
     # A tool that ``BaseAgent.as_tool()`` made keeps pointing at its agent when copied, as its function does.
-    _SHALLOW_COPY_FIELDS: ClassVar[set[str]] = {"raw_representation", "_wrapped_agent"}
+    _SHALLOW_COPY_FIELDS: ClassVar[set[str]] = {
+        "raw_representation",
+        "_wrapped_agent",
+        "_invocation_duration_histogram",
+    }
     _PICKLE_OMIT_FIELDS: ClassVar[set[str]] = {"raw_representation", "_bound_counter_states"}
 
     def __init__(

@@ -1102,6 +1102,21 @@ def test_copied_method_tool_counters_remain_independent_and_serializable():
     assert deep_copied_tool.invocation_count == 1
 
 
+def test_deep_copied_method_tool_preserves_noncopyable_histogram():
+    class Service:
+        @tool
+        def ping(self) -> str:
+            return "pong"
+
+    bound_tool = Service().ping
+    histogram = threading.Lock()
+    bound_tool._invocation_duration_histogram = histogram
+
+    deep_copied_tool = copy.deepcopy(bound_tool)
+
+    assert deep_copied_tool._invocation_duration_histogram is histogram
+
+
 def test_method_tool_counter_pickle_state_accepts_legacy_public_fields():
     restored_tool = FunctionTool.__new__(FunctionTool)
     restored_tool.__setstate__({"invocation_count": 3, "invocation_exception_count": 1})
