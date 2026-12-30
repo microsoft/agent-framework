@@ -2268,7 +2268,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         server, reads = make_skills_server(self._RESOURCES)
         async with Client(server, extensions=[SkillsClientExtension()]) as client:
             with pytest.raises(TypeError, match="ClientSession"):
-                MCPSkillsSource(client=client.session)  # type: ignore[arg-type]
+                MCPSkillsSource(client=client.session)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
         assert reads == []
 
