@@ -606,14 +606,12 @@ def _format_pydantic_validation_diagnostic(
     details: list[str] = []
     for error in errors:
         location: Any = error.get("loc")
-        location_parts: Sequence[Any] = (
-            cast(Sequence[Any], location) if isinstance(location, (tuple, list)) else ()
-        )
+        location_parts: Sequence[Any] = cast(Sequence[Any], location) if isinstance(location, (tuple, list)) else ()
         field_name: Any = location_parts[0] if location_parts else None
         error_type = error.get("type")
         if isinstance(field_name, str) and field_name in declared_fields:
             if len(location_parts) > 1:
-                reason = "contains invalid nested values"
+                reason = "contains invalid values"
             else:
                 reason = _PYDANTIC_VALIDATION_REASONS.get(
                     error_type if isinstance(error_type, str) else "",
