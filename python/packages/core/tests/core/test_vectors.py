@@ -19,6 +19,7 @@ import pytest
 from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic import Field as PydanticField
 from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic_core import core_schema
 
 from agent_framework import (
     DISTANCE_FUNCTION_DIRECTION_HELPER,
@@ -105,6 +106,16 @@ class _NestedValidationConfigWrapper:
 
 class _AliasEnumKey(Enum):
     ONE = "one"
+
+
+class _NormalizedCoreSchemaKey(str):
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        return core_schema.no_info_after_validator_function(
+            lambda value: cls(value.strip().lower()),
+            handler(str),
+            serialization=core_schema.to_string_ser_schema(),
+        )
 
 
 class MockEmbeddingClient(BaseEmbeddingClient):
@@ -1001,6 +1012,19 @@ async def test_pydantic_alias_choices_reject_key_changed_by_model_config() -> No
 
     assert keys == [" one "]
     assert actual.startswith(expected), f"Expected {expected!r}, got {actual!r}"
+
+
+def test_pydantic_alias_choices_reject_key_changed_by_custom_key_core_schema() -> None:
+    @vectorstoremodel(collection_name="alias_choices_custom_key_schema")
+    class AliasChoicesRecord(BaseModel):
+        id: Annotated[_NormalizedCoreSchemaKey, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    with pytest.raises(ValueError, match="changed the stored key field 'id'"):
+        collection.deserialize({"id": " ONE ", "text": "sample"})
 
 
 async def test_pydantic_alias_choices_stored_read_retries_name_choice_after_key_rewrite() -> None:

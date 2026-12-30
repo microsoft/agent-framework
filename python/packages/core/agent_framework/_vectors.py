@@ -14,6 +14,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable, Collection, 
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass, replace
 from dataclasses import field as dataclass_field
+from enum import Enum
 from inspect import Parameter, signature
 from types import MappingProxyType, UnionType
 from typing import (
@@ -611,7 +612,8 @@ def _default_vector_model_decoder(
                     if name not in {"str_strip_whitespace", "str_to_lower", "str_to_upper", "coerce_numbers_to_str"}
                 },
             )
-            key_adapter = TypeAdapter(key_type, config=key_adapter_config) if key_type is not None else None
+            safe_key_types = (str, int, float, bool, uuid.UUID)
+            key_adapter = TypeAdapter(key_type, config=key_adapter_config) if key_type in safe_key_types else None
         except (PydanticSchemaGenerationError, PydanticUserError):
             # Keep models usable when the optional adapter cannot reproduce the field's
             # effective validation configuration.
@@ -619,11 +621,24 @@ def _default_vector_model_decoder(
 
         def validate_key(value: Any) -> Any:
             if key_adapter is None:
+                if isinstance(key_type, type) and issubclass(key_type, Enum):
+                    try:
+                        enum_key = value if isinstance(value, key_type) else key_type(value)
+                    except (TypeError, ValueError):
+                        return value
+                    enum_value = enum_key.value
+                    if isinstance(value, key_type) or (type(enum_value) is type(value) and enum_value == value):
+                        return enum_value if record_type.model_config.get("use_enum_values") else enum_key
                 return value
             try:
-                return key_adapter.validate_python(value)
+                validated = key_adapter.validate_python(value)
             except ValidationError:
                 return value
+            if type(validated) is type(value) and validated == value:
+                return validated
+            if type(value) is str and type(validated) in (int, float, bool, uuid.UUID) and str(validated) == value:
+                return validated
+            return value
 
         alias_owners: dict[str, set[str]] = {}
         for name, field in model_fields.items():
@@ -762,7 +777,7 @@ def _default_vector_model_decoder(
 
         return (
             decode_pydantic,
-            validate_key if key_adapter is not None else None,
+            validate_key if key_field is not None else None,
             decode_stored_pydantic if key_field is not None else None,
         )
     if is_dataclass(record_type) or issubclass(record_type, msgspec.Struct):
