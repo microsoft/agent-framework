@@ -58,14 +58,16 @@ def make_skills_server(
     resources: Mapping[str, str],
     *,
     advertise: bool = True,
+    dynamic_skills: bool = False,
     list_skills: Callable[..., Any] | None = None,
+    read_directory: Callable[..., Any] | None = None,
 ) -> tuple[MCPServer, list[str]]:
     """Build an in-memory MCP server exposing ``resources`` and optionally the Skills extension.
 
     Returns the server and a list that records every resource URI read from it.
     """
     reads: list[str] = []
-    listed = make_listed_skill()
+    listed = make_listed_skill(dynamic=dynamic_skills)
 
     async def default_list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
         return ListSkillsResult(skills=[listed])
@@ -74,7 +76,15 @@ def make_skills_server(
         return GetSkillResult(skill=listed)
 
     extensions = (
-        [ServerSkills(list_skills=list_skills or default_list_skills, get_skill=get_skill)] if advertise else []
+        [
+            ServerSkills(
+                list_skills=list_skills or default_list_skills,
+                get_skill=get_skill,
+                read_directory=read_directory,
+            )
+        ]
+        if advertise
+        else []
     )
     server = MCPServer("catalog", extensions=extensions)
 
