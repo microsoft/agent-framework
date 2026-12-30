@@ -85,6 +85,7 @@ from agent_framework_foundry_hosting._shared import (
 )
 from azure.ai.agentserver.core import create_error_response, get_request_context
 from azure.ai.agentserver.responses import (
+    FoundryResourceNotFoundError,
     ResponseContext,
     ResponseProviderProtocol,
     ResponsesServerOptions,
@@ -424,6 +425,15 @@ async def _load_persisted_response_input_items(
         after = next_after
 
 
+def _rejected_history_ids(state: Mapping[str, Any]) -> set[str]:
+    raw_rejected: object = state.get(_HOSTED_REJECTED_HISTORY_IDS_KEY, [])
+    if not isinstance(raw_rejected, list) or any(
+        not isinstance(item_id, str) for item_id in cast(list[object], raw_rejected)
+    ):
+        raise _PublicResponseFailure(ValueError("Stored rejected Responses history state is invalid."))
+    return set(cast(list[str], raw_rejected))
+
+
 async def _exclude_uncommitted_history(
     context: ResponseContext,
     history: Sequence[OutputItem],
@@ -438,12 +448,7 @@ async def _exclude_uncommitted_history(
     marks the committed prefix. A saved boundary preserves that prefix for empty turns.
     """
     state = session.state if session is not None else {}
-    raw_rejected: object = state.get(_HOSTED_REJECTED_HISTORY_IDS_KEY, [])
-    if not isinstance(raw_rejected, list) or any(
-        not isinstance(item_id, str) for item_id in cast(list[object], raw_rejected)
-    ):
-        raise _PublicResponseFailure(ValueError("Stored rejected Responses history state is invalid."))
-    rejected_ids = set(cast(list[str], raw_rejected))
+    rejected_ids = _rejected_history_ids(state)
     if not isinstance(context.conversation_id, str):
         if not rejected_ids:
             return history, None, None
@@ -904,16 +909,49 @@ def _validate_input_file_sizes(items: Sequence[Any]) -> None:
                 _check_input_file_size(file_data)
 
 
-def _accepted_history_items(
-    history: Sequence[OutputItem], parsed_input_history: Mapping[str, Any], *, custom_parser_enabled: bool
+async def _accepted_history_items(
+    context: ResponseContext,
+    history: Sequence[OutputItem],
+    parsed_input_history: Mapping[str, Any],
+    *,
+    custom_parser_enabled: bool,
 ) -> list[OutputItem]:
-    """Drop stored caller input the host never accepted.
+    """Replay accepted inputs and outputs verified against the stored response envelope."""
+    candidate_response_ids = dict.fromkeys(
+        response_id
+        for item in history
+        if item.get("id") not in parsed_input_history
+        and isinstance(response_id := item.get("response_id"), str)
+        and IdGenerator.is_valid(response_id)[0]
+    )
+    outputs_by_response: dict[str, dict[str, OutputItem]] = {}
+    if candidate_response_ids:
+        provider = context._provider  # pyright: ignore[reportPrivateUsage]
+        if provider is None:
+            raise _PublicResponseFailure(ValueError("Responses output history requires a storage provider."))
 
-    The SDK stores a turn's input even when the host then fails that turn, and returns it as history on
-    the next one. Host output carries the ``response_id`` of the response that produced it. An item
-    without one is caller input, which is replayed only when the selected parser accepted it: a
-    parsed-input marker with a custom parser, the default input policy otherwise.
-    """
+        async def load_output(response_id: str) -> dict[str, OutputItem]:
+            try:
+                response = await provider.get_response(response_id, context=context.platform_context)
+            except (KeyError, FoundryResourceNotFoundError) as exc:
+                raise _PublicResponseFailure(
+                    ValueError("Cannot verify stored Responses output. Start a new conversation.")
+                ) from exc
+            return {
+                item_id: output
+                for output in response.get("output") or ()
+                if isinstance(item_id := output.get("id"), str) and item_id
+            }
+
+        response_ids = list(candidate_response_ids)
+        for offset in range(0, len(response_ids), 8):
+            batch = response_ids[offset : offset + 8]
+            outputs = await asyncio.gather(*(load_output(response_id) for response_id in batch), return_exceptions=True)
+            for response_id, output in zip(batch, outputs, strict=True):
+                if isinstance(output, BaseException):
+                    raise output
+                outputs_by_response[response_id] = output
+
     accepted: list[OutputItem] = []
     rejected_groups: set[str] = set()
     parsed_groups = (
@@ -923,11 +961,8 @@ def _accepted_history_items(
     )
     for item in history:
         item_data = cast(Mapping[str, Any], item)
-        if item_data.get("response_id"):
-            accepted.append(item)
-            continue
-
         item_id = item_data.get("id")
+        response_id = item_data.get("response_id")
         if isinstance(item_id, str) and item_id in parsed_input_history:
             if not custom_parser_enabled:
                 try:
@@ -938,6 +973,13 @@ def _accepted_history_items(
                     logger.warning("Skipped a stored Responses input item that the default input policy rejects.")
                     continue
             accepted.append(item)
+        elif isinstance(response_id, str) and response_id and isinstance(item_id, str):
+            # The history item supplies a lookup hint, not proof that the host emitted it.
+            output = outputs_by_response.get(response_id, {}).get(item_id)
+            if output is not None:
+                accepted.append(output)
+            else:
+                logger.warning("Skipped an item not present in the stored Responses output.")
         elif custom_parser_enabled:
             if item_data.get("type") == "message" and item_data.get("role") == "user":
                 # Fails closed below: this may predate parsed-history tracking.
@@ -953,7 +995,7 @@ def _accepted_history_items(
             accepted.append(item)
     if rejected_groups:
         rejected_ids = {item_id for group_id in rejected_groups for item_id, _, _, _ in parsed_groups[group_id]}
-        accepted = [item for item in accepted if item.get("response_id") or item.get("id") not in rejected_ids]
+        accepted = [item for item in accepted if item.get("id") not in rejected_ids]
     return accepted
 
 
@@ -1620,6 +1662,16 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     yield event
                 return
 
+            oauth_items = [
+                OAuthConsentRequestOutputItem(
+                    id=IdGenerator.new_id("oacr"),
+                    response_id=context.response_id,
+                    type="oauth_consent_request",
+                    consent_link=consent_error.consent_url,
+                    server_label=consent_error.name,
+                )
+                for consent_error in consent_errors_to_emit
+            ]
             try:
                 platform_context = get_request_context()
                 session_store = self._agent_session_store_provider.get_store(
@@ -1647,6 +1699,18 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     session.state.pop(_HOSTED_SOURCE_CONVERSATION_KEY, None)
                 if context.conversation_id is not None:
                     session.state[_HOSTED_SOURCE_CONVERSATION_KEY] = context.conversation_id
+                if configuration.agent_server_history:
+                    input_items = await context.get_input_items()
+                    rejected_ids = _rejected_history_ids(session.state)
+                    rejected_ids.update(item["id"] for item in oauth_items)
+                    if input_items:
+                        persisted_items = await _load_persisted_response_input_items(context, len(input_items))
+                        for item in persisted_items:
+                            item_id = item.get("id")
+                            if not isinstance(item_id, str) or not item_id:
+                                raise _PublicResponseFailure(ValueError("A persisted Responses input item has no ID."))
+                            rejected_ids.add(item_id)
+                    session.state[_HOSTED_REJECTED_HISTORY_IDS_KEY] = sorted(rejected_ids)
                 await _set_agent_session(session_store, context.response_id, session)
                 if context.conversation_id is not None:
                     await _set_agent_session(session_store, context.conversation_id, session)
@@ -1661,7 +1725,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     yield event
                 return
 
-            for consent_error in consent_errors_to_emit:
+            for consent_error, oauth_item in zip(consent_errors_to_emit, oauth_items, strict=True):
                 # Consent links can carry per-user state, so only the origin is logged by default.
                 logger.warning(
                     "OAuth consent is required for tool '%s' (consent link: %s).",
@@ -1669,13 +1733,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     consent_error.consent_url
                     if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED
                     else normalize_oauth_consent_origin(consent_error.consent_url, require_origin_only=False),
-                )
-                oauth_item = OAuthConsentRequestOutputItem(
-                    id=IdGenerator.new_id("oacr"),
-                    response_id=context.response_id,
-                    type="oauth_consent_request",
-                    consent_link=consent_error.consent_url,
-                    server_label=consent_error.name,
                 )
                 builder = response_event_stream.add_output_item(oauth_item["id"])
                 yield builder.emit_added(oauth_item)
@@ -2034,8 +2091,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         parsed_history = dict(raw_parsed_history)
         # Keep markers for rejected groups too, so their members stay rejected on later continuations.
         history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
-        history_items = _accepted_history_items(
-            history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
+        history_items = await _accepted_history_items(
+            context, history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
         history_messages = _history_items_to_messages(
             history_items,
