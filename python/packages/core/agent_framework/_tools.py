@@ -567,9 +567,63 @@ def _suspend_security_argument_materialization() -> Generator[None]:
 class _FunctionArgumentValidationError(TypeError):
     """An argument-validation failure raised before the function body starts."""
 
-    def __init__(self, message: str, *, redacted_message: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        redacted_message: str | None = None,
+        safe_message: str | None = None,
+    ) -> None:
         super().__init__(message)
-        self.redacted_message = redacted_message or message
+        self.redacted_message = redacted_message or "Argument parsing failed."
+        self.safe_message = safe_message or "Argument parsing failed."
+
+
+_VALIDATION_ERROR_PREFIX: Final[str] = "Error: "
+
+_PYDANTIC_VALIDATION_REASONS: Final[dict[str, str]] = {
+    "missing": "is required",
+    "int_type": "must be an integer",
+    "int_parsing": "must be an integer",
+    "float_parsing": "must be a number",
+    "string_type": "must be a string",
+    "bool_type": "must be a boolean",
+    "float_type": "must be a number",
+    "list_type": "must be an array",
+    "dict_type": "must be an object",
+}
+
+
+def _format_pydantic_validation_diagnostic(
+    *,
+    tool_name: str,
+    schema: Mapping[str, Any],
+    errors: Sequence[Mapping[str, Any]],
+) -> str:
+    """Report top-level fields with fixed reasons, omitting raw messages and nested locations."""
+    properties = schema.get("properties")
+    declared_fields: Mapping[str, Any] = cast(Mapping[str, Any], properties) if isinstance(properties, Mapping) else {}
+    details: list[str] = []
+    for error in errors:
+        location: Any = error.get("loc")
+        location_parts: Sequence[Any] = cast(Sequence[Any], location) if isinstance(location, (tuple, list)) else ()
+        field_name: Any = location_parts[0] if location_parts else None
+        error_type = error.get("type")
+        if isinstance(field_name, str) and field_name in declared_fields:
+            if len(location_parts) > 1:
+                reason = "contains invalid values"
+            else:
+                reason = _PYDANTIC_VALIDATION_REASONS.get(
+                    error_type if isinstance(error_type, str) else "",
+                    "does not satisfy its declared constraints",
+                )
+            details.append(f"{field_name} {reason}")
+        elif error_type == "extra_forbidden":
+            details.append("unexpected arguments are not allowed")
+        else:
+            details.append("arguments do not match the declared schema")
+    summary = "; ".join(details) or "arguments do not match the declared schema"
+    return f"Argument parsing failed for tool {tool_name}: {summary}."
 
 
 class _UnknownFunctionCallError(KeyError):
@@ -1586,6 +1640,12 @@ class FunctionTool(SerializationMixin):
             raise _FunctionArgumentValidationError(
                 f"Invalid arguments for '{self.name}': {exc}",
                 redacted_message=f"Invalid arguments for '{self.name}'.",
+                safe_message=_format_pydantic_validation_diagnostic(
+                    tool_name=self.name,
+                    schema=self.parameters(),
+                    # The formatter uses declared top-level names and fixed reasons, never error text or nested keys.
+                    errors=exc.errors(),
+                ),
             ) from exc
         except TypeError as exc:
             raise _FunctionArgumentValidationError(
@@ -1606,7 +1666,10 @@ class FunctionTool(SerializationMixin):
                 tool_name=self.name,
             )
         except TypeError as exc:
-            raise _FunctionArgumentValidationError(str(exc)) from exc
+            raise _FunctionArgumentValidationError(
+                str(exc),
+                redacted_message=f"Invalid arguments for '{self.name}'.",
+            ) from exc
 
     @staticmethod
     def _arguments_as_mapping(arguments: Any) -> dict[str, Any] | None:
@@ -2382,13 +2445,17 @@ def _validate_arguments_against_schema(
     required_fields = [field for field in schema.get("required", []) if isinstance(field, str)]
     missing_fields = [field for field in required_fields if field not in parsed_arguments]
     if missing_fields:
-        raise TypeError(f"Missing required argument(s) for '{tool_name}': {', '.join(sorted(missing_fields))}")
+        raise _FunctionArgumentValidationError(
+            f"Missing required argument(s) for '{tool_name}': {', '.join(sorted(missing_fields))}",
+        )
 
     properties: Mapping[str, Any] = schema.get("properties", {})
     if schema.get("additionalProperties") is False:
         unexpected_fields = sorted(field for field in parsed_arguments if field not in properties)
         if unexpected_fields:
-            raise TypeError(f"Unexpected argument(s) for '{tool_name}': {', '.join(unexpected_fields)}")
+            raise _FunctionArgumentValidationError(
+                f"Unexpected argument(s) for '{tool_name}': {', '.join(unexpected_fields)}",
+            )
 
     for field_name, field_value in list(parsed_arguments.items()):
         if not isinstance(properties.get(field_name), dict):
@@ -2396,14 +2463,16 @@ def _validate_arguments_against_schema(
 
         enum_values = properties.get(field_name, {}).get("enum")
         if isinstance(enum_values, list) and enum_values and field_value not in enum_values:
-            raise TypeError(f"Invalid value for '{field_name}' in '{tool_name}': value is not in {enum_values!r}")
+            raise _FunctionArgumentValidationError(
+                f"Invalid value for '{field_name}' in '{tool_name}': value is not in {enum_values!r}",
+            )
 
         schema_type = properties.get(field_name, {}).get("type")
         if isinstance(schema_type, str):
             if not _matches_json_schema_type(field_value, schema_type):
-                raise TypeError(
+                raise _FunctionArgumentValidationError(
                     f"Invalid type for '{field_name}' in '{tool_name}': "
-                    f"expected {schema_type}, got {type(field_value).__name__}"
+                    f"expected {schema_type}, got {type(field_value).__name__}",
                 )
             parsed_arguments[field_name] = _normalize_json_schema_value(field_value, [schema_type])
             continue
@@ -2411,9 +2480,9 @@ def _validate_arguments_against_schema(
         if isinstance(schema_type, list):
             allowed_types: list[str] = [item for item in schema_type if isinstance(item, str)]  # type: ignore[reportUnknownVariableType]
             if allowed_types and not any(_matches_json_schema_type(field_value, item) for item in allowed_types):
-                raise TypeError(
+                raise _FunctionArgumentValidationError(
                     f"Invalid type for '{field_name}' in '{tool_name}': expected one of "
-                    f"{allowed_types}, got {type(field_value).__name__}"
+                    f"{allowed_types}, got {type(field_value).__name__}",
                 )
             parsed_arguments[field_name] = _normalize_json_schema_value(field_value, allowed_types)
 
@@ -2806,7 +2875,10 @@ def _function_argument_validation_error_result(
         else str(exception)
     )
     message = "Error: Argument parsing failed."
+    if context is None or _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY not in context.metadata:
+        message = f"{_VALIDATION_ERROR_PREFIX}{exception.safe_message}"
     if config.get("include_detailed_errors", False):
+        message = "Error: Argument parsing failed."
         message = f"{message} Exception: {exception_message}"
     return Content.from_function_result(
         call_id=function_call.call_id,  # type: ignore[arg-type]
