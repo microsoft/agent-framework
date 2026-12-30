@@ -318,10 +318,11 @@ async def test_missing_trusted_principal_fails_closed_without_storing_a_session(
 async def test_unsuccessful_turn_does_not_replace_last_persisted_session(cancel: bool) -> None:
     """A failed or cancelled request's partial working session is not stored."""
     client = RecordingChatClient(cancel_calls={2} if cancel else None, fail_calls=set() if cancel else {2})
+    session_store = RecordingSessionStore()
     agent = Agent(client=client, name="session-test", context_providers=[InMemoryHistoryProvider()])
     executor = A2AExecutor(
         agent,
-        session_store=SessionStore(),
+        session_store=session_store,
         session_id_resolver=_session_id_resolver,
     )
     handler = _request_handler(executor)
@@ -333,6 +334,7 @@ async def test_unsuccessful_turn_does_not_replace_last_persisted_session(cancel:
         message_id="message-1",
         text="persisted turn",
     )
+    assert session_store.write_ids == ["alice:conversation-1"]
     await _send(
         handler,
         principal="alice",
@@ -340,6 +342,7 @@ async def test_unsuccessful_turn_does_not_replace_last_persisted_session(cancel:
         message_id="message-2",
         text="failed partial turn",
     )
+    assert session_store.write_ids == ["alice:conversation-1"]
     await _send(
         handler,
         principal="alice",
@@ -348,6 +351,7 @@ async def test_unsuccessful_turn_does_not_replace_last_persisted_session(cancel:
         text="retry after failure",
     )
 
+    assert session_store.write_ids == ["alice:conversation-1", "alice:conversation-1"]
     assert client.calls[2] == [
         ("user", "persisted turn"),
         ("assistant", "ok"),
