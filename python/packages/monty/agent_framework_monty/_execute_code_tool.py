@@ -12,6 +12,8 @@ scoped host directories, and the tool will capture files written under
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import mimetypes
@@ -34,7 +36,7 @@ from agent_framework._tools import (
 )
 
 from ._instructions import build_codeact_instructions, build_execute_code_description
-from ._monty_bridge import InlineCodeBridge, generate_type_stubs
+from ._monty_bridge import GuestValueTooLargeError, InlineCodeBridge, generate_type_stubs
 from ._mount_gate import MountGate, MountGateTimeoutError
 from ._types import FileMount, FileMountInput
 
@@ -197,6 +199,36 @@ def _make_tool_callback(tool_obj: FunctionTool) -> Callable[..., Any]:
     ``Content`` normalization.
     """
     return partial(tool_obj.invoke, skip_parsing=True)
+
+
+def _runs_in_worker_thread(tool_obj: FunctionTool) -> bool:
+    """Return whether ``FunctionTool.invoke`` runs ``tool_obj`` in a worker thread, which cancellation cannot stop."""
+    func = tool_obj.func.func if isinstance(tool_obj.func, FunctionTool) else tool_obj.func
+    if not callable(func):
+        return False
+    return not inspect.iscoroutinefunction(func) and not getattr(tool_obj, "_invoke_sync_on_event_loop", False)
+
+
+def _retrieve_outcome(task: asyncio.Future[Any]) -> None:
+    # The cancelled caller no longer awaits the task, so retrieve its exception to avoid an unretrieved-error warning.
+    if not task.cancelled():
+        task.exception()
+
+
+def _keep_turn_until_done(callback: Callable[..., Any], gate: MountGate) -> Callable[..., Any]:
+    """Wrap a worker-thread tool so that the call's mount turn lasts until the tool has returned.
+
+    Cancelling the call does not stop the worker thread, which can still write to the mount. Without this, the next
+    call could take its turn and report those writes as its own files.
+    """
+
+    async def call(**kwargs: Any) -> Any:
+        task = asyncio.ensure_future(callback(**kwargs))
+        task.add_done_callback(_retrieve_outcome)
+        gate.keep_turn_while(task)
+        return await asyncio.shield(task)
+
+    return call
 
 
 def _fides_metadata_snapshot(tool_obj: FunctionTool) -> dict[str, str]:
@@ -504,7 +536,13 @@ class MontyExecuteCodeTool(FunctionTool):
         )
 
     def _build_tool_map(self, tools: Sequence[FunctionTool]) -> dict[str, Callable[..., Any]]:
-        return {tool_obj.name: _make_tool_callback(tool_obj) for tool_obj in tools}
+        tool_map: dict[str, Callable[..., Any]] = {}
+        for tool_obj in tools:
+            callback = _make_tool_callback(tool_obj)
+            if _runs_in_worker_thread(tool_obj):
+                callback = _keep_turn_until_done(callback, self._mount_gate)
+            tool_map[tool_obj.name] = callback
+        return tool_map
 
     def _build_type_stub_map(self, tools: Sequence[FunctionTool]) -> dict[str, Callable[..., Any]]:
         """Return a name -> underlying-Python-callable map for type stub generation.
@@ -571,6 +609,8 @@ class MontyExecuteCodeTool(FunctionTool):
 
         try:
             result = await bridge.run(code)
+        except GuestValueTooLargeError as exc:
+            return [Content.from_error(message=str(exc))]
         except Exception as exc:
             return [
                 Content.from_error(
@@ -667,6 +707,29 @@ class _CaptureSizeLimitError(ValueError):
     """A file exceeded its remaining capture byte allowance."""
 
 
+def _supports_anchored_open() -> bool:
+    return os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+
+
+def _open_beneath(root: Path, parts: tuple[str, ...]) -> int:
+    """Open ``root/parts`` one component at a time, refusing a link at every level.
+
+    Every component is opened relative to the descriptor of its parent, so a component swapped for a link at any
+    point cannot redirect the open outside ``root``.
+    """
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open(root, directory_flags)
+    try:
+        for part in parts[:-1]:
+            child_fd = os.open(part, directory_flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child_fd
+        # ``O_NONBLOCK`` keeps a FIFO swapped in for the file from blocking the open.
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def _read_validated_file(
     *,
     root: Path,
@@ -677,25 +740,35 @@ def _read_validated_file(
     """Read ``entry`` through one descriptor that is checked against the validated file.
 
     ``Path.read_bytes()`` reopens the path, so a component swapped for a link or junction after
-    validation would be followed. Opening first, comparing the descriptor with the validated ``lstat``
-    identity, and revalidating the path afterwards rejects such a swap. Windows has no no-follow open,
-    so the check is not atomic there, but an undetected swap would have to be applied, reverted, and
-    applied again around the checks. Returns ``None`` when the file identity changed or cannot be read
-    safely. Raises ``_CaptureSizeLimitError`` if the file exceeds ``max_bytes``.
+    validation would be followed. Where the platform supports it, the file is opened one component
+    at a time relative to the ``root`` descriptor without following links, so the descriptor always
+    refers to a file beneath ``root``. Elsewhere, opening first, comparing the descriptor with the
+    validated ``lstat`` identity, and revalidating the path afterwards rejects such a swap. Windows
+    has no no-follow open, so the check is not atomic there, but an undetected swap would have to be
+    applied, reverted, and applied again around the checks. Files with more than one hard link are
+    rejected because another link can live outside ``root``. Returns ``None`` when the file identity
+    changed or cannot be read safely. Raises ``_CaptureSizeLimitError`` if the file exceeds
+    ``max_bytes``.
     """
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    anchored = _supports_anchored_open()
     try:
-        fd = os.open(entry, flags)
-    except OSError:
+        if anchored:
+            fd = _open_beneath(root, entry.relative_to(root).parts)
+        else:
+            fd = os.open(entry, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except (OSError, ValueError):
         return None
     try:
         opened = os.fstat(fd)
         identity = (opened.st_dev, opened.st_ino)
         if not stat.S_ISREG(opened.st_mode) or identity != (expected.st_dev, expected.st_ino):
             return None
-        rechecked = _safe_capture_file_stat(root=root, entry=entry)
-        if rechecked is None or (rechecked.st_dev, rechecked.st_ino) != identity:
+        if opened.st_nlink != 1:
             return None
+        if not anchored:
+            rechecked = _safe_capture_file_stat(root=root, entry=entry)
+            if rechecked is None or (rechecked.st_dev, rechecked.st_ino) != identity:
+                return None
         if opened.st_size > max_bytes:
             raise _CaptureSizeLimitError("File exceeds the capture byte limit.")
         with os.fdopen(fd, "rb", closefd=False) as handle:

@@ -8,6 +8,7 @@ import asyncio
 import collections
 import contextlib
 import threading
+import weakref
 from collections.abc import AsyncGenerator
 from contextvars import ContextVar
 from typing import Any
@@ -84,11 +85,39 @@ class MountGate:
         finally:
             if token is not None:
                 _HELD.reset(token)
-            with self._state:
-                entry.calls -= 1
-                last = entry.calls == 0
-            if last:
-                self._release()
+            self._leave(entry)
+
+    def keep_turn_while(self, task: asyncio.Future[Any]) -> None:
+        """Keep the current call's turn until ``task`` is done, even if the call ends first.
+
+        Does nothing when the current call does not hold this gate. If ``task`` is discarded while still pending,
+        for example because its event loop was closed, the turn ends when ``task`` is garbage collected.
+        """
+        with self._state:
+            entry = next((held for held in reversed(_HELD.get()) if held.gate is self and held.calls), None)
+            if entry is None:
+                return
+            entry.calls += 1
+        state = self._state
+        left = False
+
+        def leave_once(*_: Any) -> None:
+            nonlocal left
+            with state:
+                if left:
+                    return
+                left = True
+            self._leave(entry)
+
+        task.add_done_callback(leave_once)
+        weakref.finalize(task, leave_once)
+
+    def _leave(self, entry: _Hold) -> None:
+        with self._state:
+            entry.calls -= 1
+            last = entry.calls == 0
+        if last:
+            self._release()
 
     def _join_turn(self) -> _Hold | None:
         # A call that a running call started belongs to that call's turn. A turn whose calls have all ended is over.

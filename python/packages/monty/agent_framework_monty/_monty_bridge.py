@@ -20,10 +20,80 @@ MAX_PRINT_OUTPUT_CHARS = 8192
 # Guest execution budget in seconds, applied when ``resource_limits`` configures no feed duration.
 DEFAULT_MAX_FEED_DURATION_SECS = 30.0
 
+#: Maximum container items that guest values may expand to on the host across one ``execute_code`` call. Host-tool
+#: arguments and the final result share this budget. A value referenced more than once is counted every time.
+MAX_GUEST_VALUE_ITEMS = 250_000
+
+#: Maximum string and bytes characters that guest values may expand to on the host across one ``execute_code`` call.
+MAX_GUEST_VALUE_CHARS = 32 * 1024 * 1024
+
 # Prelude injected into all Monty code so `asyncio.gather` works for fan-out.
 _CODEACT_PRELUDE = """\
 import asyncio
 """
+
+
+class GuestValueTooLargeError(ValueError):
+    """Raised when guest values would expand beyond the host budget of one ``execute_code`` call."""
+
+
+class _GuestValueBudget:
+    """Charges guest values against one call's host budget without copying them.
+
+    Guest values can share references, so a small guest object graph can expand to an exponentially larger tree when
+    the host copies or serializes it. Each container is charged every time it is reached, and its item count is
+    charged before its items are visited, so the walk stops before it does more work than the budget allows.
+    """
+
+    __slots__ = ("chars", "items")
+
+    def __init__(self) -> None:
+        self.items = 0
+        self.chars = 0
+
+    def charge(self, value: Any) -> None:
+        stack: list[Any] = [value]
+        while stack:
+            current = stack.pop()
+            if current is None or isinstance(current, (bool, int, float, complex)):
+                continue
+            if isinstance(current, (str, bytes, bytearray)):
+                self._charge_chars(len(current))
+                continue
+            if isinstance(current, Mapping):
+                mapping = cast("Mapping[object, object]", current)
+                self._charge_items(2 * len(mapping))
+                for key, item in mapping.items():
+                    stack.append(key)
+                    stack.append(item)
+                continue
+            if isinstance(current, (list, tuple, set, frozenset)):
+                items = cast("Collection[object]", current)
+                self._charge_items(len(items))
+                stack.extend(items)
+                continue
+            # Guest class instances arrive as proxies whose ``attributes`` hold their fields.
+            attributes = getattr(current, "attributes", None)
+            if isinstance(attributes, Mapping):
+                stack.append(attributes)
+
+    def _charge_items(self, count: int) -> None:
+        self.items += count
+        if self.items > MAX_GUEST_VALUE_ITEMS:
+            raise GuestValueTooLargeError(
+                f"Values passed to host tools or returned by this code exceed {MAX_GUEST_VALUE_ITEMS} items in total. "
+                "Values that are referenced more than once count every time. The budget for this execute_code call "
+                "is used up, so later host-tool calls and the result are rejected too."
+            )
+
+    def _charge_chars(self, count: int) -> None:
+        self.chars += count
+        if self.chars > MAX_GUEST_VALUE_CHARS:
+            raise GuestValueTooLargeError(
+                f"Values passed to host tools or returned by this code exceed {MAX_GUEST_VALUE_CHARS} characters in "
+                "total. Values that are referenced more than once count every time. The budget for this execute_code "
+                "call is used up, so later host-tool calls and the result are rejected too."
+            )
 
 
 def _ensure_json_value(value: Any) -> Any:
@@ -248,10 +318,12 @@ class InlineCodeBridge:
         self._resource_limits = resource_limits
         self._include_detailed_errors = include_detailed_errors
         self._pending_calls: dict[int, tuple[str, dict[str, Any]]] = {}
+        self._value_budget = _GuestValueBudget()
 
     async def run(self, code: str) -> dict[str, Any]:
         if not isinstance(code, str) or not code.strip():
             raise ValueError("Code must be a non-empty string.")
+        self._value_budget = _GuestValueBudget()
 
         monty_module = load_monty()
         AsyncMonty = monty_module.AsyncMonty
@@ -284,8 +356,11 @@ class InlineCodeBridge:
 
             while True:
                 if isinstance(progress, MontyComplete):
+                    # Each ``output`` access converts the guest value again, so read it once.
+                    output = progress.output
+                    self._value_budget.charge(output)
                     return {
-                        "output": _ensure_json_value(progress.output),
+                        "output": _ensure_json_value(output),
                         "stdout": printer.output,
                         "truncated": printer.truncated,
                     }
@@ -335,7 +410,13 @@ class InlineCodeBridge:
                     include_detailed_errors=True,
                 )
             )
-        self._pending_calls[int(snapshot.call_id)] = (name, dict(snapshot.kwargs))
+        kwargs = dict(snapshot.kwargs)
+        try:
+            self._value_budget.charge(kwargs)
+        except GuestValueTooLargeError as exc:
+            # Monty accepts only exception types it knows, so report the budget error as its ``ValueError`` base.
+            return await snapshot.resume({"exc_type": "ValueError", "message": str(exc)})
+        self._pending_calls[int(snapshot.call_id)] = (name, kwargs)
         return await snapshot.resume({"future": ...})
 
     async def _schedule_call_tool(self, snapshot: Any) -> Any:
@@ -344,7 +425,10 @@ class InlineCodeBridge:
             if name not in self.tool_map:
                 allowed = ", ".join(sorted(self.tool_map.keys())) or "<none>"
                 raise ValueError(f"Tool {name!r} is not registered. Available tools: {allowed}")
+            self._value_budget.charge(kwargs)
             self._pending_calls[int(snapshot.call_id)] = (name, kwargs)
+        except GuestValueTooLargeError as exc:
+            return await snapshot.resume({"exc_type": "ValueError", "message": str(exc)})
         except Exception as exc:
             return await snapshot.resume(_external_error(exc, include_detailed_errors=True))
         return await snapshot.resume({"future": ...})
@@ -366,10 +450,9 @@ class InlineCodeBridge:
         return await snapshot.resume(resume_results)
 
     async def _invoke_tool(self, cid: int, name: str, kwargs: dict[str, Any]) -> tuple[int, Any]:
-        # Every entry in ``self.tool_map`` is produced by ``_make_tool_callback``
-        # as ``partial(FunctionTool.invoke, skip_parsing=True)``. ``FunctionTool.invoke``
-        # is always ``async def``, so a plain ``await`` is correct for every call and
-        # avoids relying on ``inspect.iscoroutinefunction(partial(...))``, which can
+        # Every entry in ``self.tool_map`` is an async callable that ends in ``FunctionTool.invoke``
+        # (``partial(FunctionTool.invoke, skip_parsing=True)``, possibly wrapped). A plain ``await`` is
+        # correct for every call and avoids relying on ``inspect.iscoroutinefunction(partial(...))``, which can
         # return ``False`` for some ``partial`` shapes (cpython#98590) and would route
         # the call through ``asyncio.to_thread`` with an unawaited coroutine return.
         try:
