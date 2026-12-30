@@ -2069,7 +2069,27 @@ async def test_shell_logging_workdir_probe_timeout_returns_timed_out_result(
     shell_records: Callable[[str], list[Any]],
 ) -> None:
     async with LocalShellTool() as tool:
-        result = await tool.run(_ECHO, timeout=1e-6)
+        session = tool._session
+        assert session is not None
+        original_build_script = session._build_script
+        workdir_probe = (
+            "$ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath"
+            if sys.platform == "win32"
+            else "(command pwd -P)"
+        )
+        delay_command = (
+            "Start-Sleep -Seconds 1"
+            if sys.platform == "win32"
+            else "trap 'exit' INT; sleep 1"
+        )
+
+        def delayed_probe(command: str, sentinel: str) -> str:
+            if command == workdir_probe:
+                command = f"{command}; {delay_command}"
+            return original_build_script(command, sentinel)
+
+        with patch.object(session, "_build_script", delayed_probe):
+            result = await tool.run(_ECHO, timeout=0.1)
         (execution,) = shell_records("shell.execution")
         follow_up = await tool.run(_ECHO)
 
