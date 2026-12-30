@@ -2007,12 +2007,24 @@ def test_execute_code_tool_allowed_domains_use_structured_entries_and_replace_by
     ]
 
 
+def test_execute_code_tool_replaces_and_removes_equivalent_ipv6_targets() -> None:
+    execute_code = HyperlightExecuteCodeTool(_registry=_FakeRuntime())
+
+    execute_code.add_allowed_domains(("https://[2001:0DB8:0:0:0:0:0:1]:8443/v1/Reports", "HEAD"))
+    execute_code.add_allowed_domains(("https://[2001:db8::1]:8443/v1/Reports", "GET"))
+
+    assert execute_code.get_allowed_domains() == [AllowedDomain("https://[2001:db8::1]:8443/v1/Reports", ("GET",))]
+    execute_code.remove_allowed_domain("[2001:0db8:0:0::1]:8443/v1/Reports")
+    assert execute_code.get_allowed_domains() == []
+
+
 @pytest.mark.parametrize(
     ("target", "error"),
     [
         ("https://", "HTTP\\(S\\) URLs or hosts"),
         ("ftp://api.example.com", "HTTP\\(S\\) URLs or hosts"),
         ("https://api.example.com:65536", "valid host and port"),
+        ("https://[2001:db8::1]invalid:8443", "valid IPv6 address"),
         ("https://user@api.example.com", "credentials"),
         ("https://api.example.com/report?", "queries"),
         ("https://api.example.com/report#top", "fragments"),

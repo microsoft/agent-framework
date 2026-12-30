@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from ipaddress import AddressValueError, IPv6Address
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any, Protocol, TypeGuard, TypeVar, cast
@@ -691,10 +692,16 @@ def _normalize_domain(target: str) -> str:
         raise ValueError("Allowed domain paths must not contain dot segments.")
 
     authority = parsed.netloc.lower()
-    if port is not None:
-        host, _, _ = authority.rpartition(":")
-        default_port = 443 if parsed.scheme == "https" else 80
-        authority = host if port == default_port else f"{host}:{port}"
+    host = authority if port is None else authority.rsplit(":", 1)[0]
+    if host.startswith("["):
+        if not host.endswith("]") or "%" in host:
+            raise ValueError("Allowed domain entries must have a valid IPv6 address.")
+        try:
+            host = f"[{IPv6Address(host[1:-1]).compressed}]"
+        except AddressValueError as exc:
+            raise ValueError("Allowed domain entries must have a valid IPv6 address.") from exc
+    default_port = 443 if parsed.scheme == "https" else 80
+    authority = host if port in {None, default_port} else f"{host}:{port}"
     return urlunsplit((parsed.scheme, authority, parsed.path.rstrip("/"), "", ""))
 
 
