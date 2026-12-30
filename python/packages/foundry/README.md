@@ -159,6 +159,14 @@ async with Agent(
     print(result.text)
 ```
 
+### OAuth consent links
+
+`FoundryToolbox`, `FoundryChatClient`, and `FoundryAgent` accept only well-formed HTTPS OAuth consent links from
+the Foundry connector gateway origins by default. If your connection uses a different trusted origin, pass
+`allowed_oauth_consent_origins=["https://auth.example.com"]` to the component that produces the consent request.
+An explicit sequence replaces the default origins; an empty sequence rejects all consent links. If a Foundry
+host also relays these links, include the same origins in its allowlist.
+
 ## Hosted tool factories
 
 `FoundryChatClient` exposes static factory methods that return Foundry SDK tool

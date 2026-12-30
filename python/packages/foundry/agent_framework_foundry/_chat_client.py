@@ -21,6 +21,7 @@ from agent_framework import (
 )
 from agent_framework._compaction import CompactionStrategy, TokenizerProtocol
 from agent_framework._feature_stage import ExperimentalFeature, experimental
+from agent_framework._oauth_consent import normalize_allowed_oauth_consent_origins
 from agent_framework._telemetry import IS_TELEMETRY_ENABLED, USER_AGENT_KEY, get_user_agent
 from agent_framework.observability import ChatTelemetryLayer
 from agent_framework_openai._chat_client import OpenAIChatOptions, RawOpenAIChatClient
@@ -176,6 +177,7 @@ class RawFoundryChatClient(
         model: str | None = None,
         credential: AzureCredentialTypes | AzureTokenProvider | None = None,
         allow_preview: bool | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         default_headers: Mapping[str, str] | None = None,
         env_file_path: str | None = None,
         env_file_encoding: str | None = None,
@@ -197,6 +199,8 @@ class RawFoundryChatClient(
             credential: Azure credential or token provider for authentication.
                 Required when using ``project_endpoint`` without a ``project_client``.
             allow_preview: Enables preview opt-in on internally-created AIProjectClient.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission uses
+                the Foundry gateway defaults; an explicit sequence replaces them.
             default_headers: Additional HTTP headers for requests made through the OpenAI client.
             env_file_path: Path to .env file for settings.
             env_file_encoding: Encoding for .env file.
@@ -222,6 +226,7 @@ class RawFoundryChatClient(
 
         project_endpoint = foundry_settings.get("project_endpoint")
 
+        self._allowed_oauth_consent_origins = normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         owns_project_client = project_client is None
         if project_endpoint is None and project_client is None:
             raise ValueError(
@@ -386,7 +391,9 @@ class RawFoundryChatClient(
                 if getattr(item, "type", None) != "reasoning":
                     continue
                 self._attach_foundry_reasoning_replay_item_to_messages(messages, item)
-            messages[0].contents.extend(parse_oauth_consent_output_items(getattr(response, "output", None)))
+            messages[0].contents.extend(
+                parse_oauth_consent_output_items(getattr(response, "output", None), self._allowed_oauth_consent_origins)
+            )
         return chat_response
 
     @classmethod
@@ -452,7 +459,7 @@ class RawFoundryChatClient(
         seen_reasoning_delta_item_ids: set[str] | None = None,
     ) -> ChatResponseUpdate:
         """Parse streaming event, intercepting oauth_consent_request items."""
-        update = try_parse_oauth_consent_event(event, self.model)
+        update = try_parse_oauth_consent_event(event, self.model, self._allowed_oauth_consent_origins)
         if update is not None:
             return update
         update = super()._parse_chunk_from_openai(event, options, function_call_ids, seen_reasoning_delta_item_ids)
@@ -1187,6 +1194,7 @@ class FoundryChatClient(
         model: str | None = None,
         credential: AzureCredentialTypes | AzureTokenProvider | None = None,
         allow_preview: bool | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         default_headers: Mapping[str, str] | None = None,
         env_file_path: str | None = None,
         env_file_encoding: str | None = None,
@@ -1208,6 +1216,8 @@ class FoundryChatClient(
                 Can also be set via environment variable ``FOUNDRY_MODEL``.
             credential: Azure credential or token provider for authentication.
             allow_preview: Enables preview opt-in on internally-created AIProjectClient.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission uses
+                the Foundry gateway defaults; an explicit sequence replaces them.
             default_headers: Additional HTTP headers for requests made through the OpenAI client.
             env_file_path: Path to .env file for settings.
             env_file_encoding: Encoding for .env file.
@@ -1226,6 +1236,7 @@ class FoundryChatClient(
             model=model,
             credential=credential,
             allow_preview=allow_preview,
+            allowed_oauth_consent_origins=allowed_oauth_consent_origins,
             default_headers=default_headers,
             env_file_path=env_file_path,
             env_file_encoding=env_file_encoding,

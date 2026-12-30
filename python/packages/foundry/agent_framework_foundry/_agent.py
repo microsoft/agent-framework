@@ -32,6 +32,7 @@ from agent_framework import (
     load_settings,
 )
 from agent_framework._compaction import CompactionStrategy, TokenizerProtocol
+from agent_framework._oauth_consent import normalize_allowed_oauth_consent_origins
 from agent_framework._telemetry import IS_TELEMETRY_ENABLED, USER_AGENT_KEY, get_user_agent
 from agent_framework.observability import AgentTelemetryLayer, ChatTelemetryLayer
 from agent_framework_openai._chat_client import OpenAIChatOptions, RawOpenAIChatClient
@@ -194,6 +195,7 @@ class RawFoundryAgentChatClient(
         credential: AzureCredentialTypes | None = None,
         project_client: AIProjectClient | None = None,
         allow_preview: bool | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         default_headers: Mapping[str, str] | None = None,
         env_file_path: str | None = None,
         env_file_encoding: str | None = None,
@@ -215,6 +217,8 @@ class RawFoundryAgentChatClient(
             credential: Azure credential for authentication.
             project_client: An existing AIProjectClient to use.
             allow_preview: Enables preview opt-in on internally-created AIProjectClient.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission uses
+                the Foundry gateway defaults; an explicit sequence replaces them.
             default_headers: Additional HTTP headers for requests made through the OpenAI client.
             env_file_path: Path to .env file for settings.
             env_file_encoding: Encoding for .env file.
@@ -245,6 +249,7 @@ class RawFoundryAgentChatClient(
                 "Agent name is required. Set via 'agent_name' parameter or 'FOUNDRY_AGENT_NAME' environment variable."
             )
         self.agent_name = agent_name_setting
+        self._allowed_oauth_consent_origins = normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
 
         # Create or use provided project client
         self._should_close_client = False
@@ -457,7 +462,7 @@ class RawFoundryAgentChatClient(
         parsed_response = super()._parse_response_from_openai(response, options)
         if parsed_response.messages:
             parsed_response.messages[0].contents.extend(
-                parse_oauth_consent_output_items(getattr(response, "output", None))
+                parse_oauth_consent_output_items(getattr(response, "output", None), self._allowed_oauth_consent_origins)
             )
         if agent_session_id := _extract_foundry_hosted_agent_session_id(response):
             parsed_response.additional_properties["agent_session_id"] = agent_session_id
@@ -472,7 +477,7 @@ class RawFoundryAgentChatClient(
         seen_reasoning_delta_item_ids: set[str] | None = None,
     ) -> ChatResponseUpdate:
         """Parse streaming events while preserving hosted-agent session state."""
-        update = try_parse_oauth_consent_event(event, self.model)
+        update = try_parse_oauth_consent_event(event, self.model, self._allowed_oauth_consent_origins)
         if update is None:
             update = super()._parse_chunk_from_openai(
                 event,
@@ -593,6 +598,7 @@ class _FoundryAgentChatClient(
         credential: AzureCredentialTypes | None = None,
         project_client: AIProjectClient | None = None,
         allow_preview: bool | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         default_headers: Mapping[str, str] | None = None,
         env_file_path: str | None = None,
         env_file_encoding: str | None = None,
@@ -613,6 +619,8 @@ class _FoundryAgentChatClient(
             credential: Azure credential for authentication.
             project_client: An existing AIProjectClient to use.
             allow_preview: Enables preview opt-in on internally-created AIProjectClient.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission uses
+                the Foundry gateway defaults; an explicit sequence replaces them.
             default_headers: Additional HTTP headers for requests made through the OpenAI client.
             env_file_path: Path to .env file for settings.
             env_file_encoding: Encoding for .env file.
@@ -632,6 +640,7 @@ class _FoundryAgentChatClient(
             credential=credential,
             project_client=project_client,
             allow_preview=allow_preview,
+            allowed_oauth_consent_origins=allowed_oauth_consent_origins,
             default_headers=default_headers,
             env_file_path=env_file_path,
             env_file_encoding=env_file_encoding,
@@ -714,6 +723,7 @@ class RawFoundryAgent(
         credential: AzureCredentialTypes | None = None,
         project_client: AIProjectClient | None = None,
         allow_preview: bool | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         default_headers: Mapping[str, str] | None = None,
         tools: FunctionTool | Callable[..., Any] | Sequence[FunctionTool | Callable[..., Any]] | None = None,
         context_providers: Sequence[ContextProvider] | None = None,
@@ -745,6 +755,8 @@ class RawFoundryAgent(
             credential: Azure credential for authentication.
             project_client: An existing AIProjectClient to use.
             allow_preview: Enables preview opt-in on internally-created AIProjectClient.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission uses
+                the Foundry gateway defaults; an explicit sequence replaces them.
             default_headers: Additional HTTP headers for requests made through the OpenAI client.
             tools: Function tools to provide to the agent. Only ``FunctionTool`` objects are accepted.
             context_providers: Optional context providers for injecting dynamic context.
@@ -786,6 +798,8 @@ class RawFoundryAgent(
             "env_file_encoding": env_file_encoding,
             "timeout": timeout,
         }
+        if allowed_oauth_consent_origins is not None:
+            client_kwargs["allowed_oauth_consent_origins"] = allowed_oauth_consent_origins
         if function_invocation_configuration is not None:
             if not issubclass(actual_client_type, FunctionInvocationLayer):
                 raise TypeError(
@@ -1010,6 +1024,7 @@ class FoundryAgent(  # type: ignore[misc]
         credential: AzureCredentialTypes | None = None,
         project_client: AIProjectClient | None = None,
         allow_preview: bool | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         default_headers: Mapping[str, str] | None = None,
         tools: FunctionTool | Callable[..., Any] | Sequence[FunctionTool | Callable[..., Any]] | None = None,
         context_providers: Sequence[ContextProvider] | None = None,
@@ -1053,6 +1068,8 @@ class FoundryAgent(  # type: ignore[misc]
             project_client: An existing AIProjectClient to use.
             allow_preview: Enables preview opt-in on internally-created AIProjectClient.
                 Set this to ``True`` for HostedAgents that need preview APIs.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission uses
+                the Foundry gateway defaults; an explicit sequence replaces them.
             default_headers: Additional HTTP headers for requests made through the OpenAI client.
             tools: Function tools to provide to the agent. Only ``FunctionTool`` objects are accepted.
             context_providers: Optional context providers.
@@ -1083,6 +1100,7 @@ class FoundryAgent(  # type: ignore[misc]
             credential=credential,
             project_client=project_client,
             allow_preview=allow_preview,
+            allowed_oauth_consent_origins=allowed_oauth_consent_origins,
             default_headers=default_headers,
             tools=tools,
             context_providers=context_providers,

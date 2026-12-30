@@ -3396,6 +3396,34 @@ async def test_toolbox_oauth_consent_origin_allowlist_is_enforced() -> None:
         assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
 
 
+@pytest.mark.parametrize("configure_toolbox", [False, True])
+async def test_toolbox_oauth_consent_custom_origin_requires_both_allowlists(configure_toolbox: bool) -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer()
+    origin = "https://auth.example.com"
+    link = f"{origin}/authorize"
+    mcp.error["message"] = json.dumps({
+        "errors": [{"name": "learn", "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": link}}]
+    })
+
+    async with (
+        toolbox_connection(mcp, allowed_oauth_consent_origins=[origin] if configure_toolbox else None) as toolbox,
+        consent_model_client(model) as chat_client,
+    ):
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            response_store=InMemoryResponseProvider(),
+            allowed_oauth_consent_origins=[origin],
+        )
+        response, _ = await post_consent_response(host, {"input": "Run the tools"})
+
+    assert [item["consent_link"] for item in response["output"] if item["type"] == "oauth_consent_request"] == (
+        [link] if configure_toolbox else []
+    )
+    if not configure_toolbox:
+        assert link not in json.dumps(response["output"])
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
 async def test_toolbox_oauth_consent_remains_distinct_from_native_policy_approval(

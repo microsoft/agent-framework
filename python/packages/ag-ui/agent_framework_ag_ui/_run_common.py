@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, TypeVar, cast
@@ -22,6 +22,7 @@ from ag_ui.core import (
     ReasoningMessageEndEvent,
     ReasoningMessageStartEvent,
     ReasoningStartEvent,
+    RunErrorEvent,
     RunFinishedEvent,
     RunFinishedInterruptOutcome,
     StateSnapshotEvent,
@@ -34,6 +35,7 @@ from ag_ui.core import (
     ToolCallStartEvent,
 )
 from agent_framework import Content, ResponseStream
+from agent_framework._oauth_consent import is_safe_oauth_consent_link
 
 from ._predictive_state import PredictiveStateHandler
 from ._state import TOOL_RESULT_DISPLAY_KEY, TOOL_RESULT_STATE_KEY
@@ -1074,13 +1076,20 @@ def _emit_usage(content: Content) -> list[BaseEvent]:
     return [CustomEvent(name="usage", value=usage_details)]
 
 
+def oauth_consent_error(contents: Iterable[Content]) -> RunErrorEvent | None:
+    if any(
+        content.type == "oauth_consent_request" and not is_safe_oauth_consent_link(content.consent_link)
+        for content in contents
+    ):
+        return RunErrorEvent(message="OAuth consent requires a valid HTTPS link.", code="INVALID_OAUTH_CONSENT_LINK")
+    return None
+
+
 def _emit_oauth_consent(content: Content) -> list[BaseEvent]:
     """Emit an OAuth consent request as a custom event so frontends can render a consent link."""
-    return (
-        [CustomEvent(name="oauth_consent_request", value={"consent_link": content.consent_link})]
-        if content.consent_link
-        else []
-    )
+    if error := oauth_consent_error((content,)):
+        return [error]
+    return [CustomEvent(name="oauth_consent_request", value={"consent_link": content.consent_link})]
 
 
 def _emit_mcp_tool_call(content: Content, flow: FlowState) -> list[BaseEvent]:

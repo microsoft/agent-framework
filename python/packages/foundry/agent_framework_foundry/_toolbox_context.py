@@ -5,11 +5,16 @@
 from __future__ import annotations
 
 import importlib
+import logging
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, Protocol, cast
+
+from agent_framework._oauth_consent import is_allowed_oauth_consent_link
+
+logger = logging.getLogger(__name__)
 
 _AGENTSERVER_MODULES = frozenset({"azure.ai.agentserver", "azure.ai.agentserver.core"})
 _HOSTING_MODULES = frozenset({"agent_framework_foundry_hosting", "agent_framework_foundry_hosting._consent"})
@@ -23,8 +28,6 @@ class ConsentRequirement:
 
 class _ConsentIntegration(Protocol):
     def consent_url_from_error(self, exc: BaseException) -> list[object] | None: ...
-
-    def is_safe_oauth_consent_link(self, consent_url: str) -> bool: ...
 
 
 class _StandaloneRequestContext:
@@ -88,7 +91,9 @@ else:
     reset_request_context = _agentserver_core.reset_request_context
 
 
-def consent_requirements_from_error(exc: BaseException) -> list[ConsentRequirement] | None:
+def consent_requirements_from_error(
+    exc: BaseException, allowed_origins: frozenset[str] | None = None
+) -> list[ConsentRequirement] | None:
     """Parse a Foundry consent error with the hosting contract when Foundry hosting is installed."""
     consent = _import_optional("agent_framework_foundry_hosting._consent", _HOSTING_MODULES)
     if consent is None:
@@ -101,11 +106,11 @@ def consent_requirements_from_error(exc: BaseException) -> list[ConsentRequireme
     for requirement in requirements:
         name = getattr(requirement, "name", None)
         consent_url = getattr(requirement, "consent_url", None)
-        if (
-            not isinstance(name, str)
-            or not isinstance(consent_url, str)
-            or not consent_integration.is_safe_oauth_consent_link(consent_url)
-        ):
+        if not isinstance(name, str) or not is_allowed_oauth_consent_link(consent_url, allowed_origins):
+            logger.warning(
+                "Not converting Toolbox OAuth consent error without an allowed HTTPS consent link. "
+                "Check allowed_oauth_consent_origins for this toolbox."
+            )
             return None
         parsed_requirements.append(ConsentRequirement(name=name, consent_url=consent_url))
     return parsed_requirements

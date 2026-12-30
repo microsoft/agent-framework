@@ -15,6 +15,7 @@ from ag_ui.core import (
     ReasoningMessageEndEvent,
     ReasoningMessageStartEvent,
     ReasoningStartEvent,
+    RunErrorEvent,
     TextMessageContentEvent,
     TextMessageEndEvent,
     TextMessageStartEvent,
@@ -2259,12 +2260,42 @@ def test_emit_oauth_consent_request():
 
 
 def test_emit_oauth_consent_request_no_link():
-    """Test that oauth_consent_request without a consent_link emits no events."""
+    """A consent request without a link cannot be completed."""
     content = Content("oauth_consent_request")
     flow = FlowState()
     events = _emit_content(content, flow)
 
-    assert len(events) == 0
+    assert len(events) == 1
+    assert isinstance(events[0], RunErrorEvent)
+
+
+@pytest.mark.parametrize("link", ["http://consent.example.com/authorize", "/authorize"])
+async def test_run_rejects_invalid_oauth_consent_link(link: str) -> None:
+    agent = StubAgent(
+        updates=[
+            AgentResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_oauth_consent_request("https://consent.example.com/authorize"),
+                    Content.from_oauth_consent_request(link),
+                ],
+            )
+        ]
+    )
+    events = [
+        event
+        async for event in run_agent_stream(
+            {"run_id": "consent", "thread_id": "thread", "messages": [{"role": "user", "content": "Connect"}]},
+            agent,
+            AgentConfig(),
+        )
+    ]
+
+    assert isinstance(events[-1], RunErrorEvent)
+    assert events[-1].code == "INVALID_OAUTH_CONSENT_LINK"
+    assert all(event.type != "RUN_FINISHED" for event in events)
+    assert not any(isinstance(event, CustomEvent) and event.name == "oauth_consent_request" for event in events)
+    assert all(link not in event.model_dump_json() for event in events)
 
 
 # ============================================================================

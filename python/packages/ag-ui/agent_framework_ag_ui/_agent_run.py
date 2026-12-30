@@ -122,6 +122,7 @@ from ._run_common import (
     _resolve_tool_result_host_payload,  # type: ignore
     _resolve_ui_payload,  # type: ignore
     _track_tool_call_segment,  # type: ignore
+    oauth_consent_error,
 )
 from ._session_ownership import (
     SCOPE_CONFLICT_CODE,
@@ -3927,6 +3928,17 @@ async def _run_agent_stream(
                     ):
                         yield event
                     run_started_emitted = True
+
+            if consent_error := oauth_consent_error(update.contents):
+                for event in _close_reasoning_block(flow):
+                    yield event
+                if flow.message_id:
+                    yield TextMessageEndEvent(message_id=flow.message_id)
+                for tool_call in flow.get_pending_without_end():
+                    if tool_call_id := tool_call.get("id"):
+                        yield ToolCallEndEvent(tool_call_id=tool_call_id)
+                yield consent_error
+                return
 
             # Feature #4: Detect tool-only messages (no text content)
             # Emit TextMessageStartEvent to create message context for tool calls

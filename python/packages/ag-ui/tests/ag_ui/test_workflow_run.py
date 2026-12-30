@@ -12,7 +12,14 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from ag_ui.core import ActivitySnapshotEvent, EventType, RunFinishedEvent, RunStartedEvent, StateSnapshotEvent
+from ag_ui.core import (
+    ActivitySnapshotEvent,
+    EventType,
+    RunErrorEvent,
+    RunFinishedEvent,
+    RunStartedEvent,
+    StateSnapshotEvent,
+)
 from agent_framework import (
     Agent,
     AgentContext,
@@ -1272,6 +1279,27 @@ async def test_workflow_run_non_chat_output_maps_to_custom_output_event():
     output_custom = [event for event in events if event.type == "CUSTOM" and event.name == "workflow_output"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert len(output_custom) == 1
     assert output_custom[0].value == {"count": 3}  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+
+
+@pytest.mark.parametrize("request_info", [False, True])
+async def test_workflow_run_rejects_invalid_oauth_consent(request_info: bool) -> None:
+    link = "http://consent.example.com/authorize"
+
+    @executor(id="consent")
+    async def consent(message: Any, ctx: WorkflowContext[None, AgentResponseUpdate]) -> None:
+        content = Content.from_oauth_consent_request(link)
+        if request_info:
+            await ctx.request_info(content, str, request_id="consent")
+        else:
+            await ctx.yield_output(AgentResponseUpdate(contents=[content]))
+
+    workflow = WorkflowBuilder(start_executor=consent).build()
+    events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
+
+    assert isinstance(events[-1], RunErrorEvent)
+    assert events[-1].code == "INVALID_OAUTH_CONSENT_LINK"
+    assert not any(isinstance(event, RunFinishedEvent) for event in events)
+    assert all(link not in event.model_dump_json() for event in events)
 
 
 async def test_workflow_participant_tool_call_emits_standard_tool_events() -> None:

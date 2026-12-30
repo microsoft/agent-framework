@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+from agent_framework._oauth_consent import normalize_allowed_oauth_consent_origins
+from mcp import MCPError
+
+from agent_framework_foundry._toolbox_context import consent_requirements_from_error
 
 
 def _run_without(blocked: tuple[str, ...], body: str) -> None:
@@ -58,3 +63,27 @@ def test_broken_optional_integration_is_not_reported_as_missing(
     with pytest.raises(ModuleNotFoundError) as error:
         _import_optional("broken_integration", frozenset({"broken_integration"}))
     assert error.value.name == "missing_transitive_dependency"
+
+
+@pytest.mark.parametrize(
+    ("origins", "link", "allowed"),
+    [
+        (None, "https://connector.consent.azure-apihub.net/login", True),
+        (None, "https://auth.example.com/login", False),
+        (["https://auth.example.com"], "https://auth.example.com/login", True),
+        (["https://auth.example.com"], "https://connector.consent.azure-apihub.net/login", False),
+        ([], "https://connector.consent.azure-apihub.net/login", False),
+    ],
+)
+def test_toolbox_consent_requires_an_allowed_origin(origins: list[str] | None, link: str, allowed: bool) -> None:
+    pytest.importorskip("agent_framework_foundry_hosting")
+    payload = {"errors": [{"name": "learn", "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": link}}]}
+    error = MCPError(-32006, json.dumps(payload))
+
+    requirements = consent_requirements_from_error(error, normalize_allowed_oauth_consent_origins(origins))
+
+    if allowed:
+        assert requirements is not None
+        assert [requirement.consent_url for requirement in requirements] == [link]
+    else:
+        assert requirements is None

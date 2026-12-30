@@ -56,6 +56,7 @@ from ._run_common import (
     _iterate_with_context,
     _normalize_resume_interrupts,
     _resume_contract_error,
+    oauth_consent_error,
 )
 from ._utils import _function_call_is_hosted, canonical_function_arguments, generate_event_id, make_json_safe
 
@@ -87,10 +88,16 @@ _WORKFLOW_EVENT_BASE_FIELDS: set[str] = {
 }
 
 _INTERRUPT_CARD_EVENT_NAME = "WorkflowInterruptEvent"
-# Tool content admitted from streaming updates regardless of role. Approval requests are
+# Tool and consent content admitted from streaming updates regardless of role. Approval requests are
 # deliberately excluded: workflow approvals resume through request_info pending state, and an
 # approval interrupt emitted from streamed content would have no pending request to resume against.
-_TOOL_CONTENT_TYPES = {"function_call", "function_result", "mcp_server_tool_call", "mcp_server_tool_result"}
+_TOOL_CONTENT_TYPES = {
+    "function_call",
+    "function_result",
+    "mcp_server_tool_call",
+    "mcp_server_tool_result",
+    "oauth_consent_request",
+}
 
 
 def _json_schema_for_response_type(response_type: Any) -> dict[str, Any] | None:
@@ -365,7 +372,10 @@ def _request_payload_from_request_event(request_event: Any) -> dict[str, Any] | 
 
     request_type = getattr(request_event, "request_type", None)
     response_type = getattr(request_event, "response_type", None)
-    request_data = make_json_safe(getattr(request_event, "data", None))
+    data = getattr(request_event, "data", None)
+    if isinstance(data, Content) and oauth_consent_error((data,)):
+        return None
+    request_data = make_json_safe(data)
     return {
         "request_id": request_id,
         "source_executor_id": getattr(request_event, "source_executor_id", None),
@@ -1266,6 +1276,12 @@ async def run_workflow_stream(
             for request_id, request_event in pending_before_run.items()
             if str(getattr(request_event, "request_id", None) or request_id) not in cancelled_request_ids
         }
+    if consent_error := oauth_consent_error(
+        data for request in pending_before_run.values() if isinstance(data := getattr(request, "data", None), Content)
+    ):
+        yield RunStartedEvent(run_id=run_id, thread_id=thread_id)
+        yield consent_error
+        return
     pending_interrupts = _interrupts_from_pending_requests(pending_before_run)
 
     # A checkpoint resume must always reach ``workflow.run(checkpoint_id=...)`` so the
@@ -1513,6 +1529,10 @@ async def run_workflow_stream(
                 # tool call would sit inside an unclosed reasoning block.
                 for end_event in _drain_open_blocks():
                     yield end_event
+                request_data = getattr(event, "data", None)
+                if isinstance(request_data, Content) and (consent_error := oauth_consent_error((request_data,))):
+                    yield consent_error
+                    return
                 request_payload = _request_payload_from_request_event(event)
                 if request_payload is None:
                     continue
@@ -1557,6 +1577,11 @@ async def run_workflow_stream(
                             yield out_event
                 contents = _workflow_payload_to_contents(output_payload)
                 if contents:
+                    if consent_error := oauth_consent_error(contents):
+                        for end_event in _drain_open_blocks():
+                            yield end_event
+                        yield consent_error
+                        return
                     if is_intermediate:
                         # Reasoning is a separate channel from the final assistant
                         # message, so the last_assistant_text dedup does not apply.
