@@ -11201,6 +11201,19 @@ def test_get_finish_reason_reads_azure_content_filters_from_sdk_model_extra() ->
     assert client._get_finish_reason_from_openai_response(response) == "content_filter"
 
 
+def test_get_finish_reason_reads_direct_azure_content_filters_attribute() -> None:
+    """A direct extension attribute remains supported if the SDK exposes one."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = MagicMock()
+    response.status = "completed"
+    response.incomplete_details = None
+    response.output = []
+    response.content_filters = [{"blocked": True, "source_type": "completion"}]
+    response.model_extra = None
+
+    assert client._get_finish_reason_from_openai_response(response) == "content_filter"
+
+
 @pytest.mark.parametrize(
     "model_extra",
     [
