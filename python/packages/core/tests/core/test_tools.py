@@ -1019,7 +1019,12 @@ def test_method_tool_state_registration_is_safe_for_concurrent_lookups(monkeypat
     descriptor = Service.ping
     descriptor._bound_counter_states = cast(
         Any,
-        [(DeadReference(), tools_module._FunctionToolCounterState())],
+        [
+            (
+                DeadReference(),
+                tools_module._FunctionToolCounterState(invocation_count=0, invocation_exception_count=0),
+            )
+        ],
     )
     bindings: list[FunctionTool] = []
     workers = [threading.Thread(target=lambda: bindings.append(service.ping)) for _ in range(2)]
@@ -1103,6 +1108,23 @@ def test_method_tool_counter_pickle_state_accepts_legacy_public_fields():
 
     assert restored_tool.invocation_count == 3
     assert restored_tool.invocation_exception_count == 1
+
+
+def test_method_tool_pickle_state_preserves_legacy_public_counter_fields():
+    class Service:
+        @tool
+        def ping(self) -> str:
+            return "pong"
+
+    bound_tool = Service().ping
+    assert bound_tool() == "pong"
+
+    state = bound_tool.__getstate__()
+
+    assert state["invocation_count"] == 1
+    assert state["invocation_exception_count"] == 0
+    assert type(state["_counter_state"]) is dict
+    assert "_bound_counter_states" not in state
 
 
 def test_tool_with_literal_int_type():

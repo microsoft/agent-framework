@@ -1087,12 +1087,11 @@ def _format_tool_parameters(  # pyright: ignore[reportUnusedFunction]
 ClassT = TypeVar("ClassT", bound="SerializationMixin")
 
 
-@dataclass
-class _FunctionToolCounterState:
+class _FunctionToolCounterState(TypedDict):
     """Mutable invocation counters shared by fresh bindings for one method owner."""
 
-    invocation_count: int = 0
-    invocation_exception_count: int = 0
+    invocation_count: int
+    invocation_exception_count: int
 
 
 _FUNCTION_TOOL_COUNTER_STATE_LOCK = threading.Lock()
@@ -1296,13 +1295,13 @@ class FunctionTool(SerializationMixin):
     def invocation_count(self) -> int:
         """Return the invocation count for this tool or its bound method owner."""
         if (counter_state := getattr(self, "_counter_state", None)) is not None:
-            return counter_state.invocation_count
+            return counter_state["invocation_count"]
         return getattr(self, "_invocation_count", 0)
 
     @invocation_count.setter
     def invocation_count(self, value: int) -> None:
         if (counter_state := getattr(self, "_counter_state", None)) is not None:
-            counter_state.invocation_count = value
+            counter_state["invocation_count"] = value
         else:
             self._invocation_count = value
 
@@ -1310,13 +1309,13 @@ class FunctionTool(SerializationMixin):
     def invocation_exception_count(self) -> int:
         """Return the exception count for this tool or its bound method owner."""
         if (counter_state := getattr(self, "_counter_state", None)) is not None:
-            return counter_state.invocation_exception_count
+            return counter_state["invocation_exception_count"]
         return getattr(self, "_invocation_exception_count", 0)
 
     @invocation_exception_count.setter
     def invocation_exception_count(self, value: int) -> None:
         if (counter_state := getattr(self, "_counter_state", None)) is not None:
-            counter_state.invocation_exception_count = value
+            counter_state["invocation_exception_count"] = value
         else:
             self._invocation_exception_count = value
 
@@ -1337,6 +1336,13 @@ class FunctionTool(SerializationMixin):
         result._invocation_exception_count = self.invocation_exception_count
         result._bound_counter_states = None
         return result
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return pickle state with public counter keys for older FunctionTool readers."""
+        state = super().__getstate__()
+        state["invocation_count"] = self.invocation_count
+        state["invocation_exception_count"] = self.invocation_exception_count
+        return state
 
     def __setstate__(self, state: dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]) -> None:
         """Restore serialized tool state without its runtime owner registry."""
@@ -1372,7 +1378,7 @@ class FunctionTool(SerializationMixin):
                 self._bound_counter_states = live_entries
                 return matching_state
 
-            state = _FunctionToolCounterState()
+            state = _FunctionToolCounterState(invocation_count=0, invocation_exception_count=0)
             live_entries.append((owner_reference, state))
             self._bound_counter_states = live_entries
             return state
