@@ -88,6 +88,34 @@ from agent_framework.security import (
 from .conftest import MockBaseChatClient
 
 
+def test_agent_filtered_finalizer_does_not_reapply_response_format() -> None:
+    """Filtered structured output must not be lazily parsed by the Agent wrapper."""
+    from pydantic import BaseModel
+
+    class Output(BaseModel):
+        location: str
+
+    agent = Agent(client=MagicMock(), name="test-agent")
+    response = agent._finalize_response_updates(
+        [
+            AgentResponseUpdate(
+                contents=[Content.from_text('{"location":"blocked')],
+                finish_reason="content_filter",
+            )
+        ],
+        response_format=Output,
+    )
+
+    actual_error: Exception | None = None
+    try:
+        value = response.value
+    except Exception as ex:
+        actual_error = ex
+        value = None
+    assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
+    assert value is None
+
+
 class _FixedTokenizer:
     def __init__(self, token_count: int) -> None:
         self.token_count = token_count
