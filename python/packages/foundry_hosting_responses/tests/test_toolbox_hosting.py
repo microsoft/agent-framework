@@ -727,6 +727,7 @@ def test_init_derives_name_and_defaults() -> None:
         "https://evil.example\\.services.ai.azure.com/toolboxes/sales/mcp",
         "https://evil.example%5c.services.ai.azure.com/toolboxes/sales/mcp",
         "https://evil.example%2f.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://h.services.ai.azure.com/toolboxes/sales%2f..%2fother/mcp",
         "https://.services.ai.azure.com/toolboxes/sales/mcp",
         "https://h..services.ai.azure.com/toolboxes/sales/mcp",
     ],

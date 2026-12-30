@@ -102,7 +102,9 @@ def _validate_toolbox_endpoint(endpoint: str, *, allow_non_foundry_endpoint: boo
     """Keep the Toolbox bearer token and platform headers on Foundry hosts unless explicitly opted out."""
     if allow_non_foundry_endpoint:
         return
-    host = (urlsplit(endpoint).hostname or "").rstrip(".").lower() if is_strict_https_url(endpoint) else ""
+    # Toolbox endpoints never need percent-encoding, so reject it anywhere before parsing.
+    strict = "%" not in endpoint and is_strict_https_url(endpoint)
+    host = (urlsplit(endpoint).hostname or "").rstrip(".").lower() if strict else ""
     if not any(host.endswith(f".{suffix}") for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES):
         raise ValueError(
             "The Foundry toolbox endpoint must be an HTTPS URL on a Foundry host "
