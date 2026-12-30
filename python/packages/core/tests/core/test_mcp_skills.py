@@ -1245,6 +1245,7 @@ class TestListedMCPSkill:
         listing = json.loads(await skill.list_directory("templates/"))
 
         read_directory.assert_awaited_once()
+        assert read_directory.await_args is not None
         assert read_directory.await_args.args[1].uri == "skill://unit-converter/templates"
         assert listing["directory"] == "templates"
         assert listing["entries"] == [{"path": "templates/basic.md", "type": "file"}]
