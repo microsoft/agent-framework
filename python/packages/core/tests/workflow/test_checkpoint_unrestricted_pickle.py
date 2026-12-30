@@ -38,7 +38,12 @@ from agent_framework._workflows._checkpoint_encoding import (
     decode_checkpoint_value,
     encode_checkpoint_value,
 )
-from tests.workflow.checkpoint_pickle_builders import dynamic_dict_subclass_pickle, metaclass_via_builtin_type_pickle
+from tests.workflow.checkpoint_pickle_builders import (
+    build_on_enum_member_pickle,
+    build_on_global_class_pickle,
+    dynamic_dict_subclass_pickle,
+    metaclass_via_builtin_type_pickle,
+)
 
 
 class MaliciousPayload:
@@ -772,6 +777,43 @@ async def test_file_storage_rejects_edited_checkpoint_class_construction():
 
         with pytest.raises(WorkflowCheckpointException, match="deserialization blocked"):
             await storage.load(checkpoint_id)
+
+
+def test_restricted_decode_blocks_build_on_resolved_class():
+    """``BUILD`` applied to a class object performs ``setattr`` on the class itself, mutating it for
+    the whole process even if the decoded value is later rejected; it must be refused.
+    """
+    from agent_framework import WorkflowCheckpoint
+
+    payload = build_on_global_class_pickle(
+        WorkflowCheckpoint.__module__, WorkflowCheckpoint.__qualname__, "_checkpoint_build_probe"
+    )
+    checkpoint_value = {
+        _PICKLE_MARKER: base64.b64encode(payload).decode("ascii"),
+        _TYPE_MARKER: "builtins:type",
+    }
+
+    with pytest.raises(WorkflowCheckpointException, match="deserialization blocked"):
+        decode_checkpoint_value(checkpoint_value, allowed_types=frozenset())
+
+    assert not hasattr(WorkflowCheckpoint, "_checkpoint_build_probe")
+
+
+def test_restricted_decode_blocks_build_on_shared_enum_member():
+    """Enum members resolved by name are process-wide singletons; ``BUILD`` must not mutate them."""
+    enum_type_key = f"{_PopulatedColor.__module__}:{_PopulatedColor.__qualname__}"
+    payload = build_on_enum_member_pickle(
+        _PopulatedColor.__module__, _PopulatedColor.__qualname__, "RED", "_checkpoint_build_probe"
+    )
+    checkpoint_value = {
+        _PICKLE_MARKER: base64.b64encode(payload).decode("ascii"),
+        _TYPE_MARKER: enum_type_key,
+    }
+
+    with pytest.raises(WorkflowCheckpointException, match="deserialization blocked"):
+        decode_checkpoint_value(checkpoint_value, allowed_types=frozenset({enum_type_key}))
+
+    assert not hasattr(_PopulatedColor.RED, "_checkpoint_build_probe")
 
 
 @pytest.mark.parametrize("protocol", [2, 3])

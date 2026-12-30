@@ -53,8 +53,9 @@ import io
 import logging
 import pickle  # nosec  # ruff:ignore[suspicious-pickle-import]
 import zoneinfo
-from enum import EnumMeta
-from typing import Any, cast
+from collections.abc import Callable
+from enum import Enum, EnumMeta
+from typing import Any, ClassVar, cast
 
 from ..exceptions import WorkflowCheckpointException
 
@@ -267,18 +268,46 @@ def _is_blocked_runtime_type(resolved: type) -> bool:
     return any(_type_to_key(base) in _BLOCKED_RUNTIME_BASE_KEYS for base in resolved.__mro__)
 
 
-class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-usage]
+# The pure-Python unpickler's opcode table and handlers are not part of the typed stdlib surface.
+_PY_UNPICKLER: Any = pickle._Unpickler  # pyright: ignore[reportPrivateUsage]
+
+
+class _RestrictedUnpickler(pickle._Unpickler):  # pyright: ignore[reportPrivateUsage]
     """Unpickler that restricts which classes may be instantiated.
 
     Only classes whose ``module:qualname`` key appears in the combined allow
     set (built-in safe types + framework types + OpenAI SDK types +
     caller-specified extras) are permitted.  All other classes raise
     :class:`pickle.UnpicklingError`.
+
+    This subclasses the pure-Python unpickler because the C implementation exposes no hook for the
+    ``BUILD`` opcode, which would otherwise let a pickle ``setattr`` on shared objects such as classes.
     """
 
     def __init__(self, data: bytes, allowed_types: frozenset[str]) -> None:
         super().__init__(io.BytesIO(data))
         self._allowed_types = allowed_types
+        self._resolved_global_ids: set[int] = set()
+
+    def _load_build(self) -> None:
+        # BUILD falls back to setattr when the target has no __setstate__. Applied to a class, an enum
+        # member or any other resolved global, that mutates an object shared by the whole process.
+        stack: list[Any] = cast(Any, self).stack
+        target = stack[-2]  # the state is on top; BUILD applies it to the object beneath
+        if isinstance(target, (type, Enum)) or id(target) in self._resolved_global_ids:
+            raise pickle.UnpicklingError(
+                "Checkpoint deserialization blocked for state applied to a shared class or global object."
+            )
+        _PY_UNPICKLER.load_build(self)
+
+    dispatch: ClassVar[dict[int, Callable[..., None]]] = {
+        **_PY_UNPICKLER.dispatch,
+        pickle.BUILD[0]: _load_build,
+    }
+
+    def _track_resolved_global(self, resolved: Any) -> Any:
+        self._resolved_global_ids.add(id(resolved))
+        return resolved
 
     def _is_allowed_type(self, resolved: type) -> bool:
         if _is_metaclass(resolved) or _is_unpopulated_enum(resolved):
@@ -328,6 +357,9 @@ class _RestrictedUnpickler(pickle.Unpickler):  # ruff:ignore[suspicious-pickle-u
         )
 
     def find_class(self, module: str, name: str) -> Any:
+        return self._track_resolved_global(self._resolve_global(module, name))
+
+    def _resolve_global(self, module: str, name: str) -> Any:
         type_key = f"{module}:{name}"
 
         if type_key in _BLOCKED_FRAMEWORK_GLOBAL_KEYS:
