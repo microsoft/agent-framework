@@ -1666,6 +1666,149 @@ async def test_terminal_task_and_standalone_message_with_same_id_are_not_duplica
     assert [update.text for update in updates if update.text] == ["One response"]
 
 
+async def test_unscoped_duplicate_after_terminal_task_retains_metadata(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient
+) -> None:
+    message = A2AMessage(message_id="note", role=A2ARole.ROLE_AGENT, parts=[Part(text="Done")])
+    task = Task(id="task", status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=message))
+    duplicate = A2AMessage(
+        message_id="note",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Done")],
+        context_id="ctx",
+        metadata={"standalone": "retained"},
+    )
+    mock_a2a_client.responses.extend([
+        StreamResponse(message=message),
+        StreamResponse(task=task),
+        StreamResponse(message=duplicate),
+    ])
+    session = AgentSession()
+
+    updates = [update async for update in a2a_agent.run("Run", session=session, stream=True)]
+
+    assert [update.text for update in updates if update.text] == ["Done"]
+    assert AgentResponse.from_updates(updates).additional_properties["a2a_metadata"]["standalone"] == "retained"
+    assert session.service_session_id is not None
+
+
+async def test_terminal_status_restores_working_note_replaced_by_artifact(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient
+) -> None:
+    note = A2AMessage(message_id="note", role=A2ARole.ROLE_AGENT, parts=[Part(text="Status note")])
+    mock_a2a_client.responses.extend([
+        StreamResponse(task=Task(id="task", status=TaskStatus(state=TaskState.TASK_STATE_WORKING, message=note))),
+        StreamResponse(
+            artifact_update=TaskArtifactUpdateEvent(
+                task_id="task",
+                artifact=Artifact(artifact_id="artifact", parts=[Part(text="Artifact output")]),
+            )
+        ),
+        StreamResponse(task=Task(id="task", status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=note))),
+    ])
+
+    updates = [update async for update in a2a_agent.run("Run", stream=True)]
+
+    assert updates[0].message_id is None
+    assert AgentResponse.from_updates(updates).text == "Artifact output\nStatus note"
+
+
+@mark.parametrize("stream_artifact", [False, True])
+async def test_artifact_identity_survives_terminal_snapshot(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, stream_artifact: bool
+) -> None:
+    artifact = Artifact(artifact_id="shared", parts=[Part(text="Artifact output")])
+    if stream_artifact:
+        mock_a2a_client.responses.append(
+            StreamResponse(
+                artifact_update=TaskArtifactUpdateEvent(task_id="task", artifact=artifact),
+            )
+        )
+    mock_a2a_client.responses.extend([
+        StreamResponse(
+            task=Task(
+                id="task",
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+                artifacts=[artifact],
+            )
+        ),
+        StreamResponse(
+            status_update=TaskStatusUpdateEvent(
+                task_id="task",
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_COMPLETED,
+                    message=A2AMessage(message_id="shared", role=A2ARole.ROLE_AGENT, parts=[Part(text="Status note")]),
+                ),
+            )
+        ),
+    ])
+
+    response = await a2a_agent.run("Run")
+
+    assert response.text == "Artifact output\nStatus note"
+
+
+async def test_deduplicated_history_retains_its_metadata(a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient) -> None:
+    note = A2AMessage(message_id="note", role=A2ARole.ROLE_AGENT, parts=[Part(text="Done")])
+    history = A2AMessage(
+        message_id="note",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Done")],
+        metadata={"history": "retained"},
+    )
+    mock_a2a_client.responses.extend([
+        StreamResponse(message=note),
+        StreamResponse(
+            task=Task(
+                id="task",
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=note),
+                history=[history],
+            )
+        ),
+    ])
+
+    response = await a2a_agent.run("Run")
+
+    assert response.text == "Done"
+    assert response.additional_properties.get("a2a_metadata") == {"history": "retained"}
+
+
+@mark.parametrize("use_artifact", [False, True])
+async def test_terminal_status_keeps_output_identity_and_metadata_separate(
+    a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, use_artifact: bool
+) -> None:
+    note = A2AMessage(
+        message_id="note",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Done")],
+        metadata={"source": "status"},
+    )
+    artifact = Artifact(artifact_id="output", parts=[Part(text="Output")], metadata={"source": "artifact"})
+    history = A2AMessage(
+        message_id="output",
+        role=A2ARole.ROLE_AGENT,
+        parts=[Part(text="Output")],
+        metadata={"source": "history"},
+    )
+    mock_a2a_client.responses.append(
+        StreamResponse(
+            task=Task(
+                id="task",
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED, message=note),
+                artifacts=[artifact] if use_artifact else [],
+                history=[] if use_artifact else [history],
+            )
+        )
+    )
+
+    updates = [update async for update in a2a_agent.run("Run", stream=True)]
+    response = AgentResponse.from_updates(updates)
+
+    assert [message.message_id for message in response.messages] == ["output", "note"]
+    assert updates[0].additional_properties["a2a_metadata"]["source"] == ("artifact" if use_artifact else "history")
+    assert response.additional_properties["a2a_metadata"]["source"] == "status"
+
+
 @mark.parametrize("task_first", [False, True])
 async def test_terminal_task_and_status_event_with_same_id_are_not_duplicated(
     a2a_agent: A2AAgent, mock_a2a_client: MockA2AClient, task_first: bool
