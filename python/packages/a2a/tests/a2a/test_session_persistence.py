@@ -6,7 +6,10 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
+from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueue
+from a2a.server.events.event_queue import Event
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import (
@@ -19,6 +22,7 @@ from a2a.types import (
     SendMessageRequest,
     Task,
     TaskState,
+    TaskStatusUpdateEvent,
 )
 from a2a.types import Message as A2AMessage
 from agent_framework import (
@@ -416,6 +420,69 @@ async def test_overlapping_turns_for_one_session_are_serialized() -> None:
         ("assistant", "ok"),
         ("user", "verify persisted turns"),
     ]
+
+
+async def test_cancellation_during_save_keeps_same_session_locked() -> None:
+    """A started save settles before cancellation and the next turn can proceed."""
+    save_started = asyncio.Event()
+    release_save = asyncio.Event()
+    second_resolved = asyncio.Event()
+
+    class BlockingStore(SessionStore):
+        async def set(self, session_id: str, session: AgentSession) -> None:
+            if not save_started.is_set():
+                save_started.set()
+                await release_save.wait()
+            await super().set(session_id, session)
+
+    class RecordingQueue(EventQueue):
+        def __init__(self) -> None:
+            self.states: list[int] = []
+
+        async def enqueue_event(self, event: Event) -> None:
+            if isinstance(event, TaskStatusUpdateEvent):
+                self.states.append(event.status.state)
+
+    def resolve(call_context: ServerCallContext, context_id: str) -> str:
+        if call_context.state.get("second"):
+            second_resolved.set()
+        return _session_id_resolver(call_context, context_id)
+
+    def context(text: str, *, second: bool = False) -> RequestContext:
+        return RequestContext(
+            call_context=ServerCallContext(state={"principal": "alice", "second": second}),
+            request=SendMessageRequest(message=A2AMessage(role=Role.ROLE_USER, parts=[Part(text=text)])),
+            context_id="conversation-1",
+        )
+
+    client = RecordingChatClient()
+    agent = Agent(client=client, name="session-test", context_providers=[InMemoryHistoryProvider()])
+    executor = A2AExecutor(agent, session_store=BlockingStore(), session_id_resolver=resolve)
+    first_queue = RecordingQueue()
+    first = asyncio.create_task(executor.execute(context("completed first turn"), first_queue))
+    try:
+        await asyncio.wait_for(save_started.wait(), timeout=1)
+        first.cancel()
+        # Queue a checkpoint behind the cancellation so a second cancel interrupts the drain.
+        checkpoint = asyncio.Event()
+        asyncio.get_running_loop().call_soon(checkpoint.set)
+        await asyncio.wait_for(checkpoint.wait(), timeout=1)
+        first.cancel()
+
+        async with asyncio.timeout(1), asyncio.TaskGroup() as turns:
+            second_queue = RecordingQueue()
+            turns.create_task(executor.execute(context("next turn", second=True), second_queue))
+            await asyncio.wait_for(second_resolved.wait(), timeout=1)
+            assert client.calls == [[("user", "completed first turn")]]
+            assert not first.done()
+            release_save.set()
+        assert second_queue.states[-1] == TaskState.TASK_STATE_COMPLETED
+    finally:
+        release_save.set()
+        await asyncio.wait_for(first, timeout=1)
+
+    assert first_queue.states[-1] == TaskState.TASK_STATE_CANCELED
+    assert client.calls[1] == [("user", "completed first turn"), ("assistant", "ok"), ("user", "next turn")]
 
 
 async def test_overlapping_independent_sessions_are_not_serialized() -> None:

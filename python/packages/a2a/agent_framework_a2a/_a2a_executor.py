@@ -4,7 +4,7 @@ import base64
 import logging
 import threading
 import uuid
-from asyncio import CancelledError, Lock, get_running_loop
+from asyncio import CancelledError, Lock, create_task, get_running_loop, shield
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, cast
@@ -47,6 +47,24 @@ def _session_lock(session_store: SessionStore, session_id: str) -> Lock:
         return lock
 
 
+async def _save_session(session_store: SessionStore, session_id: str, session: AgentSession) -> None:
+    """Keep an initiated write under the caller's turn lock until it settles."""
+    save = create_task(session_store.set(session_id, session))
+    cancellation: CancelledError | None = None
+    try:
+        while not save.done():
+            try:
+                await shield(save)
+            except CancelledError as exc:
+                # Cancelling the store's await need not stop its underlying write.
+                # Keep draining even if the executor is cancelled more than once.
+                cancellation = exc
+        save.result()
+    finally:
+        if cancellation is not None:
+            raise cancellation
+
+
 # Key in ``SendMessageRequest.metadata`` that carries forwarded ``function_invocation_kwargs`` and ``client_kwargs``.
 AGENT_FRAMEWORK_METADATA_KEY = "agent_framework"
 # Names owned by the framework (chat client and tool invocation parameters). A remote caller must never be able to
@@ -84,7 +102,9 @@ class A2AExecutor(AgentExecutor):
     serialized across executor instances that share the same ``SessionStore`` object in this
     process and event loop. Other store objects, even when backed by the same data store, and
     deployments sharing a store across processes or event loops require external turn
-    coordination.
+    coordination. Only successful runs start a snapshot save. If cancellation arrives during
+    a save, the turn lock is held until the save settles even if the SDK reports cancellation
+    earlier. The snapshot may include the completed turn.
 
     Example:
         .. code-block:: python
@@ -285,7 +305,7 @@ class A2AExecutor(AgentExecutor):
                     if session is None:
                         session = self._agent.create_session(session_id=session_id)
                     await self._run_agent(query, session, updater, run_kwargs)
-                    await session_store.set(session_id, session)
+                    await _save_session(session_store, session_id, session)
 
             # Mark as complete
             await updater.complete()

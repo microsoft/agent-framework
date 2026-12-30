@@ -91,7 +91,11 @@ anonymous scope. Executors sharing the same `SessionStore` object serialize turn
 one process and event loop. Separate store objects (even if backed by the same data store), or sharing across processes
 or event loops, require external turn coordination. The selected store owns persistence durability, retention and
 expiry. An absent or expired snapshot starts a fresh session. Successful runs save the full session snapshot before the
-A2A task is marked complete; failed or cancelled runs do not replace the previously stored snapshot.
+A2A task is marked complete. A failure or cancellation before saving leaves the previous snapshot unchanged.
+Once a save starts, the executor holds the session lock until the write settles, even if cancellation arrives.
+The SDK can report the task as cancelled before the write settles. The next turn for that session still waits for
+the lock and may see the completed turn in the saved snapshot. Configure I/O timeouts in the store or its backend
+where supported, since the lock stays held until the write settles.
 
 ### Basic Usage Example
 
