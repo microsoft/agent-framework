@@ -1767,7 +1767,8 @@ class FunctionTool(SerializationMixin):
                 safe_message=_format_pydantic_validation_diagnostic(
                     tool_name=self.name,
                     schema=self.parameters(),
-                    errors=exc.errors(include_url=False, include_context=False, include_input=False),
+                    # The formatter reads only locations and error types; it never renders Pydantic messages or inputs.
+                    errors=exc.errors(),
                 ),
             ) from exc
         except TypeError as exc:
