@@ -114,7 +114,7 @@ class ClaimIntake(Executor):
         """Start a new claim, or take one back from the reviewer for a revision."""
         for field_name, question in CLAIM_QUESTIONS.items():
             if field_name not in draft.answers:
-                # The workflow pauses here until the customer replies.
+                # This handler ends here. The workflow goes idle, and on_reply continues when the customer replies.
                 await ctx.request_info(CustomerPrompt(self.id, question, draft, field_name), str)
                 return
 
@@ -218,7 +218,8 @@ def build_support_workflow(storage: FileCheckpointStorage) -> Workflow:
     coordinator = Coordinator()
     faq = FaqSpecialist()
     # propagate_request=True sends the child's prompts straight to the caller, and the replies straight back to the
-    # child. By default the coordinator would receive each prompt and have to relay it.
+    # child. Without it, each prompt is sent to the parent's executors as a SubWorkflowRequestMessage, and the
+    # coordinator would need a handler to answer or relay it (see sub_workflow_request_interception.py).
     claim = WorkflowExecutor(build_claim_workflow(), id="claim_workflow", propagate_request=True)
     return (
         # The fixed name lets a new instance find the checkpoints of an earlier one.
