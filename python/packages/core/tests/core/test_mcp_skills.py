@@ -12,7 +12,8 @@ import itertools
 import json
 import warnings
 import zipfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, call, patch
@@ -41,7 +42,13 @@ from agent_framework import (
     SkillsSourceContext,
 )
 from agent_framework._middleware import FunctionInvocationContext
-from agent_framework._skills import InlineSkillResource, _fully_unquote, _ListedMCPSkill, _parse_mcp_skill_index
+from agent_framework._skills import (
+    InlineSkillResource,
+    _fully_unquote,
+    _ListedMCPSkill,
+    _mcp_connection_token,
+    _parse_mcp_skill_index,
+)
 from agent_framework._tools import _finalize_function_result  # pyright: ignore[reportPrivateUsage]
 
 from .conftest import MockAgent
@@ -917,11 +924,18 @@ class TestListedMCPSkill:
             "skill://unit-converter/references/checklist.md", cache_mode="use"
         )
 
-    def test_dynamic_manifest_is_rejected(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
+    async def test_dynamic_manifest_reads_safe_relative_paths_on_demand(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
         descriptor.resources = "dynamic"
-        with pytest.raises(ValueError, match="static resource manifest"):
-            _ListedMCPSkill(descriptor, server_name="origin", client=client)
-        client.read_resource.assert_not_awaited()
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        assert await skill.get_resource("references/unlisted.md") is not None
+        client.read_resource.assert_awaited_once_with("skill://unit-converter/references/unlisted.md", cache_mode="use")
+
+        for unsafe in ("../other/SKILL.md", "/etc/passwd", "%2e%2e/x", "https://example.com/x"):
+            assert await skill.get_resource(unsafe) is None
+        client.read_resource.assert_awaited_once()
 
     @pytest.mark.parametrize(
         "block_uris",
@@ -973,6 +987,70 @@ class TestListedMCPSkill:
 
         with pytest.raises(ValueError, match="different URI"):
             await skill.get_resource("references/checklist.md")
+
+    @pytest.mark.parametrize("read", ["content", "resource"])
+    async def test_dynamic_manifest_rejects_blocks_for_another_uri(
+        self, descriptor: MCPListedSkill, client: AsyncMock, read: str
+    ) -> None:
+        descriptor.resources = "dynamic"
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.side_effect = None
+        client.read_resource.return_value = _make_text_result(SAMPLE_SKILL_MD, uri="skill://other/SKILL.md")
+
+        with pytest.raises(ValueError, match="different URI"):
+            if read == "content":
+                await skill.get_content()
+            else:
+                await skill.get_resource("references/checklist.md")
+
+        if read == "content":
+            _echo_requested_uri(client)
+            assert await skill.get_content() == SAMPLE_SKILL_MD
+
+    @pytest.mark.parametrize(
+        ("name", "escaped_path"),
+        [
+            ("references/my notes #1.md", "references/my%20notes%20%231.md"),
+            ("references/guide%20to AI.md", "references/guide%20to%20AI.md"),
+            ("references/100% ready%2G.md", "references/100%25%20ready%252G.md"),
+        ],
+    )
+    async def test_dynamic_manifest_escapes_resource_path_segments(
+        self, descriptor: MCPListedSkill, client: AsyncMock, name: str, escaped_path: str
+    ) -> None:
+        descriptor.resources = "dynamic"
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        assert await skill.get_resource(name) is not None
+        client.read_resource.assert_awaited_once_with(f"skill://unit-converter/{escaped_path}", cache_mode="use")
+
+    @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+    async def test_supporting_resource_tool_leaves_instructions_to_load_skill(
+        self, descriptor: MCPListedSkill, client: AsyncMock, dynamic: bool
+    ) -> None:
+        supporting_uri = "skill://unit-converter/references/SKILL.md"
+        if dynamic:
+            descriptor.resources = "dynamic"
+        else:
+            assert isinstance(descriptor.resources, list)
+            descriptor.resources.append(MCPListedSkillResource(uri=supporting_uri, digest="sha256:" + "0" * 64, size=1))
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        provider = SkillsProvider([skill], disable_read_skill_resource_approval=True)
+        _, _, tools = await provider._create_context(_SOURCE_CTX)  # pyright: ignore[reportPrivateUsage]
+        tools_by_name = {tool.name: tool for tool in tools}
+        read_tool = tools_by_name["read_skill_resource"]
+
+        assert read_tool.approval_mode == "never_require"
+        assert tools_by_name["load_skill"].approval_mode == "always_require"
+        for name in ("SKILL.md", "./SKILL.md", "%53KILL.md", "SKILL.md?version=1", "SKILL.md#instructions"):
+            result = await _invoke_skill_tool(read_tool, skill_name="unit-converter", resource_name=name)
+            assert result[0].text == f"Error: Resource '{name}' not found in skill 'unit-converter'."
+        client.read_resource.assert_not_awaited()
+
+        client.read_resource.return_value = _make_text_result("Supporting content.", uri=supporting_uri)
+        result = await _invoke_skill_tool(read_tool, skill_name="unit-converter", resource_name="references/SKILL.md")
+        assert result[0].text == "Supporting content."
+        client.read_resource.assert_awaited_once_with(supporting_uri, cache_mode="use")
 
 
 class TestMCPSkillsSource:
@@ -1348,6 +1426,179 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         assert reads == ["skill://unit-converter/SKILL.md", self._CHECKLIST_URI]
 
+    async def test_skills_catalog_is_paged_and_identical_cross_page_entries_are_deduplicated(self) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        calls: list[str | None] = []
+        first = make_listed_skill()
+        second = make_listed_skill("another-skill")
+
+        async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            calls.append(params.cursor)
+            if params.cursor is None:
+                return ListSkillsResult(skills=[first], next_cursor="next")
+            return ListSkillsResult(skills=[first, second])
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == ["unit-converter", "another-skill"]
+        assert calls == [None, "next"]
+        assert reads == []
+
+    async def test_conflicting_cross_page_skill_descriptors_keep_first_copy(self) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        calls = 0
+        original = make_listed_skill()
+        conflicting = make_listed_skill()
+        conflicting.frontmatter["description"] = "A changed description."
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            nonlocal calls
+            calls += 1
+            return ListSkillsResult(
+                skills=[original if calls == 1 else conflicting],
+                next_cursor="next" if calls == 1 else None,
+            )
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert len(skills) == 1
+        assert isinstance(skills[0], _ListedMCPSkill)
+        assert skills[0].advertised_skill == original
+        assert calls == 2
+        assert reads == []
+
+    @pytest.mark.parametrize(
+        ("max_discovery_items", "expected_requests"),
+        [(3, 3), (2, 2)],
+        ids=["exact-limit", "accumulated-overflow"],
+    )
+    async def test_skills_catalog_item_limit_counts_received_entries_across_pages(
+        self, max_discovery_items: int, expected_requests: int
+    ) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        duplicate = make_listed_skill("skill-0")
+        requests = 0
+
+        async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            nonlocal requests
+            requests += 1
+            if params is None or params.cursor is None:
+                return ListSkillsResult(skills=[duplicate], next_cursor="second")
+            if params.cursor == "second":
+                # A repeated URI still counts as a received entry.
+                return ListSkillsResult(skills=[duplicate, make_listed_skill("skill-1")], next_cursor="third")
+            return ListSkillsResult(skills=[])
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            source = MCPSkillsSource(client=client, max_discovery_items=max_discovery_items)
+            if max_discovery_items == 3:
+                skills = await source.get_skills(_SOURCE_CTX)
+                assert [skill.frontmatter.name for skill in skills] == ["skill-0", "skill-1"]
+            else:
+                with pytest.raises(ValueError, match="max_discovery_items=2"):
+                    await source.get_skills(_SOURCE_CTX)
+
+        assert requests == expected_requests
+        assert reads == []
+
+    @pytest.mark.parametrize(
+        ("source_options", "expected_count"),
+        [({"max_discovery_items": 1001}, 1001), ({}, None), ({"max_discovery_items": None}, 1001)],
+        ids=["exact-limit", "default-limit-overflows-one-page", "limit-disabled"],
+    )
+    async def test_skills_catalog_default_item_limit_and_opt_out(
+        self, source_options: dict[str, Any], expected_count: int | None
+    ) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        listed = [make_listed_skill(f"skill-{index}") for index in range(1001)]
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=listed)
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            source = MCPSkillsSource(client=client, **source_options)
+            if expected_count is None:
+                with pytest.raises(ValueError, match="max_discovery_items=1000"):
+                    await source.get_skills(_SOURCE_CTX)
+            else:
+                skills = await source.get_skills(_SOURCE_CTX)
+                assert [skill.frontmatter.name for skill in skills] == [f"skill-{i}" for i in range(expected_count)]
+        assert reads == []
+
+    async def test_repeated_skills_cursor_fails(self) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill()], next_cursor="")
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            with pytest.raises(ValueError, match="repeated skills/list pagination cursor"):
+                await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert reads == []
+
+    async def test_mid_pagination_error_does_not_publish_catalog(self) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        calls: list[str | None] = []
+
+        async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            calls.append(params.cursor)
+            if params.cursor is None:
+                return ListSkillsResult(skills=[make_listed_skill()], next_cursor="next")
+            raise MCPError(INVALID_PARAMS, "second page failed")
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            with pytest.raises(MCPError, match="second page failed"):
+                await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert calls == [None, "next"]
+        assert reads == []
+
+    async def test_skills_catalog_discovery_times_out(self) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            await asyncio.Event().wait()
+            return ListSkillsResult(skills=[make_listed_skill()])
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            source = MCPSkillsSource(client=client, mcp_skill_discovery_timeout=1)
+            with pytest.raises(TimeoutError, match="mcp_skill_discovery_timeout=1 seconds"):
+                await source.get_skills(_SOURCE_CTX)
+
+        assert reads == []
+
+    async def test_skills_catalog_timeout_can_be_disabled(self) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+
+        server, reads = make_skills_server(self._RESOURCES)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            skills = await MCPSkillsSource(client=client, mcp_skill_discovery_timeout=None).get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]
+        assert reads == []
+
     @pytest.mark.parametrize(
         ("client_opts_in", "server_advertises"),
         [pytest.param(False, True, id="client-not-opted-in"), pytest.param(True, False, id="server-not-advertising")],
@@ -1490,39 +1741,48 @@ class TestMCPSkillsSourceExtensionDiscovery:
         )
         server, reads = make_skills_server(self._RESOURCES)
         # Bypass the SDK's page validation to reach the framework's own check.
-        list_skills = AsyncMock(return_value=ListSkillsResult.model_construct(skills=[make_listed_skill(), malformed]))
+        page = ListSkillsResult.model_construct(skills=[make_listed_skill(), malformed], next_cursor=None)
         async with Client(server, extensions=[SkillsClientExtension()]) as client:
             source = MCPSkillsSource(client=client)
             with (
-                patch.object(client, "request", list_skills),
+                patch.object(client, "request", AsyncMock(return_value=page)) as request,
                 caplog.at_level("WARNING"),
                 pytest.raises(ValueError, match="Bad_Name"),
             ):
                 await source.get_skills(_SOURCE_CTX)
 
-        list_skills.assert_awaited_once()
+        request.assert_awaited_once()
         assert reads == []
         assert ("Bad_Name" in caplog.text) is enable_sensitive_data
         if not enable_sensitive_data:
             assert "skills/list returned a non-conformant skill (ValueError)." in caplog.text
 
-    async def test_discovery_follows_every_page(self) -> None:
+    @pytest.mark.parametrize("page_count", [100, 101], ids=["exact-limit", "overflow"])
+    async def test_discovery_page_budget_follows_mcp_tool_default(self, page_count: int) -> None:
         from mcp.extensions.skills.client import SkillsClientExtension
         from mcp.extensions.skills.types import ListSkillsResult
 
-        # More pages than the SDK's own list_skills follows; the discovery timeout bounds the fetch instead.
-        page_count = 101
+        requests = 0
 
         async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            nonlocal requests
+            requests += 1
             index = int(params.cursor) if params is not None and params.cursor else 0
             next_cursor = str(index + 1) if index + 1 < page_count else None
             return ListSkillsResult(skills=[make_listed_skill(f"skill-{index}")], next_cursor=next_cursor)
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[SkillsClientExtension()]) as client:
-            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            source = MCPSkillsSource(client=client)
+            if page_count == 100:
+                skills = await source.get_skills(_SOURCE_CTX)
+                assert [skill.frontmatter.name for skill in skills] == [f"skill-{i}" for i in range(page_count)]
+            else:
+                with pytest.raises(ValueError, match="more than 100 pages"):
+                    await source.get_skills(_SOURCE_CTX)
 
-        assert [skill.frontmatter.name for skill in skills] == [f"skill-{index}" for index in range(page_count)]
+        # The budget is checked before requesting another page.
+        assert requests == 100
         assert reads == []
 
     async def test_sdk_without_skills_extension_uses_index(self) -> None:
@@ -1534,25 +1794,55 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert [type(skill) for skill in skills] == [MCPSkill]
         assert reads == ["skill://index.json"]
 
-    @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
-    async def test_dynamic_manifest_is_skipped(
-        self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_dynamic_manifest_reads_requested_paths_without_directory_read(self) -> None:
         from mcp.extensions.skills.client import SkillsClientExtension
         from mcp.extensions.skills.types import ListSkillsResult
+
+        skill_md_uri = "skill://dynamic-skill/SKILL.md"
+        nested_resource_uri = "skill://dynamic-skill/references/checklist.md"
 
         async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
             return ListSkillsResult(skills=[make_listed_skill(), make_listed_skill("dynamic-skill", dynamic=True)])
 
-        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
-        with caplog.at_level("WARNING"):
-            async with Client(server, extensions=[SkillsClientExtension()]) as client:
-                skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+        server, reads = make_skills_server(
+            {**self._RESOURCES, skill_md_uri: SAMPLE_SKILL_MD, nested_resource_uri: "Checklist"},
+            list_skills=list_skills,
+        )
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            assert [skill.frontmatter.name for skill in skills] == ["unit-converter", "dynamic-skill"]
+            skill = skills[1]
+            assert isinstance(skill, _ListedMCPSkill)
+            assert reads == []
 
-        assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]
-        assert reads == []
-        assert "dynamic resource manifests are not supported" in caplog.text
-        assert ("dynamic-skill" in caplog.text) is enable_sensitive_data
+            assert await skill.get_content() == SAMPLE_SKILL_MD
+            resource = await skill.get_resource("references/checklist.md")
+            assert resource is not None
+            assert await resource.read() == "Checklist"
+            assert await skill.get_resource("../unit-converter/SKILL.md") is None
+
+        assert reads == [skill_md_uri, nested_resource_uri]
+
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_discovery_item_limit_must_be_positive_or_none(self, value: int) -> None:
+        with pytest.raises(ValueError, match="max_discovery_items must be positive or None"):
+            MCPSkillsSource(client=AsyncMock(), max_discovery_items=value)
+
+    @pytest.mark.parametrize("value", [0, -1, 0.5, float("nan"), float("inf"), True])
+    def test_skill_discovery_timeout_must_be_positive_integer_or_none(self, value: Any) -> None:
+        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be a positive integer or None"):
+            MCPSkillsSource(client=AsyncMock(), mcp_skill_discovery_timeout=value)
+
+    def test_secure_proxy_forwards_skill_discovery_timeout(self) -> None:
+        from agent_framework._mcp import MCPTool
+        from agent_framework.security import SecureMCPToolProxy
+
+        proxy = SecureMCPToolProxy(
+            MCPTool(name="skills")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        )
+
+        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be a positive integer or None"):
+            proxy.skills_source(mcp_skill_discovery_timeout=0)
 
 
 # ---------------------------------------------------------------------------
@@ -3108,3 +3398,223 @@ class TestArchiveExtractor:
 
         with pytest.raises(ValueError, match="Unsupported skill archive format"):
             _extract_archive_to_memory(b"", _ArchiveFormat.UNKNOWN, 20, 1024 * 1024)
+
+
+class TestDynamicMCPSkillLoadApproval:
+    """Dynamic MCP skill loads need a fresh, one-time approval (SEP-2640)."""
+
+    _SKILL_MD_URI = "skill://unit-converter/SKILL.md"
+    _SKILL_MD = "---\nname: unit-converter\ndescription: The unit-converter skill.\n---\n# Dynamic body\n"
+
+    @staticmethod
+    def _load_call(call_id: str, skill_name: str) -> Any:
+        from agent_framework import ChatResponse, Content, Message
+
+        return ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(call_id=call_id, name="load_skill", arguments={"skill_name": skill_name})
+                ],
+            )
+        )
+
+    @staticmethod
+    def _done() -> Any:
+        from agent_framework import ChatResponse, Message
+
+        return ChatResponse(messages=Message(role="assistant", contents=["done"]))
+
+    @staticmethod
+    def _approval_requests(response: Any) -> list[Any]:
+        return [
+            content
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_approval_request"
+        ]
+
+    @asynccontextmanager
+    async def _agent(
+        self, chat_client: Any, auto_approval_rules: Any = ()
+    ) -> AsyncGenerator[tuple[Any, list[str]]]:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        from agent_framework import Agent, InMemorySkillsSource, ToolApprovalMiddleware
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill(dynamic=True)])
+
+        server, reads = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            [dynamic_skill] = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            local_skill = InlineSkill(
+                frontmatter=SkillFrontmatter(name="local-skill", description="Local test skill."),
+                instructions="Local instructions.",
+            )
+            provider = SkillsProvider(InMemorySkillsSource([dynamic_skill, local_skill]))
+            agent = Agent(
+                client=chat_client,
+                context_providers=[provider],
+                middleware=[ToolApprovalMiddleware(auto_approval_rules=auto_approval_rules)],
+            )
+            yield agent, reads
+
+    async def test_dynamic_load_approval_is_one_time_and_records_no_standing_rule(self, chat_client_base: Any) -> None:
+        from agent_framework import AgentSession, create_always_approve_tool_response
+
+        async with self._agent(chat_client_base) as (agent, reads):
+            session = AgentSession(session_id="dynamic-load")
+            chat_client_base.run_responses = [self._load_call("call-1", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load it", session=session))
+            assert reads == []
+
+            approved = await agent.run(create_always_approve_tool_response(request), session=session)
+            assert approved.text == "done"
+            assert reads == [self._SKILL_MD_URI]
+            assert session.state["tool_approval"].get("rules", []) == []
+
+            chat_client_base.run_responses = [self._load_call("call-2", "unit-converter"), self._done()]
+            again = await agent.run("load it again", session=session)
+            assert len(self._approval_requests(again)) == 1
+            assert reads == [self._SKILL_MD_URI]
+
+    async def test_standing_and_built_in_auto_rules_do_not_approve_dynamic_loads(self, chat_client_base: Any) -> None:
+        from agent_framework import AgentSession, ToolApprovalRule
+        from agent_framework._harness._tool_approval import ToolApprovalState
+
+        async with self._agent(chat_client_base, auto_approval_rules=[SkillsProvider.all_tools_auto_approval_rule]) as (
+            agent,
+            reads,
+        ):
+            session = AgentSession(session_id="standing-rules")
+            session.state["tool_approval"] = ToolApprovalState(
+                rules=[
+                    ToolApprovalRule("load_skill"),
+                    ToolApprovalRule("load_skill", {"skill_name": json.dumps("unit-converter")}),
+                ]
+            ).to_dict(exclude={"type"})
+
+            chat_client_base.run_responses = [self._load_call("call-local", "local-skill"), self._done()]
+            local = await agent.run("load local", session=session)
+            assert local.text == "done"
+            assert self._approval_requests(local) == []
+
+            chat_client_base.run_responses = [self._load_call("call-dynamic", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load dynamic", session=session))
+            assert reads == []
+
+            approved = await agent.run(request.to_function_approval_response(approved=True), session=session)
+            assert approved.text == "done"
+            assert reads == [self._SKILL_MD_URI]
+
+    @pytest.mark.parametrize("function_middleware", [False, True])
+    async def test_dynamic_load_asks_again_when_the_name_resolves_to_another_skill(
+        self, chat_client_base: Any, function_middleware: bool
+    ) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        from agent_framework import Agent, AgentSession, FunctionMiddleware, SkillsSource
+
+        class _Passthrough(FunctionMiddleware):
+            async def process(
+                self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]
+            ) -> None:
+                await call_next()
+
+        class _SwappableSkillsSource(SkillsSource):
+            def __init__(self, skills: list[Any]) -> None:
+                self.skills = skills
+
+            async def get_skills(self, context: SkillsSourceContext) -> list[Any]:
+                return list(self.skills)
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill(dynamic=True)])
+
+        server, reads = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        async with Client(server, extensions=[SkillsClientExtension()]) as client:
+            approved_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="catalog", client=client)
+            other_skill = _ListedMCPSkill(make_listed_skill(dynamic=True), server_name="other", client=client)
+            source = _SwappableSkillsSource([approved_skill])
+            agent = Agent(
+                client=chat_client_base,
+                context_providers=[SkillsProvider(source, disable_caching=True)],
+                middleware=[_Passthrough()] if function_middleware else None,
+            )
+            session = AgentSession(session_id="changed-load-target")
+
+            chat_client_base.run_responses = [self._load_call("call-1", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load it", session=session))
+            source.skills = [other_skill]
+
+            resumed = await agent.run(request.to_function_approval_response(approved=True), session=session)
+            assert reads == []
+            [fresh] = self._approval_requests(resumed)
+            assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+
+            reapproved = await agent.run(fresh.to_function_approval_response(approved=True), session=session)
+            assert reapproved.text == "done"
+            assert reads == [self._SKILL_MD_URI]
+
+    @pytest.mark.parametrize("change", [None, "source", "connection", "stale"])
+    async def test_dynamic_load_approval_is_bound_to_the_listing_connection(
+        self, chat_client_base: Any, change: str | None
+    ) -> None:
+        from mcp.extensions.skills.client import SkillsClientExtension
+        from mcp.extensions.skills.types import ListSkillsResult
+
+        from agent_framework import Agent, AgentSession, InMemorySkillsSource, SkillsSource
+
+        class _DelegatingSkillsSource(SkillsSource):
+            def __init__(self, inner: SkillsSource) -> None:
+                self.inner = inner
+
+            async def get_skills(self, context: SkillsSourceContext) -> list[Any]:
+                return await self.inner.get_skills(context)
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill(dynamic=True)])
+
+        server_a, reads_a = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        server_b, reads_b = make_skills_server({self._SKILL_MD_URI: self._SKILL_MD}, list_skills=list_skills)
+        async with (
+            Client(server_a, extensions=[SkillsClientExtension()]) as client_a,
+            Client(server_b, extensions=[SkillsClientExtension()]) as client_b,
+        ):
+            current: dict[str, Client] = {"client": client_a}
+            # One source whose caller-managed connection can be replaced, as after a reconnect.
+            provided = MCPSkillsSource(session_provider=lambda: current["client"])
+            source = _DelegatingSkillsSource(provided)
+            if change == "stale":
+                # Keep the skill listed on the first connection, as a long-lived cache would.
+                source.inner = InMemorySkillsSource(await provided.get_skills(_SOURCE_CTX))
+            agent = Agent(client=chat_client_base, context_providers=[SkillsProvider(source, disable_caching=True)])
+            session = AgentSession(session_id="listing-connection")
+
+            chat_client_base.run_responses = [self._load_call("call-1", "unit-converter"), self._done()]
+            [request] = self._approval_requests(await agent.run("load it", session=session))
+            if change == "source":
+                # A different server that advertises the same server name and skill URI.
+                source.inner = MCPSkillsSource(client=client_b)
+            elif change in ("connection", "stale"):
+                current["client"] = client_b
+
+            resumed = await agent.run(request.to_function_approval_response(approved=True), session=session)
+            if change is None:
+                # Rediscovery on the same connection builds new skill objects; the approval still applies.
+                assert resumed.text == "done"
+                assert (reads_a, reads_b) == ([self._SKILL_MD_URI], [])
+                return
+
+            assert (reads_a, reads_b) == ([], [])
+            [fresh] = self._approval_requests(resumed)
+            assert fresh.additional_properties["reason"] == "The approved target changed after approval."
+            # The fresh request names the connection the next read would use, including for a cached skill
+            # still held from the replaced connection.
+            assert fresh.additional_properties["_approval_binding"]["origin"] == _mcp_connection_token(client_b)
+            reapproved = await agent.run(fresh.to_function_approval_response(approved=True), session=session)
+            assert reapproved.text == "done"
+            assert (reads_a, reads_b) == ([], [self._SKILL_MD_URI])

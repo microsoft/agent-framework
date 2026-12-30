@@ -526,6 +526,10 @@ _DEFERRED_BUDGET_STATE_KEY: Final[str] = "deferred_budget_state"
 _BUDGET_ELAPSED_SECONDS_KEY: Final[str] = "elapsed_seconds"
 _BUDGET_PAUSED_AT_KEY: Final[str] = "paused_at"
 _APPROVAL_REQUEST_ID_KEY: Final[str] = "_approval_request_id"
+_APPROVAL_BINDING_KEY: Final[str] = "_approval_binding"
+"""Approval-request property with the tool-resolved target; trusted only from the stored request."""
+_FRESH_APPROVAL_BINDING_KEY: Final[str] = "fresh_approval"
+"""Binding flag that excludes a request from standing and automatic approval rules."""
 _FUNCTION_INVOCATION_BUDGET_STATE_KEY: Final[str] = "_function_invocation_budget_state"
 _FUNCTION_RESULT_CARRIER_CONTEXT_KEY: Final[str] = "_function_result_carrier"
 _FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY: Final[str] = "_function_result_payload_budget"
@@ -577,9 +581,71 @@ class _UnknownFunctionCallError(KeyError):
 class _FunctionArgumentsChangedAfterApproval(Exception):
     """Signal that middleware changed an approval-bound invocation."""
 
+    reason: str = "Function arguments changed after approval."
+    binding: dict[str, Any] | None = None
+    """The binding a replacement request records instead of asking the tool's binder again."""
+
     def __init__(self, arguments: Mapping[str, Any]) -> None:
-        super().__init__("Function arguments changed after approval.")
+        super().__init__(self.reason)
         self.arguments = dict(arguments)
+
+
+class _ApprovalTargetChanged(_FunctionArgumentsChangedAfterApproval):
+    """Signal that an approved call now resolves to a different target than the one approved."""
+
+    reason = "The approved target changed after approval."
+
+    def __init__(self, arguments: Mapping[str, Any], *, binding: Mapping[str, Any] | None = None) -> None:
+        super().__init__(arguments)
+        # The target the call resolves to now, which the replacement request must name; a binder
+        # could only see the call arguments, not the connection that verification resolved.
+        self.binding = copy.deepcopy(dict(binding)) if binding is not None else None
+
+
+_ApprovalBinder = Callable[[Mapping[str, Any]], "dict[str, Any] | None"]
+
+
+def _set_approval_binder(tool: FunctionTool, binder: _ApprovalBinder) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Let a framework tool record the target it resolves in each approval request it raises.
+
+    The binder receives the call arguments and returns JSON-serializable identity, or ``None`` when
+    the call needs no binding. The result is stored with the session's pending request, so only
+    that stored copy, never a caller's response, supplies the binding on resume.
+    """
+    tool._approval_binder = binder  # pyright: ignore[reportPrivateUsage]
+
+
+def _approval_binding(tool: FunctionTool | None, function_call: Content) -> dict[str, Any] | None:
+    """Return the binding a tool records for an approval request of *function_call*."""
+    binder = tool._approval_binder if tool is not None else None  # pyright: ignore[reportPrivateUsage]
+    if binder is None:
+        return None
+    try:
+        arguments = function_call.parse_arguments() or {}
+    except (TypeError, ValueError):
+        # Unparseable arguments fail validation before the tool runs, so there is no target to bind.
+        return None
+    return binder(arguments)
+
+
+def _verify_approval_binding(  # pyright: ignore[reportUnusedFunction]
+    context: FunctionInvocationContext | None,
+    expected: Mapping[str, Any] | None,
+) -> None:
+    """Require a fresh approval when an approved call no longer resolves to the approved target.
+
+    Raises:
+        _ApprovalTargetChanged: If this invocation replays an approval whose recorded binding
+            differs from *expected*, the binding for the currently resolved target.
+    """
+    from ._types import Content
+
+    response = context.metadata.get("approval_response") if context is not None else None
+    if not isinstance(response, Content) or response.function_call is None:
+        return
+    approved = response.additional_properties.get(_APPROVAL_BINDING_KEY)
+    if approved != expected:
+        raise _ApprovalTargetChanged(response.function_call.parse_arguments() or {}, binding=expected)
 
 
 @dataclass(frozen=True)
@@ -1257,6 +1323,7 @@ class FunctionTool(SerializationMixin):
             self.input_model = self._resolve_input_model(input_model)
             # Defer schema generation to avoid issues with forward references
         self._cached_parameters: dict[str, Any] | None = None
+        self._approval_binder: _ApprovalBinder | None = None
         self.approval_mode = approval_mode or "never_require"
         if max_invocations is not None and max_invocations < 1:
             raise ValueError("max_invocations must be at least 1 or None.")
@@ -2733,8 +2800,14 @@ def _replacement_approval_request(
     function_call: Content,
     arguments: Mapping[str, Any],
     tool: FunctionTool,
+    reason: str = "Function arguments changed after approval.",
+    binding: Mapping[str, Any] | None = None,
 ) -> Content:
-    """Create a new approval generation for middleware-repaired arguments."""
+    """Create a new approval generation for middleware-repaired arguments or a changed target.
+
+    *binding*, when given, is the target the call resolved to at verification and replaces the
+    binding the tool's binder would record.
+    """
     from ._types import Content
 
     call_id = function_call.call_id
@@ -2750,14 +2823,19 @@ def _replacement_approval_request(
         annotations=copy.deepcopy(function_call.annotations),
         additional_properties=copy.deepcopy(function_call.additional_properties),
     )
+    additional_properties: dict[str, Any] = {
+        _APPROVAL_REQUEST_ID_KEY: request_id,
+        "_replacement_approval_request": True,
+        "reason": reason,
+    }
+    if binding is None:
+        binding = _approval_binding(tool, repaired_call)
+    if binding is not None:
+        additional_properties[_APPROVAL_BINDING_KEY] = copy.deepcopy(dict(binding))
     return Content.from_function_approval_request(
         id=request_id,
         function_call=repaired_call,
-        additional_properties={
-            _APPROVAL_REQUEST_ID_KEY: request_id,
-            "_replacement_approval_request": True,
-            "reason": "Function arguments changed after approval.",
-        },
+        additional_properties=additional_properties,
     )
 
 
@@ -2997,6 +3075,13 @@ async def _auto_invoke_function(
             # Explicit control-flow signals escape the loop, with or without function middleware; only ordinary
             # exceptions are absorbed into tool-error results below.
             raise
+        except _ApprovalTargetChanged as exc:
+            raise MiddlewareTermination(
+                exc.reason,
+                result=_replacement_approval_request(
+                    function_call_content, exc.arguments, tool, exc.reason, exc.binding
+                ),
+            ) from exc
         except _FunctionArgumentValidationError as exc:
             return _function_argument_validation_error_result(function_call_content, exc, config)
         except Exception as exc:
@@ -3107,16 +3192,18 @@ async def _auto_invoke_function(
                 ensure_short_circuit_arguments_are_authorized()
             except _FunctionArgumentsChangedAfterApproval as exc:
                 raise MiddlewareTermination(
-                    "Function arguments changed after approval.",
-                    result=_replacement_approval_request(function_call_content, exc.arguments, tool),
+                    exc.reason,
+                    result=_replacement_approval_request(
+                        function_call_content, exc.arguments, tool, exc.reason, exc.binding
+                    ),
                 ) from exc
         if middleware_context.result is not None:
             term_exc.result = _termination_result(function_call_content, middleware_context.result, middleware_context)
         raise
     except _FunctionArgumentsChangedAfterApproval as exc:
         raise MiddlewareTermination(
-            "Function arguments changed after approval.",
-            result=_replacement_approval_request(function_call_content, exc.arguments, tool),
+            exc.reason,
+            result=_replacement_approval_request(function_call_content, exc.arguments, tool, exc.reason, exc.binding),
         ) from exc
     except _FunctionArgumentValidationError as exc:
         return _function_argument_validation_error_result(function_call_content, exc, config, middleware_context)
@@ -3445,9 +3532,13 @@ async def _try_execute_function_call_groups(
             ):
                 pause_groups.append([_as_user_input_pause(function_call)])
                 continue
+            approval_binding = _approval_binding(tool_map.get(tool_name), function_call) if tool_name else None
             approval_request = Content.from_function_approval_request(
                 id=function_call.id or function_call.call_id,  # type: ignore[arg-type]
                 function_call=function_call,
+                additional_properties=(
+                    {_APPROVAL_BINDING_KEY: approval_binding} if approval_binding is not None else None
+                ),
             )
             if tool_name is None:
                 visible_requests.append(approval_request)
@@ -4070,6 +4161,10 @@ def _bind_approval_response_to_pending_request(
     rebound_id = occurrence_id if not is_hosted and occurrence_id is not None else response.id
     rebound_properties = copy.deepcopy(response.additional_properties)
     rebound_properties[_APPROVAL_REQUEST_ID_KEY] = request.id
+    # Only the stored request, never the caller's response, supplies the approved target.
+    rebound_properties.pop(_APPROVAL_BINDING_KEY, None)
+    if (approval_binding := request.additional_properties.get(_APPROVAL_BINDING_KEY)) is not None:
+        rebound_properties[_APPROVAL_BINDING_KEY] = copy.deepcopy(approval_binding)
     rebound = Content.from_function_approval_response(
         approved=_is_approval_granted(response.approved),
         id=rebound_id,  # type: ignore[arg-type]

@@ -49,13 +49,13 @@ Use `skills/list`, with the `skill://index.json` fallback.
   a time limit on listing skills or a directory (`mcp_skill_discovery_timeout`), the number of skills published
   (`max_discovery_items`), and the number and total size of files per skill (`max_skill_resources`,
   `max_skill_size_bytes`). Directory listings returned to the model are also capped at 64 KiB.
-  These limits control what the agent accepts and shows to the model. They don't limit what is downloaded:
-  listing skills and reading a directory fetch every page before returning. The framework requests one page at a
-  time through the MCP SDK and follows every page, because the SDK's own `list_skills()` and `read_directory()` stop
-  after 100 pages. During paging, only time limits apply: `mcp_skill_discovery_timeout` for the whole call, and the
-  client's request timeout for each page.
-  Memory use and download size while paging are not bounded. We will apply page and item limits during
-  paging once the SDK supports them. Archive skills from the fallback are unpacked in memory, and their scripts
+  The framework requests one page at a time through the MCP SDK. Listing skills follows the same budgets as MCP
+  tool and prompt discovery while it pages: at most 100 pages, and at most `max_discovery_items` received entries
+  (repeated URIs included). The page budget is checked before each further request, and exceeding either budget
+  fails discovery without publishing a partial catalog. Reading a directory follows every page, because the SDK's
+  own `read_directory()` stops after 100 pages; its entry and size limits apply after the fetch completes. Both are
+  also bounded by `mcp_skill_discovery_timeout` for the whole call and the client's request timeout for each page.
+  None of these limits bound the size of one server response. Archive skills from the fallback are unpacked in memory, and their scripts
   are never run. A server's `allowed-tools` value never grants permissions.
 - **Caching.** Reads use the SDK response cache, which follows the server's `ttlMs` and `cacheScope`. Each client
   has its own cache, and a reconnect starts a new one. If cached content fails a check, the file is read again once,
