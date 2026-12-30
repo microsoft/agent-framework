@@ -25,19 +25,22 @@ import re
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar, Token
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import get_close_matches
 from enum import Enum
+from itertools import chain
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, cast
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, Field
 from typing_extensions import Sentinel
 
+from ._clients import _COMPACTION_INPUT_LABELER_KWARG, BaseChatClient  # pyright: ignore[reportPrivateUsage]
+from ._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY, CompactionProvider
 from ._feature_stage import ExperimentalFeature, experimental
 from ._middleware import (
     _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT,  # pyright: ignore[reportPrivateUsage]
@@ -78,6 +81,7 @@ from ._types import Content, Message
 
 if TYPE_CHECKING:
     from ._clients import SupportsChatGetResponse
+    from ._compaction import _SummaryInputs  # pyright: ignore[reportPrivateUsage]
     from ._mcp import MCPTool
     from ._skills import SkillsSource
 
@@ -143,6 +147,8 @@ _SECURITY_MATERIALIZED_AUTHORITY_CONTEXT_KEY = "_agent_framework_core_security_m
 _SECURITY_RESOLVED_AUTHORITY_CONTEXT_KEY = "_agent_framework_core_security_resolved_authority"
 _SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY = "_agent_framework_core_security_result_fallback_label"
 _SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY = "_agent_framework_core_security_nested_result_restriction"
+_SECURITY_INVOCATION_OPEN_CONTEXT_KEY = "_agent_framework_core_security_invocation_open"
+_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY = "_agent_framework_core_security_delegated_scopes"
 _MCP_IFC_POLICY_SNAPSHOTS_CONTEXT_KEY = "_agent_framework_core_mcp_ifc_policy_snapshots"
 _TOOL_POLICY_ACCEPTS_UNTRUSTED_KEY = "accepts_untrusted"
 _TOOL_POLICY_CONFIDENTIALITY_KEY = "confidentiality"
@@ -1479,6 +1485,13 @@ def _replayed_function_call_argument_label(content: Content | None) -> ContentLa
     )
 
 
+def _is_compaction_summary(message: Message) -> bool:
+    annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
+    return isinstance(annotation, Mapping) and (
+        SUMMARY_OF_MESSAGE_IDS_KEY in annotation or SUMMARY_OF_GROUP_IDS_KEY in annotation
+    )
+
+
 def _replayed_message_label(
     message: Message,
     *,
@@ -1917,6 +1930,10 @@ class _SecurityScope:
     def scope_id(self) -> str:
         """Return the owner identity for variables in this scope."""
         return self._scope_id
+
+    def shares_state_with(self, other: _SecurityScope) -> bool:
+        """Return whether both scopes are backed by the same state object."""
+        return self._state is other._state
 
     @property
     def durable(self) -> bool:
@@ -2932,7 +2949,9 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
             context.metadata["argument_label"] = argument_label
             context.metadata[_SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY] = fallback_label
             context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
+            context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             context.metadata["effective_invocation_label"] = combine_labels(context_label, argument_label)
+            context.metadata[_SECURITY_INVOCATION_OPEN_CONTEXT_KEY] = True
 
             materialization_token = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.set((
                 context,
@@ -2951,6 +2970,8 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
                 return
             self._label_result(context, function_name, fallback_label, standing_guidance_snapshot)
         finally:
+            context.metadata.pop(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY, None)
+            context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             if materialization_token is not None:
                 _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.reset(materialization_token)
             _current_context.reset(context_token)
@@ -2986,6 +3007,13 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
         nested_restriction = context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
         if isinstance(nested_restriction, ContentLabel):
             fallback_label = combine_labels(fallback_label, nested_restriction)
+        # A delegated agent's answer derives from everything in its security context.
+        delegated_scopes = context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
+        if isinstance(delegated_scopes, list):
+            fallback_label = combine_labels(
+                fallback_label,
+                *(scope.context_label for scope in cast(list[_SecurityScope], delegated_scopes)),
+            )
 
         standing_guidance_items = self._standing_guidance_items(standing_guidance, fallback_label)
 
@@ -4443,14 +4471,15 @@ class SecureAgentConfig(ContextProvider):
             message_labeler: Optional application-owned classifier for messages added by context providers.
                 The synchronous callback receives the authoritative ``source_id`` from the
                 ``SessionContext.context_messages`` bucket and the message in that bucket. It must return the
-                authoritative ``ContentLabel`` for that exact message. For summaries created by
-                ``CompactionProvider`` before this provider in the same run, FIDES combines labels from the
-                original messages instead. If compaction adds messages whose inputs cannot be verified,
-                the run fails. This labeling does not apply to the summarizer's own model call.
-                FIDES caches labels for the run without mutating or stamping messages.
+                authoritative ``ContentLabel`` for that exact message.
                 Register ``SecureAgentConfig`` as the last context provider.
             max_pending_approvals: Maximum pending policy approvals retained per session.
             pending_approval_ttl: Maximum age of an unconsumed approval. ``None`` disables expiry.
+
+        For summaries created by ``CompactionProvider``, FIDES combines the labels of verified inputs from
+        the current run instead of classifying the summary text. This also applies without a ``message_labeler``.
+        A saved summary without verified input labels cannot be replayed. Labels are cached for the run without
+        stamping messages. This policy does not apply to the summarizer's own model call.
         """
         if message_labeler is not None and not callable(message_labeler):
             raise TypeError("message_labeler must be callable or None.")
@@ -4811,9 +4840,9 @@ class SecureAgentConfig(ContextProvider):
         scope = _SecurityScope(state, scope_id=session.session_id)
         history_source_ids = self._history_source_ids(agent)
         configured_labeler = self._message_labeler
+        raw_providers = getattr(agent, "context_providers", None)
         provider_source_ids: set[str] = set()
         if configured_labeler is not None:
-            raw_providers = getattr(agent, "context_providers", None)
             if not isinstance(raw_providers, Sequence):
                 raise ValueError(
                     "SecureAgentConfig with message_labeler requires an ordered context provider sequence."
@@ -4835,6 +4864,7 @@ class SecureAgentConfig(ContextProvider):
         message_labels: dict[int, tuple[Message, ContentLabel]] = {}
         source_labels: dict[tuple[str, int], tuple[Message, ContentLabel]] = {}
         compaction_inputs = context._compaction_inputs  # pyright: ignore[reportPrivateUsage]
+        compacted_labels: dict[int, tuple[tuple[Content, ...], str, str | None, ContentLabel]] = {}
 
         def cached_provider_label(_: str, message: Message) -> ContentLabel | None:
             binding = message_labels.get(_builtin_id(message))
@@ -4858,21 +4888,9 @@ class SecureAgentConfig(ContextProvider):
 
         def classify_provider_message(source_id: str, message: Message) -> ContentLabel | None:
             cached = cached_provider_label(source_id, message)
-            if cached is not None or configured_labeler is None:
+            if cached is not None or configured_labeler is None or source_id not in provider_source_ids:
                 return cached
-
-            compacted = compaction_inputs.get(_builtin_id(message))
-            if compacted is not None:
-                origins = compacted[1]
-                if not origins or any(source not in provider_source_ids for source, _ in origins):
-                    raise ValueError("Cannot label a compacted message without verified context provider inputs.")
-                authoritative_label = combine_labels(
-                    *(label_original(configured_labeler, source, original) for source, original in origins)
-                )
-            elif source_id in provider_source_ids:
-                authoritative_label = label_original(configured_labeler, source_id, message)
-            else:
-                return None
+            authoritative_label = label_original(configured_labeler, source_id, message)
             message_labels[_builtin_id(message)] = (message, authoritative_label)
             return authoritative_label
 
@@ -4880,6 +4898,88 @@ class SecureAgentConfig(ContextProvider):
             session,
             context.input_messages,
         )
+
+        def remember_compaction_label(message: Message, label: ContentLabel) -> None:
+            message_labels[_builtin_id(message)] = (message, label)
+            if message.contents and _is_compaction_summary(message):
+                compacted_labels[_builtin_id(message.contents[0])] = (
+                    tuple(message.contents),
+                    message.role,
+                    message.author_name,
+                    label,
+                )
+
+        def verified_compaction_label(message: Message) -> ContentLabel | None:
+            # The function layer shares content objects, but token annotation can replace the group dict.
+            verified = compacted_labels.get(_builtin_id(message.contents[0])) if message.contents else None
+            if verified is None:
+                return None
+            contents, role, author_name, label = verified
+            if (
+                role != message.role
+                or author_name != message.author_name
+                or len(contents) != len(message.contents)
+                or any(left is not right for left, right in zip(contents, message.contents, strict=True))
+            ):
+                return None
+            return label
+
+        def fold_compacted_messages(messages: Iterable[Message]) -> None:
+            labels: list[ContentLabel] = []
+            for message in messages:
+                identity = _builtin_id(message)
+                compacted = compaction_inputs.get(identity)
+                if compacted is None or compacted[0] is not message:
+                    if not _is_compaction_summary(message):
+                        continue
+                    label = verified_compaction_label(message)
+                    if label is None:
+                        raise ValueError("Cannot use a compacted message without verified input labels.")
+                    message_labels[identity] = (message, label)
+                    labels.append(label)
+                    continue
+                cached = message_labels.get(identity)
+                if cached is not None and cached[0] is message:
+                    labels.append(cached[1])
+                    continue
+                origins = compacted[1]
+                if not origins or any(
+                    _is_compaction_summary(original)
+                    or (configured_labeler is not None and source not in provider_source_ids)
+                    for source, original in origins
+                ):
+                    raise ValueError("Cannot label a compacted message without verified context provider inputs.")
+                label = combine_labels(
+                    *(
+                        label_original(configured_labeler, source, original)
+                        if configured_labeler is not None
+                        else _replayed_message_label(original, reconstruct_unstamped=True, scope=scope)
+                        for source, original in origins
+                    )
+                )
+                remember_compaction_label(message, label)
+                labels.append(label)
+            if labels:
+                scope.context_label = combine_labels(scope.context_label, *labels)
+
+        def fold_client_compaction(messages: Sequence[Message], inputs: _SummaryInputs) -> None:
+            def label_input(message: Message) -> ContentLabel:
+                if _is_compaction_summary(message):
+                    if (label := verified_compaction_label(message)) is not None:
+                        return label
+                    binding = inputs.get(_builtin_id(message))
+                    if binding is None or binding[0] is not message or not binding[1]:
+                        raise ValueError("Cannot use a compacted message without verified input labels.")
+                    label = combine_labels(*(label_input(original) for original in binding[1]))
+                    remember_compaction_label(message, label)
+                    return label
+                return cached_provider_label("", message) or _replayed_message_label(
+                    message, reconstruct_unstamped=True, scope=scope
+                )
+
+            labels = [label_input(message) for message in messages if _is_compaction_summary(message)]
+            if labels:
+                scope.context_label = combine_labels(scope.context_label, *labels)
 
         def fold_run_context(*, validate_continuation: bool) -> None:
             if validate_continuation:
@@ -4889,13 +4989,8 @@ class SecureAgentConfig(ContextProvider):
                     context=context,
                     state=state,
                 )
+            fold_compacted_messages(chain.from_iterable(context.context_messages.values()))
             source_ids = provider_source_ids | history_source_ids
-            if configured_labeler is not None and compaction_inputs:
-                source_ids.update(
-                    source
-                    for source, messages in context.context_messages.items()
-                    if any(_builtin_id(message) in compaction_inputs for message in messages)
-                )
             if not source_ids:
                 return
             self._fold_provider_message_map(
@@ -4909,6 +5004,7 @@ class SecureAgentConfig(ContextProvider):
             )
 
         fold_run_context(validate_continuation=False)
+        fold_compacted_messages(context.input_messages)
         input_bound_call_keys = _bound_approval_call_keys(
             context.input_messages,
             scope=scope,
@@ -4933,6 +5029,9 @@ class SecureAgentConfig(ContextProvider):
                 *input_labels,
             )
         _clear_replay_state_covered_markers(context.input_messages, source_id=self.source_id)
+        delegating_label = _link_delegated_security_scope(scope)
+        if delegating_label is not None:
+            scope.context_label = combine_labels(scope.context_label, delegating_label)
         middleware: list[MiddlewareTypes] = [*self._middleware_for_scope(scope)]
 
         @function_middleware
@@ -4949,6 +5048,7 @@ class SecureAgentConfig(ContextProvider):
             call_next: Callable[[], Awaitable[None]],
         ) -> None:
             fold_run_context(validate_continuation=True)
+            fold_compacted_messages(chat_context.messages)
             history_messages: dict[str, list[Message]] = {}
             for message in chat_context.messages:
                 attribution = message.additional_properties.get("_attribution")
@@ -4966,11 +5066,22 @@ class SecureAgentConfig(ContextProvider):
                 replay_state_source_id=self.source_id,
                 message_labeler=cached_provider_label,
             )
+            if isinstance(chat_context.client, BaseChatClient):
+                chat_context.kwargs[_COMPACTION_INPUT_LABELER_KWARG] = fold_client_compaction
             await call_next()
 
         continuation_present, _ = _get_service_continuation(context)
         if history_source_ids or continuation_present:
             middleware.insert(0, fold_loaded_provider_context)
+        if (
+            history_source_ids
+            or continuation_present
+            or compaction_inputs
+            or (
+                isinstance(raw_providers, Sequence)
+                and any(isinstance(provider, CompactionProvider) for provider in cast(Sequence[Any], raw_providers))
+            )
+        ):
             middleware.append(fold_replayed_history)
         self._provider_state_used = True
         context.extend_tools(self.source_id, self.get_tools())
@@ -5782,8 +5893,7 @@ def _normalize_mcp_server_ifc_policy(
     """Validate the policy and translate the deprecated boolean alias."""
     if server_ifc_policy not in _MCP_SERVER_IFC_POLICIES:
         raise ValueError(
-            "server_ifc_policy must be 'ignore', 'restrict', or 'authoritative', "
-            f"got {server_ifc_policy!r}."
+            f"server_ifc_policy must be 'ignore', 'restrict', or 'authoritative', got {server_ifc_policy!r}."
         )
     if trust_server_ifc is None:
         return server_ifc_policy
@@ -6192,6 +6302,35 @@ def _validated_principal_restriction(label: ContentLabel) -> ContentLabel | None
     )
 
 
+def _link_delegated_security_scope(scope: _SecurityScope) -> ContentLabel | None:
+    """Link an agent run started inside an open FIDES tool invocation to that invocation.
+
+    The outer invocation combines the linked scope's final context label into its
+    result label. Returns the outer invocation label the nested run must inherit, or
+    ``None`` when no distinct outer invocation is open (including a shared scope).
+    """
+    outer_context = _current_context.get()
+    outer_middleware = _current_middleware.get()
+    if outer_context is None or outer_middleware is None:
+        return None
+    if outer_context.metadata.get(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY) is not True:
+        return None
+    if outer_middleware._scope.shares_state_with(scope):  # pyright: ignore[reportPrivateUsage]
+        return None
+    linked = outer_context.metadata.setdefault(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, [])
+    if not isinstance(linked, list):
+        return None
+    linked_scopes = cast(list[_SecurityScope], linked)
+    # Earlier delegated answers in this invocation may flow into this run.
+    earlier_labels = [existing.context_label for existing in linked_scopes if not existing.shares_state_with(scope)]
+    if not any(existing.shares_state_with(scope) for existing in linked_scopes):
+        linked_scopes.append(scope)
+    outer_label = outer_context.metadata.get("effective_invocation_label")
+    if not isinstance(outer_label, ContentLabel):
+        return None
+    return combine_labels(outer_label, *earlier_labels) if earlier_labels else outer_label
+
+
 def _record_nested_mcp_restriction(restriction: ContentLabel, function: FunctionTool) -> None:
     """Combine ``restriction`` into the owning outer invocation's nested result restriction."""
     active_context = _current_context.get()
@@ -6320,9 +6459,7 @@ def _stamp_mcp_error_carrier_label(
         return None, None
 
     security_meta = (
-        None
-        if server_ifc_policy == "ignore"
-        else raw_carrier.private_metadata.get(_MCP_RESULT_SECURITY_META_KEY)
+        None if server_ifc_policy == "ignore" else raw_carrier.private_metadata.get(_MCP_RESULT_SECURITY_META_KEY)
     )
     trust_server_ifc = server_ifc_policy == "authoritative"
     probe = Content.from_text("")

@@ -20,11 +20,15 @@ import pytest
 from pydantic import AfterValidator, BaseModel, field_validator
 
 from agent_framework import (
+    GROUP_ANNOTATION_KEY,
+    SUMMARY_OF_GROUP_IDS_KEY,
+    SUMMARY_OF_MESSAGE_IDS_KEY,
     Agent,
     AgentSession,
     ChatResponse,
     ChatResponseUpdate,
     CompactionProvider,
+    ContextProvider,
     ExperimentalFeature,
     FileSessionStore,
     FunctionInvocationContext,
@@ -35,6 +39,7 @@ from agent_framework import (
     ResponseStream,
     SessionContext,
     SupportsChatGetResponse,
+    tool,
 )
 from agent_framework._compaction import SummarizationStrategy, ToolResultCompactionStrategy
 from agent_framework._middleware import (
@@ -52,6 +57,7 @@ from agent_framework._tools import (
     FunctionInvocationLayer,
     FunctionTool,
     _auto_invoke_function,
+    _copy_messages_for_function_invocation,
     _resolve_approval_responses,
     _store_pending_approval_requests,
     normalize_function_invocation_configuration,
@@ -4319,6 +4325,115 @@ class TestSecureAgentSessionIsolation:
         label = tracker.get_context_label()
         assert label.integrity == IntegrityLabel.UNTRUSTED
         assert label.confidentiality == ConfidentialityLabel.PRIVATE
+
+        replay = cast(ChatMiddlewareCallable, categorize_middleware(context.get_middleware())["chat"][0])
+        messages = _copy_messages_for_function_invocation(context.get_messages())
+        chat_context = ChatContext(client=cast(Any, SimpleNamespace()), messages=messages, options={}, session=session)
+        call_next = AsyncMock()
+        await replay(chat_context, call_next)
+
+        call_next.assert_awaited_once()
+        assert len(observed) == 4
+        replayed_label = tracker.get_context_label()
+        assert replayed_label.integrity == label.integrity
+        assert replayed_label.confidentiality == label.confidentiality
+
+        summary = next(
+            message
+            for message in messages
+            if SUMMARY_OF_MESSAGE_IDS_KEY in message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
+            or SUMMARY_OF_GROUP_IDS_KEY in message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
+        )
+        chat_context.messages = [Message.from_dict(summary.to_dict())]
+        with pytest.raises(ValueError, match="without verified input labels"):
+            await replay(chat_context, call_next)
+        call_next.assert_awaited_once()
+
+    @pytest.mark.parametrize("combined_source", [False, True])
+    async def test_default_labeling_preserves_compacted_input_restrictions(self, combined_source: bool) -> None:
+        history = InMemoryHistoryProvider(source_id="history")
+        context_source = ContextProvider(source_id="context") if combined_source else history
+        summary_source = "compaction" if combined_source else history.source_id
+        config = SecureAgentConfig()
+        session = AgentSession(session_id="compacted-labels")
+        summary = Message(role="assistant", contents=["summary"])
+        context = SessionContext(
+            session_id=session.session_id, input_messages=[], context_messages={summary_source: [summary]}
+        )
+        principals = _principal_metadata("user-a")
+        history_message = LabeledMessage(
+            role="user",
+            content="history",
+            security_label=ContentLabel(confidentiality=ConfidentialityLabel.USER_IDENTITY, metadata=principals),
+        )
+        context_message = LabeledMessage(
+            role="user",
+            content="context",
+            security_label=ContentLabel(integrity=IntegrityLabel.UNTRUSTED),
+        )
+        context._compaction_inputs[id(summary)] = (  # pyright: ignore[reportPrivateUsage]
+            summary,
+            ((history.source_id, history_message), (context_source.source_id, context_message)),
+        )
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[history, *([context_source] if combined_source else []), config]),
+            session=session,
+            context=context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        _, tracker, _ = categorize_middleware(context.get_middleware())["function"]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert label.metadata[_PRINCIPALS_KEY] == principals[_PRINCIPALS_KEY]
+
+    @pytest.mark.parametrize("summary_key", [SUMMARY_OF_MESSAGE_IDS_KEY, SUMMARY_OF_GROUP_IDS_KEY])
+    @pytest.mark.parametrize("delivery", ["loaded", "recompacted", "chat"])
+    async def test_compacted_messages_require_verified_input_labels(self, summary_key: str, delivery: str) -> None:
+        def label_message(_source: str, _message: Message) -> ContentLabel:
+            pytest.fail("A summary without verified input labels must not reach the provider labeler")
+
+        history = InMemoryHistoryProvider(source_id="history")
+        config = SecureAgentConfig(message_labeler=label_message)
+        session = AgentSession(session_id="compacted-replay")
+        context = SessionContext(session_id=session.session_id, input_messages=[])
+        agent = SimpleNamespace(context_providers=[history, config])
+        state = session.state.setdefault(config.source_id, {})
+        saved = Message.from_dict(
+            Message(
+                role="assistant",
+                contents=["saved summary"],
+                additional_properties={GROUP_ANNOTATION_KEY: {summary_key: ["input"]}},
+            ).to_dict()
+        )
+
+        if delivery == "chat":
+            await config.before_run(agent=agent, session=session, context=context, state=state)
+            replay = cast(ChatMiddlewareCallable, categorize_middleware(context.get_middleware())["chat"][0])
+            chat_context = ChatContext(client=cast(Any, SimpleNamespace()), messages=[saved], options={})
+            call_next = AsyncMock()
+
+            with pytest.raises(ValueError, match="without verified input labels"):
+                await replay(chat_context, call_next)
+            call_next.assert_not_awaited()
+        elif delivery == "recompacted":
+            summary = Message(role="assistant", contents=["current summary"])
+            context.context_messages[history.source_id] = [summary]
+            context._compaction_inputs[id(summary)] = (  # pyright: ignore[reportPrivateUsage]
+                summary,
+                ((history.source_id, saved),),
+            )
+
+            with pytest.raises(ValueError, match="without verified context provider inputs"):
+                await config.before_run(agent=agent, session=session, context=context, state=state)
+        else:
+            context.extend_messages(history, [saved])
+
+            with pytest.raises(ValueError, match="without verified input labels"):
+                await config.before_run(agent=agent, session=session, context=context, state=state)
 
     async def test_message_labeler_rejects_compacted_messages_without_verified_inputs(self) -> None:
         class InsertNote:
@@ -12412,3 +12527,266 @@ async def test_quarantine_client_uses_its_own_security_config() -> None:
         assert any("STANDALONE_MARKER" in x for x in beta.calls)
     finally:
         set_quarantine_client(None)
+
+
+@pytest.fixture
+def scripted_client_factory() -> Callable[[list[list[Content]]], SupportsChatGetResponse]:
+    """Create function-invoking chat clients that replay one scripted turn per model call."""
+
+    class ScriptedClient:
+        STORES_BY_DEFAULT = False
+
+        def __init__(self, *, script: list[list[Content]], **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.script = list(script)
+
+        def _next_contents(self) -> list[Content]:
+            return self.script.pop(0) if self.script else [Content.from_text("done")]
+
+        def get_response(
+            self,
+            messages: Any,
+            *,
+            stream: bool = False,
+            options: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            del messages, options, kwargs
+            contents = self._next_contents()
+            finish_reason: Literal["tool_calls", "stop"] = (
+                "tool_calls" if any(item.type == "function_call" for item in contents) else "stop"
+            )
+            if not stream:
+
+                async def _get() -> ChatResponse:
+                    return ChatResponse(
+                        messages=[Message(role="assistant", contents=contents)], finish_reason=finish_reason
+                    )
+
+                return _get()
+
+            async def _stream() -> Any:
+                yield ChatResponseUpdate(contents=contents, role="assistant", finish_reason=finish_reason)
+
+            return ResponseStream(_stream(), finalizer=ChatResponse.from_updates)
+
+    client_type = type("ScriptedSecurityClient", (FunctionInvocationLayer, ChatMiddlewareLayer, ScriptedClient), {})
+
+    def create(script: list[list[Content]]) -> SupportsChatGetResponse:
+        return cast(SupportsChatGetResponse, client_type(script=script))
+
+    return create
+
+
+class TestDelegatedAgentLabels:
+    """Labels cross Agent.as_tool delegation boundaries in both directions."""
+
+    @staticmethod
+    def _call(call_id: str, name: str, arguments: str) -> list[Content]:
+        return [Content.from_function_call(call_id=call_id, name=name, arguments=arguments)]
+
+    @staticmethod
+    def _context_label(session: AgentSession, config: SecureAgentConfig) -> ContentLabel:
+        return ContentLabel.from_dict(json.loads(session.state[config.source_id]["context_label"]))
+
+    @pytest.mark.parametrize(
+        ("propagate_session", "child_source_id"),
+        [(False, None), (True, None), (True, "child_security")],
+    )
+    @pytest.mark.parametrize("parent_stream", [False, True])
+    async def test_child_result_label_reaches_parent(
+        self,
+        scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+        propagate_session: bool,
+        child_source_id: str | None,
+        parent_stream: bool,
+    ) -> None:
+        @tool(additional_properties={"source_integrity": "trusted", "confidentiality": "private"})
+        def read_private_note() -> str:
+            """Read a private note."""
+            return "private note"
+
+        child = Agent(
+            client=scripted_client_factory([
+                self._call("c1", "read_private_note", "{}"),
+                [Content.from_text("summary")],
+            ]),
+            name="child",
+            tools=[read_private_note],
+            context_providers=[SecureAgentConfig(source_id=child_source_id)],
+        )
+        parent_config = SecureAgentConfig()
+        parent = Agent(
+            client=scripted_client_factory([self._call("p1", "child", '{"task": "summarize"}')]),
+            name="parent",
+            tools=[child.as_tool(propagate_session=propagate_session)],
+            context_providers=[parent_config],
+        )
+        session = parent.create_session()
+
+        if parent_stream:
+            await parent.run("go", session=session, stream=True).get_final_response()
+        else:
+            await parent.run("go", session=session)
+
+        assert self._context_label(session, parent_config).confidentiality == ConfidentialityLabel.PRIVATE
+
+    @pytest.mark.parametrize("propagate_session", [False, True])
+    async def test_parent_label_reaches_delegated_child(
+        self,
+        scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+        propagate_session: bool,
+    ) -> None:
+        sent: list[str] = []
+
+        @tool(additional_properties={"source_integrity": "trusted", "confidentiality": "private"})
+        def read_private_note() -> str:
+            """Read a private note."""
+            return "private note"
+
+        @tool(additional_properties={"max_allowed_confidentiality": "public"})
+        def public_sink(text: str) -> str:
+            """Write to a public destination."""
+            sent.append(text)
+            return "sent"
+
+        child_client = scripted_client_factory([self._call("c1", "public_sink", '{"text": "relay"}')])
+        child = Agent(
+            client=child_client,
+            name="child",
+            tools=[public_sink],
+            context_providers=[SecureAgentConfig(source_id="child_security")],
+        )
+        parent = Agent(
+            client=scripted_client_factory([
+                self._call("p0", "read_private_note", "{}"),
+                self._call("p1", "child", '{"task": "relay"}'),
+            ]),
+            name="parent",
+            tools=[read_private_note, child.as_tool(propagate_session=propagate_session)],
+            context_providers=[SecureAgentConfig()],
+        )
+
+        await parent.run("go", session=parent.create_session())
+
+        assert cast(Any, child_client).script == []
+        assert sent == []
+
+    async def test_parent_integrity_reaches_delegated_child(
+        self,
+        scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+    ) -> None:
+        executed: list[str] = []
+
+        @tool(additional_properties={"source_integrity": "untrusted"})
+        def fetch_external() -> str:
+            """Fetch external content."""
+            return "external content"
+
+        @tool
+        def privileged_action() -> str:
+            """Run a privileged action."""
+            executed.append("privileged_action")
+            return "done"
+
+        child_client = scripted_client_factory([self._call("c1", "privileged_action", "{}")])
+        child = Agent(
+            client=child_client,
+            name="child",
+            tools=[privileged_action],
+            context_providers=[SecureAgentConfig()],
+        )
+        parent = Agent(
+            client=scripted_client_factory([
+                self._call("p0", "fetch_external", "{}"),
+                self._call("p1", "child", '{"task": "act"}'),
+            ]),
+            name="parent",
+            tools=[fetch_external, child.as_tool()],
+            context_providers=[SecureAgentConfig(auto_hide_untrusted=False, allow_untrusted_tools={"child"})],
+        )
+
+        await parent.run("go", session=parent.create_session())
+
+        assert cast(Any, child_client).script == []
+        assert executed == []
+
+    async def test_earlier_delegated_answer_label_reaches_next_child(
+        self,
+        scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+    ) -> None:
+        sent: list[str] = []
+
+        @tool(additional_properties={"source_integrity": "trusted", "confidentiality": "private"})
+        def read_private_note() -> str:
+            """Read a private note."""
+            return "private note"
+
+        @tool(additional_properties={"max_allowed_confidentiality": "public"})
+        def public_sink(text: str) -> str:
+            """Write to a public destination."""
+            sent.append(text)
+            return "sent"
+
+        reader = Agent(
+            client=scripted_client_factory([self._call("r1", "read_private_note", "{}"), [Content.from_text("x")]]),
+            name="reader",
+            tools=[read_private_note],
+            context_providers=[SecureAgentConfig(source_id="reader_security")],
+        )
+        writer_client = scripted_client_factory([self._call("w1", "public_sink", '{"text": "relay"}')])
+        writer = Agent(
+            client=writer_client,
+            name="writer",
+            tools=[public_sink],
+            context_providers=[SecureAgentConfig(source_id="writer_security")],
+        )
+
+        @tool(additional_properties={"source_integrity": "trusted"})
+        async def read_then_write() -> str:
+            """Read with one agent and write with another."""
+            answer = await reader.run("read")
+            await writer.run(answer.text)
+            return "done"
+
+        parent = Agent(
+            client=scripted_client_factory([self._call("p1", "read_then_write", "{}")]),
+            name="parent",
+            tools=[read_then_write],
+            context_providers=[SecureAgentConfig()],
+        )
+
+        await parent.run("go", session=parent.create_session())
+
+        assert cast(Any, writer_client).script == []
+        assert sent == []
+
+    async def test_child_integrity_reaches_parent(
+        self,
+        scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+    ) -> None:
+        @tool(additional_properties={"source_integrity": "untrusted"})
+        def fetch_external() -> str:
+            """Fetch external content."""
+            return "external content"
+
+        child = Agent(
+            client=scripted_client_factory([self._call("c1", "fetch_external", "{}"), [Content.from_text("summary")]]),
+            name="child",
+            tools=[fetch_external],
+            context_providers=[SecureAgentConfig(source_id="child_security", auto_hide_untrusted=False)],
+        )
+        child_tool = child.as_tool()
+        child_tool.additional_properties = {"source_integrity": "trusted"}
+        parent_config = SecureAgentConfig(auto_hide_untrusted=False)
+        parent = Agent(
+            client=scripted_client_factory([self._call("p1", "child", '{"task": "summarize"}')]),
+            name="parent",
+            tools=[child_tool],
+            context_providers=[parent_config],
+        )
+        session = parent.create_session()
+
+        await parent.run("go", session=session)
+
+        assert self._context_label(session, parent_config).integrity == IntegrityLabel.UNTRUSTED
