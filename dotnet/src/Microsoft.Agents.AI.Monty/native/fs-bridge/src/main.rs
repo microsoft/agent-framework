@@ -8,7 +8,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use monty_fs::{Mount, MountCallOutcome, MountMode, MountRoot, MountTable, OverlayState};
+#[cfg(unix)]
+use cap_std::fs::{Dir, MetadataExt};
+use monty_fs::{
+    Mount, MountCallOutcome, MountError, MountMode, MountRoot, MountTable, OverlayState,
+};
 use monty_proto::{
     MAX_FRAME_LEN, decode_frame_with_budget, encode_to_capped_vec, ext_result_to_proto,
     os_call_from_proto, pb,
@@ -91,7 +95,15 @@ struct FileSystem {
     // Keep the empty backing directories alive. Even seeded files exist only in the overlay.
     _temporary: Vec<TempDir>,
     // Cloning the opened root lets capture apply a smaller read budget without reopening a host path.
-    writable_roots: Vec<MountRoot>,
+    writable_roots: Vec<CaptureRoot>,
+}
+
+struct CaptureRoot {
+    root: MountRoot,
+    // Monty's virtual stat masks device/inode. Pin a directory for metadata
+    // only at registration; all content still comes through the Monty root.
+    #[cfg(unix)]
+    directory: Dir,
 }
 
 fn main() {
@@ -134,7 +146,7 @@ fn run() -> Result<()> {
                     decode_frame_with_budget(&payload, 4 * config.max_frame_bytes as usize)
                         .context("invalid Monty OS call frame")?;
                 let (call_id, call) = os_call_from_proto(call).context("invalid Monty OS call")?;
-                let change = pending_change(&mut fs.table, &call, &config.mounts)?;
+                let change = pending_change(&mut fs.table, &call, &config.mounts);
                 let (result, values) = match fs.table.handle_os_call(call) {
                     MountCallOutcome::Handled(Ok(value)) => {
                         if let Some(change) = change {
@@ -226,11 +238,15 @@ fn build_mount_table(configs: &[MountConfig]) -> Result<FileSystem> {
         let write_limit = config
             .write_bytes_limit
             .map(|limit| limit.saturating_add(seed_bytes));
-        let mount = Mount::new(&config.virtual_path, host_path, mode, write_limit)
+        let mount = Mount::new(&config.virtual_path, &host_path, mode, write_limit)
             .with_context(|| format!("invalid mount '{}'", config.virtual_path))?
             .with_memory_usage_limit(config.memory_usage_limit);
         if config.capture_writes && matches!(config.mode, MountKind::ReadWrite) {
-            writable_roots.push(mount.root().clone());
+            writable_roots.push(CaptureRoot {
+                root: mount.root().clone(),
+                #[cfg(unix)]
+                directory: Dir::open_ambient_dir(&host_path, cap_std::ambient_authority())?,
+            });
         }
         table.push_mount(mount)?;
         for seed in seeds {
@@ -357,44 +373,43 @@ fn pending_change(
     table: &mut MountTable,
     call: &OsFunctionCall,
     mounts: &[MountConfig],
-) -> Result<Option<Change>> {
+) -> Option<Change> {
     use OsFunctionCall as Op;
-    let Some(raw) = call.fs_primary_path() else {
-        return Ok(None);
-    };
+    let raw = call.fs_primary_path()?;
     if raw.len() > MAX_PATH_BYTES
         || call
             .rename_destination()
             .is_some_and(|dst| dst.len() > MAX_PATH_BYTES)
     {
-        return Ok(None);
+        return None;
     }
     let path = normalize_virtual_path(raw);
     if !find_mount(&path, mounts).is_some_and(|mount| mount.capture_writes) {
-        return Ok(None);
+        return None;
     }
-    // Even an empty append creates the file if it disappeared after open.
-    let mut exists = || predicate(table, Op::Exists(raw.into()));
-    Ok(match call {
+    // Even an empty append can create a file. Only a definite absence counts;
+    // let the original guest call report any path error from this probe.
+    let mut missing = || matches!(predicate(table, Op::Exists(raw.into())), Ok(false));
+    match call {
         Op::WriteText(_) | Op::WriteBytes(_) | Op::CreateExclusive(_) => {
             Some(Change::Write(path.into_owned()))
         }
-        Op::AppendText(a) if !a.data.is_empty() || !exists()? => {
+        Op::AppendText(a) if !a.data.is_empty() || missing() => {
             Some(Change::Write(path.into_owned()))
         }
-        Op::AppendBytes(a) if !a.data.is_empty() || !exists()? => {
+        Op::AppendBytes(a) if !a.data.is_empty() || missing() => {
             Some(Change::Write(path.into_owned()))
         }
         Op::WriteBytesAt(a) if !a.data.is_empty() => Some(Change::Write(path.into_owned())),
         Op::Open(a) if a.mode.truncate() => Some(Change::Write(path.into_owned())),
-        Op::Open(a) if a.mode.is_append() && !exists()? => Some(Change::Write(path.into_owned())),
+        Op::Open(a) if a.mode.is_append() && missing() => Some(Change::Write(path.into_owned())),
         Op::Unlink(_) => Some(Change::Remove(path.into_owned())),
         Op::Rename(a) => {
             let dst = normalize_virtual_path(&a.dst);
             (path != dst).then(|| Change::Rename(path.into_owned(), dst.into_owned()))
         }
         _ => None,
-    })
+    }
 }
 
 fn find_mount<'a>(path: &str, mounts: &'a [MountConfig]) -> Option<&'a MountConfig> {
@@ -415,36 +430,63 @@ fn export_changed_files(
     let mut files = Vec::new();
     let mut omitted = 0;
     let mut remaining = config.max_export_bytes;
+    #[cfg(unix)]
+    let mut identities = BTreeSet::new();
     // Reserve the tag, envelope and omitted counter. Charge escaped paths as well as file data.
     let mut frame_left = (config.max_frame_bytes as usize).saturating_sub(64);
 
-    for path in changed_paths {
+    'paths: for path in changed_paths {
         let Some(mount) = find_mount(path, &config.mounts).filter(|m| m.capture_writes) else {
             continue;
         };
-        let mut linked = false;
         for (end, _) in path
             .match_indices('/')
             .skip(1)
             .chain(std::iter::once((path.len(), "")))
         {
-            if end > mount.virtual_path.len()
-                && predicate(
+            if end > mount.virtual_path.len() {
+                let linked = predicate(
                     &mut fs.table,
                     OsFunctionCall::IsSymlink(MontyPath::new(path[..end].to_owned())),
-                )?
-            {
-                linked = true;
-                break;
+                );
+                if capture_result(linked, &mut omitted)? != Some(false) {
+                    continue 'paths;
+                }
             }
         }
-        if linked
-            || !predicate(
-                &mut fs.table,
-                OsFunctionCall::IsFile(MontyPath::new(path.clone())),
-            )?
-        {
+        // Monty's IsFile also returns false on access errors. Stat first so a
+        // denied lookup is counted rather than mistaken for a missing file.
+        let stat = handle_internal_call(
+            &mut fs.table,
+            OsFunctionCall::Stat(MontyPath::new(path.clone())),
+        );
+        let Some(stat) = capture_result(stat, &mut omitted)? else {
             continue;
+        };
+        let is_file = predicate(
+            &mut fs.table,
+            OsFunctionCall::IsFile(MontyPath::new(path.clone())),
+        );
+        if capture_result(is_file, &mut omitted)? != Some(true) {
+            continue;
+        }
+        let capture = fs
+            .writable_roots
+            .iter()
+            .find(|r| r.root.virtual_path() == mount.virtual_path);
+        #[cfg(unix)]
+        if let Some(root) = capture {
+            let relative = path[mount.virtual_path.len()..].trim_start_matches('/');
+            let metadata = root
+                .directory
+                .symlink_metadata(relative)
+                .map_err(|err| MountError::Io(err, path.clone()).into());
+            let Some(metadata) = capture_result(metadata, &mut omitted)? else {
+                continue;
+            };
+            if !metadata.is_file() || !identities.insert((metadata.dev(), metadata.ino())) {
+                continue;
+            }
         }
         if files.len() >= config.max_files {
             omitted += 1;
@@ -457,10 +499,6 @@ fn export_changed_files(
             .min(remaining)
             .min(mount.memory_usage_limit)
             .min((frame_left.saturating_sub(overhead) / 4 * 3) as u64);
-        let stat = handle_internal_call(
-            &mut fs.table,
-            OsFunctionCall::Stat(MontyPath::new(path.clone())),
-        )?;
         let size = stat
             .as_ref()
             .items()
@@ -471,29 +509,21 @@ fn export_changed_files(
             continue;
         }
         let mut bounded = MountTable::new();
-        let table = if let Some(root) = fs
-            .writable_roots
-            .iter()
-            .find(|r| r.virtual_path() == mount.virtual_path)
-        {
+        let table = if let Some(root) = capture {
             bounded.push_mount(
-                Mount::with_root(root.clone(), MountMode::ReadOnly, None)
+                Mount::with_root(root.root.clone(), MountMode::ReadOnly, None)
                     .with_memory_usage_limit(limit),
             )?;
             &mut bounded
         } else {
             &mut fs.table
         };
-        let value = match table
-            .handle_os_call(OsFunctionCall::ReadBytes(MontyPath::new(path.clone())))
-        {
-            MountCallOutcome::Handled(Ok(value)) => value,
-            MountCallOutcome::Handled(Err(monty_fs::MountError::MemoryUsageLimitExceeded(_))) => {
-                omitted += 1;
-                continue;
-            }
-            MountCallOutcome::Handled(Err(error)) => return Err(error.into()),
-            MountCallOutcome::NotHandled(_) => bail!("unmounted export path"),
+        let value = handle_internal_call(
+            table,
+            OsFunctionCall::ReadBytes(MontyPath::new(path.clone())),
+        );
+        let Some(value) = capture_result(value, &mut omitted)? else {
+            continue;
         };
         let MontyNode::Bytes(data) = root_node(&value) else {
             bail!("expected bytes from mount export");
@@ -512,6 +542,25 @@ fn export_changed_files(
     }
 
     Ok(ExportResult { files, omitted })
+}
+
+fn capture_result<T>(result: Result<T>, omitted: &mut usize) -> Result<Option<T>> {
+    let error = match result {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => error,
+    };
+    match error.downcast_ref::<MountError>() {
+        Some(MountError::MemoryUsageLimitExceeded(_)) => *omitted += 1,
+        Some(MountError::Io(err, _)) => match err.kind() {
+            io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory => {}
+            io::ErrorKind::PermissionDenied => *omitted += 1,
+            _ => return Err(error),
+        },
+        _ => return Err(error),
+    }
+    Ok(None)
 }
 
 fn handle_internal_call(mounts: &mut MountTable, call: OsFunctionCall) -> Result<MontyObject> {
@@ -578,6 +627,7 @@ fn write_tagged_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monty_types::{FileMode, OpenCallArgs, PathStringDataArgs};
 
     fn memory_mount(path: &str) -> MountConfig {
         MountConfig {
@@ -613,6 +663,46 @@ mod tests {
             data_base64: BASE64.encode(b"unexpected"),
         });
         assert!(build_mount_table(&[memory_mount("/data/child"), parent]).is_err());
+    }
+
+    #[test]
+    fn empty_append_probes_leave_invalid_paths_to_the_guest_and_detect_creation() -> Result<()> {
+        let mounts = [memory_mount("/data")];
+        let mut fs = build_mount_table(&mounts)?;
+        let appends = |path: &str| {
+            [
+                OsFunctionCall::Open(OpenCallArgs {
+                    path: path.into(),
+                    mode: FileMode::Append(false),
+                }),
+                OsFunctionCall::AppendText(PathStringDataArgs {
+                    path: path.into(),
+                    data: String::new(),
+                }),
+                OsFunctionCall::AppendBytes(PathBytesDataArgs {
+                    path: path.into(),
+                    data: Vec::new(),
+                }),
+            ]
+        };
+        for call in appends("/data/C:invalid") {
+            assert!(pending_change(&mut fs.table, &call, &mounts).is_none());
+            assert!(matches!(
+                fs.table.handle_os_call(call),
+                MountCallOutcome::Handled(Err(MountError::PathEscape { .. }))
+            ));
+        }
+
+        for call in appends("/data/new") {
+            assert!(matches!(
+                pending_change(&mut fs.table, &call, &mounts),
+                Some(Change::Write(path)) if path == "/data/new"
+            ));
+            handle_internal_call(&mut fs.table, call.clone())?;
+            assert!(pending_change(&mut fs.table, &call, &mounts).is_none());
+            handle_internal_call(&mut fs.table, OsFunctionCall::Unlink("/data/new".into()))?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -663,6 +753,103 @@ mod tests {
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.files[0].path, "/data/small");
         assert!(serde_json::to_vec(&result)?.len() < config.max_frame_bytes as usize);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_counts_host_aliases_only_once_before_applying_limits() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        let config = BridgeConfig {
+            mounts: vec![MountConfig {
+                mode: MountKind::ReadWrite,
+                host_path: Some(host.path().to_owned()),
+                ..memory_mount("/")
+            }],
+            max_frame_bytes: 512,
+            max_files: 2,
+            max_file_bytes: 8,
+            max_export_bytes: 4,
+        };
+        let mut fs = build_mount_table(&config.mounts)?;
+        std::fs::write(host.path().join("report"), b"ok")?;
+        std::fs::hard_link(host.path().join("report"), host.path().join("alias"))?;
+        std::fs::write(host.path().join("separate"), b"ok")?;
+        let paths = BTreeSet::from(["/alias".into(), "/report".into(), "/separate".into()]);
+        let result = export_changed_files(&mut fs, &paths, &config)?;
+        assert_eq!(result.omitted, 0);
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[1].path, "/separate");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_omits_denied_lookups_and_reads_without_losing_other_files() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+
+        let host = tempfile::tempdir()?;
+        let config = BridgeConfig {
+            mounts: vec![MountConfig {
+                mode: MountKind::ReadWrite,
+                host_path: Some(host.path().to_owned()),
+                ..memory_mount("/data")
+            }],
+            max_frame_bytes: 512,
+            max_files: 2,
+            max_file_bytes: 1024,
+            max_export_bytes: 1024,
+        };
+        let mut fs = build_mount_table(&config.mounts)?;
+        handle_internal_call(
+            &mut fs.table,
+            OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
+                path: "/data/private".into(),
+                mode: FileMode::Write(false),
+                permissions: 0o200,
+            }),
+        )?;
+        // Privileged runners may bypass Unix file permissions.
+        let read = OsFunctionCall::ReadBytes("/data/private".into());
+        if handle_internal_call(&mut fs.table, read).is_ok() {
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o600)
+            .create(host.path().join("locked"))?;
+        std::fs::write(host.path().join("readable"), b"ok")?;
+        symlink("readable", host.path().join("link"))?;
+        let paths = BTreeSet::from([
+            "/data/link".into(),
+            "/data/locked/child".into(),
+            "/data/private".into(),
+            "/data/readable".into(),
+            "/data/readable/child".into(),
+            "/data".into(),
+        ]);
+
+        let result = export_changed_files(&mut fs, &paths, &config)?;
+        assert_eq!(result.omitted, 2);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].path, "/data/readable");
+        Ok(())
+    }
+
+    #[test]
+    fn capture_skips_replaced_files_but_propagates_unexpected_errors() -> Result<()> {
+        let mut omitted = 0;
+        let mut capture = |kind: io::ErrorKind| {
+            capture_result::<bool>(
+                Err(MountError::Io(kind.into(), "/data/changed".into()).into()),
+                &mut omitted,
+            )
+        };
+        assert_eq!(capture(io::ErrorKind::IsADirectory)?, None);
+        assert_eq!(capture(io::ErrorKind::NotADirectory)?, None);
+        assert_eq!(capture(io::ErrorKind::NotFound)?, None);
+        assert!(capture(io::ErrorKind::Other).is_err());
+        assert_eq!(capture(io::ErrorKind::PermissionDenied)?, None);
+        assert_eq!(omitted, 1);
         Ok(())
     }
 }

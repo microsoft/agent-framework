@@ -38,7 +38,7 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 archive="$work/runtime.whl"
 if [[ -n "${MONTY_RUNTIME_WHEEL:-}" ]]; then
-    cp "$MONTY_RUNTIME_WHEEL" "$archive"
+    cp -- "$MONTY_RUNTIME_WHEEL" "$archive"
 else
     curl --fail --silent --show-error --location --proto '=https' --retry 3 \
         "https://files.pythonhosted.org/packages/$location/pydantic_monty_runtime-$version-py3-none-$platform.whl" \
