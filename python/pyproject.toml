@@ -62,7 +62,7 @@ required-version = "==0.13.7"
 # Security floors for transitive dependencies.
 override-dependencies = [
     "certifi>=2026.10.19",
-    "mcp>=2.2.0,<3",
+    "mcp>=2.4.0,<3",
     "uvicorn[standard]>=0.34.0",
     "python-multipart>=0.0.31",
 ]

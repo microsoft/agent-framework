@@ -34,7 +34,7 @@ dependencies = [
 
 [project.optional-dependencies]
 all = [
-    "mcp>=2.2.0,<3",
+    "mcp>=2.4.0,<3",
     "tenacity>=9.1.4,<10",
     "agent-framework-a2a>=1.0.0b261215,<2",
     "agent-framework-ag-ui>=1.9.0,<2",
