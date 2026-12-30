@@ -6680,6 +6680,149 @@ async def test_argument_validation_union_error_uses_declared_type_reason(
     assert "fixture-value" not in result.result
 
 
+@pytest.mark.parametrize(
+    ("arguments", "expected_reason"),
+    [
+        ({}, "nullable_value is required"),
+        ({"nullable_value": "fixture-not-an-integer"}, "nullable_value must be an integer"),
+    ],
+)
+async def test_argument_validation_nullable_union_reports_missing_and_type_errors(
+    chat_client_base: SupportsChatGetResponse,
+    arguments: dict[str, Any],
+    expected_reason: str,
+) -> None:
+    """Required nullable unions distinguish a missing field from a wrong type."""
+
+    @tool(name="nullable_union_tool", approval_mode="never_require")
+    def nullable_union_tool(nullable_value: int | None) -> str:
+        return str(nullable_value)
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="nullable-union-validation",
+                        name="nullable_union_tool",
+                        arguments=json.dumps(arguments),
+                    )
+                ],
+            )
+        ),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["validate"])],
+        options={"tool_choice": "auto", "tools": [nullable_union_tool]},
+    )
+
+    result = next(
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    )
+    assert result.result is not None
+    assert expected_reason in result.result
+    assert "nullable_value must match one of its declared types" not in result.result
+    assert "fixture-not-an-integer" not in result.result
+
+
+async def test_argument_validation_caps_diagnostic_items(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    """Validation results report a bounded number of missing declared fields."""
+
+    @tool(
+        name="bounded_items_tool",
+        approval_mode="never_require",
+    )
+    def bounded_items_tool(
+        field_0: str,
+        field_1: str,
+        field_2: str,
+        field_3: str,
+        field_4: str,
+        field_5: str,
+        field_6: str,
+    ) -> str:
+        return field_0 + field_1 + field_2 + field_3 + field_4 + field_5 + field_6
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="bounded-items-validation",
+                        name="bounded_items_tool",
+                        arguments="{}",
+                    )
+                ],
+            )
+        ),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["validate"])],
+        options={"tool_choice": "auto", "tools": [bounded_items_tool]},
+    )
+
+    result = next(
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    )
+    assert result.result is not None
+    assert all(f"field_{index} is required" in result.result for index in range(4))
+    assert "field_4 is required" not in result.result
+    assert "additional validation issues" in result.result
+    assert len(result.result) <= 512
+
+
+async def test_argument_validation_caps_diagnostic_names_and_length(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    """Validation output caps schema names and the complete diagnostic length."""
+    field_names = [f"field_{index}_" + ("x" * 80) for index in range(5)]
+    tool_name = "bounded_tool_" + ("x" * 80)
+    parameters = ", ".join(f'{field_name}: Literal["declared"]' for field_name in field_names)
+    namespace: dict[str, Any] = {"Literal": Literal}
+    exec(f"def bounded_length_tool({parameters}):\n    return 'unused'\n", namespace)
+    bounded_length_tool = tool(name=tool_name, approval_mode="never_require")(namespace["bounded_length_tool"])
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="bounded-length-validation",
+                        name=tool_name,
+                        arguments=json.dumps({field_name: "fixture-not-declared" for field_name in field_names}),
+                    )
+                ],
+            )
+        ),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["validate"])],
+        options={"tool_choice": "auto", "tools": [bounded_length_tool]},
+    )
+
+    result = next(
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    )
+    assert result.result is not None
+    assert len(result.result) <= 512
+    assert result.result.endswith("...")
+    assert field_names[0][:61] + "..." in result.result
+    assert field_names[0] not in result.result
+    assert tool_name[:61] + "..." in result.result
+    assert "fixture-not-declared" not in result.result
+
+
 async def test_function_middleware_repairs_raw_arguments_before_validation(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:

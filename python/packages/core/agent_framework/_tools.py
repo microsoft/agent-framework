@@ -579,6 +579,7 @@ class _FunctionArgumentValidationError(TypeError):
         self.safe_message = safe_message or "Argument parsing failed."
 
 
+_VALIDATION_ERROR_PREFIX: Final[str] = "Error: "
 _MAX_VALIDATION_DIAGNOSTIC_LENGTH: Final[int] = 512
 _MAX_VALIDATION_DIAGNOSTIC_ITEMS: Final[int] = 5
 _MAX_VALIDATION_DIAGNOSTIC_NAME_LENGTH: Final[int] = 64
@@ -647,8 +648,9 @@ def _format_safe_validation_diagnostic(
     if not summary:
         summary = "arguments do not match the declared schema"
     message = f"Argument parsing failed for tool {safe_tool_name}: {summary}."
-    if len(message) > _MAX_VALIDATION_DIAGNOSTIC_LENGTH:
-        message = f"{message[: _MAX_VALIDATION_DIAGNOSTIC_LENGTH - 3]}..."
+    message_limit = _MAX_VALIDATION_DIAGNOSTIC_LENGTH - len(_VALIDATION_ERROR_PREFIX)
+    if len(message) > message_limit:
+        message = f"{message[: message_limit - 3]}..."
     return message
 
 
@@ -682,10 +684,10 @@ def _format_pydantic_validation_diagnostic(
         if isinstance(field_name, str) and field_name in declared_fields:
             field_schema = declared_fields[field_name]
             is_union = isinstance(field_schema, Mapping) and ("anyOf" in field_schema or "oneOf" in field_schema)
-            if is_union:
-                field_reason = "must match one of its declared types"
-            elif top_level_error:
+            if top_level_error:
                 field_reason = reason
+            elif is_union:
+                field_reason = "must match one of its declared types"
             else:
                 field_reason = "contains nested arguments that do not meet declared constraints"
             details.append(f"{_bounded_validation_name(field_name)} {field_reason}")
@@ -3037,7 +3039,7 @@ def _function_argument_validation_error_result(
     )
     message = "Error: Argument parsing failed."
     if context is None or _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY not in context.metadata:
-        message = f"Error: {exception.safe_message}"
+        message = f"{_VALIDATION_ERROR_PREFIX}{exception.safe_message}"
     if config.get("include_detailed_errors", False):
         message = "Error: Argument parsing failed."
         message = f"{message} Exception: {exception_message}"
