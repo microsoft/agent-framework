@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Generator
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from openai import AsyncAzureOpenAI
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
@@ -164,6 +164,47 @@ def azure_sdk_client_factory() -> Callable[[str | None], AsyncAzureOpenAI]:
         return AsyncAzureOpenAI(**kwargs)
 
     return create_client
+
+
+@fixture
+def terminal_response_factory() -> Callable[[str, str, str, str | None, str, list[dict[str, Any]] | None], MagicMock]:
+    """Build raw Responses API results for tool-loop tests."""
+
+    def create_response(
+        response_id: str,
+        output_type: str,
+        status: str,
+        incomplete_reason: str | None,
+        call_status: str,
+        azure_content_filters: list[dict[str, Any]] | None,
+    ) -> MagicMock:
+        response = MagicMock()
+        response.id = response_id
+        response.conversation = None
+        response.model = "test-model"
+        response.created_at = 1_700_000_000
+        response.usage = None
+        response.status = status
+        response.incomplete_details = MagicMock(reason=incomplete_reason) if incomplete_reason else None
+        response.metadata = {}
+        if output_type == "function_call":
+            item = MagicMock(
+                type="function_call", call_id="call_1", arguments='{"to": "bob"}', id="fc_1", status=call_status
+            )
+            item.name = "send_email"
+        else:
+            item = MagicMock(
+                type="message",
+                content=[MagicMock(type="output_text", text="Email sent.", annotations=[], logprobs=None)],
+            )
+        response.output = [item]
+        response.parse = MagicMock(return_value=response)
+        response.headers = {}
+        if azure_content_filters is not None:
+            response.model_extra = {"content_filters": azure_content_filters}
+        return response
+
+    return create_response
 
 
 # region Observability fixtures
