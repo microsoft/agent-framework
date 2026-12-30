@@ -6491,6 +6491,36 @@ async def test_schema_argument_validation_does_not_echo_dynamic_keys_or_values(
     assert len(result.result) <= 512
 
 
+async def test_schema_argument_validation_reports_required_without_properties(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    """A required field does not need a property schema to appear in the diagnostic."""
+
+    @tool(schema={"type": "object", "required": ["count"]}, approval_mode="never_require")
+    def required_only_tool(count: int) -> int:
+        return count
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[Content.from_function_call(call_id="required-only", name="required_only_tool", arguments={})],
+            )
+        ),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["validate"])],
+        options={"tool_choice": "auto", "tools": [required_only_tool]},
+    )
+    result = next(
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    )
+    assert result.result is not None
+    assert "count is required" in result.result
+
+
 async def test_schema_argument_validation_uses_fixed_enum_reason(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
@@ -6728,6 +6758,51 @@ async def test_argument_validation_nullable_union_reports_missing_and_type_error
     assert "fixture-not-an-integer" not in result.result
 
 
+@pytest.mark.parametrize(
+    ("arguments", "declared_field"),
+    [
+        ({"numbers": ["fixture-nested-value"] * 8, "mapping": {}}, "numbers"),
+        ({"numbers": [], "mapping": {"fixture-nested-key": "fixture-nested-value"}}, "mapping"),
+    ],
+)
+async def test_argument_validation_deduplicates_nested_errors_without_echoing_input(
+    chat_client_base: SupportsChatGetResponse,
+    arguments: dict[str, Any],
+    declared_field: str,
+) -> None:
+    """Nested errors disclose only the declared field and leave room for a later missing field."""
+
+    @tool(approval_mode="never_require")
+    def nested_tool(numbers: list[int], mapping: dict[int, int], count: int) -> int:
+        return len(numbers) + len(mapping) + count
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(call_id="nested-validation", name="nested_tool", arguments=arguments)
+                ],
+            )
+        ),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["validate"])],
+        options={"tool_choice": "auto", "tools": [nested_tool]},
+    )
+    result = next(
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    )
+    assert result.result is not None
+    assert result.result.count(f"{declared_field} contains nested arguments") == 1
+    assert "count is required" in result.result
+    assert "fixture-nested-key" not in result.result
+    assert "fixture-nested-value" not in result.result
+    assert len(result.result) <= 512
+
+
 async def test_argument_validation_caps_diagnostic_items(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
@@ -6773,9 +6848,9 @@ async def test_argument_validation_caps_diagnostic_items(
         content for message in response.messages for content in message.contents if content.type == "function_result"
     )
     assert result.result is not None
-    assert all(f"field_{index} is required" in result.result for index in range(4))
-    assert "field_4 is required" not in result.result
-    assert "additional validation issues" in result.result
+    assert all(f"field_{index} is required" in result.result for index in range(5))
+    assert "field_5 is required" not in result.result
+    assert "and more validation issues" in result.result
     assert len(result.result) <= 512
 
 

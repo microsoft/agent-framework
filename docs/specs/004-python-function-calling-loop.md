@@ -536,7 +536,9 @@ result. A `MiddlewareFailure` subclass that does not call the base initializer b
   normalized invocation. Built-in security middleware normalizes hidden-value expansions before policy inspection.
   Changing arguments after security middleware has processed them fails closed with `MiddlewareFailure`.
 - Argument-validation failures after middleware return one `Argument parsing failed` result with bounded,
-  tool-named default diagnostics derived only from declared top-level fields and fixed reasons. They do not expose
+  tool-named default diagnostics derived only from declared top-level fields and fixed reasons. Missing fields may
+  be named from `required` alone, and repeated Pydantic diagnostics for the same issue count once toward the item
+  limit. The diagnostics do not expose
   submitted values, dynamic keys, or raw validator messages; `include_detailed_errors=True` retains its explicit
   detailed-error behavior, and security-sensitive argument snapshots remain redacted. Exceptions raised by middleware
   or the tool body retain the separate `Function failed` contract.

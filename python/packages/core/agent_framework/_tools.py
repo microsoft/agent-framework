@@ -663,11 +663,17 @@ def _format_pydantic_validation_diagnostic(
     """Summarize Pydantic errors without rendering caller-controlled locations or messages."""
     properties = schema.get("properties")
     declared_fields: Mapping[str, Any] = cast(Mapping[str, Any], properties) if isinstance(properties, Mapping) else {}
-    details: list[str] = []
-    error_limit = (
-        _MAX_VALIDATION_DIAGNOSTIC_ITEMS - 1 if len(errors) > _MAX_VALIDATION_DIAGNOSTIC_ITEMS else len(errors)
+    return _format_safe_validation_diagnostic(
+        tool_name=tool_name, details=_iter_safe_pydantic_diagnostics(declared_fields, errors)
     )
-    for error in errors[:error_limit]:
+
+
+def _iter_safe_pydantic_diagnostics(
+    declared_fields: Mapping[str, Any],
+    errors: Iterable[Mapping[str, Any]],
+) -> Iterable[str]:
+    """Yield safe summaries so the output cap counts distinct issues, not raw errors."""
+    for error in errors:
         location: Any = error.get("loc")
         field_name: str | None = None
         top_level_error = False
@@ -690,16 +696,13 @@ def _format_pydantic_validation_diagnostic(
                 field_reason = "must match one of its declared types"
             else:
                 field_reason = "contains nested arguments that do not meet declared constraints"
-            details.append(f"{_bounded_validation_name(field_name)} {field_reason}")
+            yield f"{_bounded_validation_name(field_name)} {field_reason}"
         elif error_type == "extra_forbidden":
-            details.append("unexpected arguments are not allowed")
+            yield "unexpected arguments are not allowed"
         elif error_type == "missing":
-            details.append("required arguments are missing")
+            yield "required arguments are missing"
         else:
-            details.append("arguments do not match the declared schema")
-    if len(errors) > _MAX_VALIDATION_DIAGNOSTIC_ITEMS:
-        details.append("additional validation issues")
-    return _format_safe_validation_diagnostic(tool_name=tool_name, details=details)
+            yield "arguments do not match the declared schema"
 
 
 def _format_schema_validation_diagnostic(
@@ -714,7 +717,8 @@ def _format_schema_validation_diagnostic(
     declared_fields: Mapping[str, Any] = cast(Mapping[str, Any], properties) if isinstance(properties, Mapping) else {}
     details: Iterable[str]
     if reason == "missing":
-        details = (f"{_bounded_validation_name(field)} is required" for field in fields if field in declared_fields)
+        # The validator supplies missing names from `required`, which need not appear in `properties`.
+        details = (f"{_bounded_validation_name(field)} is required" for field in fields)
     elif reason == "unexpected":
         details = ["unexpected arguments are not allowed"]
         declared_names = sorted(field for field in declared_fields if isinstance(field, str))
