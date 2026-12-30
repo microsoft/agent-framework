@@ -6639,6 +6639,47 @@ async def test_argument_validation_error_does_not_echo_custom_validator_message(
     assert submitted_value not in result.result
 
 
+async def test_argument_validation_union_error_uses_declared_type_reason(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    """Top-level union errors report the declared alternatives without echoing input."""
+
+    @tool(name="union_tool", approval_mode="never_require")
+    def union_tool(value: int | str) -> str:
+        return str(value)
+
+    dynamic_key = "fixture-dynamic-key"
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="union-validation",
+                        name="union_tool",
+                        arguments=json.dumps({"value": {dynamic_key: "fixture-value"}}),
+                    )
+                ],
+            )
+        ),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["validate"])],
+        options={"tool_choice": "auto", "tools": [union_tool]},
+    )
+
+    result = next(
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    )
+    assert result.result is not None
+    assert "union_tool" in result.result
+    assert "value must match one of its declared types" in result.result
+    assert dynamic_key not in result.result
+    assert "fixture-value" not in result.result
+
+
 async def test_function_middleware_repairs_raw_arguments_before_validation(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:

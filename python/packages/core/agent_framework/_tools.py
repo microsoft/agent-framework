@@ -680,9 +680,14 @@ def _format_pydantic_validation_diagnostic(
             "does not satisfy the declared constraints",
         )
         if isinstance(field_name, str) and field_name in declared_fields:
-            field_reason = (
-                reason if top_level_error else "contains nested arguments that do not meet declared constraints"
-            )
+            field_schema = declared_fields[field_name]
+            is_union = isinstance(field_schema, Mapping) and ("anyOf" in field_schema or "oneOf" in field_schema)
+            if is_union:
+                field_reason = "must match one of its declared types"
+            elif top_level_error:
+                field_reason = reason
+            else:
+                field_reason = "contains nested arguments that do not meet declared constraints"
             details.append(f"{_bounded_validation_name(field_name)} {field_reason}")
         elif error_type == "extra_forbidden":
             details.append("unexpected arguments are not allowed")
