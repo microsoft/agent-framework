@@ -360,7 +360,6 @@ ALLOWED_AST_NODES: set[type[ast.AST]] = {
     ast.MatchSingleton,
     ast.MatchSequence,
     ast.MatchMapping,
-    ast.MatchClass,
     ast.MatchStar,
     ast.MatchAs,
     ast.MatchOr,
