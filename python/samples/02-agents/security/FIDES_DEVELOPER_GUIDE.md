@@ -399,6 +399,42 @@ agent = Agent(
 )
 ```
 
+### Delegated Agents
+
+When an agent with `SecureAgentConfig` runs inside a FIDES-tracked tool call
+of another agent, for example through `Agent.as_tool()`, FIDES links the two
+security contexts:
+
+- The delegated agent starts with the label of the invocation that called it.
+  If the calling context is UNTRUSTED or PRIVATE, the delegated agent's own
+  tools are checked against that label. A later delegated agent in the same
+  tool call also inherits the labels of the agents that ran before it.
+- The result of the delegating tool combines the delegated agent's final
+  context label. Integrity and confidentiality that the delegated agent picked
+  up cannot be lost on the way back.
+
+When `propagate_session=True` and both agents use the same `source_id`, they
+already share one FIDES scope, so no extra linking is applied. In that case the
+delegated agent is checked against the shared context label only, not against
+labels of the delegating call's arguments. Removing the delegating tool from
+`allow_untrusted_tools` does not change this, because `accepts_untrusted`,
+approvals, and confidentiality checks are separate. Give the agents distinct
+`source_id` values whenever the delegated agent must enforce restrictions that
+only the delegating arguments carry.
+
+Linking depends on when the delegated run starts:
+
+- A run that starts while the delegating tool call is still open, including a
+  background run, inherits that invocation's label.
+- A result that a later tool call retrieves, for example a background agent's
+  output, does not automatically carry the delegated agent's final label.
+  Declare `confidentiality` and `source_integrity` on that retrieving tool's
+  `additional_properties`.
+
+Delegated agents that use the label tracking middleware without
+`SecureAgentConfig` are not linked; declare the same properties on the
+delegating tool when that path must carry labels.
+
 ### 3. Per-Item Embedded Labels
 
 For tools that return mixed-trust data (e.g., emails from both internal and external sources), you can embed security labels on individual items using `additional_properties.security_label`:
