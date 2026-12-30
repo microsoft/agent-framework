@@ -20,6 +20,7 @@ from agent_framework import (
     SupportsAgentRun,
 )
 from agent_framework._telemetry import mark_feature_used
+from agent_framework.observability import OBSERVABILITY_SETTINGS
 from typing_extensions import override
 
 from ._feature_usage import FeatureIndex
@@ -236,10 +237,17 @@ class A2AExecutor(AgentExecutor):
         except CancelledError:
             await updater.update_status(state=TaskState.TASK_STATE_CANCELED)
         except Exception as e:
-            logger.exception("A2AExecutor encountered an error during execution.", exc_info=e)
+            logger.error(
+                "A2AExecutor encountered an error during execution (task_id=%s, error_type=%s).",
+                task.id,
+                type(e).__name__,
+                exc_info=e if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED else None,
+            )
             await updater.update_status(
                 state=TaskState.TASK_STATE_FAILED,
-                message=updater.new_agent_message([Part(text=str(e))]),
+                # Do not use str(e) here: it can expose sensitive internal details to remote callers.
+                # Exception details are logged server-side only when sensitive data logging is enabled.
+                message=updater.new_agent_message([Part(text="Agent execution failed.")]),
             )
 
     def _build_run_kwargs(self, context: RequestContext) -> dict[str, Any]:
