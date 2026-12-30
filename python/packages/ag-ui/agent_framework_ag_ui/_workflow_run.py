@@ -1382,7 +1382,7 @@ async def run_workflow_stream(
         events.extend(_drain_open_tool_calls())
         return events
 
-    pending_request_events: list[WorkflowEvent] = []
+    request_batch: list[WorkflowEvent] = []
 
     def _publish_request_events(request_events: list[WorkflowEvent]) -> list[BaseEvent]:
         """Publish a validated request_info batch and clear it."""
@@ -1451,7 +1451,7 @@ async def run_workflow_stream(
         async for event in _iterate_with_context(event_stream, telemetry_context):
             event_type = getattr(event, "type", None)
             if event_type not in {"request_info", "status"}:
-                for request_event in _publish_request_events(pending_request_events):
+                for request_event in _publish_request_events(request_batch):
                     yield request_event
 
             if event_type == "started":
@@ -1483,7 +1483,7 @@ async def run_workflow_stream(
                 else:
                     state_value = str(getattr(state, "value", state))
                 if state_value in _TERMINAL_STATES and not terminal_emitted:
-                    for request_event in _publish_request_events(pending_request_events):
+                    for request_event in _publish_request_events(request_batch):
                         yield request_event
                     # Close any open reasoning block and assistant text message before the
                     # terminal event so RUN_FINISHED is always the last emitted event.
@@ -1564,7 +1564,7 @@ async def run_workflow_stream(
                     await close_rejected_stream(event_stream)
                     return
                 # Executors emit one request_info per request in a batch; publish none until the batch is validated.
-                pending_request_events.append(event)
+                request_batch.append(event)
                 continue
 
             if event_type in {"output", "intermediate", "data"}:
@@ -1625,7 +1625,7 @@ async def run_workflow_stream(
             # Fall back to custom events for diagnostics, orchestration events, and custom workflow events.
             yield CustomEvent(name=_event_name(event), value=_custom_event_value(event))
 
-        for request_event in _publish_request_events(pending_request_events):
+        for request_event in _publish_request_events(request_batch):
             yield request_event
 
     except Exception as exc:
