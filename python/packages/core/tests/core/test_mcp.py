@@ -7957,12 +7957,12 @@ def test_extensions_reject_duplicate_extensions() -> None:
 
 def test_extensions_reject_unsupported_extension() -> None:
     with pytest.raises(ValueError, match="Unsupported MCP extensions"):
-        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=["tasks"])  # type: ignore[list-item]
+        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=["tasks"])  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]
 
 
 def test_extensions_reject_bare_string() -> None:
     with pytest.raises(TypeError, match="sequence of extension names"):
-        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions="skills")  # type: ignore[arg-type]
+        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions="skills")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
 
 def test_skills_extension_emits_experimental_warning() -> None:
