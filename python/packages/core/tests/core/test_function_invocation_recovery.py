@@ -2144,6 +2144,7 @@ async def test_session_occurrence_assignment_preserves_a_provider_call_result_pa
         ]
         response = await response_stream.get_final_response()
     else:
+        live_pairs = []
         response = await agent.run("Show me the status", session=session)
     contents = [content for message in response.messages for content in message.contents]
     (paired_call,) = (content for content in contents if content.type == "function_call")
