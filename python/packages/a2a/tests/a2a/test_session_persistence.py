@@ -17,10 +17,13 @@ from a2a.types import (
     Part,
     Role,
     SendMessageRequest,
+    Task,
+    TaskState,
 )
 from a2a.types import Message as A2AMessage
 from agent_framework import (
     Agent,
+    AgentSession,
     BaseChatClient,
     ChatOptions,
     ChatResponse,
@@ -34,6 +37,18 @@ from agent_framework import (
 from pytest import mark, raises
 
 from agent_framework_a2a import A2AExecutor
+
+
+class RecordingSessionStore(SessionStore):
+    """Track writes while retaining the real in-memory snapshot behavior."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.write_ids: list[str] = []
+
+    async def set(self, session_id: str, session: AgentSession) -> None:
+        self.write_ids.append(session_id)
+        await super().set(session_id, session)
 
 
 class RecordingChatClient(BaseChatClient[ChatOptions[Any]]):
@@ -124,20 +139,21 @@ def _request_handler(executor: A2AExecutor) -> DefaultRequestHandler:
 async def _send(
     handler: DefaultRequestHandler,
     *,
-    principal: str,
+    principal: str | None,
     context_id: str,
     message_id: str,
     text: str,
-) -> None:
+) -> Task | A2AMessage:
     message = A2AMessage(
         message_id=message_id,
         context_id=context_id,
         role=Role.ROLE_USER,
         parts=[Part(text=text)],
     )
-    await handler.on_message_send(
+    call_state = {} if principal is None else {"principal": principal}
+    return await handler.on_message_send(
         SendMessageRequest(message=message),
-        ServerCallContext(state={"principal": principal}),
+        ServerCallContext(state=call_state),
     )
 
 
@@ -269,6 +285,33 @@ async def test_opt_in_new_context_starts_a_fresh_conversation() -> None:
     )
 
     assert client.calls[1] == [("user", "new conversation")]
+
+
+async def test_missing_trusted_principal_fails_closed_without_storing_a_session() -> None:
+    """A missing authenticated caller identity fails the request before agent or store work."""
+    client = RecordingChatClient()
+    session_store = RecordingSessionStore()
+    agent = Agent(client=client, name="session-test", context_providers=[InMemoryHistoryProvider()])
+    handler = _request_handler(
+        A2AExecutor(
+            agent,
+            session_store=session_store,
+            session_id_resolver=_session_id_resolver,
+        )
+    )
+
+    result = await _send(
+        handler,
+        principal=None,
+        context_id="conversation-1",
+        message_id="message-1",
+        text="must not run without an authenticated principal",
+    )
+
+    assert isinstance(result, Task)
+    assert result.status.state == TaskState.TASK_STATE_FAILED
+    assert client.calls == []
+    assert session_store.write_ids == []
 
 
 @mark.parametrize("cancel", [False, True], ids=["failure", "cancellation"])

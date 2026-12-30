@@ -69,8 +69,8 @@ class A2AExecutor(AgentExecutor):
 
     The A2AExecutor bridges AI agents built with the agent_framework library and the A2A protocol,
     enabling structured agent execution with event-driven communication. It handles execution
-    contexts, delegates history management to the agent's session, and converts agent
-    responses into A2A protocol events.
+    contexts, creates or restores agent sessions, and delegates history management to the
+    agent's session and context providers. It converts agent responses into A2A protocol events.
 
     The executor supports executing an Agent or WorkflowAgent. It provides comprehensive
     error handling with task status updates and supports various content types including text,
@@ -81,9 +81,9 @@ class A2AExecutor(AgentExecutor):
     ``session_id_resolver`` that derives an opaque key from trusted server-side caller identity
     and the A2A context ID. The resolver is required with persistence; the executor never uses
     the caller-controlled context ID as an unscoped store key. Turns sharing a resolved key are
-    serialized across executor instances that share the same store in this process and event
-    loop. Deployments sharing a store across processes or event loops must provide their own
-    turn coordination.
+    serialized across executor instances that share the same ``SessionStore`` object in this
+    process and event loop. Deployments sharing a store across processes or event loops must
+    provide their own turn coordination.
 
     Example:
         .. code-block:: python
@@ -180,7 +180,9 @@ class A2AExecutor(AgentExecutor):
             session_id_resolver: Required with ``session_store``. Resolves an opaque storage key
                 from the trusted A2A server call context and the client-provided conversation ID.
                 It must include the authenticated caller scope (or a deliberately isolated
-                anonymous scope); A2A context IDs alone do not establish ownership.
+                anonymous scope); A2A context IDs alone do not establish ownership. Resolver
+                failures fail the A2A task; reject unauthorized calls in host middleware when
+                an HTTP authorization response is required.
 
         Framework-owned names (for example ``stream``, ``messages``, ``options`` and ``session``) and
         names starting with an underscore are rejected in both allowlists.
