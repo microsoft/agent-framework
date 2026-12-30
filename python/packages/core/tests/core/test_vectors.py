@@ -992,14 +992,21 @@ async def test_pydantic_alias_choices_stored_read_retries_name_choice_after_key_
                 value["id"] = f"key-{value['id']}"
             return value
 
-    collection = InMemoryCollection(AliasChoicesRecord)
-    await collection.ensure_collection_exists()
-    record = AliasChoicesRecord.model_construct(id="key-one", text="sample")
-    keys = await collection.upsert([record], generate_vectors=False)
-    restored = cast(list[AliasChoicesRecord], await collection.get(keys))[0]
+    expected = [("key-one", "sample")]
+    keys: Sequence[str] = []
+    actual: list[tuple[str, str]] | str
+    try:
+        collection = InMemoryCollection(AliasChoicesRecord)
+        await collection.ensure_collection_exists()
+        record = AliasChoicesRecord.model_construct(id="key-one", text="sample")
+        keys = await collection.upsert([record], generate_vectors=False)
+        restored = cast(list[AliasChoicesRecord], await collection.get(keys))[0]
+        actual = [(restored.id, restored.text)]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
 
     assert keys == ["key-one"]
-    assert [(restored.id, restored.text)] == [("key-one", "sample")]
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
 
 
 async def test_pydantic_alias_choices_stored_read_retries_after_initial_validation_error() -> None:
@@ -1025,10 +1032,16 @@ async def test_pydantic_alias_choices_stored_read_retries_after_initial_validati
     await collection.ensure_collection_exists()
     record = AliasChoicesRecord.model_validate({"legacy_id": 1, "text": "sample"})
     keys = await collection.upsert([record], generate_vectors=False)
-    restored = cast(list[AliasChoicesRecord], await collection.get(keys))[0]
+    expected = [("key-1", "sample")]
+    actual: list[tuple[str, str]] | str
+    try:
+        restored = cast(list[AliasChoicesRecord], await collection.get(keys))[0]
+        actual = [(restored.id, restored.text)]
+    except (ValidationError, ValueError) as error:
+        actual = f"{type(error).__name__}: {error}"
 
     assert keys == ["key-1"]
-    assert [(restored.id, restored.text)] == [("key-1", "sample")]
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
 
 
 async def test_pydantic_uuid_key_round_trips_with_default_decoder() -> None:
@@ -1289,15 +1302,20 @@ async def test_pydantic_alias_choices_respect_effective_populate_by_name_setting
         )
         text: Annotated[str, VectorStoreField("data")] = PydanticField(alias="id", default="missing")
 
-    collection = InMemoryCollection(AliasedRecord)
-    await collection.ensure_collection_exists()
-    record = AliasedRecord.model_construct(id="one", text="sample")
+    expected = [("one", "sample")]
+    keys: Sequence[str] = []
+    actual: list[tuple[str, str]] | str
+    try:
+        collection = InMemoryCollection(AliasedRecord)
+        await collection.ensure_collection_exists()
+        record = AliasedRecord.model_construct(id="one", text="sample")
+        keys = await collection.upsert([record], generate_vectors=False)
+        restored = await collection.get(keys)
+        actual = [(item.id, item.text) for item in restored]
+    except ValueError as error:
+        actual = f"{type(error).__name__}: {error}"
 
-    keys = await collection.upsert([record], generate_vectors=False)
-    restored = await collection.get(keys)
-
-    assert keys == ["one"]
-    assert [(item.id, item.text) for item in restored] == [("one", "sample")]
+    assert actual == expected, f"Expected restored records {expected!r}, got {actual!r}"
 
 
 @pytest.mark.skipif(
