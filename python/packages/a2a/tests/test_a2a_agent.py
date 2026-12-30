@@ -1537,7 +1537,6 @@ async def test_terminal_task_status_message_is_not_repeated_after_working_snapsh
         updates.append(update)
 
     assert [update.text for update in updates if update.text] == ["Still processing"]
-    assert updates[0].message_id == "status-progress"
     assert _get_operation_state(updates[-1]) == "terminal"
 
 

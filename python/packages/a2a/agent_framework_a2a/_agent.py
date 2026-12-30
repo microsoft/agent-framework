@@ -753,10 +753,13 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                     task.status.HasField("message")
                     and task.status.message.message_id
                     and any(update.contents for update in updates)
-                    and any(
-                        update.message_id == task.status.message.message_id
-                        or update.message_id == f"message:{task.status.message.message_id}"
-                        for update in updates
+                    and (
+                        (emit_intermediate and task.status.state in IN_PROGRESS_TASK_STATES)
+                        or any(
+                            update.message_id == task.status.message.message_id
+                            or update.message_id == f"message:{task.status.message.message_id}"
+                            for update in updates
+                        )
                     )
                 ):
                     # Remember only status messages that contributed content. Artifact IDs
@@ -979,6 +982,19 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             status_message_was_emitted = bool(
                 status_message_id and emitted_message_ids and status_message_id in emitted_message_ids
             )
+
+            def get_task_message_id(message: Message) -> str | None:
+                raw_message = message.raw_representation
+                if isinstance(raw_message, Artifact):
+                    return raw_message.artifact_id
+                if (
+                    isinstance(raw_message, A2AMessage)
+                    and status_message_id
+                    and raw_message.message_id == status_message_id
+                ):
+                    return f"message:{status_message_id}" if status_message_id in artifact_ids else status_message_id
+                return None
+
             if task.artifacts and streamed_artifact_ids:
                 task_messages = [
                     message
@@ -991,16 +1007,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                         contents=message.contents,
                         role=message.role,
                         response_id=task.id,
-                        message_id=(
-                            message.raw_representation.artifact_id
-                            if isinstance(message.raw_representation, Artifact)
-                            else (
-                                f"message:{message.raw_representation.message_id}"
-                                if isinstance(message.raw_representation, A2AMessage)
-                                and message.raw_representation.message_id in artifact_ids
-                                else getattr(message.raw_representation, "message_id", None)
-                            )
-                        ),
+                        message_id=get_task_message_id(message),
                         additional_properties=_a2a_metadata_properties({
                             **message.additional_properties,
                             **(terminal_metadata or {}),
@@ -1082,7 +1089,6 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                             contents=contents,
                             role="assistant" if status.message.role == A2ARole.ROLE_AGENT else "user",
                             response_id=task.id,
-                            message_id=status.message.message_id or None,
                             additional_properties=_a2a_metadata_properties(task_metadata),
                             raw_representation=task,
                         ),
@@ -1093,7 +1099,6 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                         contents=contents,
                         role="assistant" if status.message.role == A2ARole.ROLE_AGENT else "user",
                         response_id=task.id,
-                        message_id=status.message.message_id or None,
                         additional_properties=_a2a_metadata_properties(task_metadata),
                         raw_representation=task,
                     )
