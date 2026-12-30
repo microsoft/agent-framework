@@ -517,8 +517,11 @@ async def test_inbound_url_attachment_policy(
     agent = Agent(client=scripted, name="agent")
     card = _card()
     card.default_input_modes[:] = ["text/plain", "image/png"]
-    settings = {} if schemes is None else {"allowed_uri_schemes": schemes}
-    host = A2AHostServer(agent, agent_card=card, agent_server_kwargs={"configure_observability": None}, **settings)
+    server_kwargs = {"configure_observability": None}
+    if schemes is None:
+        host = A2AHostServer(agent, agent_card=card, agent_server_kwargs=server_kwargs)
+    else:
+        host = A2AHostServer(agent, agent_card=card, agent_server_kwargs=server_kwargs, allowed_uri_schemes=schemes)
 
     async with _client(host) as client:
         body = await _send(client, _message(part))

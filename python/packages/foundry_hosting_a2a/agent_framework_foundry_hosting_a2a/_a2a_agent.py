@@ -242,8 +242,8 @@ def _validate_input_attachments(parts: Iterable[Part], allowed_uri_schemes: froz
             continue
         try:
             embedded_media_type = _parse_data_uri(part.url).media_type
-        except ContentError:
-            raise ValueError("An A2A data URI has invalid metadata.") from None
+        except ContentError as exc:
+            raise ValueError("An A2A data URI has invalid metadata.") from exc
         if part.media_type and part.media_type.partition(";")[0].strip().lower() != embedded_media_type.lower():
             raise ValueError("An A2A data URI media type does not match the declared media type.")
 
