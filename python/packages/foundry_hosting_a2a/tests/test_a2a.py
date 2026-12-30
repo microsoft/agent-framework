@@ -409,13 +409,21 @@ async def test_consent_request_marks_the_task_auth_required_and_resumes_with_tas
 
     async with _client(_host(ConsentAgent())) as client:
         task = (await _send(client, _message({"text": "search"})))["result"]["task"]
-        follow_up = _message({"text": "search"}, message_id="m2")
+        invalid = _message({"url": "urn:example:attachment", "mediaType": "text/plain"}, task=task, message_id="m2")
+        rejected = (await _send(client, invalid))["result"]["task"]
+        follow_up = _message({"text": "search"}, message_id="m3")
         follow_up["taskId"] = task["id"]
         resumed = (await _send(client, follow_up))["result"]["task"]
 
     assert _state(task) == "TASK_STATE_AUTH_REQUIRED"
+    assert _state(rejected) == "TASK_STATE_AUTH_REQUIRED"
+    assert rejected["id"] == task["id"]
     consent = [part["data"] for part in _status_parts(task) if "data" in part]
     assert consent == [{"type": "oauth_consent_request", "consent_link": CONSENT_LINK, "server_label": "learn"}]
+    assert _status_parts(rejected) == [
+        {"text": "An A2A attachment URI is invalid or uses a disallowed scheme."},
+        {"data": consent[0]},
+    ]
     assert _state(resumed) == "TASK_STATE_COMPLETED"
     assert resumed["contextId"] == task["contextId"]
 
@@ -486,6 +494,43 @@ async def test_input_outside_the_card_modes_is_rejected() -> None:
         body = await _send(client, _message({"raw": "AAEC", "mediaType": "image/png"}))
 
     assert "not included in the advertised modes" in body["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("part", "schemes", "expected_error"),
+    [
+        ({"url": "https://example.com/note.txt", "mediaType": "text/plain"}, None, None),
+        ({"url": "data:,hello"}, None, None),
+        ({"url": "data:text/plain,hello", "mediaType": "TEXT/PLAIN"}, None, None),
+        ({"url": "data:text/plain,hello", "mediaType": "image/png"}, None, "does not match"),
+        ({"url": "data:text/csv,a,b"}, None, "not included in the advertised modes"),
+        ({"url": "data:text/plain"}, None, "invalid metadata"),
+        ({"url": "urn:example:note", "mediaType": "text/plain"}, None, "disallowed scheme"),
+        ({"url": "urn:example:note", "mediaType": "text/plain"}, {"URN"}, None),
+        ({"url": "https://example.com/note.txt", "mediaType": "text/plain"}, set(), "disallowed scheme"),
+    ],
+)
+async def test_inbound_url_attachment_policy(
+    part: dict[str, str], schemes: set[str] | None, expected_error: str | None
+) -> None:
+    scripted = ScriptedToolClient([[Content.from_text("ok")]])
+    agent = Agent(client=scripted, name="agent")
+    card = _card()
+    card.default_input_modes[:] = ["text/plain", "image/png"]
+    settings = {} if schemes is None else {"allowed_uri_schemes": schemes}
+    host = A2AHostServer(agent, agent_card=card, agent_server_kwargs={"configure_observability": None}, **settings)
+
+    async with _client(host) as client:
+        body = await _send(client, _message(part))
+
+    if expected_error is not None:
+        assert expected_error in body["error"]["message"]
+        assert scripted.calls == []
+    else:
+        assert _state(body["result"]["task"]) == "TASK_STATE_COMPLETED"
+        attachment = scripted.calls[0][0].contents[0]
+        assert attachment.uri == part["url"]
+        assert attachment.media_type == part.get("mediaType", "text/plain")
 
 
 async def test_hosted_request_without_platform_identity_is_rejected() -> None:

@@ -62,6 +62,11 @@ the same logical agent. Routing among multiple logical agents is not supported, 
 factory returns a different agent. If an application does this, it must provide session storage that isolates each
 agent.
 
+Inbound URL attachments allow `https` and `data` by default. Set `allowed_uri_schemes` to replace this allowlist,
+or pass an empty collection to reject all URL attachments. Enable `file` only for callers who are authorized to
+access local files. For data URIs, a declared media type must match the embedded media type before the host
+checks the card's input modes. This policy does not validate remote destinations or attachment bytes.
+
 ### Approvals
 
 When a tool needs approval, the task ends in `input-required`. A text part explains the reply contract, and one data

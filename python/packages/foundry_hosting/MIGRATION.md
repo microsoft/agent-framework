@@ -558,7 +558,8 @@ Native workflows continue from the exact scoped checkpoint, not a workflow name'
 Reply to the complete pending batch together; incomplete, duplicate, stale, forged, or cross-scope replies must
 not dispatch handlers. Responses parsers use `get_workflow_responses()` for those validated replies; the
 message-conversion helper is for start inputs, not checkpoint selection or approval decoding.
-`get_workflow_responses()` applies the same default URI allowlist to typed attachment replies. If an
+`get_workflow_responses()` applies the same default URI allowlist to URI fields on typed `Content` replies,
+regardless of content type. Opaque `file_id` fields are not URIs and are not filtered. If an
 existing reply uses another scheme, update the caller or pass `allowed_uri_schemes` explicitly. A disallowed
 attachment fails validation before the host claims the checkpoint or runs a response handler. This filtering
 does not apply to ordinary application dictionaries or to Invocations requests.

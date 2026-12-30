@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from typing import Any, Final, Literal, cast
 
@@ -29,6 +29,8 @@ from agent_framework import (
     SupportsAgentRun,
     normalize_messages,
 )
+from agent_framework._types import _parse_data_uri  # pyright: ignore[reportPrivateUsage]
+from agent_framework.exceptions import ContentError
 from agent_framework_foundry_hosting._agents_shared import (
     AgentSessionStoreProvider,
     AgentSource,
@@ -47,10 +49,13 @@ from agent_framework_foundry_hosting._consent import (
     normalize_allowed_oauth_consent_origins,
 )
 from agent_framework_foundry_hosting._shared import (
+    DEFAULT_ALLOWED_URI_SCHEMES,
     FoundryRequestScope,
     InvalidHostedRequest,
     StoreProvider,
+    _is_allowed_attachment_uri,  # pyright: ignore[reportPrivateUsage]
     _RunningTurns,  # pyright: ignore[reportPrivateUsage]
+    _validate_uri_scheme_filter,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_framework_hosting_a2a import a2a_from_run, a2a_to_run
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext, get_request_context
@@ -72,6 +77,7 @@ from ._a2a_shared import (
 
 # The default provider shares the `agent_sessions` store with the other Foundry agent hosts.
 _DEFAULT_STORE_KEY_PREFIX: Final[str] = "a2a/"
+_DEFAULT_A2A_URI_SCHEMES: Final[frozenset[str]] = DEFAULT_ALLOWED_URI_SCHEMES - {"file"}
 # Private session state: the task that issued the pending approval batch, which only that task may answer.
 _APPROVAL_TASK_KEY: Final[str] = "_foundry_a2a_approval_task"
 _ARTIFACT_FLUSH_INTERVAL_SECONDS: Final[float] = 0.25
@@ -226,6 +232,22 @@ def _approval_replies(message: A2AMessage) -> list[Content]:
     ]
 
 
+def _validate_input_attachments(parts: Iterable[Part], allowed_uri_schemes: frozenset[str]) -> None:
+    for part in parts:
+        if part.WhichOneof("content") != "url":
+            continue
+        if not _is_allowed_attachment_uri(part.url, allowed_uri_schemes):
+            raise ValueError("An A2A attachment URI is invalid or uses a disallowed scheme.")
+        if not part.url.startswith("data:"):
+            continue
+        try:
+            embedded_media_type = _parse_data_uri(part.url).media_type
+        except ContentError:
+            raise ValueError("An A2A data URI has invalid metadata.") from None
+        if part.media_type and part.media_type.partition(";")[0].strip().lower() != embedded_media_type.lower():
+            raise ValueError("An A2A data URI media type does not match the declared media type.")
+
+
 class _AgentExecutor(AgentExecutor):
     """Run one Agent Framework agent turn for each A2A request."""
 
@@ -237,6 +259,7 @@ class _AgentExecutor(AgentExecutor):
         session_store_provider: StoreProvider[SessionStore],
         prefix_keys: bool,
         allowed_oauth_consent_origins: frozenset[str] | None,
+        allowed_uri_schemes: frozenset[str],
         running: _RunningExecutions,
         config: Callable[[], AgentConfig],
     ) -> None:
@@ -247,6 +270,7 @@ class _AgentExecutor(AgentExecutor):
         self._session_store_provider = session_store_provider
         self._prefix_keys = prefix_keys
         self._allowed_oauth_consent_origins = allowed_oauth_consent_origins
+        self._allowed_uri_schemes = allowed_uri_schemes
         self._running = running
         self._config = config
         self._turns = _RunningTurns()
@@ -285,6 +309,7 @@ class _AgentExecutor(AgentExecutor):
         run_messages: list[Message] | None = None
         if current is None or current.status.state != TaskState.TASK_STATE_INPUT_REQUIRED:
             try:
+                _validate_input_attachments(message.parts, self._allowed_uri_schemes)
                 run_messages = normalize_messages(a2a_to_run(message, input_modes=self._input_modes)["messages"])
             except ValueError as exc:
                 if interrupted and current is not None:
@@ -517,6 +542,7 @@ class A2AHostServer(_FoundryA2AHost):
         task_store: TaskStore | None = None,
         interrupted_task_timeout_seconds: float | None = None,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
+        allowed_uri_schemes: Collection[str] = _DEFAULT_A2A_URI_SCHEMES,
         shutdown_grace_period_seconds: int | None = None,
         on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
@@ -555,6 +581,9 @@ class A2AHostServer(_FoundryA2AHost):
                 ``None`` keeps it until shutdown.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links sent to the caller.
                 Omission allows only ``DEFAULT_OAUTH_CONSENT_ORIGINS``; an empty sequence rejects all origins.
+            allowed_uri_schemes: Schemes permitted in inbound A2A URL attachments. Defaults to ``https`` and
+                ``data``. An empty collection rejects all URL attachments. Only enable ``file`` for trusted
+                callers with access to local files.
             shutdown_grace_period_seconds: Positive shutdown wait in seconds, passed to AgentServer as
                 ``graceful_shutdown_timeout``. Running turns may use most of it to finish before the SDK closes.
             on_shutdown: Optional sync or async callable run during graceful shutdown, before hosting closes its
@@ -564,12 +593,13 @@ class A2AHostServer(_FoundryA2AHost):
 
         Raises:
             TypeError: If the agent source, agent card, shutdown hook, or a setting type is invalid.
-            ValueError: If the agent card enables unsupported features, a consent origin is invalid, or a
-                timeout is not positive.
+            ValueError: If the agent card enables unsupported features, a consent origin or URI scheme is
+                invalid, or a timeout is not positive.
         """
         validate_agent_source(agent)
         validate_agent_card(agent_card)
         allowed_origins = normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
+        allowed_schemes = _validate_uri_scheme_filter(allowed_uri_schemes)
         provider = AgentSessionStoreProvider() if agent_session_store_provider is None else agent_session_store_provider
         self._owned_agent_session_store_provider = provider if agent_session_store_provider is None else None
         running = _RunningExecutions()
@@ -579,6 +609,7 @@ class A2AHostServer(_FoundryA2AHost):
             session_store_provider=provider,
             prefix_keys=agent_session_store_provider is None,
             allowed_oauth_consent_origins=allowed_origins,
+            allowed_uri_schemes=allowed_schemes,
             running=running,
             config=lambda: self.config,
         )
