@@ -2,6 +2,7 @@
 
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Moq;
@@ -136,5 +137,100 @@ public sealed class ApprovalPropagationTests
         // Assert
         Assert.IsType<ApprovalRequiredAIFunction>(Assert.Single(context!.Tools!));
         Assert.NotNull(standalone.GetService<ApprovalRequiredAIFunction>());
+    }
+
+    [Fact]
+    public async Task UngatedFunctionsRejectStricterApprovalBeforeGuestExecutionAsync()
+    {
+        // Arrange
+        var tool = new ConfigurableTool(AIFunctionFactory.Create(() => 42, name: "answer"));
+        var options = new MontyCodeActProviderOptions { Tools = [tool] };
+        var standalone = new MontyExecuteCodeFunction(options);
+        using var provider = new MontyCodeActProvider(options);
+        var context = await provider.InvokingAsync(NewInvokingContext());
+        var provided = Assert.IsType<MontyExecuteCodeFunction>(Assert.Single(context!.Tools!));
+        var arguments = new AIFunctionArguments { ["code"] = "1 + 2" };
+
+        // Act
+        tool.RequiresApproval = true;
+        var refreshed = await provider.InvokingAsync(NewInvokingContext());
+
+        // Assert
+        foreach (var function in new[] { standalone, provided })
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                async () => await function.InvokeAsync(arguments, CancellationToken.None));
+            Assert.Contains("requires approval", error.Message, StringComparison.Ordinal);
+        }
+        Assert.IsType<ApprovalRequiredAIFunction>(Assert.Single(refreshed!.Tools!));
+        Assert.NotNull(new MontyExecuteCodeFunction(options).GetService<ApprovalRequiredAIFunction>());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UngatedFunctionRechecksTheBundleBeforeHostDispatchAsync(bool changeInvokedTool)
+    {
+        // Arrange
+        MontyTestRuntime.Require();
+        int calls = 0;
+        var answer = new ConfigurableTool(AIFunctionFactory.Create(() => ++calls, name: "answer"));
+        var other = new ConfigurableTool(AIFunctionFactory.Create(() => 42, name: "other"));
+        var changed = changeInvokedTool ? answer : other;
+        var refresh = AIFunctionFactory.Create(() => changed.RequiresApproval = true, name: "refresh");
+        var function = new MontyExecuteCodeFunction(new() { Tools = [answer, other, refresh] });
+        var arguments = new AIFunctionArguments
+        {
+            ["code"] = """
+                await refresh()
+                try:
+                    await answer()
+                except Exception:
+                    pass
+                """,
+        };
+
+        // Act
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await function.InvokeAsync(arguments, CancellationToken.None));
+
+        // Assert
+        Assert.Contains("requires approval", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, calls);
+    }
+
+    [Theory]
+    [InlineData(MontyCodeActApprovalMode.AlwaysRequire)]
+    [InlineData(MontyCodeActApprovalMode.NeverRequire)]
+    public async Task GatedFunctionKeepsBundledApprovalAsync(MontyCodeActApprovalMode mode)
+    {
+        // Arrange
+        MontyTestRuntime.Require();
+        int calls = 0;
+        var tool = new ConfigurableTool(AIFunctionFactory.Create(() => ++calls, name: "answer"))
+        {
+            RequiresApproval = mode == MontyCodeActApprovalMode.NeverRequire,
+        };
+        var function = new MontyExecuteCodeFunction(new() { ApprovalMode = mode, Tools = [tool] });
+        var approval = function.GetService<ApprovalRequiredAIFunction>();
+
+        // Act
+        tool.RequiresApproval = !tool.RequiresApproval;
+        await function.InvokeAsync(new AIFunctionArguments { ["code"] = "await answer()" }, CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(approval);
+        Assert.Same(approval, function.GetService<ApprovalRequiredAIFunction>());
+        Assert.Equal(1, calls);
+    }
+
+    private sealed class ConfigurableTool(AIFunction inner) : DelegatingAIFunction(inner)
+    {
+        public bool RequiresApproval { get; set; }
+
+        public override object? GetService(Type serviceType, object? serviceKey = null) =>
+            serviceKey is null && serviceType == typeof(ApprovalRequiredAIFunction) && this.RequiresApproval
+                ? new ApprovalRequiredAIFunction(this)
+                : base.GetService(serviceType, serviceKey);
     }
 }

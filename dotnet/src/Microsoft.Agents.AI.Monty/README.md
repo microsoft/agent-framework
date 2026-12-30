@@ -113,8 +113,11 @@ made by other processes.
 ## Approval, limits and trust
 
 Approval is bundled around `execute_code`. `AlwaysRequire` always requires approval;
-`NeverRequire` still elevates to approval-required when any provider-owned tool is wrapped in
-`ApprovalRequiredAIFunction`. Individual calls inside one approved program do not prompt again.
+`NeverRequire` still requires approval when any registered tool exposes `ApprovalRequiredAIFunction`
+through `GetService`. Individual calls inside one approved program do not prompt again.
+If `execute_code` did not require approval, Monty rechecks the same tools before starting
+the program and before each host tool call. If any tool now requires approval, execution
+stops. Start a new agent run or recreate the standalone function to refresh the approval policy.
 Keep sensitive side-effecting operations as direct tools when they require per-call approval.
 
 Approval is enforced by an approval-aware agent loop, not by calling `InvokeAsync` directly.

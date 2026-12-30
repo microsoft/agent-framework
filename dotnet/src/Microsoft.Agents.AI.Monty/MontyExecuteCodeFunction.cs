@@ -18,7 +18,9 @@ namespace Microsoft.Agents.AI.Monty;
 /// <remarks>
 /// Tools and mounts are captured at construction. An approval-aware agent loop discovers
 /// bundled approval through <see cref="AITool.GetService(Type, object?)"/>. Direct invocation
-/// does not prompt for approval. Results contain text and, for captured files, <see cref="DataContent"/>.
+/// does not prompt for approval. If a tool starts requiring approval on a function that did
+/// not require it, execution stops. Create a new function to pick up the new requirement.
+/// Results contain text and, for captured files, <see cref="DataContent"/>.
 /// </remarks>
 public sealed class MontyExecuteCodeFunction : AIFunction
 {
@@ -98,6 +100,6 @@ public sealed class MontyExecuteCodeFunction : AIFunction
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(code);
         FeatureUsageMarker.MarkUsed();
-        return this._executor.ExecuteAsync(this._snapshot, code, cancellationToken);
+        return this._executor.ExecuteAsync(this._snapshot, code, this._approvalProxy is not null, cancellationToken);
     }
 }

@@ -26,7 +26,7 @@ public sealed class MontyLoggingTests
         // Arrange
         using var provider = new CapturingLoggerProvider();
         var tool = new ResultTool(42);
-        var calls = new MontyHostCalls(new(), [tool], provider.CreateLogger("test"), "execution");
+        var calls = new MontyHostCalls(new(), [tool], approvalRequired: false, provider.CreateLogger("test"), "execution");
         calls.Register(new FunctionCall { CallId = 1, FunctionName = tool.Name, Values = new Arena() });
         var futures = new ResolveFutures { PendingCallIds = { 1 } };
 
@@ -255,7 +255,7 @@ public sealed class MontyLoggingTests
     private static Task<ClientRequest> ResolveAsync(CapturingLoggerProvider provider, AIFunction tool, int maxBytes, bool detailed = false)
     {
         var options = new MontyCodeActProviderOptions { MaxToolResultBytes = maxBytes, IncludeDetailedErrors = detailed };
-        var calls = new MontyHostCalls(options, [tool], provider.CreateLogger("test"), "execution");
+        var calls = new MontyHostCalls(options, [tool], approvalRequired: false, provider.CreateLogger("test"), "execution");
         calls.Register(new FunctionCall { CallId = 1, FunctionName = tool.Name, Values = new Arena() });
         return calls.ResolveAsync(new ResolveFutures { PendingCallIds = { 1 } }, CancellationToken.None, CancellationToken.None);
     }

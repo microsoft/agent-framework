@@ -22,6 +22,7 @@ namespace Microsoft.Agents.AI.Monty.Internal;
 internal sealed class MontyProtocolClient(
     MontyCodeActProviderOptions options,
     MontyExecutor.RunSnapshot snapshot,
+    bool approvalRequired,
     ILogger logger,
     MontyExecutor.MountTurn? turn)
 {
@@ -43,7 +44,7 @@ internal sealed class MontyProtocolClient(
         using var activity = MontyTelemetry.ActivitySource.StartActivity("monty.execute_code");
         var stopwatch = Stopwatch.StartNew();
         int codeBytes = Encoding.UTF8.GetByteCount(code);
-        var calls = new MontyHostCalls(options, snapshot.Tools, logger, this._executionId);
+        var calls = new MontyHostCalls(options, snapshot.Tools, approvalRequired, logger, this._executionId);
         logger.ExecutionStarting(this._executionId, codeBytes, snapshot.Tools.Count, snapshot.FileMounts.Count);
         activity?.SetTag("monty.protocol.version", ProtocolVersion);
         activity?.SetTag("monty.code.bytes", codeBytes);
@@ -60,6 +61,7 @@ internal sealed class MontyProtocolClient(
                 throw new InvalidOperationException($"Generated code exceeded the {options.MaxCodeBytes}-byte limit.");
             }
 
+            calls.ValidateApproval();
             var result = await this.ExecuteAsync(code, calls, activity, toolCancellation.Token, deadline).ConfigureAwait(false);
             int fileCount = result.CapturedFiles.OfType<DataContent>().Count();
             activity?.SetTag("monty.captured_files.count", fileCount);

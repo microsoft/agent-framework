@@ -138,6 +138,9 @@ Caching rules:
 `MontyCodeActProvider` and the standalone `MontyExecuteCodeFunction`. Both take
 `MontyCodeActProviderOptions` and use the bundled approval model above. The provider snapshots
 the effective registrations each run; a standalone function uses its construction-time snapshot.
+If the snapshot did not require approval, Monty rechecks the tools in that snapshot before
+starting the program and before each host tool call. A new approval requirement stops execution
+and requires a fresh snapshot.
 
 Each invocation starts a fresh Rust worker (`monty subprocess`, version 1.7.0). The .NET host
 exchanges length-prefixed protocol 9 protobuf messages over pipes. No Python installation is

@@ -57,6 +57,7 @@ internal sealed class MontyExecutor
     public async Task<List<AIContent>> ExecuteAsync(
         RunSnapshot snapshot,
         string code,
+        bool approvalRequired,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -83,7 +84,7 @@ internal sealed class MontyExecutor
 
         using (turn)
         {
-            var client = new MontyProtocolClient(this._options, snapshot, this.Logger, turn);
+            var client = new MontyProtocolClient(this._options, snapshot, approvalRequired, this.Logger, turn);
             return BuildContents(await client.RunAsync(code, deadline.Token, cancellationToken).ConfigureAwait(false));
         }
     }

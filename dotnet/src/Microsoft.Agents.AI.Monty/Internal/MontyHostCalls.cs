@@ -19,6 +19,7 @@ namespace Microsoft.Agents.AI.Monty.Internal;
 internal sealed class MontyHostCalls(
     MontyCodeActProviderOptions options,
     IReadOnlyList<AIFunction> tools,
+    bool approvalRequired,
     ILogger logger,
     string executionId)
 {
@@ -30,6 +31,16 @@ internal sealed class MontyHostCalls(
     public int Invoked => this._invoked;
 
     public bool HasPendingCalls => this._pending.Count != 0;
+
+    public void ValidateApproval()
+    {
+        // The snapshot fixes tool identities, but a tool can change the services it exposes.
+        if (!approvalRequired && MontyCodeActProvider.ComputeApprovalRequired(options.ApprovalMode, this._tools.Values))
+        {
+            throw new InvalidOperationException(
+                "A Monty tool now requires approval. Start a new agent run or recreate the standalone function.");
+        }
+    }
 
     public ClientRequest Register(FunctionCall call)
     {
@@ -130,6 +141,8 @@ internal sealed class MontyHostCalls(
     private async Task<ClientRequest> InvokeAsync(
         AIFunction tool, uint id, AIFunctionArguments arguments, CancellationToken cancellationToken)
     {
+        // Recheck at dispatch, outside the guest-catchable tool exception handler.
+        this.ValidateApproval();
         using var activity = MontyTelemetry.ActivitySource.StartActivity("monty.host_tool");
         activity?.SetTag("gen_ai.tool.name", tool.Name);
         var stopwatch = Stopwatch.StartNew();
