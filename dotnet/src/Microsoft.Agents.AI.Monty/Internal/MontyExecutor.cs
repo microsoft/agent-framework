@@ -42,10 +42,17 @@ internal sealed class MontyExecutor
 
     public RunSnapshot CreateSnapshot(
         Dictionary<string, AIFunction> tools,
-        OrderedDictionary<string, MontyFileMount> mounts) =>
-        new([.. tools.Values], this._workspace is not null && !mounts.ContainsKey(this._workspace.MountPath)
+        OrderedDictionary<string, MontyFileMount> mounts)
+    {
+        MontyFileMount[] effective = this._workspace is not null && !mounts.ContainsKey(this._workspace.MountPath)
             ? [this._workspace, .. mounts.Values]
-            : [.. mounts.Values]);
+            : [.. mounts.Values];
+        if (OperatingSystem.IsMacOS())
+        {
+            MontyFileMountHelper.ValidateHostMountBoundaries(effective);
+        }
+        return new([.. tools.Values], effective);
+    }
 
     public async Task<List<AIContent>> ExecuteAsync(
         RunSnapshot snapshot,
@@ -53,35 +60,31 @@ internal sealed class MontyExecutor
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var client = new MontyProtocolClient(this._options, snapshot, this.Logger);
-        if (!snapshot.FileMounts.Any(static mount => mount.Mode == MontyFileMountMode.ReadWrite))
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(this._options.RequestTimeout);
+        MountTurn? turn = null;
+        if (snapshot.FileMounts.Any(static mount => mount.Mode == MontyFileMountMode.ReadWrite))
         {
-            return BuildContents(await client.RunAsync(code, cancellationToken).ConfigureAwait(false));
-        }
-
-        // A host tool can invoke this provider again. Join its active turn, but never a stale
-        // execution context copied before the last participant left.
-        var turn = this._currentTurn.Value;
-        if (turn?.TryJoin() is not true)
-        {
-            if (!await this._writableMountGate.WaitAsync(TimeSpan.FromMinutes(10), cancellationToken).ConfigureAwait(false))
+            turn = this._currentTurn.Value?.TryJoin();
+            if (turn is null)
             {
-                throw new TimeoutException("Timed out waiting for the Monty writable workspace.");
+                try
+                {
+                    await this._writableMountGate.WaitAsync(deadline.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Monty exceeded the parent timeout waiting for the writable workspace.");
+                }
+                turn = new MountTurn(this._writableMountGate);
             }
-
-            this._currentTurn.Value = turn = new MountTurn();
+            this._currentTurn.Value = turn;
         }
 
-        try
+        using (turn)
         {
-            return BuildContents(await client.RunAsync(code, cancellationToken).ConfigureAwait(false));
-        }
-        finally
-        {
-            if (turn.Leave())
-            {
-                this._writableMountGate.Release();
-            }
+            var client = new MontyProtocolClient(this._options, snapshot, this.Logger, turn);
+            return BuildContents(await client.RunAsync(code, deadline.Token, cancellationToken).ConfigureAwait(false));
         }
     }
 
@@ -111,30 +114,53 @@ internal sealed class MontyExecutor
         return contents;
     }
 
-    private sealed class MountTurn
+    // Each nested execution gets its own turn. An inherited context may have one child
+    // (or one in-flight filesystem operation), never two simultaneous writers.
+    internal sealed class MountTurn(SemaphoreSlim gate, MountTurn? parent = null) : IDisposable
     {
-        private readonly Lock _lock = new();
-        private int _participants = 1;
+        private MountTurn? Parent { get; } = parent;
+        private bool _busy;
+        private bool _left;
 
-        public bool TryJoin()
+        public MountTurn? TryJoin()
         {
-            lock (this._lock)
+            lock (gate)
             {
-                if (this._participants == 0)
+                if (this._left)
                 {
-                    return false;
+                    return null;
                 }
-
-                this._participants++;
-                return true;
+                if (this._busy)
+                {
+                    throw new InvalidOperationException("Concurrent nested access to a writable Monty workspace is not supported.");
+                }
+                this._busy = true;
+                return new MountTurn(gate, this);
             }
         }
 
-        public bool Leave()
+        public void Dispose()
         {
-            lock (this._lock)
+            lock (gate)
             {
-                return --this._participants == 0;
+                if (this._left)
+                {
+                    return;
+                }
+                this._left = true;
+                // A cancelled parent can finish before its child. Keep the root gate
+                // until the last active descendant has finished using the workspace.
+                var current = this;
+                while (current._left && !current._busy)
+                {
+                    if (current.Parent is null)
+                    {
+                        gate.Release();
+                        return;
+                    }
+                    current = current.Parent;
+                    current._busy = false;
+                }
             }
         }
     }

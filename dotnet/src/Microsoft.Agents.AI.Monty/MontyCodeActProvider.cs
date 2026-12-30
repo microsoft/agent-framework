@@ -87,6 +87,10 @@ public sealed class MontyCodeActProvider : AIContextProvider, IDisposable
         _ = Throw.IfNull(names);
         this.ThrowIfDisposed();
 
+        foreach (var name in names)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name, nameof(names));
+        }
         lock (this._registryLock)
         {
             foreach (var name in names)
@@ -147,11 +151,12 @@ public sealed class MontyCodeActProvider : AIContextProvider, IDisposable
         _ = Throw.IfNull(mountPaths);
         this.ThrowIfDisposed();
 
+        var normalized = Array.ConvertAll(mountPaths, MontyFileMountHelper.NormalizeMountPath);
         lock (this._registryLock)
         {
-            foreach (var mountPath in mountPaths)
+            foreach (var mountPath in normalized)
             {
-                _ = this._fileMounts.Remove(MontyFileMountHelper.NormalizeMountPath(mountPath));
+                _ = this._fileMounts.Remove(mountPath);
             }
         }
     }
@@ -196,6 +201,7 @@ public sealed class MontyCodeActProvider : AIContextProvider, IDisposable
         var result = new Dictionary<string, AIFunction>(StringComparer.Ordinal);
         foreach (var tool in tools ?? [])
         {
+            ArgumentNullException.ThrowIfNull(tool, nameof(tools));
             if (!string.Equals(tool.Name, MontyExecuteCodeFunction.ExecuteCodeName, StringComparison.Ordinal))
             {
                 result[tool.Name] = tool;

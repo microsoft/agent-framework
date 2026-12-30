@@ -131,4 +131,10 @@ internal static partial class MontyLogMessages
         Level = LogLevel.Warning,
         Message = "Monty process {ProcessId} cleanup failed: {ErrorType}.")]
     public static partial void ProcessCleanupFailed(this ILogger logger, int processId, string errorType);
+
+    [LoggerMessage(
+        EventId = 1013,
+        Level = LogLevel.Warning,
+        Message = "Monty execution {ExecutionId} encountered {FailureCount} host cancellation callback failures.")]
+    public static partial void ToolCancellationFailed(this ILogger logger, string executionId, int failureCount);
 }

@@ -32,6 +32,7 @@ public sealed class MontyResourceLimits
 
     /// <summary>
     /// Gets or sets the maximum number of host suspensions in one session.
+    /// A <see langword="null"/> value selects the protocol default of 1,000.
     /// </summary>
     public ulong? MaxSuspensions { get; set; } = 128;
 
@@ -41,9 +42,25 @@ public sealed class MontyResourceLimits
     public ulong? GarbageCollectionInterval { get; set; }
 
     /// <summary>
-    /// Gets or sets the maximum cumulative system-sleep duration.
+    /// Gets or sets the maximum cumulative system-sleep duration. Set to zero to prohibit positive sleeps.
     /// </summary>
     public TimeSpan? MaxTotalSleepDuration { get; set; }
 
-    internal MontyResourceLimits Snapshot() => (MontyResourceLimits)this.MemberwiseClone();
+    internal MontyResourceLimits Snapshot()
+    {
+        var snapshot = (MontyResourceLimits)this.MemberwiseClone();
+        if (snapshot.MaxFeedDuration is { } feed)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(feed, TimeSpan.FromMicroseconds(1), nameof(this.MaxFeedDuration));
+        }
+        if (snapshot.MaxTurnDuration is { } turn)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(turn, TimeSpan.FromMicroseconds(1), nameof(this.MaxTurnDuration));
+        }
+        if (snapshot.MaxTotalSleepDuration is { } sleep && sleep != TimeSpan.Zero)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(sleep, TimeSpan.FromMicroseconds(1), nameof(this.MaxTotalSleepDuration));
+        }
+        return snapshot;
+    }
 }

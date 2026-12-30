@@ -95,7 +95,7 @@ public sealed class MontyCodeActProviderOptions
     /// </summary>
     /// <remarks>
     /// This timeout kills the Monty worker if the complete protocol exchange takes too long,
-    /// including time spent waiting for host tools.
+    /// including time spent waiting for writable workspace access and host tools.
     /// </remarks>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
 

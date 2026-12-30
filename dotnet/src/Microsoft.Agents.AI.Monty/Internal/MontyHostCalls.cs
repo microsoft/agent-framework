@@ -22,6 +22,7 @@ internal sealed class MontyHostCalls(
     ILogger logger,
     string executionId)
 {
+    private const string ToolFailureMessage = "Host tool execution failed.";
     private readonly Dictionary<string, AIFunction> _tools = tools.ToDictionary(static tool => tool.Name, StringComparer.Ordinal);
     private readonly Dictionary<uint, PendingCall> _pending = [];
     private int _invoked;
@@ -65,12 +66,11 @@ internal sealed class MontyHostCalls(
         this.Add(id, new PendingCall(0, async token =>
         {
             await Task.Delay(delay, token).ConfigureAwait(false);
-            return new CallResult();
+            return Response(id);
         }));
 
     private ClientRequest RegisterError(uint id, string type, string message) =>
-        this.Add(id, new PendingCall(0, _ => Task.FromResult(
-            new CallResult(Error: new RaisedException { ExcType = type, Message = message }))));
+        this.Add(id, new PendingCall(0, _ => Task.FromResult(this.Error(id, type, message))));
 
     private ClientRequest Add(uint id, PendingCall call)
     {
@@ -87,7 +87,7 @@ internal sealed class MontyHostCalls(
         };
     }
 
-    public async Task<ClientRequest> ResolveAsync(ResolveFutures futures, CancellationToken cancellationToken)
+    public async Task<ClientRequest> ResolveAsync(ResolveFutures futures, CancellationToken toolToken, CancellationToken cancellationToken)
     {
         // Validate the entire batch before scheduling anything that can have side effects.
         var ids = futures.PendingCallIds;
@@ -98,46 +98,48 @@ internal sealed class MontyHostCalls(
 
         // Resume as soon as one result is ready. Another coroutine may depend on the
         // guest acting on that result. Subsequent suspensions reuse the other tasks.
-        var tasks = ids.Select(id => this._pending[id].StartAsync(cancellationToken)).ToArray();
+        var tasks = ids.Select(id => this._pending[id].StartAsync(toolToken, cancellationToken)).ToArray();
         var completed = await Task.WhenAny(tasks).WaitAsync(cancellationToken).ConfigureAwait(false);
         uint id = ids[Array.IndexOf(tasks, completed)];
         this._pending.Remove(id);
-        var result = await completed.ConfigureAwait(false);
+        return await completed.ConfigureAwait(false);
+    }
+
+    private ClientRequest Error(uint id, string type, string message)
+    {
+        if (message.Length > options.MaxToolResultBytes || Encoding.UTF8.GetByteCount(message) > options.MaxToolResultBytes)
+        {
+            message = ToolFailureMessage[..Math.Min(options.MaxToolResultBytes, ToolFailureMessage.Length)];
+        }
+        return Response(id, error: new RaisedException { ExcType = type, Message = message });
+    }
+
+    private static ClientRequest Response(uint id, JsonElement value = default, RaisedException? error = null)
+    {
         var response = new ResumeFutures { Values = new Arena() };
         response.Results.Add(new FutureResult
         {
             CallId = id,
-            Result = result.Error is null
-                ? new ExtFunctionResult { ReturnValue = MontyValueConverter.Append(response.Values, result.Value) }
-                : new ExtFunctionResult { Error = result.Error },
+            Result = error is null
+                ? new ExtFunctionResult { ReturnValue = MontyValueConverter.Append(response.Values, value) }
+                : new ExtFunctionResult { Error = error },
         });
         return new ClientRequest { ResumeFutures = response };
     }
 
-    private async Task<CallResult> InvokeAsync(
+    private async Task<ClientRequest> InvokeAsync(
         AIFunction tool, uint id, AIFunctionArguments arguments, CancellationToken cancellationToken)
     {
         using var activity = MontyTelemetry.ActivitySource.StartActivity("monty.host_tool");
         activity?.SetTag("gen_ai.tool.name", tool.Name);
         var stopwatch = Stopwatch.StartNew();
         logger.HostToolStarting(executionId, tool.Name, id);
+        object? value;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             Interlocked.Increment(ref this._invoked);
-            var value = await tool.InvokeAsync(arguments, cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            var json = value switch
-            {
-                null => default,
-                JsonElement element => element,
-                _ => JsonSerializer.SerializeToElement(value, AIJsonUtilities.DefaultOptions.GetTypeInfo(value.GetType())),
-            };
-            int bytes = json.ValueKind == JsonValueKind.Undefined ? 4 : Encoding.UTF8.GetByteCount(json.GetRawText());
-            this.CheckLimit(nameof(options.MaxToolResultBytes), options.MaxToolResultBytes, bytes);
-            activity?.SetStatus(ActivityStatusCode.Ok);
-            logger.HostToolCompleted(executionId, tool.Name, id, stopwatch.ElapsedMilliseconds);
-            return new CallResult(json);
+            value = await tool.InvokeAsync(arguments, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -148,34 +150,67 @@ internal sealed class MontyHostCalls(
             // Redact here, before sandbox code can catch and print the error. Logs never opt in.
             MontyTelemetry.RecordError(activity, ex);
             logger.HostToolFailed(executionId, tool.Name, id, ex.GetType().Name);
-            string message = options.IncludeDetailedErrors ? $"{ex.GetType().Name}: {ex.Message}" : "Host tool execution failed.";
-            if (Encoding.UTF8.GetByteCount(message) > options.MaxToolResultBytes)
-            {
-                message = "Host tool execution failed.";
-            }
-            return new CallResult(Error: new RaisedException { ExcType = "RuntimeError", Message = message });
+            string message = options.IncludeDetailedErrors && ex.Message.Length <= options.MaxToolResultBytes
+                ? $"{ex.GetType().Name}: {ex.Message}" : ToolFailureMessage;
+            return this.Error(id, "RuntimeError", message);
         }
+
+        // Guest code can catch invocation errors, but not host result policy failures.
+        cancellationToken.ThrowIfCancellationRequested();
+        ClientRequest? result;
+        long bytes;
+        try
+        {
+            result = MontyValueConverter.TryGetHostResult(value, options.MaxToolResultBytes, out var json, out bytes)
+                ? Response(id, json) : null;
+        }
+        catch (System.Exception ex)
+        {
+            MontyTelemetry.RecordError(activity, ex);
+            logger.HostToolFailed(executionId, tool.Name, id, ex.GetType().Name);
+            if (!options.IncludeDetailedErrors && value is not JsonElement)
+            {
+                throw new InvalidOperationException("Monty could not convert the host tool result.");
+            }
+            throw;
+        }
+
+        if (result is null)
+        {
+            var error = this.LimitExceeded(nameof(options.MaxToolResultBytes), options.MaxToolResultBytes, bytes);
+            MontyTelemetry.RecordError(activity, error);
+            throw error;
+        }
+        activity?.SetStatus(ActivityStatusCode.Ok);
+        logger.HostToolCompleted(executionId, tool.Name, id, stopwatch.ElapsedMilliseconds);
+        return result;
     }
 
     private void CheckLimit(string name, int maximum, long actual)
     {
         if (actual > maximum)
         {
-            logger.LimitExceeded(executionId, name, maximum.ToString(CultureInfo.InvariantCulture), actual.ToString(CultureInfo.InvariantCulture));
-            throw new InvalidOperationException($"Monty exceeded the {name} limit of {maximum}.");
+            throw this.LimitExceeded(name, maximum, actual);
         }
     }
 
-    private sealed class PendingCall(int bytes, Func<CancellationToken, Task<CallResult>> invoke)
+    private InvalidOperationException LimitExceeded(string name, int maximum, long actual)
     {
-        private Task<CallResult>? _task;
+        logger.LimitExceeded(executionId, name, maximum.ToString(CultureInfo.InvariantCulture), actual.ToString(CultureInfo.InvariantCulture));
+        return new InvalidOperationException($"Monty exceeded the {name} limit of {maximum}.");
+    }
+
+    private sealed class PendingCall(int bytes, Func<CancellationToken, Task<ClientRequest>> invoke)
+    {
+        private Task<ClientRequest>? _task;
 
         public int Bytes => bytes;
 
         // A tool can block synchronously before returning a task. Keep the protocol loop cancellable.
-        public Task<CallResult> StartAsync(CancellationToken token) =>
-            this._task ??= Task.Run(() => invoke(token), token);
+        public Task<ClientRequest> StartAsync(CancellationToken toolToken, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return this._task ??= Task.Run(() => invoke(toolToken), cancellationToken);
+        }
     }
-
-    private sealed record CallResult(JsonElement Value = default, RaisedException? Error = null);
 }

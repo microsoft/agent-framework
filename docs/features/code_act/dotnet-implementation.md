@@ -148,14 +148,16 @@ The host can resume `asyncio.gather` with one result while other tools are still
 Only executions with mounts start the second native process, which handles file operations
 using `monty-fs`. `MontyFileMount` supports read-only, read-write, overlay and private memory
 mounts. `WorkspaceRoot` maps a dedicated directory read-write at `/input` unless explicitly
-overridden. Runs using a writable host directory take turns on the same provider. Reentrant
-calls share that turn, and separate providers do not coordinate. Direct writes persist on
-failure; overlays and private memory do not.
+overridden. On macOS, host-backed mounts cannot have nested mounts. Runs using a writable
+host directory take turns on the same provider. `RequestTimeout` includes the wait. Sequential
+reentrant calls share the turn; concurrent nested access is rejected. Separate providers
+do not coordinate. Direct writes persist on failure; overlays and private memory do not.
 
 The result is a list of `AIContent`: text for stdout, stderr and the JSON final expression,
 and `DataContent` for captured files with the virtual path in `AdditionalProperties["path"]`.
-Execution errors surface as exceptions. Host tool errors are redacted before guest code can
-catch them unless `IncludeDetailedErrors` is enabled. See the
+Execution errors, including host result conversion and limit failures, surface as exceptions.
+Guest code can catch host tool invocation errors, which are redacted unless `IncludeDetailedErrors`
+is enabled. See the
 [hosted sample](../../../dotnet/samples/04-hosting/FoundryHostedAgents/responses/Hosted-MontyCodeAct/)
 for build-time native provisioning, logging, and Foundry session storage.
 

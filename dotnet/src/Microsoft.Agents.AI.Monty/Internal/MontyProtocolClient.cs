@@ -22,7 +22,8 @@ namespace Microsoft.Agents.AI.Monty.Internal;
 internal sealed class MontyProtocolClient(
     MontyCodeActProviderOptions options,
     MontyExecutor.RunSnapshot snapshot,
-    ILogger logger)
+    ILogger logger,
+    MontyExecutor.MountTurn? turn)
 {
     private const uint ProtocolVersion = 9;
     private readonly string _executionId = Guid.NewGuid().ToString("N");
@@ -37,10 +38,8 @@ internal sealed class MontyProtocolClient(
         JsonElement Output,
         List<AIContent> CapturedFiles);
 
-    public async Task<ExecutionResult> RunAsync(string code, CancellationToken cancellationToken)
+    public async Task<ExecutionResult> RunAsync(string code, CancellationToken deadline, CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(options.RequestTimeout);
         using var activity = MontyTelemetry.ActivitySource.StartActivity("monty.execute_code");
         var stopwatch = Stopwatch.StartNew();
         int codeBytes = Encoding.UTF8.GetByteCount(code);
@@ -51,6 +50,7 @@ internal sealed class MontyProtocolClient(
         activity?.SetTag("monty.tools.count", snapshot.Tools.Count);
         activity?.SetTag("monty.mounts.count", snapshot.FileMounts.Count);
 
+        var toolCancellation = new CancellationTokenSource();
         try
         {
             if (codeBytes > options.MaxCodeBytes)
@@ -60,7 +60,7 @@ internal sealed class MontyProtocolClient(
                 throw new InvalidOperationException($"Generated code exceeded the {options.MaxCodeBytes}-byte limit.");
             }
 
-            var result = await this.ExecuteAsync(code, calls, activity, timeout.Token).ConfigureAwait(false);
+            var result = await this.ExecuteAsync(code, calls, activity, toolCancellation.Token, deadline).ConfigureAwait(false);
             int fileCount = result.CapturedFiles.OfType<DataContent>().Count();
             activity?.SetTag("monty.captured_files.count", fileCount);
             activity?.SetStatus(ActivityStatusCode.Ok);
@@ -68,7 +68,7 @@ internal sealed class MontyProtocolClient(
                 result.Stdout.Length, result.Stderr.Length, fileCount);
             return result;
         }
-        catch (System.Exception ex) when (timeout.IsCancellationRequested && ex is OperationCanceledException or IOException or Win32Exception)
+        catch (System.Exception ex) when (deadline.IsCancellationRequested && ex is OperationCanceledException or IOException or Win32Exception)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -92,41 +92,33 @@ internal sealed class MontyProtocolClient(
         }
         finally
         {
-            // A guest error or early return can leave sibling tools in flight.
-            if (calls.HasPendingCalls)
+            // Host cancellation callbacks must not block the protocol deadline or workspace release.
+            _ = DisposeToolsAsync();
+        }
+
+        async Task DisposeToolsAsync()
+        {
+            try
             {
-                await timeout.CancelAsync().ConfigureAwait(false);
+                if (calls.HasPendingCalls)
+                {
+                    await toolCancellation.CancelAsync().ConfigureAwait(false);
+                }
+            }
+            catch (AggregateException ex)
+            {
+                logger.ToolCancellationFailed(this._executionId, ex.InnerExceptions.Count);
+            }
+            finally
+            {
+                toolCancellation.Dispose();
             }
         }
     }
 
     private async Task<ExecutionResult> ExecuteAsync(
-        string code, MontyHostCalls calls, Activity? activity, CancellationToken cancellationToken)
+        string code, MontyHostCalls calls, Activity? activity, CancellationToken toolToken, CancellationToken cancellationToken)
     {
-        string executable = MontyRuntimeResolver.ResolveMontyExecutable(options.MontyExecutablePath);
-        string? bridgePath = snapshot.FileMounts.Count == 0 ? null
-            : MontyRuntimeResolver.ResolveFileSystemBridgeExecutable(options.FileSystemBridgeExecutablePath);
-        activity?.SetTag("monty.worker.sha256", MontyTelemetry.GetBinarySha256(executable));
-        if (bridgePath is not null)
-        {
-            activity?.SetTag("monty.fs_bridge.sha256", MontyTelemetry.GetBinarySha256(bridgePath));
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-#pragma warning disable CA2007 // Both disposals use ConfigureAwait(false) internally.
-        await using var bridge = bridgePath is null ? null : new MontyProcess(bridgePath, options, logger);
-        var fileSystem = bridge is null ? null
-            : new FileSystemBridgeClient(bridge, options, snapshot.FileMounts, logger, this._executionId);
-        if (fileSystem is not null)
-        {
-            await fileSystem.ConfigureAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        await using var worker = new MontyProcess(executable, options, logger, "subprocess");
-#pragma warning restore CA2007
-        logger.WorkerStarted(this._executionId, worker.Id, ProtocolVersion);
-
         var configure = new Configure
         {
             ScriptName = "codeact.py",
@@ -141,28 +133,56 @@ internal sealed class MontyProtocolClient(
         {
             configure.TypeCheckStubs = InstructionBuilder.BuildTypeStubs(snapshot.Tools);
         }
-        var ready = await this.ExchangeAsync(worker, new ClientRequest { Configure = configure }, cancellationToken).ConfigureAwait(false);
+        var setup = this.Encode(new ClientRequest { Configure = configure });
+        var frame = this.Encode(new ClientRequest
+        {
+            Feed = new Feed
+            {
+                Code = code,
+                Cwd = snapshot.FileMounts.Count == 0 ? "/" : snapshot.FileMounts[0].MountPath,
+                Values = new Arena(),
+            },
+        });
+        var bridgeConfig = snapshot.FileMounts.Count == 0 ? default
+            : FileSystemBridgeClient.BuildConfiguration(options, snapshot.FileMounts);
+        string executable = MontyRuntimeResolver.ResolveMontyExecutable(options.MontyExecutablePath);
+        string? bridgePath = snapshot.FileMounts.Count == 0 ? null
+            : MontyRuntimeResolver.ResolveFileSystemBridgeExecutable(options.FileSystemBridgeExecutablePath);
+        activity?.SetTag("monty.worker.sha256", MontyTelemetry.GetBinarySha256(executable));
+        if (bridgePath is not null)
+        {
+            activity?.SetTag("monty.fs_bridge.sha256", MontyTelemetry.GetBinarySha256(bridgePath));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+#pragma warning disable CA2007 // Both disposals use ConfigureAwait(false) internally.
+        await using var bridge = bridgePath is null ? null : new MontyProcess(bridgePath, options, logger,
+            privateTemp: snapshot.FileMounts.Any(static mount => mount.Mode == MontyFileMountMode.Memory));
+        var fileSystem = bridge is null ? null
+            : new FileSystemBridgeClient(bridge, options, snapshot.FileMounts, logger, this._executionId);
+        if (fileSystem is not null)
+        {
+            await fileSystem.ConfigureAsync(bridgeConfig, cancellationToken).ConfigureAwait(false);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        await using var worker = new MontyProcess(executable, options, logger, "subprocess");
+#pragma warning restore CA2007
+        logger.WorkerStarted(this._executionId, worker.Id, ProtocolVersion);
+
+        var ready = await this.ExchangeAsync(worker, setup, cancellationToken).ConfigureAwait(false);
         if (ready.KindCase != WorkerEvent.KindOneofCase.Complete)
         {
             throw new InvalidOperationException("Monty failed to initialize host functions.");
         }
 
-        var request = new ClientRequest
-        {
-            Feed = new Feed
-            {
-                Code = "import asyncio\n\n" + code,
-                Cwd = snapshot.FileMounts.Count == 0 ? "/" : snapshot.FileMounts[0].MountPath,
-                Values = new Arena(),
-            },
-        };
         while (true)
         {
-            var response = await this.ExchangeAsync(worker, request, cancellationToken).ConfigureAwait(false);
+            var response = await this.ExchangeAsync(worker, frame, cancellationToken).ConfigureAwait(false);
             if (response.KindCase == WorkerEvent.KindOneofCase.Complete)
             {
                 var output = MontyValueConverter.Decode(response.Complete.Values, response.Complete.Value, options.MaxResultBytes);
-                var shutdown = await this.ExchangeAsync(worker, new ClientRequest { Shutdown = new Shutdown() }, cancellationToken).ConfigureAwait(false);
+                var shutdown = await this.ExchangeAsync(worker, this.Encode(new ClientRequest { Shutdown = new Shutdown() }), cancellationToken).ConfigureAwait(false);
                 if (shutdown.KindCase != WorkerEvent.KindOneofCase.Ok)
                 {
                     throw new InvalidOperationException("Monty did not acknowledge shutdown.");
@@ -171,6 +191,7 @@ internal sealed class MontyProtocolClient(
                 List<AIContent> files = [];
                 if (fileSystem is not null)
                 {
+                    using var access = turn?.TryJoin();
                     files = await fileSystem.CaptureFilesAsync(cancellationToken).ConfigureAwait(false);
                     await fileSystem.StopAsync(cancellationToken).ConfigureAwait(false);
                 }
@@ -186,7 +207,7 @@ internal sealed class MontyProtocolClient(
                 throw new InvalidOperationException($"Monty suspension limit {maximum} exceeded.");
             }
 
-            request = response.KindCase switch
+            var request = response.KindCase switch
             {
                 WorkerEvent.KindOneofCase.NameLookup => new ClientRequest
                 {
@@ -194,15 +215,16 @@ internal sealed class MontyProtocolClient(
                 },
                 WorkerEvent.KindOneofCase.FunctionCall => calls.Register(response.FunctionCall),
                 WorkerEvent.KindOneofCase.ResolveFutures =>
-                    await calls.ResolveAsync(response.ResolveFutures, cancellationToken).ConfigureAwait(false),
+                    await calls.ResolveAsync(response.ResolveFutures, toolToken, cancellationToken).ConfigureAwait(false),
                 WorkerEvent.KindOneofCase.OsCall =>
                     await this.HandleOsCallAsync(response.OsCall, fileSystem, calls, cancellationToken).ConfigureAwait(false),
                 _ => throw new InvalidOperationException($"Unexpected Monty protocol event: {response.KindCase}."),
             };
+            frame = this.Encode(request);
         }
     }
 
-    private async Task<WorkerEvent> ExchangeAsync(MontyProcess worker, ClientRequest request, CancellationToken cancellationToken)
+    private byte[] Encode(ClientRequest request)
     {
         if (Activity.Current is { IdFormat: ActivityIdFormat.W3C, Id: { } traceparent })
         {
@@ -212,7 +234,12 @@ internal sealed class MontyProtocolClient(
         {
             throw new InvalidOperationException($"Monty request frame exceeded the {options.MaxProtocolFrameBytes}-byte limit.");
         }
-        await worker.WriteAsync(request.ToByteArray(), cancellationToken).ConfigureAwait(false);
+        return request.ToByteArray();
+    }
+
+    private async Task<WorkerEvent> ExchangeAsync(MontyProcess worker, byte[] frame, CancellationToken cancellationToken)
+    {
+        await worker.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
         while (true)
         {
             var buffer = await worker.ReadAsync(cancellationToken).ConfigureAwait(false);
@@ -235,9 +262,6 @@ internal sealed class MontyProtocolClient(
                             }
                         }
                     }
-                    break;
-                case WorkerEvent.KindOneofCase.Ping:
-                    await worker.WriteAsync(new ClientRequest { Pong = new Pong() }.ToByteArray(), cancellationToken).ConfigureAwait(false);
                     break;
                 case WorkerEvent.KindOneofCase.Error:
                     var exception = response.Error.Exception;
@@ -284,6 +308,7 @@ internal sealed class MontyProtocolClient(
             case OsCall.CallOneofCase.WriteBytesAt:
                 if (fileSystem is not null)
                 {
+                    using var access = turn?.TryJoin();
                     return await fileSystem.HandleAsync(call, cancellationToken).ConfigureAwait(false);
                 }
                 break;
@@ -304,7 +329,8 @@ internal sealed class MontyProtocolClient(
 
         var duration = TimeSpan.FromSeconds(seconds);
         this._sleepUsed += duration;
-        if (options.ResourceLimits.MaxTotalSleepDuration is { } limit && this._sleepUsed > limit)
+        if (options.ResourceLimits.MaxTotalSleepDuration is { } limit &&
+            (this._sleepUsed > limit || (limit == TimeSpan.Zero && seconds > 0)))
         {
             logger.LimitExceeded(this._executionId, nameof(MontyResourceLimits.MaxTotalSleepDuration), limit.ToString(), this._sleepUsed.ToString());
             throw new TimeoutException("Monty sleep limit exceeded.");
@@ -333,22 +359,18 @@ internal sealed class MontyProtocolClient(
         }
         if (limits.MaxFeedDuration is { } maxFeed)
         {
-            result.MaxFeedDurationMicros = ToMicroseconds(maxFeed, nameof(limits.MaxFeedDuration));
+            result.MaxFeedDurationMicros = ToMicroseconds(maxFeed);
         }
         if (limits.MaxTurnDuration is { } maxTurn)
         {
-            result.MaxTurnDurationMicros = ToMicroseconds(maxTurn, nameof(limits.MaxTurnDuration));
+            result.MaxTurnDurationMicros = ToMicroseconds(maxTurn);
         }
         if (limits.MaxTotalSleepDuration is { } maxSleep)
         {
-            result.MaxTotalSleepMicros = ToMicroseconds(maxSleep, nameof(limits.MaxTotalSleepDuration));
+            result.MaxTotalSleepMicros = ToMicroseconds(maxSleep);
         }
         return result;
     }
 
-    private static ulong ToMicroseconds(TimeSpan duration, string propertyName)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(duration, TimeSpan.FromMicroseconds(1), propertyName);
-        return (ulong)(duration.Ticks / TimeSpan.TicksPerMicrosecond);
-    }
+    private static ulong ToMicroseconds(TimeSpan duration) => (ulong)(duration.Ticks / TimeSpan.TicksPerMicrosecond);
 }

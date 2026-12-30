@@ -87,6 +87,10 @@ internal static class MontyRuntimeResolver
         }
 
         string fullPath = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows() && !Path.HasExtension(fullPath))
+        {
+            throw new InvalidOperationException($"The executable path from {source} must include a file extension on Windows.");
+        }
         if (!File.Exists(fullPath))
         {
             throw new InvalidOperationException(

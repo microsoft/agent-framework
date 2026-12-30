@@ -77,7 +77,7 @@ public sealed class MontyRuntimeResolverTests
 
             // Act
             string resolved = MontyRuntimeResolver.Resolve(
-                "monty",
+                Path.GetFileName(executable),
                 "ConfiguredPath",
                 "MONTY_PATH",
                 configuredPath: null,
@@ -86,6 +86,31 @@ public sealed class MontyRuntimeResolverTests
 
             // Assert
             Assert.Equal(executable, resolved);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Resolve_WindowsRejectsAnAmbiguousExtensionlessOverride()
+    {
+        // Arrange
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows can append .exe during process startup.");
+        var directory = CreateTemporaryDirectory();
+        try
+        {
+            var path = Path.Combine(directory, "monty");
+            File.WriteAllText(path, string.Empty);
+            _ = CreateExecutable(directory, "monty");
+
+            // Act
+            var error = Assert.Throws<InvalidOperationException>(() =>
+                MontyRuntimeResolver.Resolve("monty.exe", "ConfiguredPath", "MONTY_PATH", path, null, [directory]));
+
+            // Assert
+            Assert.Contains("extension", error.Message, StringComparison.Ordinal);
         }
         finally
         {
@@ -186,7 +211,7 @@ public sealed class MontyRuntimeResolverTests
     private static string CreateExecutable(string directory, string name)
     {
         Directory.CreateDirectory(directory);
-        string path = Path.GetFullPath(Path.Combine(directory, name));
+        string path = Path.GetFullPath(Path.Combine(directory, OperatingSystem.IsWindows() ? name + ".exe" : name));
         File.WriteAllText(path, string.Empty);
         if (!OperatingSystem.IsWindows())
         {

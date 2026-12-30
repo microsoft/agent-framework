@@ -5,7 +5,10 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Google.Protobuf;
 using Microsoft.Extensions.AI;
 using Monty.V1;
@@ -15,6 +18,8 @@ namespace Microsoft.Agents.AI.Monty.Internal;
 internal static class MontyValueConverter
 {
     private const int MaxDepth = 64;
+    private const int MaxBigIntegerBytes = 1_800;
+    private static readonly int s_maxBigIntegerDigits = (int)Math.Ceiling(MaxBigIntegerBytes * 8 * Math.Log10(2));
 
     public static JsonElement Decode(Arena arena, uint root, int maxBytes)
     {
@@ -101,9 +106,15 @@ internal static class MontyValueConverter
                     break;
                 case MontyNode.KindOneofCase.Dict:
                     writer.WriteStartObject();
+                    var keys = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var pair in node.Dict.Pairs)
                     {
-                        writer.WritePropertyName(ScalarText(arena.Nodes[(int)pair.Key]));
+                        var key = ScalarText(arena.Nodes[(int)pair.Key]);
+                        if (!keys.Add(key))
+                        {
+                            throw new InvalidOperationException("Duplicate Monty dictionary key after conversion to text.");
+                        }
+                        writer.WritePropertyName(key);
                         this.Write(pair.Value);
                     }
                     writer.WriteEndObject();
@@ -136,7 +147,7 @@ internal static class MontyValueConverter
         MontyNode.KindOneofCase.Float when double.IsFinite(node.Float) => node.Float.ToString("R", CultureInfo.InvariantCulture),
         MontyNode.KindOneofCase.Boolean => node.Boolean ? "true" : "false",
         // Limit the cost of binary-to-decimal conversion independently of the wire frame size.
-        MontyNode.KindOneofCase.Bigint when node.Bigint.Magnitude.Length <= 1_800 =>
+        MontyNode.KindOneofCase.Bigint when node.Bigint.Magnitude.Length <= MaxBigIntegerBytes =>
             (node.Bigint.Negative ? "-" : "") +
             new BigInteger(node.Bigint.Magnitude.Span, isUnsigned: true, isBigEndian: true).ToString(CultureInfo.InvariantCulture),
         MontyNode.KindOneofCase.Date => FormattableString.Invariant(
@@ -166,6 +177,89 @@ internal static class MontyValueConverter
             offset.ToString(offset.Seconds == 0 ? @"hh\:mm" : @"hh\:mm\:ss", CultureInfo.InvariantCulture);
     }
 
+    public static bool TryGetHostResult(object? value, int maxBytes, out JsonElement json, out long bytes)
+    {
+        if (value is null or JsonElement)
+        {
+            json = value is JsonElement element ? element : default;
+            bytes = json.ValueKind == JsonValueKind.Undefined ? 4 : JsonMarshal.GetRawUtf8Value(json).Length;
+            return bytes <= maxBytes;
+        }
+
+        if (TrySerializeBounded(value, AIJsonUtilities.DefaultOptions.GetTypeInfo(value.GetType()), maxBytes, out var utf8))
+        {
+            json = JsonElement.Parse(utf8.Span);
+            bytes = utf8.Length;
+            return true;
+        }
+
+        json = default;
+        bytes = maxBytes + 1L; // Only a lower bound is known when serialization stops early.
+        return false;
+    }
+
+    public static bool TrySerializeBounded(object value, JsonTypeInfo typeInfo, int maxBytes, out ReadOnlyMemory<byte> json)
+    {
+        // Reject oversized strings before the JSON encoder allocates scratch space for escaping.
+        if (value is string text && text.Length + 2L > maxBytes)
+        {
+            json = default;
+            return false;
+        }
+
+        var options = typeInfo.Options;
+        var buffer = new ResultBuffer(maxBytes);
+        try
+        {
+            using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = options.Encoder, Indented = options.WriteIndented });
+            JsonSerializer.Serialize(writer, value, typeInfo);
+            writer.Flush();
+            json = buffer.WrittenMemory;
+            return true;
+        }
+        catch (InvalidOperationException) when (buffer.LimitExceeded)
+        {
+            json = default;
+            return false;
+        }
+    }
+
+    private sealed class ResultBuffer(int maxBytes) : IBufferWriter<byte>
+    {
+        private readonly ArrayBufferWriter<byte> _buffer = new();
+
+        public ReadOnlyMemory<byte> WrittenMemory => this._buffer.WrittenMemory;
+
+        public bool LimitExceeded { get; private set; }
+
+        public void Advance(int count)
+        {
+            this.CheckSize(count, maxBytes - this._buffer.WrittenCount);
+            this._buffer.Advance(count);
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            // Utf8JsonWriter requests at least 4 KiB on growth and reserves up to three bytes
+            // per UTF-16 character plus punctuation. Charge actual bytes in Advance, but don't
+            // let a single oversized token force an unbounded reservation.
+            int remaining = maxBytes - this._buffer.WrittenCount;
+            this.CheckSize(sizeHint, Math.Max(4096, 3L * remaining + 16));
+            return this._buffer.GetMemory(sizeHint);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => this.GetMemory(sizeHint).Span;
+
+        private void CheckSize(int count, long limit)
+        {
+            if (count > limit)
+            {
+                this.LimitExceeded = true;
+                throw new InvalidOperationException("Serialized JSON exceeded the byte limit.");
+            }
+        }
+    }
+
     public static uint Append(Arena arena, JsonElement value) => Append(arena, value, 0);
 
     private static uint Append(Arena arena, JsonElement value, int depth)
@@ -191,16 +285,14 @@ internal static class MontyValueConverter
                 node.Str = value.GetString();
                 break;
             case JsonValueKind.Number:
+                var raw = JsonMarshal.GetRawUtf8Value(value);
                 if (value.TryGetInt64(out long integer))
                 {
                     node.Int = integer;
                 }
-                else if (value.TryGetUInt64(out ulong unsigned))
+                else if (raw.IndexOfAny((byte)'.', (byte)'e', (byte)'E') < 0)
                 {
-                    node.Bigint = new BigInt
-                    {
-                        Magnitude = ByteString.CopyFrom(new BigInteger(unsigned).ToByteArray(isUnsigned: true, isBigEndian: true)),
-                    };
+                    node.Bigint = ParseBigInteger(raw);
                 }
                 else if (value.TryGetDouble(out double number) && double.IsFinite(number))
                 {
@@ -233,6 +325,28 @@ internal static class MontyValueConverter
                 throw new InvalidOperationException("Invalid JSON host result.");
         }
         return AppendNode(arena, node);
+    }
+
+    private static BigInt ParseBigInteger(ReadOnlySpan<byte> digits)
+    {
+        bool negative = digits[0] == '-';
+        if (negative)
+        {
+            digits = digits[1..];
+        }
+
+        // Bound the decimal conversion first, then check the exact magnitude at the digit boundary.
+        if (digits.Length > s_maxBigIntegerDigits ||
+            !BigInteger.TryParse(Encoding.ASCII.GetString(digits), NumberStyles.None, CultureInfo.InvariantCulture, out var magnitude) ||
+            magnitude.GetByteCount(isUnsigned: true) > MaxBigIntegerBytes)
+        {
+            throw new InvalidOperationException("Monty host result exceeds the integer magnitude limit.");
+        }
+        return new BigInt
+        {
+            Negative = negative,
+            Magnitude = ByteString.CopyFrom(magnitude.ToByteArray(isUnsigned: true, isBigEndian: true)),
+        };
     }
 
     private static uint AppendNode(Arena arena, MontyNode node)

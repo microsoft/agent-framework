@@ -92,6 +92,29 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
     }
 
     [Fact]
+    public async Task ExecuteCode_PreservesSourceLinesAndBuiltinsAsync()
+    {
+        // Arrange
+        MontyTestRuntime.Require();
+        var function = new MontyExecuteCodeFunction(new()
+        {
+            IncludeDetailedErrors = true,
+            Tools = [AIFunctionFactory.Create(() => 4, name: "sum")],
+        });
+
+        // Act
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => RunAsync(function, "x = 1\nmissing_value"));
+        var result = await RunAsync(function, """
+            values = await asyncio.gather(call_tool("sum"), call_tool("sum"))
+            sum(values)
+            """);
+
+        // Assert
+        Assert.Contains("codeact.py:2:", error.Message, StringComparison.Ordinal);
+        Assert.Equal("result:\n8", GetResultText(result));
+    }
+
+    [Fact]
     public async Task ExecuteCode_InvokesHostToolsConcurrentlyAsync()
     {
         // Arrange
@@ -313,6 +336,48 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
     }
 
     [Fact]
+    public async Task ExecuteCode_DeadlineDoesNotWaitForBlockingToolCancellationAsync()
+    {
+        // Arrange
+        MontyTestRuntime.Require();
+        using var release = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var function = new MontyExecuteCodeFunction(new()
+        {
+            RequestTimeout = TimeSpan.FromSeconds(2),
+            Tools = [AIFunctionFactory.Create(async (CancellationToken token) =>
+            {
+                using var registration = token.Register(() =>
+                {
+                    started.SetResult();
+                    release.Wait(TimeSpan.FromSeconds(15));
+                    stopped.SetResult();
+                    throw new InvalidOperationException("tool cleanup failed");
+                });
+                await stopped.Task;
+            }, name: "block")],
+        });
+
+        // Act
+        var run = RunAsync(function, "await block()");
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            var error = await Assert.ThrowsAsync<TimeoutException>(() => run.WaitAsync(TimeSpan.FromSeconds(3)));
+
+            // Assert
+            Assert.Contains("parent timeout", error.Message, StringComparison.Ordinal);
+            Assert.False(stopped.Task.IsCompleted);
+        }
+        finally
+        {
+            release.Set();
+            await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
     public async Task ExecuteCode_CancelsAnOutstandingSiblingAfterGuestFailureAsync()
     {
         // Arrange
@@ -387,6 +452,51 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
 
         // Assert
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task KilledBridgeReleasesItsPrivateBackingDirectoriesAsync()
+    {
+        // Arrange
+        MontyTestRuntime.Require(fileSystem: true);
+        MontyFileMount[] mounts = [MontyFileMount.CreateMemory("/data")];
+        var options = new MontyCodeActProviderOptions();
+        var bridge = new MontyProcess(MontyRuntimeResolver.ResolveFileSystemBridgeExecutable(null),
+            options, NullLogger.Instance, privateTemp: true);
+        string directory = Assert.IsType<DirectoryInfo>(bridge.TempRoot).FullName;
+        await using (bridge)
+        {
+            var client = new FileSystemBridgeClient(bridge, options, mounts, NullLogger.Instance, "test");
+            await client.ConfigureAsync(FileSystemBridgeClient.BuildConfiguration(options, mounts), CancellationToken.None);
+            Assert.Single(Directory.GetDirectories(directory));
+
+            // Act
+            using var process = Process.GetProcessById(bridge.Id);
+            process.Kill();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        // Assert
+        Assert.False(Directory.Exists(directory));
+    }
+
+    [Fact]
+    public async Task ExecuteCode_ZeroSleepBudgetDisallowsPositiveSleepsAsync()
+    {
+        // Arrange
+        MontyTestRuntime.Require();
+        var function = new MontyExecuteCodeFunction(new()
+        {
+            ResourceLimits = new() { MaxTotalSleepDuration = TimeSpan.Zero },
+        });
+
+        // Act
+        var result = await RunAsync(function, "await asyncio.sleep(0)\n42");
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => RunAsync(function, "await asyncio.sleep(0.001)"));
+
+        // Assert
+        Assert.Equal("result:\n42", GetResultText(result));
+        Assert.Contains("sleep limit", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -647,6 +757,27 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
     }
 
     [Fact]
+    public async Task ExecuteCode_InvalidAppendDoesNotEndTheSessionAsync()
+    {
+        // Arrange
+        MontyTestRuntime.Require(fileSystem: true);
+        var function = new MontyExecuteCodeFunction(new() { FileMounts = [MontyFileMount.CreateMemory("/data")] });
+
+        // Act
+        var result = await RunAsync(function, """
+            try:
+                open("/data/C:invalid", "a").close()
+            except PermissionError:
+                print("invalid path")
+            open("report", "w").write("ok")
+            """);
+
+        // Assert
+        Assert.Contains("invalid path", GetResultText(result), StringComparison.Ordinal);
+        Assert.Equal("ok", Encoding.UTF8.GetString(Assert.Single(result.OfType<DataContent>()).Data.Span));
+    }
+
+    [Fact]
     public async Task ExecuteCode_FailedWritesDoNotAttachUnchangedFilesAsync()
     {
         // Arrange
@@ -831,6 +962,108 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
         }
         finally
         {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WritableTurnExcludesSiblingsUntilTheLastDescendantLeaves()
+    {
+        // Arrange
+        using var gate = new SemaphoreSlim(0, 1);
+        using var root = new MontyExecutor.MountTurn(gate);
+        using var child = Assert.IsType<MontyExecutor.MountTurn>(root.TryJoin());
+        using var grandchild = Assert.IsType<MontyExecutor.MountTurn>(child.TryJoin());
+
+        // Act
+        child.Dispose();
+        Assert.Throws<InvalidOperationException>(() => root.TryJoin());
+        Assert.Null(child.TryJoin());
+        root.Dispose();
+
+        // Assert
+        Assert.Equal(0, gate.CurrentCount);
+        grandchild.Dispose();
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.Null(root.TryJoin());
+    }
+
+    [Fact]
+    public async Task ExecuteCode_WritableQueueAndExecutionShareOneDeadlineAsync()
+    {
+        // Arrange
+        MontyTestRuntime.RequireHostMount();
+        var root = Directory.CreateTempSubdirectory();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var function = new MontyExecuteCodeFunction(new()
+            {
+                WorkspaceRoot = root.FullName,
+                RequestTimeout = TimeSpan.FromSeconds(3),
+                Tools = [AIFunctionFactory.Create(() => entered.SetResult(), name: "signal")],
+            });
+
+            // Act
+            var first = RunAsync(function, "await signal()\nawait asyncio.sleep(10)");
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // A fresh three-second budget after the first run exits would hit caller cancellation instead.
+            using var caller = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var queued = RunAsync(function, "await asyncio.sleep(10)", caller.Token);
+
+            // Assert
+            await Assert.ThrowsAsync<TimeoutException>(() => first);
+            var error = await Assert.ThrowsAsync<TimeoutException>(() => queued);
+            Assert.Contains("parent timeout", error.Message, StringComparison.Ordinal);
+            Assert.False(caller.IsCancellationRequested);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteCode_RejectsParallelNestedWritersButAllowsSequentialCallsAsync()
+    {
+        // Arrange
+        MontyTestRuntime.RequireHostMount();
+        var root = Directory.CreateTempSubdirectory();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            MontyExecuteCodeFunction? function = null;
+            var hold = AIFunctionFactory.Create(async (CancellationToken token) =>
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(token);
+            }, name: "hold");
+            var nested = AIFunctionFactory.Create(async (CancellationToken token) =>
+            {
+                var first = RunAsync(function!, "open('report', 'w').write('first')\nawait hold()", token);
+                await entered.Task.WaitAsync(token);
+                var error = await Record.ExceptionAsync(() => RunAsync(function!, "open('report', 'w').write('other')", token));
+                release.SetResult();
+                var report = Assert.Single((await first).OfType<DataContent>());
+                var after = await RunAsync(function!, "open('report').read()", token);
+                return new[] { error?.Message, Encoding.UTF8.GetString(report.Data.Span), GetResultText(after) };
+            }, name: "nested");
+            function = new(new() { Tools = [hold, nested], WorkspaceRoot = root.FullName });
+
+            // Act
+            var result = await RunAsync(function, "await nested()", timeout.Token);
+
+            // Assert
+            var text = GetResultText(result);
+            Assert.Contains("Concurrent nested access", text, StringComparison.Ordinal);
+            Assert.Contains("first", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("other", text, StringComparison.Ordinal);
+        }
+        finally
+        {
+            release.TrySetResult();
             root.Delete(recursive: true);
         }
     }

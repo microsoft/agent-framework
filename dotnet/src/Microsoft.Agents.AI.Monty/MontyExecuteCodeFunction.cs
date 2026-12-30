@@ -95,6 +95,7 @@ public sealed class MontyExecuteCodeFunction : AIFunction
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(code);
+        FeatureUsageMarker.MarkUsed();
         return this._executor.ExecuteAsync(this._snapshot, code, cancellationToken);
     }
 }

@@ -30,7 +30,7 @@ internal sealed class FileSystemBridgeClient(
     private const byte ResponseOk = 13;
     private const byte ResponseError = 14;
 
-    public async Task ConfigureAsync(CancellationToken cancellationToken)
+    public static ReadOnlyMemory<byte> BuildConfiguration(MontyCodeActProviderOptions options, IReadOnlyList<MontyFileMount> mounts)
     {
         var config = new FileSystemBridgeConfig(
             mounts.Select(ToBridgeMount).ToList(),
@@ -38,7 +38,18 @@ internal sealed class FileSystemBridgeClient(
             options.MaxCapturedFiles,
             options.MaxCapturedFileBytes,
             options.MaxTotalCapturedFileBytes);
-        var json = JsonSerializer.SerializeToUtf8Bytes(config, FileSystemBridgeJsonContext.Default.FileSystemBridgeConfig);
+        // Reserve the tag byte and reject oversized seeds before Base64 encoding.
+        int budget = options.MaxProtocolFrameBytes - 1;
+        if (mounts.Sum(static mount => mount.InitialFiles.Sum(static file => 4 * ((file.Data.Length + 2L) / 3))) > budget
+            || !MontyValueConverter.TrySerializeBounded(config, FileSystemBridgeJsonContext.Default.FileSystemBridgeConfig, budget, out var json))
+        {
+            throw new InvalidOperationException($"Monty filesystem configuration exceeded the {options.MaxProtocolFrameBytes}-byte frame limit.");
+        }
+        return json;
+    }
+
+    public async Task ConfigureAsync(ReadOnlyMemory<byte> json, CancellationToken cancellationToken)
+    {
         await process.WriteAsync(json, cancellationToken, RequestConfigure).ConfigureAwait(false);
         _ = await this.ReadAsync(ResponseOk, cancellationToken).ConfigureAwait(false);
         logger.FileSystemBridgeStarted(executionId, process.Id, mounts.Count);
@@ -98,7 +109,7 @@ internal sealed class FileSystemBridgeClient(
 
         if (export.Omitted > 0)
         {
-            contents.Add(new TextContent("[files omitted: capture file-count or byte limits exceeded]"));
+            contents.Add(new TextContent("[files omitted: unreadable files or capture limits exceeded]"));
         }
         logger.FilesCaptured(executionId, export.Files.Count, export.Omitted, totalBytes);
         return contents;

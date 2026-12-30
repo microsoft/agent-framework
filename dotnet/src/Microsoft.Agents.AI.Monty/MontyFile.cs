@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using Microsoft.Agents.AI.Monty.Internal;
 
 namespace Microsoft.Agents.AI.Monty;
 
@@ -19,7 +20,7 @@ public sealed class MontyFile
     /// <param name="mediaType">Optional media type used when the file is returned as output.</param>
     public MontyFile(string path, ReadOnlyMemory<byte> data, string? mediaType = null)
     {
-        this.Path = path;
+        this.Path = MontyFileMountHelper.NormalizeRelativePath(path);
         this._data = data.ToArray();
         this.MediaType = mediaType;
     }

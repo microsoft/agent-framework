@@ -20,7 +20,7 @@ internal sealed class MontyProcess : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly byte[] _header = new byte[sizeof(uint) + 1];
 
-    public MontyProcess(string path, MontyCodeActProviderOptions options, ILogger logger, string? argument = null)
+    public MontyProcess(string path, MontyCodeActProviderOptions options, ILogger logger, string? argument = null, bool privateTemp = false)
     {
         this._maxFrameBytes = options.MaxProtocolFrameBytes;
         this._logger = logger;
@@ -40,12 +40,33 @@ internal sealed class MontyProcess : IAsyncDisposable
         }
 
         ProcessEnvironment.Configure(startInfo, options.WorkerEnvironment);
-        this._process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start Monty process.");
+        if (privateTemp)
+        {
+            // Rust's TempDir destructors cannot run when the bridge is forcibly terminated.
+            this.TempRoot = Directory.CreateTempSubdirectory("monty-");
+            startInfo.Environment["TMPDIR"] = this.TempRoot.FullName;
+            if (OperatingSystem.IsWindows())
+            {
+                startInfo.Environment["TEMP"] = startInfo.Environment["TMP"] = this.TempRoot.FullName;
+            }
+        }
+        try
+        {
+            this._process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start Monty process.");
+        }
+        catch
+        {
+            this.DeleteTempRoot();
+            throw;
+        }
+        this.Id = this._process.Id;
         // Native diagnostics are not sandbox stderr. Drain without retaining or logging them.
         this._drainStderr = this._process.StandardError.BaseStream.CopyToAsync(Stream.Null);
     }
 
-    public int Id => this._process.Id;
+    public int Id { get; }
+
+    internal DirectoryInfo? TempRoot { get; }
 
     public async Task WriteAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken, byte? tag = null)
     {
@@ -91,22 +112,22 @@ internal sealed class MontyProcess : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        bool exited = false;
         try
         {
-            if (!this._process.HasExited)
+            using var stdout = this._process.StandardOutput;
+            using var stderr = this._process.StandardError;
+            try
             {
-                try
-                {
-                    // Let an idle bridge release its private backing directories on EOF.
-                    this._process.StandardInput.Close();
-                    await this._process.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is TimeoutException or IOException)
-                {
-                    this.Terminate();
-                    await this._process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-                }
+                this._process.StandardInput.Dispose();
+                await this._process.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
             }
+            catch (Exception ex) when (ex is TimeoutException or IOException)
+            {
+                this.Terminate();
+                await this._process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            exited = true;
             await this._drainStderr.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or IOException or TimeoutException)
@@ -116,6 +137,22 @@ internal sealed class MontyProcess : IAsyncDisposable
         finally
         {
             this._process.Dispose();
+            if (exited)
+            {
+                this.DeleteTempRoot();
+            }
+        }
+    }
+
+    private void DeleteTempRoot()
+    {
+        try
+        {
+            this.TempRoot?.Delete(recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            this._logger.ProcessCleanupFailed(this.Id, ex.GetType().Name);
         }
     }
 

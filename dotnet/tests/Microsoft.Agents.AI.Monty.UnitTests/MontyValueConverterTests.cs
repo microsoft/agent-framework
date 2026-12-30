@@ -1,6 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Globalization;
+using System.Numerics;
 using System.Text.Json;
 using Microsoft.Agents.AI.Monty.Internal;
 using Monty.V1;
@@ -46,6 +48,59 @@ public sealed class MontyValueConverterTests
         Assert.Contains("nested", error.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("18446744073709551615", false, "FFFFFFFFFFFFFFFF")]
+    [InlineData("18446744073709551617", false, "010000000000000001")]
+    [InlineData("-9223372036854775809", true, "8000000000000001")]
+    public void Append_LargeIntegersPreserveSignAndMagnitude(string number, bool negative, string magnitude)
+    {
+        // Arrange
+        var arena = new Arena();
+
+        // Act
+        uint root = MontyValueConverter.Append(arena, JsonElement.Parse(number));
+
+        // Assert
+        var integer = arena.Nodes[(int)root].Bigint;
+        Assert.Equal(negative, integer.Negative);
+        Assert.Equal(magnitude, Convert.ToHexString(integer.Magnitude.Span));
+        Assert.Equal(number, MontyValueConverter.Decode(arena, root, 128).GetString());
+    }
+
+    [Fact]
+    public void Append_EnforcesExactIntegerMagnitudeAndBoundsDecimalParsing()
+    {
+        // Arrange
+        var firstInvalid = BigInteger.One << (1_800 * 8);
+        var maximum = JsonElement.Parse((firstInvalid - 1).ToString(CultureInfo.InvariantCulture));
+        var overflow = JsonElement.Parse(firstInvalid.ToString(CultureInfo.InvariantCulture));
+        var excessive = JsonElement.Parse(new string('9', 100_000));
+        var arena = new Arena();
+
+        // Act
+        uint root = MontyValueConverter.Append(arena, maximum);
+
+        // Assert
+        Assert.Equal(1_800, arena.Nodes[(int)root].Bigint.Magnitude.Length);
+        Assert.Throws<InvalidOperationException>(() => MontyValueConverter.Append(arena, overflow));
+        Assert.Throws<InvalidOperationException>(() => MontyValueConverter.Append(arena, excessive));
+    }
+
+    [Theory]
+    [InlineData("1e3", 1000)]
+    [InlineData("-1.25E-1", -0.125)]
+    public void Append_ExponentNumbersRemainFloatingPoint(string number, double expected)
+    {
+        // Arrange
+        var arena = new Arena();
+
+        // Act
+        uint root = MontyValueConverter.Append(arena, JsonElement.Parse(number));
+
+        // Assert
+        Assert.Equal(expected, arena.Nodes[(int)root].Float);
+    }
+
     [Fact]
     public void Decode_DictionaryWithNonStringKey_StringifiesKey()
     {
@@ -69,6 +124,31 @@ public sealed class MontyValueConverterTests
 
         // Assert
         Assert.Equal("value", actual.GetProperty("7").GetString());
+    }
+
+    [Fact]
+    public void Decode_RejectsNestedDictionaryKeysThatCollideAfterStringification()
+    {
+        // Arrange
+        var arena = new Arena
+        {
+            Nodes =
+            {
+                new MontyNode { Int = 7 },
+                new MontyNode { Str = "7" },
+                new MontyNode
+                {
+                    Dict = new NodePairs { Pairs = { new NodePair { Key = 0, Value = 0 }, new NodePair { Key = 1, Value = 1 } } },
+                },
+                new MontyNode { List = new Indexes { Items = { 2 } } },
+                new MontyNode { Str = "argument" },
+            },
+        };
+        var call = new FunctionCall { Values = arena, Kwargs = { new NodePair { Key = 4, Value = 3 } } };
+
+        // Act and assert
+        Assert.Throws<InvalidOperationException>(() => MontyValueConverter.Decode(arena, 3, 1024));
+        Assert.Throws<InvalidOperationException>(() => MontyValueConverter.DecodeArguments(call, 1024, out _));
     }
 
     [Theory]

@@ -18,6 +18,7 @@ public sealed class MontyProtocolValidatorTests
         var completed = new WorkerEvent { Complete = new Complete() };
 
         // Act and assert
+        Assert.Throws<InvalidOperationException>(() => MontyProtocolValidator.Validate(new WorkerEvent { Ping = new Ping() }));
         Assert.Throws<InvalidOperationException>(() => MontyProtocolValidator.Validate(streamed));
         Assert.Throws<InvalidOperationException>(() => MontyProtocolValidator.Validate(failed));
         Assert.Throws<InvalidOperationException>(() => MontyProtocolValidator.Validate(completed));

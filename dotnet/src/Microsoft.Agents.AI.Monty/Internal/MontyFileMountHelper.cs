@@ -13,39 +13,20 @@ internal static class MontyFileMountHelper
     {
         ArgumentNullException.ThrowIfNull(mount);
 
-        if (!Enum.IsDefined(mount.Mode))
-        {
-            throw new ArgumentOutOfRangeException(nameof(mount), "Unknown Monty mount mode.");
-        }
-
-        var mountPath = NormalizeMountPath(mount.MountPath);
-        if (mount.MemoryUsageLimit == 0)
-        {
-            throw new ArgumentException("MemoryUsageLimit must be positive.", nameof(mount));
-        }
-
         if (mount.Mode == MontyFileMountMode.Memory)
         {
-            if (mount.HostPath is not null)
-            {
-                throw new ArgumentException("Memory mounts must not specify HostPath.", nameof(mount));
-            }
-
-            var files = new List<MontyFile>();
             var paths = new HashSet<string>(StringComparer.Ordinal);
             ulong totalBytes = 0;
             foreach (var file in mount.InitialFiles)
             {
-                var relativePath = NormalizeRelativePath(file.Path);
-                if (!paths.Add(relativePath))
+                if (!paths.Add(file.Path))
                 {
                     throw new ArgumentException(
-                        $"Duplicate initial file path '{relativePath}'.",
+                        $"Duplicate initial file path '{file.Path}'.",
                         nameof(mount));
                 }
 
                 totalBytes = checked(totalBytes + (ulong)file.Data.Length);
-                files.Add(new MontyFile(relativePath, file.Data, file.MediaType));
             }
 
             if (totalBytes > mount.MemoryUsageLimit)
@@ -55,25 +36,16 @@ internal static class MontyFileMountHelper
                     nameof(mount));
             }
 
-            return MontyFileMount.CreateMemory(
-                mountPath,
-                files,
-                mount.WriteBytesLimit,
-                mount.MemoryUsageLimit,
-                mount.CaptureWrites);
+            return mount;
         }
 
-        if (string.IsNullOrWhiteSpace(mount.HostPath))
-        {
-            throw new ArgumentException("HostPath is required for host-backed mounts.", nameof(mount));
-        }
         if (OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException(
                 "Host-directory Monty mounts are disabled on Windows. Use a memory mount instead.");
         }
 
-        var hostPath = Path.GetFullPath(mount.HostPath);
+        var hostPath = Path.GetFullPath(mount.HostPath!);
         if (!Directory.Exists(hostPath))
         {
             throw new DirectoryNotFoundException($"Monty mount host path '{hostPath}' does not exist.");
@@ -81,7 +53,7 @@ internal static class MontyFileMountHelper
 
         return new MontyFileMount(
             hostPath,
-            mountPath,
+            mount.MountPath,
             mount.Mode,
             mount.WriteBytesLimit,
             mount.MemoryUsageLimit,
@@ -137,6 +109,21 @@ internal static class MontyFileMountHelper
         return string.Join("/", parts);
     }
 
+    public static void ValidateHostMountBoundaries(IReadOnlyList<MontyFileMount> mounts)
+    {
+        // On macOS, a host volume can resolve a differently cased path beneath
+        // a parent even though the ordinal guest router did not select the child.
+        foreach (var parent in mounts)
+        {
+            if (parent.HostPath is not null && mounts.Any(child =>
+                child.MountPath.Length > parent.MountPath.Length
+                && PathMatchesMount(child.MountPath, parent.MountPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ArgumentException("Monty does not support nested mounts under a host directory on macOS.", nameof(mounts));
+            }
+        }
+    }
+
     public static MontyFileMount? FindMount(
         IReadOnlyList<MontyFileMount> mounts,
         string virtualPath) =>
@@ -145,8 +132,8 @@ internal static class MontyFileMountHelper
             .OrderByDescending(static mount => mount.MountPath.Length)
             .FirstOrDefault();
 
-    private static bool PathMatchesMount(string path, string mountPath) =>
+    private static bool PathMatchesMount(string path, string mountPath, StringComparison comparison = StringComparison.Ordinal) =>
         string.Equals(mountPath, "/", StringComparison.Ordinal)
-            || string.Equals(path, mountPath, StringComparison.Ordinal)
-            || path.StartsWith(mountPath + "/", StringComparison.Ordinal);
+            || string.Equals(path, mountPath, comparison)
+            || path.StartsWith(mountPath + "/", comparison);
 }

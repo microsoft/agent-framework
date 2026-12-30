@@ -68,7 +68,8 @@ sum(amounts)
 ```
 
 Only provider-owned tools are visible to the guest. Use keyword arguments and `await`.
-Use `await call_tool("tool-name", value=1)` for a name that is not a usable Python identifier.
+Use `await call_tool("tool-name", value=1)` for a name that is not a usable Python identifier
+or is reserved, including builtins such as `sum`.
 `asyncio` is imported automatically. An unawaited tool coroutine does not start host work.
 Type checking is on by default. It uses signatures derived from tool schemas, not a full
 JSON Schema validator. The tool description includes complex parameter schemas in full.
@@ -77,13 +78,17 @@ Set `UseFullToolSchema` to select additional tools for full descriptions.
 `MontyExecuteCodeFunction` is the standalone `AIFunction` alternative. Both surfaces return
 `TextContent` for printed output, stderr and the JSON final value, plus `DataContent` for
 captured files. Each file's virtual path is in `AdditionalProperties["path"]`. The example
-returns `250` and a `total.txt` attachment. Omissions due to capture limits produce one notice.
+returns `250` and a `total.txt` attachment. Unreadable files and files over capture limits
+produce one omission notice. Files that disappeared before capture are skipped.
 
 ## Files and persistence
 
 With no mounts the guest has no filesystem. A separate Rust process handles mounted file
 operations through `monty-fs`. The first effective mount is the working directory. Nested
 virtual paths use the most specific mount. Use disjoint, dedicated host directories.
+On macOS, do not nest mounts under a host-backed mount: the provider rejects these
+configurations because the volume may resolve case aliases. Memory parents allow nesting.
+Capture returns one attachment per device/inode for direct host writes on Unix.
 
 - `MontyFileMount.CreateMemory` creates a fresh private overlay with optional `MontyFile`
   inputs. It captures changes by default. File contents stay in memory.
@@ -98,7 +103,8 @@ Host-directory mounts are disabled on native Windows. Use Linux or WSL for these
 
 The provider snapshots tools and mounts for each run. Duplicate names and virtual paths
 replace earlier registrations. Executions with direct writable mounts take turns on the
-same provider or standalone function. Nested calls share their caller's turn. Independent
+same provider or standalone function. Sequential nested calls share their caller's turn.
+Concurrent nested writes or overlapping access from the parent are rejected. Independent
 providers and other processes do **not** coordinate. Do not share writable directories
 between unrelated callers. Captures track successful guest operations, not a scan of changes
 made by other processes.
@@ -117,10 +123,20 @@ operation, validate inputs, and honor cancellation. Cancellation can terminate t
 processes but cannot stop a noncooperative .NET callback or undo its side effects.
 
 Defaults include a 30-second parent timeout, a 30-second feed and 5-second turn, 64 MiB of
-guest memory, 128 suspensions, 16 pending calls, and a 2 MiB frame. Capture is limited to
+guest memory, 128 suspensions, 16 pending calls, and a 2 MiB frame. The parent timeout
+includes waiting for workspace access. Setting `MaxSuspensions` to `null` selects 1,000;
+setting `MaxTotalSleepDuration` to zero disables positive sleeps. The frame limit includes
+the prelude, and applies separately to the filesystem configuration with Base64-encoded seeds.
+Capture is limited to
 20 files, 512 KiB per file and 1 MiB total. Capture limits are **not** write quotas.
 Configure `writeBytesLimit` on each writable mount and enforce host-level storage limits.
 The interpreter's limits do not bound total process memory or host tool execution.
+
+Tool invocation exceptions become catchable guest errors. Invalid host results instead stop
+execution, including results over `MaxToolResultBytes` (1 MiB by default), 20,000 arena nodes,
+64 levels of nesting, nonfinite numbers and integer magnitudes over 1,800 bytes. These
+checks cannot limit memory used inside a tool or its own serializer. Guest dictionaries
+with keys that produce the same JSON property name are rejected rather than losing data.
 
 The managed client speaks protocol 9 to `monty subprocess` (Monty 1.7.0). Protect the
 native binaries and their directories from writes by untrusted users. Resolution order:

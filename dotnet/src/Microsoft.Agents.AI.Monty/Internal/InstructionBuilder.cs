@@ -20,6 +20,24 @@ internal static class InstructionBuilder
         "or", "pass", "raise", "return", "try", "while", "with", "yield",
     };
 
+    private static readonly HashSet<string> s_reservedNames = new(StringComparer.Ordinal)
+    {
+        "call_tool", "asyncio", "Any", "__debug__", "__import__", "Ellipsis", "NotImplemented",
+        "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool", "breakpoint", "bytearray",
+        "bytes", "callable", "chr", "classmethod", "compile", "complex", "delattr", "dict", "dir",
+        "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
+        "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance", "issubclass",
+        "iter", "len", "list", "locals", "map", "max", "memoryview", "min", "next", "object", "oct",
+        "open", "ord", "pow", "print", "property", "range", "repr", "reversed", "round", "set",
+        "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super", "tuple", "type", "vars", "zip",
+        "BaseException", "Exception", "ArithmeticError", "AssertionError", "AttributeError", "EOFError",
+        "FileExistsError", "FileNotFoundError", "ImportError", "IndexError", "IsADirectoryError", "KeyError",
+        "KeyboardInterrupt", "LookupError", "MemoryError", "ModuleNotFoundError", "NameError", "NotADirectoryError", "NotImplementedError",
+        "OSError", "OverflowError", "PermissionError", "RecursionError", "RuntimeError", "StopIteration",
+        "SyntaxError", "SystemExit", "TimeoutError", "TypeError", "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError",
+        "UnicodeError", "ValueError", "ZeroDivisionError",
+    };
+
     public static string BuildContextInstructions() =>
         "You can execute Python code in a Monty sandbox by calling `execute_code`. "
         + "Monty has no ambient filesystem, environment, network, or subprocess access. "
@@ -125,6 +143,7 @@ internal static class InstructionBuilder
         var feed = new Feed { SkipTypeCheck = true, Values = new Arena() };
         var code = new StringBuilder(
             """
+            import asyncio
             def _monty_bind(func):
                 async def invoke(*args, **kwargs):
                     return await func(*args, **kwargs)
@@ -149,6 +168,7 @@ internal static class InstructionBuilder
     public static string BuildTypeStubs(IReadOnlyList<AIFunction> tools)
     {
         var builder = new StringBuilder();
+        builder.AppendLine("import asyncio as asyncio");
         builder.AppendLine("from typing import Any");
         builder.AppendLine("async def call_tool(name: str, /, **kwargs: Any) -> Any: ...");
 
@@ -161,8 +181,7 @@ internal static class InstructionBuilder
 
             builder.Append("async def ").Append(tool.Name).Append('(');
             var parameters = ReadParameters(tool.JsonSchema);
-            if (parameters.Any(static p => !IsPythonIdentifier(p.Name))
-                || (parameters.Count == 0 && !HasProperties(tool.JsonSchema)))
+            if (!HasFixedParameters(tool.JsonSchema, parameters))
             {
                 builder.Append("**kwargs: Any");
             }
@@ -196,19 +215,25 @@ internal static class InstructionBuilder
 
         var required = schema.TryGetProperty("required", out var requiredElement)
             && requiredElement.ValueKind == JsonValueKind.Array
-                ? requiredElement.EnumerateArray().Select(static item => item.GetString()).ToHashSet(StringComparer.Ordinal)
+                ? requiredElement.EnumerateArray().Where(static item => item.ValueKind == JsonValueKind.String)
+                    .Select(static item => item.GetString()).ToHashSet(StringComparer.Ordinal)
                 : new HashSet<string?>(StringComparer.Ordinal);
 
         return schema.GetProperty("properties").EnumerateObject()
             .Select(p => new Parameter(p.Name, p.Value, required.Contains(p.Name))).ToList();
     }
 
-    private static bool IsSimpleSchema(JsonElement schema, List<Parameter> parameters) =>
+    private static bool HasFixedParameters(JsonElement schema, List<Parameter> parameters) =>
         HasProperties(schema)
+        && (!schema.TryGetProperty("additionalProperties", out var additional) || additional.ValueKind == JsonValueKind.False)
+        && parameters.All(static p => IsPythonIdentifier(p.Name))
+        && parameters.DistinctBy(static p => p.Name, StringComparer.Ordinal).Count() == parameters.Count;
+
+    private static bool IsSimpleSchema(JsonElement schema, List<Parameter> parameters) =>
+        HasFixedParameters(schema, parameters)
         && schema.EnumerateObject().All(static property =>
             property.Name is "type" or "properties" or "required" or "additionalProperties" or "title" or "description" or "$schema")
-        && parameters.All(static p => IsPythonIdentifier(p.Name)
-            && p.Schema.ValueKind == JsonValueKind.Object
+        && parameters.All(static p => p.Schema.ValueKind == JsonValueKind.Object
             && p.Schema.EnumerateObject().All(static property => property.Name is "type" or "description" or "enum" or "default" or "title"));
 
     private static void AppendParameterDetails(StringBuilder builder, Parameter parameter)
@@ -251,8 +276,7 @@ internal static class InstructionBuilder
     }
 
     private static bool CanCallDirectly(string name) =>
-        IsPythonIdentifier(name) && name is not ("call_tool" or "asyncio" or "Any" or "open" or "print"
-            or "int" or "str" or "bool" or "float" or "list" or "dict" or "__debug__")
+        IsPythonIdentifier(name) && !s_reservedNames.Contains(name)
         && !name.StartsWith("_monty_", StringComparison.Ordinal);
 
     private static bool IsPythonIdentifier(string value)

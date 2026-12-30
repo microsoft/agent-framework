@@ -55,7 +55,6 @@ internal static class MontyProtocolValidator
             case WorkerEvent.KindOneofCase.NameLookup:
             case WorkerEvent.KindOneofCase.Ok:
             case WorkerEvent.KindOneofCase.SessionRefused:
-            case WorkerEvent.KindOneofCase.Ping:
                 break;
 
             default:

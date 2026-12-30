@@ -1,7 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using Microsoft.Agents.AI.Monty.Internal;
 
 namespace Microsoft.Agents.AI.Monty;
 
@@ -27,11 +29,20 @@ public sealed class MontyFileMount
         ulong memoryUsageLimit = 16UL * 1024 * 1024,
         bool captureWrites = false)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(hostPath);
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+        if (mode == MontyFileMountMode.Memory)
+        {
+            throw new ArgumentException("Use CreateMemory for a memory mount.", nameof(mode));
+        }
         this.HostPath = hostPath;
-        this.MountPath = mountPath;
+        this.MountPath = MontyFileMountHelper.NormalizeMountPath(mountPath);
         this.Mode = mode;
         this.WriteBytesLimit = writeBytesLimit;
-        this.MemoryUsageLimit = memoryUsageLimit;
+        this.MemoryUsageLimit = ValidateMemoryLimit(memoryUsageLimit);
         this.CaptureWrites = captureWrites;
         this.InitialFiles = [];
     }
@@ -43,11 +54,11 @@ public sealed class MontyFileMount
         ulong memoryUsageLimit,
         bool captureWrites)
     {
-        this.MountPath = mountPath;
+        this.MountPath = MontyFileMountHelper.NormalizeMountPath(mountPath);
         this.Mode = MontyFileMountMode.Memory;
         this.InitialFiles = initialFiles;
         this.WriteBytesLimit = writeBytesLimit;
-        this.MemoryUsageLimit = memoryUsageLimit;
+        this.MemoryUsageLimit = ValidateMemoryLimit(memoryUsageLimit);
         this.CaptureWrites = captureWrites;
     }
 
@@ -99,11 +110,16 @@ public sealed class MontyFileMount
         IEnumerable<MontyFile>? initialFiles = null,
         ulong? writeBytesLimit = null,
         ulong memoryUsageLimit = 16UL * 1024 * 1024,
-        bool captureWrites = true) =>
-        new(
-            mountPath,
-            initialFiles?.ToList().AsReadOnly() ?? [],
-            writeBytesLimit,
-            memoryUsageLimit,
-            captureWrites);
+        bool captureWrites = true)
+    {
+        var files = initialFiles?.ToList() ?? [];
+        foreach (var file in files)
+        {
+            ArgumentNullException.ThrowIfNull(file, nameof(initialFiles));
+        }
+        return new(mountPath, files.AsReadOnly(), writeBytesLimit, memoryUsageLimit, captureWrites);
+    }
+
+    private static ulong ValidateMemoryLimit(ulong memoryUsageLimit) =>
+        memoryUsageLimit > 0 ? memoryUsageLimit : throw new ArgumentException("MemoryUsageLimit must be positive.", nameof(memoryUsageLimit));
 }

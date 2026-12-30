@@ -4,7 +4,9 @@ using System;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
+using Microsoft.Agents.AI.Monty.Internal;
 using Microsoft.Extensions.AI;
 using Moq;
 
@@ -78,10 +80,9 @@ public sealed class MontyCodeActProviderTests
         provider.AddFileMounts(MontyFileMount.CreateMemory("/work", writeBytesLimit: 10));
         var seed = new MontyFile("dir/file", "abc"u8.ToArray());
         var duplicate = new MontyFile(@"dir\file", "xyz"u8.ToArray());
-        var invalid = new MontyFileMount("host", "/work", MontyFileMountMode.Memory);
 
         // Act
-        Assert.Throws<ArgumentException>(() => provider.AddFileMounts(invalid));
+        Assert.Throws<ArgumentException>(() => provider.AddFileMounts(new MontyFileMount("host", "/work", MontyFileMountMode.Memory)));
         Assert.Throws<ArgumentOutOfRangeException>(() => provider.AddFileMounts(new MontyFileMount("host", "/work", (MontyFileMountMode)(-1))));
         Assert.Throws<ArgumentException>(() => provider.AddFileMounts(new MontyFileMount(" ", "/work")));
         Assert.Throws<ArgumentException>(() => provider.AddFileMounts(MontyFileMount.CreateMemory("/work", memoryUsageLimit: 0)));
@@ -90,6 +91,82 @@ public sealed class MontyCodeActProviderTests
 
         // Assert
         Assert.Equal(10UL, Assert.Single(provider.GetFileMounts()).WriteBytesLimit);
+    }
+
+    [Fact]
+    public void InvalidEntriesDoNotPartiallyUpdateRegistrations()
+    {
+        // Arrange
+        using var provider = new MontyCodeActProvider();
+        var tool = AIFunctionFactory.Create(() => 1, name: "count_orders");
+        provider.AddTools(tool);
+        provider.AddFileMounts(MontyFileMount.CreateMemory("/data"));
+
+        // Act
+        Assert.Throws<ArgumentNullException>(() => new MontyExecuteCodeFunction(new() { Tools = [null!] }));
+        Assert.Throws<ArgumentNullException>(() => provider.AddTools(null!, tool));
+        Assert.Throws<ArgumentNullException>(() => provider.RemoveTools(tool.Name, null!));
+        Assert.Throws<ArgumentException>(() => provider.RemoveFileMounts("/data", "invalid"));
+        Assert.Throws<ArgumentNullException>(() => MontyFileMount.CreateMemory("/data", [null!]));
+
+        // Assert
+        Assert.Same(tool, Assert.Single(provider.GetTools()));
+        Assert.Equal("/data", Assert.Single(provider.GetFileMounts()).MountPath);
+    }
+
+    [Fact]
+    public void InvalidDurationsAreRejectedBeforeInvokingTheProvider()
+    {
+        // Arrange
+        var limits = new MontyResourceLimits { MaxFeedDuration = TimeSpan.Zero };
+        var options = new MontyCodeActProviderOptions { ResourceLimits = limits };
+
+        // Act and assert
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MontyCodeActProvider(options));
+        limits.MaxFeedDuration = null;
+        limits.MaxTurnDuration = TimeSpan.FromTicks(1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MontyExecuteCodeFunction(options));
+        limits.MaxTurnDuration = null;
+        limits.MaxTotalSleepDuration = TimeSpan.FromSeconds(-1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MontyExecuteCodeFunction(options));
+    }
+
+    [Theory]
+    [InlineData(32, 0, 0)]
+    [InlineData(1024, 2048, 0)]
+    [InlineData(1024, 640, 0)]
+    [InlineData(1024, 0, 1024)]
+    public async Task OversizedFramesFailBeforeNativeResolutionAsync(int limit, int seedLength, int sourceLength)
+    {
+        // Arrange
+        var function = new MontyExecuteCodeFunction(new()
+        {
+            MontyExecutablePath = "invalid-relative-path",
+            MaxProtocolFrameBytes = limit,
+            FileMounts = [MontyFileMount.CreateMemory("/data", [new MontyFile("seed", new byte[seedLength])])],
+        });
+
+        // Act
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            function.InvokeAsync(new() { ["code"] = "1" + new string(' ', sourceLength) }).AsTask());
+
+        // Assert
+        Assert.Contains("frame", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CaseInsensitiveHostBoundariesRejectNestedHostParentsOnly()
+    {
+        // Arrange
+        var host = new MontyFileMount("host", "/data");
+        var memory = MontyFileMount.CreateMemory("/data/private");
+
+        // Act and assert
+        Assert.Throws<ArgumentException>(() => MontyFileMountHelper.ValidateHostMountBoundaries([memory, host]));
+        Assert.Throws<ArgumentException>(() => MontyFileMountHelper.ValidateHostMountBoundaries([host, MontyFileMount.CreateMemory("/DATA/private")]));
+        Assert.Throws<ArgumentException>(() => MontyFileMountHelper.ValidateHostMountBoundaries([new MontyFileMount("host", "/"), memory]));
+        MontyFileMountHelper.ValidateHostMountBoundaries([host, MontyFileMount.CreateMemory("/database")]);
+        MontyFileMountHelper.ValidateHostMountBoundaries([MontyFileMount.CreateMemory("/"), host]);
     }
 
     [Fact]
@@ -175,6 +252,30 @@ public sealed class MontyCodeActProviderTests
         Assert.Contains("`class` (use call_tool)", function.Description);
     }
 
+    [Theory]
+    [InlineData("""{"properties":{},"additionalProperties":true}""")]
+    [InlineData("""{"properties":{},"additionalProperties":{"type":"integer"}}""")]
+    [InlineData("""{"properties":{"x":{},"x":{}},"required":[42,"x"]}""")]
+    public void FlexibleSchemasUseKeywordStubsAndShowTheWholeSchema(string schema)
+    {
+        // Arrange
+        var tool = new SchemaFunction(JsonElement.Parse(schema));
+
+        // Act
+        var function = new MontyExecuteCodeFunction(new() { Tools = [tool] });
+        var stubs = InstructionBuilder.BuildTypeStubs([tool]);
+
+        // Assert
+        Assert.Contains(schema, function.Description, StringComparison.Ordinal);
+        Assert.Contains("async def order(**kwargs: Any)", stubs, StringComparison.Ordinal);
+    }
+
+    private sealed class SchemaFunction(JsonElement schema)
+        : DelegatingAIFunction(AIFunctionFactory.Create(() => 42, name: "order"))
+    {
+        public override JsonElement JsonSchema => schema;
+    }
+
     [Fact]
     public async Task ReplacingAMountKeepsTheWorkingDirectoryAndEarlierSnapshotsAsync()
     {
@@ -208,10 +309,10 @@ public sealed class MontyCodeActProviderTests
     {
         // Arrange
         using var provider = new MontyCodeActProvider();
-        var mount = MontyFileMount.CreateMemory(path, [new MontyFile(file, ReadOnlyMemory<byte>.Empty)]);
 
         // Act
-        Assert.Throws<ArgumentException>(() => provider.AddFileMounts(MontyFileMount.CreateMemory("/ok"), mount));
+        Assert.Throws<ArgumentException>(() => provider.AddFileMounts(MontyFileMount.CreateMemory("/ok"),
+            MontyFileMount.CreateMemory(path, [new MontyFile(file, ReadOnlyMemory<byte>.Empty)])));
 
         // Assert
         Assert.Empty(provider.GetFileMounts());
