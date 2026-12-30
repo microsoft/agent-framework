@@ -50,6 +50,7 @@ from ._middleware import (
     MiddlewareFailure,
     MiddlewareTermination,
     MiddlewareTypes,
+    categorize_middleware,
     chat_middleware,
     function_middleware,
 )
@@ -1635,6 +1636,7 @@ _STATE_AUDIT_LOG = "audit_log"
 _STATE_PENDING_APPROVALS = "pending_policy_approvals"
 _STATE_HISTORY_RECONSTRUCTION_COVERAGE = "history_reconstruction_coverage"
 _STATE_SERVICE_CONTINUATION_IDENTITY = "service_continuation_identity"
+_STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY = "validated_service_continuation_identity"
 _STANDALONE_SESSION_STATE_KEY = "__agent_framework_fides_security__"
 _RESTORED_CONTEXT_LABEL_METADATA_KEY = "_agent_framework_fides_restored_context_label"
 
@@ -4792,6 +4794,7 @@ class SecureAgentConfig(ContextProvider):
         """Validate service continuation authority against restored state or loaded history."""
         restored_context_label = context.metadata.get(_RESTORED_CONTEXT_LABEL_METADATA_KEY) is True
         continuation_present, continuation_identity = _get_initial_service_continuation(context)
+        state.pop(_STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY, None)
         if not continuation_present:
             return
         bound_identity = self._service_continuation_identity(state)
@@ -4816,6 +4819,8 @@ class SecureAgentConfig(ContextProvider):
             )
 
         self._store_service_continuation_identity(state, continuation_identity)
+        # Agent loops that restore this run's starting continuation rebind the state to it.
+        state[_STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY] = state[_STATE_SERVICE_CONTINUATION_IDENTITY]
 
     async def before_run(
         self,
@@ -6333,19 +6338,24 @@ def _link_delegated_security_scope(scope: _SecurityScope) -> ContentLabel | None
     return combine_labels(outer_label, *earlier_labels) if earlier_labels else outer_label
 
 
-def _open_invocation_security_state() -> dict[str, Any] | None:  # pyright: ignore[reportUnusedFunction]
-    """Return the FIDES state of the tool invocation that is open in this task, if any."""
-    outer_context = _current_context.get()
-    outer_middleware = _current_middleware.get()
-    if outer_context is None or outer_middleware is None:
-        return None
-    if outer_context.metadata.get(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY) is not True:
-        return None
-    return outer_middleware._scope._state  # pyright: ignore[reportPrivateUsage]
+def _session_security_state_keys(  # pyright: ignore[reportUnusedFunction]
+    state: Mapping[str, Any], session_id: str
+) -> frozenset[str]:
+    """Return the session-state keys that hold a FIDES scope owned by the session ``session_id``."""
+    return frozenset(
+        key
+        for key, value in state.items()
+        if isinstance(value, dict) and cast(dict[str, Any], value).get(_STATE_SCOPE_ID) == session_id
+    )
 
 
-def _security_session_state_keys(agent: object) -> frozenset[str]:  # pyright: ignore[reportUnusedFunction]
-    """Return the session-state keys that hold FIDES state for ``agent``; empty when it does not use FIDES."""
+def _security_session_state_keys(  # pyright: ignore[reportUnusedFunction]
+    agent: object, run_middleware: object = None
+) -> frozenset[str]:
+    """Return the session-state keys that hold FIDES state for ``agent``; empty when it does not use FIDES.
+
+    ``run_middleware`` is the run-level function and chat middleware forwarded to the chat client.
+    """
     keys: set[str] = set()
     providers: object = getattr(agent, "context_providers", None)
     if isinstance(providers, Sequence):
@@ -6355,16 +6365,22 @@ def _security_session_state_keys(agent: object) -> frozenset[str]:  # pyright: i
             if isinstance(provider, SecureAgentConfig)
         )
     client = getattr(agent, "client", None)
-    for owner, attribute in ((agent, "middleware"), (client, "function_middleware"), (client, "chat_middleware")):
-        middleware: object = getattr(owner, attribute, None)
-        if not isinstance(middleware, Sequence):
-            continue
-        keys.update(
-            item._security_session_state_key  # pyright: ignore[reportPrivateUsage]
-            for item in cast(Sequence[object], middleware)
-            if isinstance(item, (LabelTrackingFunctionMiddleware, PolicyEnforcementFunctionMiddleware))
-            and not item._security_scope_is_fixed  # pyright: ignore[reportPrivateUsage]
-        )
+    sources: list[Any] = []
+    for source in (
+        getattr(agent, "middleware", None),
+        getattr(client, "function_middleware", None),
+        getattr(client, "chat_middleware", None),
+        run_middleware,
+    ):
+        if source is not None and not isinstance(source, (str, bytes)):
+            sources.append(source)
+    categorized = categorize_middleware(*sources)
+    keys.update(
+        item._security_session_state_key  # pyright: ignore[reportPrivateUsage]
+        for item in (*categorized["function"], *categorized["chat"])
+        if isinstance(item, (LabelTrackingFunctionMiddleware, PolicyEnforcementFunctionMiddleware))
+        and not item._security_scope_is_fixed  # pyright: ignore[reportPrivateUsage]
+    )
     return frozenset(keys)
 
 

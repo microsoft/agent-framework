@@ -37,6 +37,7 @@ from agent_framework import (
     HistoryProvider,
     InMemoryHistoryProvider,
     Message,
+    MiddlewareBundle,
     ResponseStream,
     SessionContext,
     SupportsChatGetResponse,
@@ -12792,9 +12793,11 @@ class TestDelegatedAgentLabels:
 
         assert self._context_label(session, parent_config).integrity == IntegrityLabel.UNTRUSTED
 
+    @pytest.mark.parametrize("parent_source_ids", [("secure_agent",), ("security-a", "security-b")])
     async def test_shared_source_id_keeps_parent_security_state_out_of_child(
         self,
         scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+        parent_source_ids: tuple[str, ...],
     ) -> None:
         received: list[str] = []
 
@@ -12819,14 +12822,15 @@ class TestDelegatedAgentLabels:
             """Run a protected action."""
             return "done"
 
-        parent_config = SecureAgentConfig()
+        parent_configs = [SecureAgentConfig(source_id=source_id) for source_id in parent_source_ids]
+        shared_source_id = parent_source_ids[0]
         session = AgentSession(session_id="delegation")
         await Agent(
             client=scripted_client_factory([self._call("p0", "read_record", "{}")]),
             tools=[read_record],
-            context_providers=[parent_config],
+            context_providers=parent_configs,
         ).run("read", session=session)
-        variable_id = next(iter(session.state[parent_config.source_id]["variables"]))
+        variable_id = next(iter(session.state[shared_source_id]["variables"]))
 
         child = Agent(
             client=scripted_client_factory([
@@ -12836,7 +12840,9 @@ class TestDelegatedAgentLabels:
             ]),
             name="child",
             tools=[echo, fetch_external, protected],
-            context_providers=[SecureAgentConfig(approval_on_violation=True, auto_hide_untrusted=False)],
+            context_providers=[
+                SecureAgentConfig(source_id=shared_source_id, approval_on_violation=True, auto_hide_untrusted=False)
+            ],
         )
         child_tool = child.as_tool(propagate_session=True)
         child_tool.additional_properties = {"accepts_untrusted": True}
@@ -12844,13 +12850,13 @@ class TestDelegatedAgentLabels:
             client=scripted_client_factory([self._call("p1", "child", '{"task": "run"}')]),
             name="parent",
             tools=[child_tool],
-            context_providers=[parent_config],
+            context_providers=parent_configs,
         )
 
         await parent.run("delegate", session=session)
 
         assert received == [f"[{variable_id}]"]
-        assert not session.state[parent_config.source_id].get("pending_policy_approvals")
+        assert not any(session.state[source_id].get("pending_policy_approvals") for source_id in parent_source_ids)
 
 
 class TestSecurityStateAcrossLoopIterations:
@@ -12902,18 +12908,24 @@ class TestSecurityStateAcrossLoopIterations:
         assert executed == []
         assert [entry["function"] for entry in config.get_audit_log(session)] == ["delete_all"]
 
+    @pytest.mark.parametrize("configured_by", ["context_provider", "bundle", "run_middleware"])
     async def test_requires_session_with_security(
         self,
         scripted_client_factory: Callable[[list[list[Content]]], SupportsChatGetResponse],
+        configured_by: str,
     ) -> None:
+        security_middleware = [LabelTrackingFunctionMiddleware(), PolicyEnforcementFunctionMiddleware()]
+        loop = AgentLoopMiddleware(lambda **_: False)
         agent = Agent(
             client=scripted_client_factory([]),
-            context_providers=[SecureAgentConfig()],
-            middleware=[AgentLoopMiddleware(lambda **_: False)],
+            context_providers=[SecureAgentConfig()] if configured_by == "context_provider" else None,
+            middleware=[loop, MiddlewareBundle(security_middleware)] if configured_by == "bundle" else [loop],
         )
 
         with pytest.raises(ValueError, match="requires a session"):
-            await agent.run("do the task")
+            await agent.run(
+                "do the task", middleware=security_middleware if configured_by == "run_middleware" else None
+            )
 
 
 async def test_tool_error_details_stay_out_of_model_input_under_security(

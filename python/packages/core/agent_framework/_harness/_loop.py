@@ -514,7 +514,9 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         # Without a session every pass would start a new FIDES scope, and the next pass's injected
         # messages would no longer carry the labels of the data they were derived from.
-        if context.session is None and _security_session_state_keys(context.agent):
+        if context.session is None and _security_session_state_keys(
+            context.agent, context.client_kwargs.get("middleware")
+        ):
             raise ValueError(
                 "AgentLoopMiddleware requires a session when the agent uses FIDES security middleware, "
                 "so security state carries across loop iterations."
@@ -598,12 +600,14 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         FIDES state under ``security_state_keys`` is kept: the next pass receives text derived from
         this pass, so its labels, hidden variables, approvals, and audit log must carry forward. Only
-        the service continuation it records is reset, together with ``service_session_id``.
+        the service continuation it records is reset, together with ``service_session_id``: it is
+        rebound to the continuation this pass validated when it started, which is the restored one.
         """
         from .._sessions import AgentSession
         from ..security import (
             _STATE_HISTORY_RECONSTRUCTION_COVERAGE,  # pyright: ignore[reportPrivateUsage]
             _STATE_SERVICE_CONTINUATION_IDENTITY,  # pyright: ignore[reportPrivateUsage]
+            _STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY,  # pyright: ignore[reportPrivateUsage]
         )
 
         restored = AgentSession.from_dict(snapshot)
@@ -623,6 +627,9 @@ class AgentLoopMiddleware(AgentMiddleware):
                     live_security_state[continuation_key] = restored_security_state[continuation_key]
                 else:
                     live_security_state.pop(continuation_key, None)
+            validated_identity = live_security_state.get(_STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY)
+            if validated_identity is not None:
+                live_security_state[_STATE_SERVICE_CONTINUATION_IDENTITY] = validated_identity
             restored.state[key] = live_security_state
         session.state = restored.state
         if pending_settlement is None:
@@ -631,13 +638,20 @@ class AgentLoopMiddleware(AgentMiddleware):
             session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_settlement
 
     def _restore_fresh_context(self, context: AgentContext, snapshot: dict[str, Any]) -> None:
-        """Restore the context's session to ``snapshot`` while keeping the agent's FIDES state."""
-        from ..security import _security_session_state_keys  # pyright: ignore[reportPrivateUsage]
+        """Restore the context's session to ``snapshot`` while keeping the session's FIDES state."""
+        from ..security import (
+            _security_session_state_keys,  # pyright: ignore[reportPrivateUsage]
+            _session_security_state_keys,  # pyright: ignore[reportPrivateUsage]
+        )
 
+        session = context.session
+        if session is None:
+            return
         self._restore_session(
-            context.session,
+            session,
             snapshot,
-            security_state_keys=_security_session_state_keys(context.agent),
+            security_state_keys=_security_session_state_keys(context.agent, context.client_kwargs.get("middleware"))
+            | _session_security_state_keys(session.state, session.session_id),
         )
 
     async def _fire_turn_scoped_after_providers(

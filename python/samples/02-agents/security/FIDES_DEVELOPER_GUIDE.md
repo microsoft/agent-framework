@@ -413,11 +413,15 @@ security contexts:
   context label. Integrity and confidentiality that the delegated agent picked
   up cannot be lost on the way back.
 
-`Agent.as_tool(propagate_session=True)` keeps the delegating agent's FIDES
-state out of the delegated agent's session, also when both agents use the same
-`source_id`. The delegated agent starts its own FIDES scope and is linked as
-described above. It cannot resolve the delegating agent's hidden variables, and
-its pending approvals do not enter the delegating session. A tool that calls
+`Agent.as_tool(propagate_session=True)` keeps FIDES state out of the shared
+session copy in both directions, for every `source_id`. The delegated agent
+does not receive any FIDES scope of the delegating session, also when both
+agents use the same `source_id`. Its own FIDES state, including its hidden
+variables and pending approvals, is not written back into the delegating
+session. Each delegated call starts a new FIDES scope and is linked as
+described above, so the delegated agent cannot resolve the delegating agent's
+hidden variables. Labels still flow back through the result of the delegating
+tool. A tool that calls
 `run(session=...)` on another agent directly with the caller's session and the
 same `source_id` still shares one FIDES scope. In that case no extra linking is
 applied, and the delegated agent is checked against the shared context label
