@@ -2519,7 +2519,7 @@ class TestAgentSessionPersistence:
             continued = await _post(server, input_text="second", previous_response_id=previous_id, stream=stream)
 
         lookup.assert_awaited_once()
-        assert lookup.await_args.args == (previous_id,)
+        assert lookup.await_args_list[0].args == (previous_id,)
         assert continued.status_code == 200
         if stream:
             terminal = _parse_sse_events(continued.text)[-1]
