@@ -36,6 +36,16 @@ without repeating text that was already streamed. Annotation-added and completio
 by item, content part, and annotation position, so separate references to the same source remain distinct.
 Foundry clients that inherit the Responses parser receive the same behavior.
 
+## Azure content-filter results
+
+For completed Azure Responses API results, `OpenAIChatClient` maps any `content_filters` entry whose
+`blocked` value is `true` to `finish_reason="content_filter"`. Unblocked filter annotations do not
+change the finish reason. The complete provider response remains available as
+`ChatResponse.raw_representation`; with the OpenAI Python SDK, Azure's extension fields can be read
+from its `model_extra`, including the original `content_filters` entries and their `source_type`.
+Streaming terminal updates use the same finish-reason mapping and retain the provider event in
+`ChatResponseUpdate.raw_representation`.
+
 ## Native search history
 
 File-search and web-search calls remain native search content in responses and saved framework history.

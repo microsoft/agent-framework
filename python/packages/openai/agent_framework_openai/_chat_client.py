@@ -3854,6 +3854,27 @@ class RawOpenAIChatClient(
         )
 
     # region Parse methods
+    @staticmethod
+    def _has_blocked_azure_content_filter(response: Any) -> bool:
+        """Return whether an Azure Responses extension explicitly marks a filter result blocked."""
+        content_filters: Any = getattr(response, "content_filters", None)
+        if not isinstance(content_filters, Sequence) or isinstance(content_filters, (str, bytes, bytearray)):
+            model_extra = getattr(response, "model_extra", None)
+            content_filters = None
+            if isinstance(model_extra, Mapping):
+                content_filters = cast(Mapping[str, Any], model_extra).get("content_filters")
+        if not isinstance(content_filters, Sequence) or isinstance(content_filters, (str, bytes, bytearray)):
+            return False
+
+        for content_filter in cast(Sequence[Any], content_filters):
+            if isinstance(content_filter, Mapping):
+                blocked: Any = cast(Mapping[str, Any], content_filter).get("blocked")
+            else:
+                blocked = getattr(content_filter, "blocked", None)
+            if blocked is True:
+                return True
+        return False
+
     def _get_finish_reason_from_openai_response(self, response: Any) -> FinishReason | None:
         """Get the framework finish reason from a terminal Responses API response."""
         incomplete_reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
@@ -3863,6 +3884,8 @@ class RawOpenAIChatClient(
             return FinishReason("length")
         if getattr(response, "status", None) != "completed":
             return None
+        if self._has_blocked_azure_content_filter(response):
+            return FinishReason("content_filter")
         if any(
             getattr(item, "type", None) in ("function_call", "computer_call")
             for item in getattr(response, "output", ())
