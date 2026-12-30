@@ -57,6 +57,8 @@ async with A2AAgent(agent_card=card, allowed_hosts=["agent.example.com"]) as age
   allows none.
 - Only absolute `https` interface URLs are used. Set `allow_insecure_http=True` to also accept `http`, for example for
   local development.
+- Interface URLs containing user information, such as `user:password@host`, are rejected so credentials in a remote
+  card cannot override caller authentication.
 - Interfaces that fail these checks are skipped, including in the transport-negotiation fallback. If none remain,
   `ValueError` is raised. The filtered card used for endpoint selection omits signatures; interceptors receive the
   original card, with its signatures intact, including during transport fallback. The caller's card is not modified.

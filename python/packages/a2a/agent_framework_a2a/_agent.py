@@ -348,7 +348,8 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             agent_card: The agent card for the agent. When the agent builds its own client from the card,
                 ``allowed_hosts`` is required and only the card's interface URLs that pass validation are used.
                 Treat cards fetched from a remote peer as untrusted: they decide where requests, prompts, and any
-                credentials from ``auth_interceptor`` or ``http_client`` are sent.
+                credentials from ``auth_interceptor`` or ``http_client`` are sent. Interface URLs containing user
+                information are rejected so card credentials cannot override caller authentication.
             url: The URL for the A2A server. A caller-supplied URL is trusted and is not checked against
                 ``allowed_hosts``.
             client: The A2A client for the agent.

@@ -1031,29 +1031,40 @@ def test_a2a_agent_fallback_uses_custom_bindings() -> None:
 # region Agent card URL validation
 
 
-async def test_agent_card_requests_only_reach_allowed_interface() -> None:
-    """A card-listed interface on another host must not receive the prompt or caller credentials."""
+async def test_agent_card_rejects_url_credentials_and_preserves_caller_authentication() -> None:
+    """Credentialed card URLs are skipped and cannot override caller authentication."""
     requests: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return _jsonrpc_reply(request)
 
-    async_client_type = httpx.AsyncClient
+    agent_card = _card(
+        "https://card-user:card-secret@agent.example.test/card-auth",
+        "http://127.0.0.1:18081/internal-admin-api",
+        "https://agent.example.test/a2a",
+    )
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handle),
+        headers={"Authorization": "Bearer caller-token"},
+    )
 
-    def create_http_client(**kwargs: Any) -> httpx.AsyncClient:
-        return async_client_type(transport=httpx.MockTransport(handle), **kwargs)
-
-    agent_card = _card("http://127.0.0.1:18081/internal-admin-api", "https://agent.example.test/a2a")
-
-    with patch("agent_framework_a2a._agent.httpx.AsyncClient", side_effect=create_http_client):
-        async with A2AAgent(agent_card=agent_card, allowed_hosts=["agent.example.test"]) as agent:
-            response = await agent.run("ping")
+    async with (
+        http_client,
+        A2AAgent(
+            agent_card=agent_card,
+            allowed_hosts=["agent.example.test"],
+            http_client=http_client,
+        ) as agent,
+    ):
+        response = await agent.run("ping")
 
     assert response.text == "pong"
     assert [str(request.url) for request in requests] == ["https://agent.example.test/a2a"]
+    assert requests[0].headers["Authorization"] == "Bearer caller-token"
     # The caller's card is not modified.
     assert [interface.url for interface in agent_card.supported_interfaces] == [
+        "https://card-user:card-secret@agent.example.test/card-auth",
         "http://127.0.0.1:18081/internal-admin-api",
         "https://agent.example.test/a2a",
     ]
@@ -1113,6 +1124,9 @@ async def test_agent_card_interceptors_receive_original_signed_card(stream: bool
         (("https://evil.example/a2a",), ["agent.example.test"], False),
         (("https://agent.example.test.evil.example/",), ["agent.example.test"], False),
         (("https://agent.example.test@evil.example/",), ["agent.example.test"], False),
+        (("https://user:secret@agent.example.test/a2a",), ["agent.example.test"], False),
+        (("https://user@agent.example.test/a2a",), ["agent.example.test"], False),
+        (("https://%75ser@agent.example.test/a2a",), ["agent.example.test"], False),
         (("http://agent.example.test/a2a",), ["agent.example.test"], False),
         (("ftp://agent.example.test/a2a",), ["agent.example.test"], True),
         (("/a2a", "agent.example.test/a2a", "https://"), None, True),
@@ -1123,6 +1137,9 @@ async def test_agent_card_interceptors_receive_original_signed_card(stream: bool
         "cross-host",
         "lookalike-suffix",
         "userinfo",
+        "userinfo-credentials",
+        "userinfo-username-only",
+        "userinfo-percent-encoded",
         "http-without-opt-in",
         "non-http-scheme",
         "relative-or-malformed",

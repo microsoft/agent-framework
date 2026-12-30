@@ -97,12 +97,12 @@ class AllowedAgentCardHosts:
 
 
 def _interface_destination(url: str, allowed_schemes: frozenset[str]) -> tuple[str, int] | None:
-    """Return the normalized host and effective port of an acceptable absolute URL."""
+    """Return the normalized host and effective port of an acceptable absolute URL without credentials."""
     try:
         parsed = httpx.URL(url)
     except httpx.InvalidURL:
         return None
-    if not parsed.is_absolute_url or parsed.scheme not in allowed_schemes or not parsed.raw_host:
+    if not parsed.is_absolute_url or parsed.scheme not in allowed_schemes or not parsed.raw_host or parsed.userinfo:
         return None
     # httpx returns the IDNA-encoded (ASCII) host, matching how allow-list entries are normalized.
     raw_host = parsed.raw_host.decode("ascii")
@@ -141,7 +141,7 @@ def filter_agent_card_interfaces(
         required_scheme = "http or https" if allow_insecure_http else "https"
         raise ValueError(
             "The agent card does not list any interface URL that A2AAgent may use. Interface URLs must be absolute "
-            f"{required_scheme} URLs whose host is listed in 'allowed_hosts'."
+            f"{required_scheme} URLs without user information whose host is listed in 'allowed_hosts'."
         )
 
     filtered_card = AgentCard()
