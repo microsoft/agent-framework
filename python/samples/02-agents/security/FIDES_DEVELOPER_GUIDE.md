@@ -413,14 +413,15 @@ security contexts:
   context label. Integrity and confidentiality that the delegated agent picked
   up cannot be lost on the way back.
 
-When `propagate_session=True` and both agents use the same `source_id`, they
-already share one FIDES scope, so no extra linking is applied. In that case the
-delegated agent is checked against the shared context label only, not against
-labels of the delegating call's arguments. Removing the delegating tool from
-`allow_untrusted_tools` does not change this, because `accepts_untrusted`,
-approvals, and confidentiality checks are separate. Give the agents distinct
-`source_id` values whenever the delegated agent must enforce restrictions that
-only the delegating arguments carry.
+`Agent.as_tool(propagate_session=True)` keeps the delegating agent's FIDES
+state out of the delegated agent's session, also when both agents use the same
+`source_id`. The delegated agent starts its own FIDES scope and is linked as
+described above. It cannot resolve the delegating agent's hidden variables, and
+its pending approvals do not enter the delegating session. A tool that calls
+`run(session=...)` on another agent directly with the caller's session and the
+same `source_id` still shares one FIDES scope. In that case no extra linking is
+applied, and the delegated agent is checked against the shared context label
+only, not against labels of the delegating call's arguments.
 
 Linking depends on when the delegated run starts:
 
@@ -434,6 +435,16 @@ Linking depends on when the delegated run starts:
 Delegated agents that use the label tracking middleware without
 `SecureAgentConfig` are not linked; declare the same properties on the
 delegating tool when that path must carry labels.
+
+### Agent Loops and Tool Errors
+
+- `AgentLoopMiddleware` keeps FIDES state across iterations, also with
+  `fresh_context=True`, because each iteration receives text derived from the
+  earlier ones. An agent that uses FIDES must run the loop with a session.
+- When a FIDES-tracked tool raises and `include_detailed_errors=True`, the
+  error text that the model sees names only the exception type. Error text is
+  not labeled, so it could carry untrusted or private data. MCP tool errors that
+  FIDES labels keep their details.
 
 ### 3. Per-Item Embedded Labels
 

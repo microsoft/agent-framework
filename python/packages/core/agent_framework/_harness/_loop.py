@@ -378,7 +378,9 @@ class AgentLoopMiddleware(AgentMiddleware):
                 ``FileHistoryProvider`` retains every append-only file record, while session state
                 selects the pre-loop transcript plus the final iteration as visible history.
                 In-loop working-state mutations are discarded; pre-loop state is preserved; continuity
-                is carried only by the progress log.
+                is carried only by the progress log. FIDES security state is the exception: its labels,
+                hidden variables, pending approvals, and audit log carry across iterations. An agent that
+                uses FIDES must run the loop with a session.
             return_final_only: Controls what a non-streaming run returns. When ``False`` (default),
                 the returned :class:`~agent_framework.AgentResponse` aggregates every iteration: each
                 iteration's response messages plus the injected ``next_message`` "nudge" messages
@@ -508,6 +510,15 @@ class AgentLoopMiddleware(AgentMiddleware):
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
         """Run the wrapped agent in a loop."""
+        from ..security import _security_session_state_keys  # pyright: ignore[reportPrivateUsage]
+
+        # Without a session every pass would start a new FIDES scope, and the next pass's injected
+        # messages would no longer carry the labels of the data they were derived from.
+        if context.session is None and _security_session_state_keys(context.agent):
+            raise ValueError(
+                "AgentLoopMiddleware requires a session when the agent uses FIDES security middleware, "
+                "so security state carries across loop iterations."
+            )
         if self.additional_instructions is not None:
             # Inject the extra instruction as a system message ahead of the input so it is present
             # on every iteration and preserved across fresh_context resets (which restart from
@@ -571,7 +582,12 @@ class AgentLoopMiddleware(AgentMiddleware):
         )
 
     @staticmethod
-    def _restore_session(session: Any, snapshot: dict[str, Any]) -> None:
+    def _restore_session(
+        session: Any,
+        snapshot: dict[str, Any],
+        *,
+        security_state_keys: frozenset[str] = frozenset(),
+    ) -> None:
         """Restore a session in place to a previously captured ``to_dict()`` snapshot.
 
         Re-hydrates the snapshot via :meth:`AgentSession.from_dict` and copies the mutable fields
@@ -579,19 +595,50 @@ class AgentLoopMiddleware(AgentMiddleware):
         reference held by the agent/context observes the reset. ``session_id`` is preserved (the
         snapshot carries the same id). A fresh ``from_dict`` is built on every call so repeated
         restores from one snapshot do not alias the same state dict.
+
+        FIDES state under ``security_state_keys`` is kept: the next pass receives text derived from
+        this pass, so its labels, hidden variables, approvals, and audit log must carry forward. Only
+        the service continuation it records is reset, together with ``service_session_id``.
         """
         from .._sessions import AgentSession
+        from ..security import (
+            _STATE_HISTORY_RECONSTRUCTION_COVERAGE,  # pyright: ignore[reportPrivateUsage]
+            _STATE_SERVICE_CONTINUATION_IDENTITY,  # pyright: ignore[reportPrivateUsage]
+        )
 
         restored = AgentSession.from_dict(snapshot)
         session.service_session_id = restored.service_session_id
         from .._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
 
         pending_settlement = session.state.get(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
+        for key in security_state_keys:
+            live_value = session.state.get(key)
+            if not isinstance(live_value, dict):
+                continue
+            live_security_state = cast(dict[str, Any], live_value)
+            restored_value = restored.state.get(key)
+            restored_security_state = cast(dict[str, Any], restored_value) if isinstance(restored_value, dict) else None
+            for continuation_key in (_STATE_SERVICE_CONTINUATION_IDENTITY, _STATE_HISTORY_RECONSTRUCTION_COVERAGE):
+                if restored_security_state is not None and continuation_key in restored_security_state:
+                    live_security_state[continuation_key] = restored_security_state[continuation_key]
+                else:
+                    live_security_state.pop(continuation_key, None)
+            restored.state[key] = live_security_state
         session.state = restored.state
         if pending_settlement is None:
             session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
         else:
             session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_settlement
+
+    def _restore_fresh_context(self, context: AgentContext, snapshot: dict[str, Any]) -> None:
+        """Restore the context's session to ``snapshot`` while keeping the agent's FIDES state."""
+        from ..security import _security_session_state_keys  # pyright: ignore[reportPrivateUsage]
+
+        self._restore_session(
+            context.session,
+            snapshot,
+            security_state_keys=_security_session_state_keys(context.agent),
+        )
 
     async def _fire_turn_scoped_after_providers(
         self,
@@ -656,7 +703,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                         additional_properties[_LOOP_EXIT_REASON_KEY] = AgentLoopBudgetTimeoutError.loop_exit_reason
                         break
                     if snapshot is not None and context.session is not None:
-                        self._restore_session(context.session, snapshot)
+                        self._restore_fresh_context(context, snapshot)
                     aggregated.extend(context.messages)
                 await call_next()
                 iteration += 1
@@ -727,7 +774,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                 if budget is None and snapshot is not None and context.session is not None:
                     # Reset the session to the pre-loop baseline so the next run starts fresh; only the
                     # progress log (injected by _resolve_next_message) carries continuity forward.
-                    self._restore_session(context.session, snapshot)
+                    self._restore_fresh_context(context, snapshot)
                 next_messages = await self._resolve_next_message(
                     loop_kwargs, messages_used, original_messages, budget=budget
                 )
@@ -779,7 +826,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                 nonlocal dispatched
                 dispatched = True
                 if budget is not None and iteration and snapshot is not None and context.session is not None:
-                    self._restore_session(context.session, snapshot)
+                    self._restore_fresh_context(context, snapshot)
                 await call_next()
 
             # Only a clean loop exit (should_continue stop, max_iterations, approval escape
@@ -950,7 +997,7 @@ class AgentLoopMiddleware(AgentMiddleware):
                         # Reset the session to the pre-loop baseline before the next run. The final
                         # response was already awaited above, so the service-side conversation id has
                         # been propagated and is safe to discard here.
-                        self._restore_session(context.session, snapshot)
+                        self._restore_fresh_context(context, snapshot)
                     next_messages = await self._resolve_next_message(
                         loop_kwargs, messages_used, original_messages, budget=budget
                     )

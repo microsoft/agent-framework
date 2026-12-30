@@ -70,6 +70,7 @@ from ._tools import (
     _FUNCTION_RESULT_CARRIER_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
     _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT,  # pyright: ignore[reportPrivateUsage]
     _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+    _SECURITY_REDACT_ERROR_DETAILS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
     FunctionTool,
     _argument_authority_token,  # pyright: ignore[reportPrivateUsage]
     _bind_approval_response_to_pending_request,  # pyright: ignore[reportPrivateUsage]
@@ -2948,6 +2949,7 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
             context.metadata["context_label"] = context_label
             context.metadata["argument_label"] = argument_label
             context.metadata[_SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY] = fallback_label
+            context.metadata[_SECURITY_REDACT_ERROR_DETAILS_CONTEXT_KEY] = True
             context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
             context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             context.metadata["effective_invocation_label"] = combine_labels(context_label, argument_label)
@@ -6329,6 +6331,41 @@ def _link_delegated_security_scope(scope: _SecurityScope) -> ContentLabel | None
     if not isinstance(outer_label, ContentLabel):
         return None
     return combine_labels(outer_label, *earlier_labels) if earlier_labels else outer_label
+
+
+def _open_invocation_security_state() -> dict[str, Any] | None:  # pyright: ignore[reportUnusedFunction]
+    """Return the FIDES state of the tool invocation that is open in this task, if any."""
+    outer_context = _current_context.get()
+    outer_middleware = _current_middleware.get()
+    if outer_context is None or outer_middleware is None:
+        return None
+    if outer_context.metadata.get(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY) is not True:
+        return None
+    return outer_middleware._scope._state  # pyright: ignore[reportPrivateUsage]
+
+
+def _security_session_state_keys(agent: object) -> frozenset[str]:  # pyright: ignore[reportUnusedFunction]
+    """Return the session-state keys that hold FIDES state for ``agent``; empty when it does not use FIDES."""
+    keys: set[str] = set()
+    providers: object = getattr(agent, "context_providers", None)
+    if isinstance(providers, Sequence):
+        keys.update(
+            provider.source_id
+            for provider in cast(Sequence[object], providers)
+            if isinstance(provider, SecureAgentConfig)
+        )
+    client = getattr(agent, "client", None)
+    for owner, attribute in ((agent, "middleware"), (client, "function_middleware"), (client, "chat_middleware")):
+        middleware: object = getattr(owner, attribute, None)
+        if not isinstance(middleware, Sequence):
+            continue
+        keys.update(
+            item._security_session_state_key  # pyright: ignore[reportPrivateUsage]
+            for item in cast(Sequence[object], middleware)
+            if isinstance(item, (LabelTrackingFunctionMiddleware, PolicyEnforcementFunctionMiddleware))
+            and not item._security_scope_is_fixed  # pyright: ignore[reportPrivateUsage]
+        )
+    return frozenset(keys)
 
 
 def _record_nested_mcp_restriction(restriction: ContentLabel, function: FunctionTool) -> None:

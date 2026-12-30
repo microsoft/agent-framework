@@ -559,6 +559,27 @@ def test_restore_session_resets_to_snapshot() -> None:
     assert session.session_id == AgentSession.from_dict(snapshot).session_id
 
 
+def test_restore_session_keeps_security_state_but_resets_its_continuation() -> None:
+    session = AgentSession(service_session_id="svc-baseline")
+    session.state["secure_agent"] = {"context_label": "baseline", "service_continuation_identity": "baseline-id"}
+    snapshot = session.to_dict()
+
+    session.service_session_id = "svc-mutated"
+    session.state["k"] = "mutated"
+    session.state["secure_agent"] = {
+        "context_label": "tainted",
+        "service_continuation_identity": "mutated-id",
+        "history_reconstruction_coverage": "mutated",
+    }
+
+    AgentLoopMiddleware._restore_session(session, snapshot, security_state_keys=frozenset({"secure_agent"}))
+
+    assert session.service_session_id == "svc-baseline"
+    assert session.state == {
+        "secure_agent": {"context_label": "tainted", "service_continuation_identity": "baseline-id"}
+    }
+
+
 async def test_fresh_context_with_session_resets_history() -> None:
     # With a local-history session, a non-fresh loop would re-feed the prior assistant turn into
     # the next iteration. fresh_context must snapshot the session and restore it between iterations

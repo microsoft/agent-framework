@@ -850,7 +850,16 @@ class BaseAgent(SerializationMixin):
                     _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                     _TOOL_APPROVAL_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                 )
+                from .security import _open_invocation_security_state  # pyright: ignore[reportPrivateUsage]
 
+                parent_state = parent_session.state
+                # The parent's FIDES scope stays with the parent; delegated runs link to it by label instead.
+                parent_security_state = _open_invocation_security_state()
+                parent_security_state_keys: frozenset[str] = (
+                    frozenset(key for key, value in parent_state.items() if value is parent_security_state)
+                    if parent_security_state is not None
+                    else frozenset()
+                )
                 excluded_state_keys = frozenset({
                     _TOOL_APPROVAL_STATE_KEY,
                     _FUNCTION_INVOCATION_BUDGET_STATE_KEY,
@@ -862,8 +871,8 @@ class BaseAgent(SerializationMixin):
                     *parent_service_session_state_keys,
                     *child_approval_source_ids,
                     *parent_approval_source_ids,
+                    *parent_security_state_keys,
                 })
-                parent_state = parent_session.state
                 child_state = {key: value for key, value in parent_state.items() if key not in excluded_state_keys}
                 initial_child_state = dict(child_state)
                 session = AgentSession(session_id=parent_session.session_id)
