@@ -67,7 +67,8 @@ or returned. Successful results and failure signaling are unchanged.
 ## What the Package Controls
 
 - **AST validation** (default on): Validates generated code against allow-lists
-  before execution. OS-derived aliases and containers are collected before
+  before execution. Class patterns in `match` statements are not allowed.
+  OS-derived aliases and containers are collected before
   their uses are checked, including references in helpers and later loop iterations.
 - **Subprocess execution**: Runs generated code in a child Python process.
 - **Explicit Python path**: the provider and standalone function constructors require a Python executable path (no default).

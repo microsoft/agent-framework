@@ -4135,7 +4135,7 @@ def _build_agent_response_from_chat_response(  # pyright: ignore[reportUnusedFun
         created_at=response.created_at,
         finish_reason=cast(FinishReasonLiteral | FinishReason | None, response.finish_reason),
         usage_details=response.usage_details,
-        response_format=response_format,
+        response_format=None if response.finish_reason == "content_filter" else response_format,
         continuation_token=response.continuation_token,
         raw_representation=response,
         additional_properties=response.additional_properties,

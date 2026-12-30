@@ -11,8 +11,10 @@ import json
 import logging
 import struct
 import sys
+import threading
 import typing
 import warnings
+import weakref
 from collections import Counter, deque
 from collections.abc import (
     AsyncIterable,
@@ -565,9 +567,63 @@ def _suspend_security_argument_materialization() -> Generator[None]:
 class _FunctionArgumentValidationError(TypeError):
     """An argument-validation failure raised before the function body starts."""
 
-    def __init__(self, message: str, *, redacted_message: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        redacted_message: str | None = None,
+        safe_message: str | None = None,
+    ) -> None:
         super().__init__(message)
-        self.redacted_message = redacted_message or message
+        self.redacted_message = redacted_message or "Argument parsing failed."
+        self.safe_message = safe_message or "Argument parsing failed."
+
+
+_VALIDATION_ERROR_PREFIX: Final[str] = "Error: "
+
+_PYDANTIC_VALIDATION_REASONS: Final[dict[str, str]] = {
+    "missing": "is required",
+    "int_type": "must be an integer",
+    "int_parsing": "must be an integer",
+    "float_parsing": "must be a number",
+    "string_type": "must be a string",
+    "bool_type": "must be a boolean",
+    "float_type": "must be a number",
+    "list_type": "must be an array",
+    "dict_type": "must be an object",
+}
+
+
+def _format_pydantic_validation_diagnostic(
+    *,
+    tool_name: str,
+    schema: Mapping[str, Any],
+    errors: Sequence[Mapping[str, Any]],
+) -> str:
+    """Report top-level fields with fixed reasons, omitting raw messages and nested locations."""
+    properties = schema.get("properties")
+    declared_fields: Mapping[str, Any] = cast(Mapping[str, Any], properties) if isinstance(properties, Mapping) else {}
+    details: list[str] = []
+    for error in errors:
+        location: Any = error.get("loc")
+        location_parts: Sequence[Any] = cast(Sequence[Any], location) if isinstance(location, (tuple, list)) else ()
+        field_name: Any = location_parts[0] if location_parts else None
+        error_type = error.get("type")
+        if isinstance(field_name, str) and field_name in declared_fields:
+            if len(location_parts) > 1:
+                reason = "contains invalid values"
+            else:
+                reason = _PYDANTIC_VALIDATION_REASONS.get(
+                    error_type if isinstance(error_type, str) else "",
+                    "does not satisfy its declared constraints",
+                )
+            details.append(f"{field_name} {reason}")
+        elif error_type == "extra_forbidden":
+            details.append("unexpected arguments are not allowed")
+        else:
+            details.append("arguments do not match the declared schema")
+    summary = "; ".join(details) or "arguments do not match the declared schema"
+    return f"Argument parsing failed for tool {tool_name}: {summary}."
 
 
 class _UnknownFunctionCallError(KeyError):
@@ -1085,6 +1141,16 @@ def _format_tool_parameters(  # pyright: ignore[reportUnusedFunction]
 ClassT = TypeVar("ClassT", bound="SerializationMixin")
 
 
+class _FunctionToolCounterState(TypedDict):
+    """Mutable invocation counters shared by fresh bindings for one method owner."""
+
+    invocation_count: int
+    invocation_exception_count: int
+
+
+_FUNCTION_TOOL_COUNTER_STATE_LOCK = threading.Lock()
+
+
 class FunctionTool(SerializationMixin):
     """A tool that wraps a Python function to make it callable by AI models.
 
@@ -1146,8 +1212,13 @@ class FunctionTool(SerializationMixin):
         "_invoke_sync_on_event_loop",
         "_result_postprocessor",
     }
-    # A tool that ``BaseAgent.as_tool()`` made keeps pointing at its agent when copied, as its function does.
-    _SHALLOW_COPY_FIELDS: ClassVar[set[str]] = {"raw_representation", "_wrapped_agent"}
+    # Copies keep their wrapped agent and runtime metrics instrument by reference.
+    _SHALLOW_COPY_FIELDS: ClassVar[set[str]] = {
+        "raw_representation",
+        "_wrapped_agent",
+        "_invocation_duration_histogram",
+    }
+    _PICKLE_OMIT_FIELDS: ClassVar[set[str]] = {"raw_representation", "_bound_counter_states"}
 
     def __init__(
         self,
@@ -1174,8 +1245,12 @@ class FunctionTool(SerializationMixin):
             kind: Optional provider-agnostic tool classification
                 (for example ``"shell"``).
             max_invocations: The maximum number of times this function can be invoked
-                across the **lifetime of this tool instance**. If None (default),
-                there is no limit. Should be at least 1. If the tool is called multiple
+                across the **lifetime of this tool instance**. For a method tool, each
+                attribute access still returns a fresh bound tool; counters are shared
+                across those bindings for the same owner instance when it supports weak
+                references. For an owner that cannot be weakly referenced, retain the
+                bound tool to preserve its limits across calls. If None (default), there
+                is no limit. Should be at least 1. If the tool is called multiple
                 times in one iteration, those will execute, after that it will stop working. For example,
                 if max_invocations is 3 and the tool is called 5 times in a single iteration,
                 these will complete, but any subsequent calls to the tool (in the same or future iterations)
@@ -1191,7 +1266,8 @@ class FunctionTool(SerializationMixin):
                     for per-request limits instead.
 
             max_invocation_exceptions: The maximum number of exceptions allowed during invocations.
-                If None, there is no limit. Should be at least 1.
+                For method tools, the same owner-bound counter and fallback behavior as
+                :paramref:`max_invocations` applies. If None, there is no limit. Should be at least 1.
             additional_properties: Additional properties to set on the function.
             func: The function to wrap. When ``None``, creates a declaration-only tool
                 that has no implementation. Declaration-only tools are useful when you want
@@ -1263,13 +1339,111 @@ class FunctionTool(SerializationMixin):
         if max_invocation_exceptions is not None and max_invocation_exceptions < 1:
             raise ValueError("max_invocation_exceptions must be at least 1 or None.")
         self.max_invocations = max_invocations
-        self.invocation_count = 0
+        self._counter_state: _FunctionToolCounterState | None = None
+        self._invocation_count = 0
         self.max_invocation_exceptions = max_invocation_exceptions
-        self.invocation_exception_count = 0
+        self._invocation_exception_count = 0
+        self._bound_counter_states: list[tuple[weakref.ReferenceType[Any], _FunctionToolCounterState]] | None = None
         self._invocation_duration_histogram = _default_histogram()
         self.type: Literal["function_tool"] = "function_tool"
         self.result_parser = result_parser
         self._result_postprocessor: _FunctionResultPostprocessor | None = None
+
+    @property
+    def invocation_count(self) -> int:
+        """Return the invocation count for this tool or its bound method owner."""
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            return counter_state["invocation_count"]
+        return getattr(self, "_invocation_count", 0)
+
+    @invocation_count.setter
+    def invocation_count(self, value: int) -> None:
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            counter_state["invocation_count"] = value
+        else:
+            self._invocation_count = value
+
+    @property
+    def invocation_exception_count(self) -> int:
+        """Return the exception count for this tool or its bound method owner."""
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            return counter_state["invocation_exception_count"]
+        return getattr(self, "_invocation_exception_count", 0)
+
+    @invocation_exception_count.setter
+    def invocation_exception_count(self, value: int) -> None:
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            counter_state["invocation_exception_count"] = value
+        else:
+            self._invocation_exception_count = value
+
+    def __copy__(self) -> FunctionTool:
+        """Copy the tool with an independent counter state."""
+        result = cast(FunctionTool, super().__copy__())
+        result._counter_state = None
+        result._invocation_count = self.invocation_count
+        result._invocation_exception_count = self.invocation_exception_count
+        result._bound_counter_states = None
+        return result
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> FunctionTool:
+        """Deep-copy the tool with an independent counter state."""
+        result = cast(FunctionTool, super().__deepcopy__(memo))
+        result._counter_state = None
+        result._invocation_count = self.invocation_count
+        result._invocation_exception_count = self.invocation_exception_count
+        result._bound_counter_states = None
+        return result
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return pickle state with public counter keys for older FunctionTool readers."""
+        state = super().__getstate__()
+        state["invocation_count"] = self.invocation_count
+        state["invocation_exception_count"] = self.invocation_exception_count
+        return state
+
+    def __setstate__(self, state: dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]) -> None:
+        """Restore serialized tool state without its runtime owner registry."""
+        self._counter_state = None
+        super().__setstate__(state)
+        self._bound_counter_states = None
+
+    def _counter_state_for_owner(self, owner: Any) -> _FunctionToolCounterState | None:
+        """Get counter state for a weak-referenceable owner, or None for fallback behavior."""
+        try:
+            owner_reference = weakref.ref(owner)
+        except TypeError:
+            return None
+
+        entries = self._bound_counter_states or []
+        for reference, state in entries:
+            current_owner = reference()
+            if current_owner is owner:
+                return state
+        # Dropping the last reference can run a finalizer that binds another tool.
+        # Keep the owners seen by the locked scan alive until after unlocking.
+        scanned_owners: list[Any] = []
+        with _FUNCTION_TOOL_COUNTER_STATE_LOCK:
+            entries = self._bound_counter_states or []
+            live_entries: list[tuple[weakref.ReferenceType[Any], _FunctionToolCounterState]] = []
+            matching_state: _FunctionToolCounterState | None = None
+            for reference, state in entries:
+                current_owner = reference()
+                if current_owner is owner:
+                    matching_state = state
+                elif current_owner is not None:
+                    scanned_owners.append(current_owner)
+                    live_entries.append((reference, state))
+
+            if matching_state is not None:
+                live_entries.append((owner_reference, matching_state))
+                self._bound_counter_states = live_entries
+                return matching_state
+
+            state = _FunctionToolCounterState(invocation_count=0, invocation_exception_count=0)
+            live_entries.append((owner_reference, state))
+            self._bound_counter_states = live_entries
+            return state
 
     def _discover_injected_parameters(self) -> None:
         """Inspect the wrapped function for runtime injection parameters."""
@@ -1340,6 +1514,7 @@ class FunctionTool(SerializationMixin):
 
                 bound_func = copy.copy(self)
                 bound_func._instance = obj
+                bound_func._counter_state = self._counter_state_for_owner(obj)
                 return bound_func
 
         return self
@@ -1465,6 +1640,12 @@ class FunctionTool(SerializationMixin):
             raise _FunctionArgumentValidationError(
                 f"Invalid arguments for '{self.name}': {exc}",
                 redacted_message=f"Invalid arguments for '{self.name}'.",
+                safe_message=_format_pydantic_validation_diagnostic(
+                    tool_name=self.name,
+                    schema=self.parameters(),
+                    # The formatter uses declared top-level names and fixed reasons, never error text or nested keys.
+                    errors=exc.errors(),
+                ),
             ) from exc
         except TypeError as exc:
             raise _FunctionArgumentValidationError(
@@ -1485,7 +1666,10 @@ class FunctionTool(SerializationMixin):
                 tool_name=self.name,
             )
         except TypeError as exc:
-            raise _FunctionArgumentValidationError(str(exc)) from exc
+            raise _FunctionArgumentValidationError(
+                str(exc),
+                redacted_message=f"Invalid arguments for '{self.name}'.",
+            ) from exc
 
     @staticmethod
     def _arguments_as_mapping(arguments: Any) -> dict[str, Any] | None:
@@ -2050,9 +2234,12 @@ class FunctionTool(SerializationMixin):
     @override
     def to_dict(self, *, exclude: set[str] | None = None, exclude_none: bool = True) -> dict[str, Any]:
         as_dict = super().to_dict(exclude=exclude, exclude_none=exclude_none)
-        if exclude and "input_model" in exclude:
-            return as_dict
-        as_dict["input_model"] = self.parameters()  # Use cached parameters()
+        if not (exclude and "input_model" in exclude):
+            as_dict["input_model"] = self.parameters()  # Use cached parameters()
+        excluded_fields = self.DEFAULT_EXCLUDE | (exclude or set())
+        for field_name in ("invocation_count", "invocation_exception_count"):
+            if field_name not in excluded_fields:
+                as_dict[field_name] = getattr(self, field_name)
         return as_dict
 
 
@@ -2258,13 +2445,17 @@ def _validate_arguments_against_schema(
     required_fields = [field for field in schema.get("required", []) if isinstance(field, str)]
     missing_fields = [field for field in required_fields if field not in parsed_arguments]
     if missing_fields:
-        raise TypeError(f"Missing required argument(s) for '{tool_name}': {', '.join(sorted(missing_fields))}")
+        raise _FunctionArgumentValidationError(
+            f"Missing required argument(s) for '{tool_name}': {', '.join(sorted(missing_fields))}",
+        )
 
     properties: Mapping[str, Any] = schema.get("properties", {})
     if schema.get("additionalProperties") is False:
         unexpected_fields = sorted(field for field in parsed_arguments if field not in properties)
         if unexpected_fields:
-            raise TypeError(f"Unexpected argument(s) for '{tool_name}': {', '.join(unexpected_fields)}")
+            raise _FunctionArgumentValidationError(
+                f"Unexpected argument(s) for '{tool_name}': {', '.join(unexpected_fields)}",
+            )
 
     for field_name, field_value in list(parsed_arguments.items()):
         if not isinstance(properties.get(field_name), dict):
@@ -2272,14 +2463,16 @@ def _validate_arguments_against_schema(
 
         enum_values = properties.get(field_name, {}).get("enum")
         if isinstance(enum_values, list) and enum_values and field_value not in enum_values:
-            raise TypeError(f"Invalid value for '{field_name}' in '{tool_name}': value is not in {enum_values!r}")
+            raise _FunctionArgumentValidationError(
+                f"Invalid value for '{field_name}' in '{tool_name}': value is not in {enum_values!r}",
+            )
 
         schema_type = properties.get(field_name, {}).get("type")
         if isinstance(schema_type, str):
             if not _matches_json_schema_type(field_value, schema_type):
-                raise TypeError(
+                raise _FunctionArgumentValidationError(
                     f"Invalid type for '{field_name}' in '{tool_name}': "
-                    f"expected {schema_type}, got {type(field_value).__name__}"
+                    f"expected {schema_type}, got {type(field_value).__name__}",
                 )
             parsed_arguments[field_name] = _normalize_json_schema_value(field_value, [schema_type])
             continue
@@ -2287,9 +2480,9 @@ def _validate_arguments_against_schema(
         if isinstance(schema_type, list):
             allowed_types: list[str] = [item for item in schema_type if isinstance(item, str)]  # type: ignore[reportUnknownVariableType]
             if allowed_types and not any(_matches_json_schema_type(field_value, item) for item in allowed_types):
-                raise TypeError(
+                raise _FunctionArgumentValidationError(
                     f"Invalid type for '{field_name}' in '{tool_name}': expected one of "
-                    f"{allowed_types}, got {type(field_value).__name__}"
+                    f"{allowed_types}, got {type(field_value).__name__}",
                 )
             parsed_arguments[field_name] = _normalize_json_schema_value(field_value, allowed_types)
 
@@ -2682,7 +2875,10 @@ def _function_argument_validation_error_result(
         else str(exception)
     )
     message = "Error: Argument parsing failed."
+    if context is None or _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY not in context.metadata:
+        message = f"{_VALIDATION_ERROR_PREFIX}{exception.safe_message}"
     if config.get("include_detailed_errors", False):
+        message = "Error: Argument parsing failed."
         message = f"{message} Exception: {exception_message}"
     return Content.from_function_result(
         call_id=function_call.call_id,  # type: ignore[arg-type]

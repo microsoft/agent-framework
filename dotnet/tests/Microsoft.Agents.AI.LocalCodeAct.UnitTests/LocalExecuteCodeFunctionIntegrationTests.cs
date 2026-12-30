@@ -391,6 +391,40 @@ public sealed class LocalExecuteCodeFunctionIntegrationTests
         Assert.Contains($"AST node type '{nodeType}'", exception.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ExecuteCode_ValidationBlocksClassPatternsBeforeRunnerStartsAsync()
+    {
+        SkipIfNoPython();
+
+        // Arrange
+        const string Code = "match [1]:\n    case [int()]:\n        print('matched')";
+
+        // Act
+        var exception = await AssertValidationBlocksBeforeRunnerStartsAsync(Code);
+
+        // Assert
+        Assert.Contains("AST node type 'MatchClass'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExecuteCode_AllowsLiteralMatchPatternsAsync()
+    {
+        SkipIfNoPython();
+
+        // Arrange
+        var function = new LocalExecuteCodeFunction(s_python!);
+        var args = new AIFunctionArguments
+        {
+            ["code"] = "match 1:\n    case 1:\n        print('literal matched')\n    case _:\n        print('fallback')",
+        };
+
+        // Act
+        var result = await function.InvokeAsync(args, CancellationToken.None);
+
+        // Assert
+        Assert.Contains("literal matched", GetResultText(result), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(
         "from typing import ForwardRef, List, Optional, TypeVar, Union\n" +

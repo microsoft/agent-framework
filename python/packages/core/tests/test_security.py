@@ -11258,6 +11258,35 @@ class TestVariableArgumentPolicy:
         assert "secret payload" not in str(result.exception)
         assert result.exception == "Invalid arguments for 'strict_sink'."
 
+        schema_extra_key = "fixture-secret-extra-key"
+        schema_tool = FunctionTool(
+            func=lambda value: str(value),
+            name="strict_schema_sink",
+            input_model={
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            },
+            additional_properties={"accepts_untrusted": True},
+        )
+        schema_call = Content.from_function_call(
+            call_id="hidden-schema-extra-key",
+            name=schema_tool.name,
+            arguments={"value": f"[{variable_id}]", schema_extra_key: "unexpected"},
+        )
+        schema_result = await _auto_invoke_function(
+            schema_call,
+            config=normalize_function_invocation_configuration({"include_detailed_errors": include_detailed_errors}),
+            tool_map={schema_tool.name: schema_tool},
+            middleware_pipeline=FunctionMiddlewarePipeline(tracker, policy),
+        )
+
+        assert schema_result.type == "function_result"
+        assert schema_extra_key not in str(schema_result.result)
+        assert schema_extra_key not in str(schema_result.exception)
+        assert schema_result.exception == "Invalid arguments for 'strict_schema_sink'."
+
     async def test_hidden_mapping_key_is_not_disclosed_by_validation_error(self) -> None:
         """Pydantic error locations cannot expose keys from resolved hidden mappings."""
         tracker = LabelTrackingFunctionMiddleware()

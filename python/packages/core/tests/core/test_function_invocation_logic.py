@@ -6354,12 +6354,17 @@ async def test_argument_validation_error_with_detailed_errors(chat_client_base: 
     def typed_func(arg1: int) -> str:  # Expects int, not str
         return f"Got {arg1}"
 
+    submitted_value = "fixture-value-for-opt-in-detail"
     chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
                 contents=[
-                    Content.from_function_call(call_id="1", name="typed_function", arguments='{"arg1": "not_an_int"}')
+                    Content.from_function_call(
+                        call_id="1",
+                        name="typed_function",
+                        arguments=json.dumps({"arg1": submitted_value}),
+                    )
                 ],
             )
         ),
@@ -6381,21 +6386,42 @@ async def test_argument_validation_error_with_detailed_errors(chat_client_base: 
     assert error_result.exception is not None
     assert "Argument parsing failed" in error_result.result
     assert "Exception:" in error_result.result  # Detailed error included
+    assert submitted_value in error_result.result
 
 
 async def test_argument_validation_error_without_detailed_errors(chat_client_base: SupportsChatGetResponse):
-    """Test that argument validation errors are generic when include_detailed_errors=False."""
+    """Pydantic errors identify fields with fixed reasons but never echo inputs or validator text."""
+
+    class Payload(BaseModel):
+        value: str
+
+        @field_validator("value")
+        @classmethod
+        def reject_value(cls, value: str) -> str:
+            raise ValueError(f"fixture rejected {value}")
 
     @tool(name="typed_function", approval_mode="never_require")
-    def typed_func(arg1: int) -> str:  # Expects int, not str
-        return f"Got {arg1}"
+    def typed_func(count: int, payload: Payload, mapping: dict[int, int]) -> str:
+        return f"{count}:{payload.value}:{mapping}"
 
+    submitted_value = "fixture-value-not-to-be-echoed"
+    submitted_key = "fixture-mapping-key-not-to-be-echoed"
+    submitted_mapping_value = "fixture-mapping-value-not-to-be-echoed"
+    arguments = {
+        "count": submitted_value,
+        "payload": {"value": submitted_value},
+        "mapping": {submitted_key: submitted_mapping_value},
+    }
     chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
                 contents=[
-                    Content.from_function_call(call_id="1", name="typed_function", arguments='{"arg1": "not_an_int"}')
+                    Content.from_function_call(
+                        call_id="1",
+                        name="typed_function",
+                        arguments=json.dumps(arguments),
+                    )
                 ],
             )
         ),
@@ -6416,7 +6442,67 @@ async def test_argument_validation_error_without_detailed_errors(chat_client_bas
     assert error_result.result is not None
     assert error_result.exception is not None
     assert "Argument parsing failed" in error_result.result
+    assert "typed_function" in error_result.result
+    assert "count" in error_result.result
+    assert "integer" in error_result.result
+    assert "payload" in error_result.result
+    assert "mapping" in error_result.result
+    assert "fixture rejected" not in error_result.result
+    assert submitted_value not in error_result.result
+    assert submitted_key not in error_result.result
+    assert submitted_mapping_value not in error_result.result
     assert "Exception:" not in error_result.result  # No detailed error
+
+
+async def test_generic_argument_validation_error_stays_redacted(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    """Generic schema failures remain generic and do not echo submitted keys or values."""
+
+    @tool(
+        name="schema_tool",
+        schema={
+            "type": "object",
+            "properties": {"declared": {"type": "string"}},
+            "required": ["declared"],
+            "additionalProperties": False,
+        },
+        approval_mode="never_require",
+    )
+    def schema_tool(declared: str) -> str:
+        return declared
+
+    submitted_key = "fixture-extra-key-not-to-be-echoed"
+    submitted_value = "fixture-extra-value-not-to-be-echoed"
+    arguments = {"declared": "ok", submitted_key: submitted_value}
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="schema-validation",
+                        name="schema_tool",
+                        arguments=json.dumps(arguments),
+                    )
+                ],
+            )
+        ),
+        ChatResponse(messages=Message(role="assistant", contents=["done"])),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["validate"])],
+        options={"tool_choice": "auto", "tools": [schema_tool]},
+    )
+
+    result = next(
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    )
+    assert result.result is not None
+    assert result.result == "Error: Argument parsing failed."
+    assert submitted_key not in result.result
+    assert submitted_value not in result.result
 
 
 async def test_function_middleware_repairs_raw_arguments_before_validation(
@@ -7284,7 +7370,7 @@ async def test_invalid_arguments_produced_by_middleware_keep_argument_error_cont
     result = next(
         content for message in response.messages for content in message.contents if content.type == "function_result"
     )
-    assert result.result == "Error: Argument parsing failed."
+    assert result.result == "Error: Argument parsing failed for tool strict_tool: count must be an integer."
     assert result.exception is not None
 
 
@@ -10518,13 +10604,17 @@ async def test_streaming_argument_validation_error_without_detailed_errors(chat_
     ):
         updates.append(update)
 
-    # Should have generic validation error
+    # Default diagnostics identify the declared tool and field without detailed exception text.
     error_result = next(
         content for update in updates for content in update.contents if content.type == "function_result"
     )
     assert error_result.result is not None
     assert error_result.exception is not None
     assert "Argument parsing failed" in error_result.result
+    assert "typed_function" in error_result.result
+    assert "arg1" in error_result.result
+    assert "integer" in error_result.result
+    assert "not_an_int" not in error_result.result
     assert "Exception:" not in error_result.result  # No detailed error
 
 
