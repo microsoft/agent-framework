@@ -4,12 +4,13 @@ import base64
 import logging
 import uuid
 from asyncio import CancelledError
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, cast
 
 from a2a.helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Part, TaskState
@@ -17,6 +18,7 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentSession,
     Message,
+    SessionStore,
     SupportsAgentRun,
 )
 from agent_framework._telemetry import mark_feature_used
@@ -56,6 +58,14 @@ class A2AExecutor(AgentExecutor):
     The executor supports executing an Agent or WorkflowAgent. It provides comprehensive
     error handling with task status updates and supports various content types including text,
     binary data, and URI-based content.
+
+    Session state is stateless by default, as it is when no ``session_store`` is provided.
+    To persist complete sessions across requests, provide a ``session_store`` and a
+    ``session_id_resolver`` that derives an opaque key from trusted server-side caller identity
+    and the A2A context ID. The resolver is required with persistence; the executor never uses
+    the caller-controlled context ID as an unscoped store key. Turns sharing a resolved key are
+    serialized within this executor instance. Deployments sharing a store across executor
+    instances or processes must provide their own distributed turn coordination.
 
     Example:
         .. code-block:: python
@@ -129,6 +139,8 @@ class A2AExecutor(AgentExecutor):
         run_kwargs: Mapping[str, Any] | None = None,
         accepted_function_invocation_kwargs: Sequence[str] | None = None,
         accepted_client_kwargs: Sequence[str] | None = None,
+        session_store: SessionStore | None = None,
+        session_id_resolver: Callable[[ServerCallContext, str], str] | None = None,
     ):
         """Initialize the A2AExecutor with the specified agent.
 
@@ -145,13 +157,20 @@ class A2AExecutor(AgentExecutor):
                 ``client_kwargs``. Authorized separately from ``accepted_function_invocation_kwargs``,
                 so opting into a tool-context key does not also let the caller inject it into the
                 chat client. Defaults to accepting nothing.
+            session_store: Optional storage for complete agent session snapshots. When omitted,
+                each request receives a fresh session and existing stateless behavior is preserved.
+            session_id_resolver: Required with ``session_store``. Resolves an opaque storage key
+                from the trusted A2A server call context and the client-provided conversation ID.
+                It must include the authenticated caller scope (or a deliberately isolated
+                anonymous scope); A2A context IDs alone do not establish ownership.
 
         Framework-owned names (for example ``stream``, ``messages``, ``options`` and ``session``) and
         names starting with an underscore are rejected in both allowlists.
 
         Raises:
-            ValueError: If run_kwargs contains 'session' or 'stream', or an accepted kwargs allowlist
-                contains a framework-owned name.
+            ValueError: If run_kwargs contains 'session' or 'stream', an accepted kwargs allowlist
+                contains a framework-owned name, or session persistence is configured without both
+                a store and a caller-scoped session ID resolver.
         """
         super().__init__()
         self._agent: SupportsAgentRun = agent
@@ -173,6 +192,10 @@ class A2AExecutor(AgentExecutor):
             "function_invocation_kwargs": frozenset(accepted_function_invocation_kwargs or ()),
             "client_kwargs": frozenset(accepted_client_kwargs or ()),
         }
+        if (session_store is None) != (session_id_resolver is None):
+            raise ValueError("session_store and session_id_resolver must be configured together.")
+        self._session_store = session_store
+        self._session_id_resolver = session_id_resolver
 
     @override
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
