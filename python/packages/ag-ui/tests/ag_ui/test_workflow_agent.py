@@ -877,6 +877,38 @@ async def test_workflow_checkpoint_only_resume_preserves_thread_snapshot() -> No
     assert any(isinstance(content, str) and "done" in content for content in contents)
 
 
+async def test_workflow_run_and_snapshot_use_the_same_first_turn() -> None:
+    from agent_framework_ag_ui import InMemoryAGUIThreadSnapshotStore
+
+    received: list[tuple[str, str]] = []
+
+    @executor(id="record_turn")
+    async def record_turn(messages: list[Message], ctx: WorkflowContext[list[Message], str]) -> None:
+        received.extend((message.role, message.text) for message in messages)
+        await ctx.yield_output("Welcome!")
+
+    store = InMemoryAGUIThreadSnapshotStore()
+    workflow = WorkflowBuilder(start_executor=record_turn).build()
+    agent = AgentFrameworkWorkflow(workflow=workflow, snapshot_store=store)
+    messages = [
+        {"id": "preview", "role": "assistant", "content": "Local preview"},
+        {"id": "greeting", "role": "user", "content": "Hello"},
+    ]
+    events = await _run(
+        agent,
+        {"thread_id": "first-turn", "messages": messages, _SNAPSHOT_SCOPE_INPUT_KEY: "tenant-a"},
+    )
+
+    assert "RUN_ERROR" not in [event.type for event in events]
+    assert received == [("user", "Hello")]
+    snapshot = await store.get(scope="tenant-a", thread_id="first-turn")
+    assert snapshot is not None
+    assert [(message["role"], message["content"]) for message in snapshot.messages] == [
+        ("user", "Hello"),
+        ("assistant", "Welcome!"),
+    ]
+
+
 async def test_workflow_snapshot_preserves_streamed_reasoning() -> None:
     """Reasoning that streamed during a workflow run survives thread hydration.
 

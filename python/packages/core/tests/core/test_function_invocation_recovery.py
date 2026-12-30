@@ -12,7 +12,7 @@ import copy
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
@@ -32,6 +32,7 @@ from agent_framework import (
     MiddlewareTermination,
     ResponseInvalidatedException,
     SessionContext,
+    ToolMode,
     tool,
 )
 from agent_framework._sessions import InMemoryHistoryProvider
@@ -2095,8 +2096,36 @@ async def test_approval_response_with_another_occurrence_identity_keeps_the_pend
 
 
 @stream_modes
-async def test_approved_resume_without_tools_answers_the_call_with_an_error_result(
+async def test_new_session_approvals_use_distinct_local_occurrence_ids(
     chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    @tool(name="lookup", approval_mode="always_require")
+    def lookup() -> str:
+        return "found"
+
+    agent = Agent(client=chat_client_base, tools=[lookup])
+    session = agent.create_session()
+    request_ids: list[str] = []
+    for call_id in ("first", "second"):
+        script_turns(chat_client_base, [call(call_id, "lookup", occurrence_id="adapter-item")], stream=stream)
+        paused = await run_agent(agent, "Look up a value", session, stream=stream)
+        request = paused.user_input_requests[0]
+        assert request.function_call is not None
+        assert request.function_call.call_id == call_id
+        assert request.id is not None
+        assert request.id == request.function_call.id
+        request_ids.append(request.id)
+
+        script_turns(chat_client_base, ["Done"], stream=stream)
+        await run_agent(agent, approval_response_message(paused), session, stream=stream)
+
+    assert request_ids[0] != request_ids[1]
+
+
+@stream_modes
+@pytest.mark.parametrize("tool_choice", ["none", {"mode": "none"}], ids=["literal", "mapping"])
+async def test_approved_resume_without_tools_answers_the_call_with_an_error_result(
+    chat_client_base: "MockBaseChatClient", stream: bool, tool_choice: Literal["none"] | ToolMode
 ) -> None:
     """No tool may run when the resume forbids tools. The consumed approval still needs a result for its call."""
     runs: list[str] = []
@@ -2115,7 +2144,7 @@ async def test_approved_resume_without_tools_answers_the_call_with_an_error_resu
     approval = approval_response_message(await run_agent(agent, "go", session, stream=stream))
 
     script_turns(chat_client_base, ["plain answer"], stream=stream)
-    await run_agent(agent, approval, session, stream=stream, options={"tool_choice": "none"})
+    await run_agent(agent, approval, session, stream=stream, options={"tool_choice": tool_choice})
 
     assert runs == []
     messages = session.state[provider.source_id]["messages"]

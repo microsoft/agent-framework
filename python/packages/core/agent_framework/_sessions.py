@@ -2168,6 +2168,12 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
             ValueError: If the downstream middleware contract returns the wrong
                 result type for streaming or non-streaming execution.
         """
+        from ._tools import (
+            _LOCAL_FUNCTION_CALL_IDENTITIES_KWARG,  # pyright: ignore[reportPrivateUsage]
+            _LocalFunctionCallIdentities,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        identities = context.kwargs.pop(_LOCAL_FUNCTION_CALL_IDENTITIES_KWARG, None)
         service_call_context, reused_prepared_context = await self._prepare_service_call_context(context)
         # When the service stores history, leave the outgoing messages and the real conversation
         # id untouched (pass-through); the middleware only persists. Otherwise reconstruct the
@@ -2187,25 +2193,22 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         if context.result is None:
             return
 
+        async def finalize(response: ChatResponse) -> ChatResponse:
+            if isinstance(identities, _LocalFunctionCallIdentities):
+                identities.assign_response(response)
+            return await self._finalize_response(
+                service_call_context=service_call_context, chat_context=context, response=response
+            )
+
         if context.stream:
             if not isinstance(context.result, ResponseStream):
                 raise ValueError("Streaming chat middleware requires a ResponseStream result.")
-            context.result = context.result.with_result_hook(
-                lambda response: self._finalize_response(
-                    service_call_context=service_call_context,
-                    chat_context=context,
-                    response=response,
-                )
-            )
+            context.result = context.result.with_result_hook(finalize)
             return
 
         if isinstance(context.result, ResponseStream):
             raise ValueError("Non-streaming chat middleware requires a ChatResponse result.")
-        context.result = await self._finalize_response(
-            service_call_context=service_call_context,
-            chat_context=context,
-            response=context.result,
-        )
+        context.result = await finalize(context.result)
 
 
 class _AgentSessionDictRequired(TypedDict):

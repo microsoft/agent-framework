@@ -21,6 +21,11 @@ from .._sessions import (
     InMemoryHistoryProvider,
     _paired_local_function_results,  # pyright: ignore[reportPrivateUsage]
 )
+from .._tools import (
+    _is_hosted_tool_approval,  # pyright: ignore[reportPrivateUsage]
+    _load_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
+    _save_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
+)
 from .._types import (
     _EVALUATION_TOOLS_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentResponse,
@@ -47,6 +52,13 @@ else:
     from typing_extensions import override  # pragma: no cover
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _WorkflowApprovalArguments:
+    """Carry adapter-validated arguments outside the serialized decision payload."""
+
+    arguments: Mapping[str, Any]
 
 
 def _validate_computer_tool_result(request: Content, response: Content) -> None:
@@ -513,11 +525,35 @@ class AgentExecutor(Executor):
         request_id = original_request.id
         if request_id is None or request_id not in self._pending_agent_requests:
             raise AgentInvalidResponseException("Response must match a pending user input request ID.")
+        edit = response.raw_representation
+        if response.approved is True and isinstance(edit, _WorkflowApprovalArguments):
+            self._apply_approval_arguments(request_id, original_request, response, edit)
         self._pending_agent_requests.pop(request_id)
         self._queue_pending_response(request_id, response)
 
         if not self._pending_agent_requests:
             await self._resume_with_pending_responses(ctx)
+
+    def _apply_approval_arguments(
+        self, request_id: str, original_request: Content, response: Content, edit: _WorkflowApprovalArguments
+    ) -> None:
+        pending = _load_pending_approval_requests(self._session)
+        request = pending.get(request_id)
+        original_call = original_request.function_call
+        stored_call = request.function_call if request is not None else None
+        if (
+            response.type != "function_approval_response"
+            or response.id != request_id
+            or request is None
+            or _is_hosted_tool_approval(request)
+            or stored_call is None
+            or original_call is None
+            or (stored_call.id, stored_call.call_id, stored_call.name, stored_call.parse_arguments())
+            != (original_call.id, original_call.call_id, original_call.name, original_call.parse_arguments())
+        ):
+            raise AgentInvalidResponseException("Edited approval arguments must match the pending local request.")
+        stored_call.arguments = copy.deepcopy(dict(edit.arguments))
+        _save_pending_approval_requests(self._session, pending)
 
     def _queue_pending_response(self, request_id: str, response: Content) -> None:
         """Place a reply in request order, including when other replies arrive first."""
