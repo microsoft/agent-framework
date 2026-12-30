@@ -318,7 +318,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         supported_protocol_bindings: list[Literal["JSONRPC", "GRPC", "HTTP+JSON"] | str] | None = None,
         forwarded_kwargs: Sequence[str] | None = None,
         allowed_hosts: Sequence[str] | Literal[_Unset.UNSET] | None = _UNSET,
-        allow_insecure_http: bool = False,
+        allow_insecure_http: bool | Literal[_Unset.UNSET] = _UNSET,
         **kwargs: Any,
     ) -> None:
         """Initialize the A2AAgent.
@@ -361,21 +361,22 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 on that host. ``None`` allows any host; an empty sequence allows none. Interfaces that point
                 elsewhere are skipped, and ``ValueError`` is raised if none remain.
             allow_insecure_http: Also accept ``http`` interface URLs from ``agent_card``, for example for local
-                development. By default only absolute ``https`` URLs are used.
+                development. By default only absolute ``https`` URLs are used. This option is only accepted when
+                creating the client from ``agent_card``.
             kwargs: any additional properties, passed to BaseAgent.
 
         Raises:
             ValueError: If neither ``agent_card`` nor ``url`` is provided, if ``allowed_hosts`` is missing or
                 invalid when the client is created from ``agent_card``, if ``allowed_hosts`` or
-                ``allow_insecure_http`` is set when the client is not created from ``agent_card``, or if the
-                card lists no acceptable interface URL. Also raised if ``http_client`` has redirects
+                ``allow_insecure_http`` is explicitly provided when the client is not created from ``agent_card``,
+                or if the card lists no acceptable interface URL. Also raised if ``http_client`` has redirects
                 enabled and ``client`` is omitted.
             TypeError: If ``allowed_hosts`` is a single string instead of a sequence of hosts.
         """
         creates_client_from_card = client is None and agent_card is not None
         if client is None and http_client is not None and http_client.follow_redirects:
             raise ValueError("'http_client' must have follow_redirects=False when A2AAgent creates its A2A client.")
-        if not creates_client_from_card and (allowed_hosts is not _UNSET or allow_insecure_http):
+        if not creates_client_from_card and (allowed_hosts is not _UNSET or allow_insecure_http is not _UNSET):
             raise ValueError(
                 "'allowed_hosts' and 'allow_insecure_http' apply only when A2AAgent creates its client from "
                 "'agent_card'."
@@ -418,7 +419,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             agent_card = filter_agent_card_interfaces(
                 agent_card,
                 allowed_hosts=validated_hosts,
-                allow_insecure_http=allow_insecure_http,
+                allow_insecure_http=allow_insecure_http is True,
             )
 
         # Create or use provided httpx client

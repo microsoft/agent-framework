@@ -1233,13 +1233,30 @@ async def test_rejects_redirect_following_http_client_when_building_a2a_client(u
     [
         {"url": "https://agent.example.test", "allowed_hosts": ["agent.example.test"]},
         {"url": "http://localhost:5000", "allow_insecure_http": True},
+        {"url": "http://localhost:5000", "allow_insecure_http": False},
         {"client": MagicMock(), "allowed_hosts": None},
+        {"client": MagicMock(), "allow_insecure_http": False},
+        {"client": MagicMock(), "allow_insecure_http": True},
+        {
+            "client": MagicMock(),
+            "agent_card": _card("https://agent.example.test/"),
+            "allow_insecure_http": False,
+        },
         {"client": MagicMock(), "agent_card": _card("https://agent.example.test/"), "allowed_hosts": []},
     ],
-    ids=["url-with-allowed-hosts", "url-with-insecure-http", "client-with-allowed-hosts", "client-and-card"],
+    ids=[
+        "url-with-allowed-hosts",
+        "url-with-insecure-http",
+        "url-without-insecure-http",
+        "client-with-allowed-hosts",
+        "client-without-insecure-http",
+        "client-with-insecure-http",
+        "client-and-card-without-insecure-http",
+        "client-and-card-with-allowed-hosts",
+    ],
 )
 def test_agent_card_validation_options_require_card_client(kwargs: dict[str, Any]) -> None:
-    """The validation options are rejected where they would have no effect."""
+    """Explicit validation options are rejected where they would have no effect."""
     with raises(ValueError, match="apply only when A2AAgent creates its client from 'agent_card'"):
         A2AAgent(**kwargs)
 
