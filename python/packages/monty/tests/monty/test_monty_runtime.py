@@ -403,7 +403,34 @@ async def test_argument_that_expands_beyond_the_value_budget_is_rejected_before_
     contents = await execute_code._run_code(code=code)
 
     assert calls == 0
-    assert any(content.type == "text" and "items" in (content.text or "") for content in contents)
+    # The used-up budget also rejects the string the guest returns after catching the error.
+    assert [content.type for content in contents] == ["error"]
+    assert "items" in (contents[0].message or "")
+
+
+async def test_used_up_character_budget_rejects_later_calls_without_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge_module, "MAX_GUEST_VALUE_CHARS", 3)
+    calls: list[str] = []
+
+    def sink(payload: str) -> None:
+        calls.append("sink")
+
+    def noop() -> None:
+        calls.append("noop")
+
+    execute_code = MontyExecuteCodeTool(
+        tools=[FunctionTool(name="sink", func=sink), FunctionTool(name="noop", func=noop)]
+    )
+    code = (
+        "try:\n    await sink(payload='abcd')\nexcept Exception:\n    pass\n"
+        "try:\n    await noop()\nexcept Exception:\n    pass\n"
+        "None"
+    )
+
+    contents = await execute_code._run_code(code=code)
+
+    assert calls == []
+    assert [content.type for content in contents] == ["error"]
 
 
 async def test_value_budget_is_shared_by_every_call_and_the_result(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -472,6 +499,43 @@ async def test_cancelled_call_keeps_its_turn_until_a_running_sync_tool_returns(t
     second = asyncio.create_task(execute_code.create_run_tool()._run_code(code="await noop()"))
     await asyncio.sleep(0.2)
     # The cancelled call's tool can still write to the mount, so the next call waits for it.
+    assert not second.done()
+    release_tool.set()
+    async with asyncio.timeout(30):
+        contents = await second
+
+    assert not any(content.type == "data" for content in contents)
+    assert (tmp_path / "late.txt").read_text() == "late"
+
+
+async def test_turn_outlives_the_event_loop_of_a_cancelled_sync_tool(tmp_path: Path) -> None:
+    import threading
+
+    tool_started = threading.Event()
+    release_tool = threading.Event()
+
+    def write_late() -> None:
+        tool_started.set()
+        release_tool.wait(30)
+        (tmp_path / "late.txt").write_text("late")
+
+    def noop() -> None:
+        return None
+
+    execute_code = MontyExecuteCodeTool(
+        tools=[FunctionTool(name="write_late", func=write_late), FunctionTool(name="noop", func=noop)],
+        workspace_root=tmp_path,
+    )
+
+    async def start_then_shut_down() -> None:
+        asyncio.create_task(execute_code.create_run_tool()._run_code(code="await write_late()"))
+        await asyncio.to_thread(tool_started.wait, 30)
+        # Returning makes ``asyncio.run`` cancel the pending call and every task it started, then close its loop.
+
+    await asyncio.to_thread(asyncio.run, start_then_shut_down())
+
+    second = asyncio.create_task(execute_code.create_run_tool()._run_code(code="await noop()"))
+    await asyncio.sleep(0.2)
     assert not second.done()
     release_tool.set()
     async with asyncio.timeout(30):

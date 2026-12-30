@@ -13,13 +13,16 @@ scoped host directories, and the tool will capture files written under
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import inspect
 import json
 import logging
 import mimetypes
 import os
 import stat
-from collections.abc import Callable, Iterator, Sequence
+import threading
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from copy import deepcopy
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -209,24 +212,39 @@ def _runs_in_worker_thread(tool_obj: FunctionTool) -> bool:
     return not inspect.iscoroutinefunction(func) and not getattr(tool_obj, "_invoke_sync_on_event_loop", False)
 
 
-def _retrieve_outcome(task: asyncio.Future[Any]) -> None:
-    # The cancelled caller no longer awaits the task, so retrieve its exception to avoid an unretrieved-error warning.
-    if not task.cancelled():
-        task.exception()
+def _run_on_own_loop(coroutine: Coroutine[Any, Any, Any]) -> Any:
+    return asyncio.run(coroutine)
 
 
 def _keep_turn_until_done(callback: Callable[..., Any], gate: MountGate) -> Callable[..., Any]:
     """Wrap a worker-thread tool so that the call's mount turn lasts until the tool has returned.
 
     Cancelling the call does not stop the worker thread, which can still write to the mount. Without this, the next
-    call could take its turn and report those writes as its own files.
+    call could take its turn and report those writes as its own files. The tool runs on its own event loop in a helper
+    thread, and the turn ends when that thread finishes, so neither cancelling the caller nor shutting down the
+    caller's event loop can end the turn early.
     """
 
     async def call(**kwargs: Any) -> Any:
-        task = asyncio.ensure_future(callback(**kwargs))
-        task.add_done_callback(_retrieve_outcome)
-        gate.keep_turn_while(task)
-        return await asyncio.shield(task)
+        context = contextvars.copy_context()
+        future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+        def run() -> None:
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                result = context.run(_run_on_own_loop, callback(**kwargs))
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+        gate.keep_turn_while(future)
+        threading.Thread(target=run, name="monty-sync-host-tool", daemon=True).start()
+        result = asyncio.wrap_future(future)
+        # A cancelled caller no longer awaits the result, so retrieve its outcome to avoid an unretrieved-error warning.
+        result.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(result)
 
     return call
 

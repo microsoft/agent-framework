@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
 import contextlib
 import threading
-import weakref
 from collections.abc import AsyncGenerator
 from contextvars import ContextVar
 from typing import Any
@@ -87,30 +87,18 @@ class MountGate:
                 _HELD.reset(token)
             self._leave(entry)
 
-    def keep_turn_while(self, task: asyncio.Future[Any]) -> None:
-        """Keep the current call's turn until ``task`` is done, even if the call ends first.
+    def keep_turn_while(self, future: concurrent.futures.Future[Any]) -> None:
+        """Keep the current call's turn until ``future`` is done, even if the call ends first.
 
-        Does nothing when the current call does not hold this gate. If ``task`` is discarded while still pending,
-        for example because its event loop was closed, the turn ends when ``task`` is garbage collected.
+        Does nothing when the current call does not hold this gate. ``future`` is a thread-safe future, so the turn
+        ends when the work behind it finishes, independent of any event loop.
         """
         with self._state:
             entry = next((held for held in reversed(_HELD.get()) if held.gate is self and held.calls), None)
             if entry is None:
                 return
             entry.calls += 1
-        state = self._state
-        left = False
-
-        def leave_once(*_: Any) -> None:
-            nonlocal left
-            with state:
-                if left:
-                    return
-                left = True
-            self._leave(entry)
-
-        task.add_done_callback(leave_once)
-        weakref.finalize(task, leave_once)
+        future.add_done_callback(lambda _: self._leave(entry))
 
     def _leave(self, entry: _Hold) -> None:
         with self._state:

@@ -45,13 +45,24 @@ class _GuestValueBudget:
     charged before its items are visited, so the walk stops before it does more work than the budget allows.
     """
 
-    __slots__ = ("chars", "items")
+    __slots__ = ("chars", "exhausted", "items")
 
     def __init__(self) -> None:
         self.items = 0
         self.chars = 0
+        self.exhausted: GuestValueTooLargeError | None = None
 
     def charge(self, value: Any) -> None:
+        # Once the budget is used up, every later value is rejected, including scalars and empty arguments.
+        if self.exhausted is not None:
+            raise GuestValueTooLargeError(str(self.exhausted))
+        try:
+            self._walk(value)
+        except GuestValueTooLargeError as exc:
+            self.exhausted = exc
+            raise
+
+    def _walk(self, value: Any) -> None:
         stack: list[Any] = [value]
         while stack:
             current = stack.pop()

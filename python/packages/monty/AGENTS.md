@@ -84,8 +84,9 @@ Tool-management methods on both classes: `add_tools`, `get_tools`,
   hands its gate to every run-scoped copy from `create_run_tool()`, so all runs
   of one provider share it. Tools and mounts are read once a call has its turn.
   Synchronous host tools run in worker threads that cancellation cannot stop, so
-  their callbacks are wrapped to keep the call's turn (`MountGate.keep_turn_while`)
-  until they return. Capture opens each file relative to the mount-root
+  their callbacks run on their own event loop in a helper thread and keep the
+  call's turn (`MountGate.keep_turn_while`) until that thread finishes, even if
+  the caller's loop shuts down. Capture opens each file relative to the mount-root
   descriptor without following links where `os.open` supports `dir_fd`, and
   skips files with more than one hard link.
 - **`_mount_gate.py`** — `MountGate`, a first-in-first-out turn gate that works
