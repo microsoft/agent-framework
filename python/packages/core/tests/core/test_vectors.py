@@ -977,6 +977,32 @@ async def test_pydantic_alias_choices_reject_key_changed_by_annotated_validator(
     assert actual.startswith(expected), f"Expected {expected!r}, got {actual!r}"
 
 
+async def test_pydantic_alias_choices_reject_key_changed_by_model_config() -> None:
+    @vectorstoremodel(collection_name="alias_choices_model_config_key")
+    class AliasChoicesRecord(BaseModel):
+        model_config = ConfigDict(populate_by_name=True, str_strip_whitespace=True)
+
+        id: Annotated[str, VectorStoreField("key")] = PydanticField(
+            validation_alias=AliasChoices("legacy_id", "record_id")
+        )
+        text: Annotated[str, VectorStoreField("data")]
+
+    collection = InMemoryCollection(AliasChoicesRecord)
+    await collection.ensure_collection_exists()
+    legacy_record = AliasChoicesRecord.model_construct(id=" one ", text="sample")
+    keys = await collection.upsert([legacy_record], generate_vectors=False)
+
+    expected = "ValueError: Pydantic vector decoder for 'AliasChoicesRecord' changed the stored key field 'id'"
+    try:
+        await collection.get(keys)
+        actual = "record returned"
+    except ValueError as error:
+        actual = f"{type(error).__name__}: {error}"
+
+    assert keys == [" one "]
+    assert actual.startswith(expected), f"Expected {expected!r}, got {actual!r}"
+
+
 async def test_pydantic_alias_choices_stored_read_retries_name_choice_after_key_rewrite() -> None:
     @vectorstoremodel(collection_name="alias_choices_retry_name_choice")
     class AliasChoicesRecord(BaseModel):

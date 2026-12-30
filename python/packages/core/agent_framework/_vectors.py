@@ -38,7 +38,7 @@ from typing import (
 )
 
 import msgspec
-from pydantic import AliasChoices, BaseModel, TypeAdapter, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, TypeAdapter, ValidationError
 from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
 from typing_extensions import TypedDict, TypeVar
 
@@ -601,7 +601,17 @@ def _default_vector_model_decoder(
         while get_origin(key_type) is Annotated:
             key_type = get_args(key_type)[0]
         try:
-            key_adapter = TypeAdapter(key_type, config=record_type.model_config) if key_type is not None else None
+            # Keep key-relevant model settings such as enum handling, but don't apply
+            # model-wide string normalization when computing the expected stored key.
+            key_adapter_config = cast(
+                ConfigDict,
+                {
+                    name: setting
+                    for name, setting in record_type.model_config.items()
+                    if name not in {"str_strip_whitespace", "str_to_lower", "str_to_upper", "coerce_numbers_to_str"}
+                },
+            )
+            key_adapter = TypeAdapter(key_type, config=key_adapter_config) if key_type is not None else None
         except (PydanticSchemaGenerationError, PydanticUserError):
             # Keep models usable when the optional adapter cannot reproduce the field's
             # effective validation configuration.
