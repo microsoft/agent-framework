@@ -1160,7 +1160,7 @@ class InMemoryAgentFileStore(AgentFileStore):
                 # file without renaming it — that is what a case-insensitive
                 # filesystem does — so keep the display name recorded when the
                 # file was created. Callers that derive stable identities from
-                # the stored name (such as FileMemoryProvider's digest
+                # the stored name (such as FileMemoryProvider's description
                 # sidecars) would otherwise see it flip with each spelling.
                 previous_display = self._files[key][0]
                 self._files[key] = (previous_display, content)

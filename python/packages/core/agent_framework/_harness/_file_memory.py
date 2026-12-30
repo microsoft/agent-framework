@@ -4,11 +4,11 @@
 
 :class:`FileMemoryProvider` gives an agent a session-scoped, file-based memory
 system. Each memory is stored as an individual file with a meaningful name, and
-large files can carry a companion description file — named after the whole
-memory file name (``notes.md`` becomes ``notes.md.memory-description.md``) — that
-provides a short summary used for discovery. A ``memories.md`` index file is
-maintained automatically and injected into the agent's context so the model
-knows what memories already exist.
+large files can carry a companion description file under the internal
+``_description.md`` directory (``notes.md`` becomes
+``_description.md/notes.md``) that provides a short summary used for discovery.
+A ``memories.md`` index file is maintained automatically and injected into the
+agent's context so the model knows what memories already exist.
 
 File access is mediated through the :class:`~agent_framework.AgentFileStore`
 abstraction (shared with :class:`~agent_framework.FileAccessProvider`), so the
@@ -43,7 +43,6 @@ per-invocation :class:`~agent_framework.SessionContext` in
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import unicodedata
 from collections.abc import Iterable
@@ -88,84 +87,40 @@ DEFAULT_FILE_MEMORY_INSTRUCTIONS = (
 
 
 _DESCRIPTION_SUFFIX = "_description.md"
-# New-format sidecars are ``<whole memory file name>.<new suffix>``. The
-# suffix deliberately does *not* itself end in ``_description.md``: a legacy
-# sidecar is ``<stem>_description.md``, and a stem may end in a dot (``notes..md``
-# has stem ``notes.``), so any new name ending in ``_description.md`` can be
-# spelled as some file's legacy sidecar (for example, ``notes``'s new sidecar
-# would equal the legacy sidecar of ``notes..md``). Ending in
-# ``-description.md`` instead makes the two namespaces disjoint by construction:
-# an old sidecar can never equal a new one, and an old sidecar can never be read
-# as another memory's new-format description.
-_NEW_DESCRIPTION_SUFFIX = ".memory-description.md"
+# New-format sidecars live in a hidden subdirectory of the working folder, where
+# each sidecar is named after the whole memory file name. A flat memory name can
+# never contain a path separator, so no sidecar can collide with an ordinary
+# memory file — including names such as ``notes.md.memory-description.md`` that
+# were valid ordinary memories before this format existed.
+#
+# The directory itself is ``_description.md``: it ends in the legacy sidecar
+# suffix, so the provider already rejected it as a memory write target and hid
+# it from listings, and it cannot equal any legacy sidecar name because
+# ``_legacy_description_file_name`` always leaves a non-empty prefix before
+# ``_description.md``. It is therefore disjoint from both accepted memory names
+# and legacy sidecars, without needing a digest namespace or name budget.
+_DESCRIPTION_DIRECTORY = "_description.md"
 _MEMORY_INDEX_FILE_NAME = "memories.md"
 _MAX_INDEX_ENTRIES = 50
 # Common per-component filesystem name budget (bytes on ext4, APFS and NTFS).
-# A sidecar must fit inside it so every valid memory file name keeps a writable
-# companion; names too long to carry the suffix verbatim use a digest instead.
+# Used to skip probing an overlong derived legacy sidecar path.
 _MAX_DESCRIPTION_FILE_NAME_BYTES = 255
 # Prefix for scope values that are not usable verbatim as a folder name. Kept
 # distinct from the other harness prefixes so the same value under a different
 # component never lands in the same directory.
 _ENCODED_SCOPE_PREFIX = "~scope-"
-# Namespace for description sidecars that cannot be spelled verbatim: memory
-# names whose sidecar would exceed the name budget, plus names that could
-# otherwise forge a digest sidecar. Digest names keep the description suffix so
-# they stay internal and hidden from the agent.
-_DIGEST_DESCRIPTION_PREFIX = "~memory-desc-"
 
 
-def _is_reserved_digest_name(file_name: str) -> bool:
-    """Return whether ``file_name`` belongs to the reserved digest namespace.
+def _description_relative_path(file_name: str) -> str:
+    """Return the new-format sidecar path relative to the working folder for ``file_name``.
 
-    The check runs on an NFKC-normalized, case-folded copy of the name so that
-    every spelling a case-folding or Unicode-folding filesystem treats as the
-    prefix is caught: ASCII case variants (``~MEMORY-DESC-``), Unicode case
-    pairs (long s folding to ``s``) and NFKC compatibility forms (a fullwidth
-    spelling of the prefix). Matching only ASCII lower-casing would
-    let a short name alias a long name's digest sidecar on default APFS or
-    NTFS, where writing the short name would overwrite the long name's
-    description and deleting it would remove that description.
+    Keeping each sidecar under :data:`_DESCRIPTION_DIRECTORY` and naming it
+    with the *whole* memory file name makes the mapping injective — distinct
+    memory files always get distinct sidecars — without ever placing a sidecar
+    in the flat memory namespace. The caller is responsible for passing the
+    backend's canonical stored file name so aliases share one sidecar.
     """
-    normalized = unicodedata.normalize("NFKC", file_name).casefold()
-    return normalized.startswith(_DIGEST_DESCRIPTION_PREFIX)
-
-
-def _requires_digest_sidecar(file_name: str) -> bool:
-    """Return whether ``file_name`` must use the digest sidecar namespace.
-
-    This is true when the verbatim sidecar would exceed the filesystem name
-    budget, and when the name itself sits in the reserved digest namespace —
-    otherwise a short name could be spelled so that its verbatim sidecar is
-    exactly another name's digest sidecar, and the two would collide without
-    any hash collision.
-    """
-    if _is_reserved_digest_name(file_name):
-        return True
-    return len(f"{file_name}{_NEW_DESCRIPTION_SUFFIX}".encode()) > _MAX_DESCRIPTION_FILE_NAME_BYTES
-
-
-def _description_file_name(file_name: str) -> str:
-    """Return the companion description file name for ``file_name``.
-
-    The suffix is appended to the *whole* memory file name, so ``notes.md``
-    becomes ``notes.md.memory-description.md`` while ``notes`` becomes
-    ``notes.memory-description.md``. Keeping the extension in the derivation
-    makes the mapping injective — distinct memory files always get distinct
-    sidecars — and the hyphenated suffix keeps the new names disjoint from every
-    legacy ``<stem>_description.md`` name (see :data:`_NEW_DESCRIPTION_SUFFIX`).
-
-    Names whose verbatim sidecar would not fit within
-    :data:`_MAX_DESCRIPTION_FILE_NAME_BYTES`, and names in the reserved digest
-    namespace, are derived from a SHA-256 digest instead. The caller is
-    responsible for passing the backend's canonical stored file name, because
-    on a case-folding store the digest must not depend on which spelling the
-    caller used.
-    """
-    if _requires_digest_sidecar(file_name):
-        digest = hashlib.sha256(file_name.encode("utf-8")).hexdigest()
-        return f"{_DIGEST_DESCRIPTION_PREFIX}{digest}{_NEW_DESCRIPTION_SUFFIX}"
-    return f"{file_name}{_NEW_DESCRIPTION_SUFFIX}"
+    return f"{_DESCRIPTION_DIRECTORY}/{file_name}"
 
 
 def _legacy_description_file_name(file_name: str) -> str:
@@ -249,8 +204,8 @@ async def _canonical_file_name(
     """Return the name under which ``file_name`` is actually stored.
 
     On a case- or normalization-folding store the same memory can be addressed
-    under several spellings, and deriving a digest (or verbatim) sidecar from each
-    spelling would scatter one description across several sidecars. A store that
+    under several spellings, and deriving a sidecar from each spelling would
+    scatter one description across several sidecars. A store that
     keeps distinct spellings distinct answers :meth:`~agent_framework.AgentFileStore.file_exists`
     ``False`` for a spelling that does not exist, so a differently-cased or
     differently-normalized name that is not an alias keeps its own spelling
@@ -272,11 +227,7 @@ def _is_internal_file(file_name: str) -> bool:
     Internal files are the description sidecars and the ``memories.md`` index.
     """
     lowered = file_name.lower()
-    return (
-        lowered.endswith(_DESCRIPTION_SUFFIX)
-        or lowered.endswith(_NEW_DESCRIPTION_SUFFIX)
-        or lowered == _MEMORY_INDEX_FILE_NAME
-    )
+    return lowered.endswith(_DESCRIPTION_SUFFIX) or lowered == _MEMORY_INDEX_FILE_NAME
 
 
 def _combine_paths(base_path: str, relative_path: str) -> str:
@@ -501,12 +452,19 @@ class FileMemoryProvider(ContextProvider):
     ) -> str:
         """Return the store path of the new-format description sidecar for ``file_name``.
 
-        The stored name is resolved *before* deciding whether the sidecar fits
-        verbatim, because an alias can have a different byte length than the
-        canonical spelling and thus flip between the verbatim and digest forms.
+        The stored name is resolved first so case and normalization aliases all
+        address the same sidecar instead of scattering one description across
+        several spellings.
         """
         canonical = await _canonical_file_name(self.store, working_folder, file_name, file_names)
-        return _combine_paths(working_folder, _description_file_name(canonical))
+        return _combine_paths(working_folder, _description_relative_path(canonical))
+
+    async def _remove_empty_description_directory(self, working_folder: str) -> None:
+        """Remove the sidecar directory when it holds no sidecars, when the backend supports it."""
+        try:
+            await self.store.delete_directory(_combine_paths(working_folder, _DESCRIPTION_DIRECTORY))
+        except (OSError, ValueError):
+            pass
 
     async def _legacy_sidecar_name(
         self,
@@ -622,9 +580,11 @@ class FileMemoryProvider(ContextProvider):
                     desc_path = await self._sidecar_path(working_folder, normalized, all_names)
                     await self.store.write(path, content)
                     if description and description.strip():
+                        await self.store.create_directory(_combine_paths(working_folder, _DESCRIPTION_DIRECTORY))
                         await self.store.write(desc_path, description)
                     else:
                         await self.store.delete(desc_path)
+                        await self._remove_empty_description_directory(working_folder)
                         # A legacy sidecar left behind by the pre-isolation format would otherwise
                         # be read back as this file's description, so clearing the description
                         # clears it too — but only when it unambiguously belongs to this file.
@@ -673,13 +633,14 @@ class FileMemoryProvider(ContextProvider):
             path = _combine_paths(working_folder, normalized)
             async with _store_write_lock(self.store, working_folder):
                 try:
-                    # Resolve the sidecar before the file disappears: a digest name is derived
-                    # from the backend's canonical stored name, which is only discoverable while
-                    # the file is still listed.
+                    # Resolve the sidecar before the file disappears: its path is derived from
+                    # the backend's canonical stored name, which is only discoverable while the
+                    # file is still listed.
                     all_names, _ = await self._list_file_names(working_folder)
                     desc_path = await self._sidecar_path(working_folder, normalized, all_names)
                     deleted = await self.store.delete(path)
                     await self.store.delete(desc_path)
+                    await self._remove_empty_description_directory(working_folder)
                     all_after, visible_after = await self._list_file_names(working_folder)
                     legacy_name = await self._legacy_sidecar_name(
                         working_folder, normalized, all_after, visible_after
