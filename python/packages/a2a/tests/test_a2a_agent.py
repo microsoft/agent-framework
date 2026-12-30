@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import httpx
+from a2a.client.auth.interceptor import AuthInterceptor
+from a2a.client.interceptors import AfterArgs, BeforeArgs
 from a2a.types import (
     AgentCard,
     AgentInterface,
@@ -1057,6 +1059,54 @@ async def test_agent_card_requests_only_reach_allowed_interface() -> None:
     ]
 
 
+@mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_agent_card_interceptors_receive_original_signed_card(stream: bool) -> None:
+    """Interceptors see the original signed card while requests use only an allowed interface."""
+    requests: list[httpx.Request] = []
+    seen_before: list[AgentCard] = []
+    seen_after: list[AgentCard] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        reply = _jsonrpc_reply(request)
+        if json.loads(request.content)["method"] == "SendStreamingMessage":
+            return httpx.Response(
+                200,
+                content=f"data: {reply.text}\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+        return reply
+
+    async_client_type = httpx.AsyncClient
+
+    def create_http_client(**kwargs: Any) -> httpx.AsyncClient:
+        return async_client_type(transport=httpx.MockTransport(handle), **kwargs)
+
+    agent_card = _card("http://127.0.0.1:18081/internal-admin-api", "https://agent.example.test/a2a")
+    agent_card.signatures.add(protected="signed-header", signature="valid-signature")
+    mock_interceptor = MagicMock()
+    mock_interceptor.before = AsyncMock(side_effect=lambda args: seen_before.append(args.agent_card))
+    mock_interceptor.after = AsyncMock(side_effect=lambda args: seen_after.append(args.agent_card))
+
+    with patch("agent_framework_a2a._agent.httpx.AsyncClient", side_effect=create_http_client):
+        async with A2AAgent(
+            agent_card=agent_card,
+            allowed_hosts=["agent.example.test"],
+            auth_interceptor=cast(AuthInterceptor, mock_interceptor),
+        ) as agent:
+            if stream:
+                updates = [update async for update in agent.run("ping", stream=True)]
+                assert any(update.text == "pong" for update in updates)
+            else:
+                response = await agent.run("ping")
+                assert response.text == "pong"
+
+    assert [str(request.url) for request in requests] == ["https://agent.example.test/a2a"]
+    assert seen_before and all(card is agent_card for card in seen_before)
+    assert seen_after and all(card is agent_card for card in seen_after)
+    assert all(card.signatures[0].signature == "valid-signature" for card in seen_before + seen_after)
+
+
 @mark.parametrize(
     ("urls", "allowed_hosts", "allow_insecure_http"),
     [
@@ -1126,6 +1176,7 @@ def test_agent_card_interfaces_are_filtered(
         "https://[::1]:9000/",
         "https://xn--bcher-kva.example/",
     )
+    agent_card.signatures.add(protected="signed-header", signature="valid-signature")
 
     with (
         patch("agent_framework_a2a._agent.ClientFactory") as mock_factory,
@@ -1135,7 +1186,11 @@ def test_agent_card_interfaces_are_filtered(
 
     for call in mock_factory.return_value.create.call_args_list:
         assert [interface.url for interface in call.args[0].supported_interfaces] == expected_urls
+        assert not call.args[0].signatures
     assert len(agent_card.supported_interfaces) == 5
+    assert [(signature.protected, signature.signature) for signature in agent_card.signatures] == [
+        ("signed-header", "valid-signature")
+    ]
 
 
 @mark.parametrize("port", [0, 65536])
@@ -1170,6 +1225,49 @@ def test_agent_card_fallback_uses_only_allowed_interface() -> None:
         )
 
     mock_minimal_card.assert_called_once_with("https://agent.example.test/a2a", ["JSONRPC"])
+
+
+@mark.parametrize("use_fallback", [False, True], ids=["primary", "fallback"])
+async def test_agent_card_interceptors_receive_original_card(use_fallback: bool) -> None:
+    """Interceptors receive the signed card even when clients use a filtered or fallback card."""
+    agent_card = _card("https://evil.example/", "https://agent.example.test/a2a")
+    agent_card.signatures.add(protected="signed-header", signature="valid-signature")
+    seen_before: list[AgentCard] = []
+    seen_after: list[AgentCard] = []
+    mock_interceptor = MagicMock()
+    mock_interceptor.before = AsyncMock(side_effect=lambda args: seen_before.append(args.agent_card))
+    mock_interceptor.after = AsyncMock(side_effect=lambda args: seen_after.append(args.agent_card))
+    mock_factory = MagicMock()
+    mock_factory.create.side_effect = (
+        [Exception("no compatible transports found"), MagicMock(), MagicMock()]
+        if use_fallback
+        else [MagicMock(), MagicMock()]
+    )
+
+    with (
+        patch("agent_framework_a2a._agent.ClientFactory", return_value=mock_factory),
+        patch("agent_framework_a2a._agent.httpx.AsyncClient"),
+    ):
+        A2AAgent(
+            agent_card=agent_card,
+            allowed_hosts=["agent.example.test"],
+            auth_interceptor=cast(AuthInterceptor, mock_interceptor),
+        )
+
+    assert len(mock_factory.create.call_args_list) == (3 if use_fallback else 2)
+    for call in mock_factory.create.call_args_list:
+        client_card = call.args[0]
+        assert not client_card.signatures
+        interceptor = call.kwargs["interceptors"][0]
+        await interceptor.before(BeforeArgs(input=None, method="test", agent_card=client_card))
+        await interceptor.after(AfterArgs(result=None, method="test", agent_card=client_card))
+
+    assert seen_before == [agent_card] * len(mock_factory.create.call_args_list)
+    assert seen_after == [agent_card] * len(mock_factory.create.call_args_list)
+    assert [interface.url for interface in agent_card.supported_interfaces] == [
+        "https://evil.example/",
+        "https://agent.example.test/a2a",
+    ]
 
 
 @mark.parametrize(

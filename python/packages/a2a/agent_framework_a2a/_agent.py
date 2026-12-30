@@ -14,6 +14,7 @@ from typing import Any, Final, Literal, TypeAlias, TypedDict, cast, overload
 import httpx
 from a2a.client import Client, ClientConfig, ClientFactory, minimal_agent_card
 from a2a.client.auth.interceptor import AuthInterceptor
+from a2a.client.interceptors import AfterArgs, BeforeArgs, ClientCallInterceptor
 from a2a.types import (
     AgentCard,
     Artifact,
@@ -64,6 +65,22 @@ class _Unset(Enum):
 
 
 _UNSET: Final = _Unset.UNSET
+
+
+class _OriginalAgentCardInterceptor(ClientCallInterceptor):
+    """Pass the original card to interceptors while the client uses a filtered card."""
+
+    def __init__(self, interceptor: ClientCallInterceptor, agent_card: AgentCard) -> None:
+        self._interceptor = interceptor
+        self._agent_card = agent_card
+
+    async def before(self, args: BeforeArgs) -> None:
+        args.agent_card = self._agent_card
+        await self._interceptor.before(args)
+
+    async def after(self, args: AfterArgs) -> None:
+        args.agent_card = self._agent_card
+        await self._interceptor.after(args)
 
 
 class A2AServiceSessionId(TypedDict):
@@ -409,13 +426,14 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             self.client = client
             self._non_streaming_client: Client | None = None
             return
+        interceptor_agent_card: AgentCard | None = None
         if agent_card is None:
             if url is None:
                 raise ValueError("Either agent_card or url must be provided")
             # Create minimal agent card from URL
             agent_card = minimal_agent_card(url, bindings)
         else:
-            # The fallback below reads the filtered card, so it can only use validated interface URLs.
+            interceptor_agent_card = agent_card
             agent_card = filter_agent_card_interfaces(
                 agent_card,
                 allowed_hosts=validated_hosts,
@@ -433,7 +451,11 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             self._http_client = http_client  # Store for cleanup
             self._close_http_client = True
 
-        interceptors = [auth_interceptor] if auth_interceptor is not None else None
+        interceptors: list[ClientCallInterceptor] | None = [auth_interceptor] if auth_interceptor is not None else None
+        if interceptor_agent_card is not None and interceptors is not None:
+            interceptors = [
+                _OriginalAgentCardInterceptor(interceptor, interceptor_agent_card) for interceptor in interceptors
+            ]
 
         # Create streaming client (SSE transport for stream=True)
         streaming_config = ClientConfig(

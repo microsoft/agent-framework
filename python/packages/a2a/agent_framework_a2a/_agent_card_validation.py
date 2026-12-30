@@ -121,10 +121,11 @@ def filter_agent_card_interfaces(
     allowed_hosts: AllowedAgentCardHosts | None,
     allow_insecure_http: bool,
 ) -> AgentCard:
-    """Return a copy of ``agent_card`` that keeps only interfaces with acceptable URLs.
+    """Return a copy of ``agent_card`` with acceptable interfaces and no stale signatures.
 
     Interfaces are kept only when their URL is absolute, uses ``https`` (or ``http`` when
-    ``allow_insecure_http`` is true), and points to an allowed host. The caller's card is not modified.
+    ``allow_insecure_http`` is true), and points to an allowed host. Signatures are removed because filtering
+    interfaces changes the signed payload. The caller's card is not modified.
 
     Raises:
         ValueError: If no interface remains.
@@ -147,4 +148,5 @@ def filter_agent_card_interfaces(
     filtered_card.CopyFrom(agent_card)
     del filtered_card.supported_interfaces[:]
     filtered_card.supported_interfaces.extend(allowed_interfaces)
+    del filtered_card.signatures[:]
     return filtered_card
