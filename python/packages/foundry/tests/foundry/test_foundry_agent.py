@@ -42,6 +42,7 @@ from azure.core.exceptions import ResourceNotFoundError
 from azure.identity import AzureCliCredential
 from azure.identity.aio import AzureCliCredential as AsyncAzureCliCredential
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+from pydantic import BaseModel
 
 from agent_framework_foundry._agent import (
     FoundryAgent,
@@ -1035,6 +1036,36 @@ def test_foundry_agent_chat_client_init() -> None:
     )
 
     assert client.agent_name == "test-agent"
+
+
+def test_foundry_agent_filtered_function_invocation_skips_structured_parse() -> None:
+    """The Foundry agent's outer finalizer must preserve filtered output."""
+
+    class StructuredOutput(BaseModel):
+        location: str
+
+    mock_project = MagicMock()
+    mock_project.get_openai_client.return_value = MagicMock()
+    client = _FoundryAgentChatClient(project_client=mock_project, agent_name="test-agent")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle')],
+                finish_reason="content_filter",
+            )
+        ],
+        response_format=StructuredOutput,
+    )
+
+    assert response.finish_reason == "content_filter"
+    actual_error: Exception | None = None
+    try:
+        value = response.value
+    except Exception as ex:
+        actual_error = ex
+        value = None
+    assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
+    assert value is None
 
 
 def test_foundry_agent_chat_client_init_uses_explicit_parameters() -> None:
