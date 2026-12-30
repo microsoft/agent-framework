@@ -332,17 +332,21 @@ class TestRequestInfoAndResponse:
         second = SharedRequestIdExecutor(id="second")
         workflow = WorkflowBuilder(start_executor=fan_out).add_fan_out_edges(fan_out, [first, second]).build()
 
+        emitted: list[WorkflowEvent] = []
         with pytest.raises(ValueError, match="shared-request"):
-            await workflow.run("start")
+            async for event in workflow.run("start", stream=True):
+                if event.type == "request_info":
+                    emitted.append(event)
 
+        assert len(emitted) == 1
+        original_request = emitted[0]
         pending = await workflow._runner_context.get_pending_request_info_events()  # pyright: ignore[reportPrivateUsage]
         assert set(pending) == {"shared-request"}
-        original_owner = pending["shared-request"].source_executor_id
-        assert original_owner in {"first", "second"}
+        assert pending["shared-request"] is original_request
 
         await workflow.run(responses={"shared-request": True})
 
-        owner, other = (first, second) if original_owner == "first" else (second, first)
+        owner, other = (first, second) if original_request.source_executor_id == "first" else (second, first)
         assert owner.approved == [True]
         assert other.approved == []
 
