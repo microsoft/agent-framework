@@ -54,6 +54,8 @@ app = Starlette(
 )
 ```
 
+`A2AExecutor` scopes authenticated sessions by tenant, user name, and `contextId`; unauthenticated sessions use a separate tenant-specific namespace (see `_session_scope.py`).
+
 ## Import Path
 
 ```python

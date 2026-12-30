@@ -4,6 +4,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+from a2a.server.context import ServerCallContext
 from a2a.types import Part, Task, TaskState
 from agent_framework import (
     AgentResponseUpdate,
@@ -32,6 +33,7 @@ def mock_request_context() -> MagicMock:
     request_context.get_user_input = MagicMock(return_value="Test query")
     request_context.current_task = None
     request_context.message = None
+    request_context.call_context = ServerCallContext()
     return request_context
 
 
@@ -941,6 +943,7 @@ class TestA2AExecutorForwardedKwargs:
         request_context.context_id = "ctx-123"
         request_context.message = MagicMock()
         request_context.metadata = metadata
+        request_context.call_context = ServerCallContext()
 
         response = MagicMock(spec=AgentResponse)
         response.messages = [Message(role="assistant", contents=[Content.from_text(text="Hi")])]
@@ -1069,6 +1072,7 @@ class TestA2AExecutorForwardedKwargs:
         request_context.context_id = "ctx-123"
         request_context.message = MagicMock()
         request_context.metadata = self._forwarded(function_invocation_kwargs={"tenant": "acme"})
+        request_context.call_context = ServerCallContext()
         cast(Any, mock_agent).run = MagicMock(return_value=stream)
         cast(Any, mock_agent).create_session = MagicMock()
 
