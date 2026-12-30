@@ -1135,6 +1135,21 @@ async def test_workflow_endpoint_applies_canonical_approval_edited_args(streamin
     assert not [event for event in events if event.get("type") == "RUN_ERROR"]
     assert received == [("54321", 49.5)]
 
+    checkpoints = await storage.list_checkpoints(workflow_name="refund-workflow")
+    (response_entry,) = (checkpoint for checkpoint in checkpoints if checkpoint.previous_checkpoint_id == checkpoint_id)
+    replay_response = TestClient(build_endpoint()).post(
+        "/workflow-approval",
+        json={
+            "threadId": "thread-approval",
+            "messages": [],
+            "forwardedProps": {"checkpointId": response_entry.checkpoint_id},
+        },
+    )
+    assert replay_response.status_code == 200
+    replay_events = _decode_sse_events(replay_response)
+    assert not [event for event in replay_events if event.get("type") == "RUN_ERROR"]
+    assert received == [("54321", 49.5), ("54321", 49.5)]
+
 
 async def test_workflow_endpoint_accepts_legacy_partial_approval_edits() -> None:
     """Workflow approvals retain the MAF accepted alias and direct partial argument edits."""

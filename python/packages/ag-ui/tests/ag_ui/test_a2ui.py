@@ -1400,8 +1400,9 @@ async def test_a2ui_preserves_application_approval_requests(streaming_chat_clien
         content for update in paused for content in update.contents if content.type == "function_approval_request"
     ]
     assert len(requests) == 1
-    assert requests[0].id == "application-ui-approval"
     assert requests[0].function_call is not None
+    assert requests[0].id is not None
+    assert requests[0].id == requests[0].function_call.id
     assert requests[0].function_call.call_id == "g1"
     assert render_calls == []
     assert not any(content.type == "function_result" for update in paused for content in update.contents)

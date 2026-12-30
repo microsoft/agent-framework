@@ -36,7 +36,7 @@ from agent_framework import (
     WorkflowEvent,
     WorkflowRunState,
 )
-from agent_framework._workflows._agent_executor import _WorkflowApprovalArguments  # pyright: ignore[reportPrivateUsage]
+from agent_framework._workflows._agent_executor import _WorkflowApprovalResponse  # pyright: ignore[reportPrivateUsage]
 from agent_framework._workflows._typing_utils import (  # pyright: ignore[reportPrivateUsage]
     is_instance_of,
     try_coerce_to_type,
@@ -638,8 +638,7 @@ def _coerce_compact_approval_response(request_data: Content, candidate: dict[str
     )
     response = request_data.to_function_approval_response(approved)
     response.function_call = edited_function_call
-    response.raw_representation = _WorkflowApprovalArguments(final_arguments)
-    return response
+    return _WorkflowApprovalResponse.from_dict(response.to_dict())
 
 
 def _without_optional(annotation: Any) -> Any:

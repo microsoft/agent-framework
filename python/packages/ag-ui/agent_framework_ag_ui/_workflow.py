@@ -787,7 +787,6 @@ class AgentFrameworkWorkflow:
         raw_messages = list(cast(list[dict[str, Any]], input_data.get("messages", []) or []))
         # Preserve the client-supplied transcript for content-only dedupe of HITL
         # resume turns. Stored history is not a confirmed client-replay overlap.
-        client_request_messages = list(raw_messages)
         resume_payload = _extract_resume_payload(input_data)
         snapshot_session = await ThreadSnapshotSession.open(
             store=self.snapshot_store,
@@ -956,7 +955,8 @@ class AgentFrameworkWorkflow:
                 return
             hitl_messages = [message for value in values for message in _snapshot_messages_from_resume_value(value)]
             current_turn_client_messages = _current_turn_client_messages(
-                stored_snapshot.messages if stored_snapshot is not None else [], client_request_messages
+                stored_snapshot.messages if stored_snapshot is not None else [],
+                cast(list[dict[str, Any]], input_data.get("messages") or []),
             )
             snapshot_builder.append_resume_messages(
                 hitl_messages,

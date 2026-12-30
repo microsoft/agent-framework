@@ -5865,21 +5865,36 @@ class _LocalFunctionCallIdentities:
     def __init__(self) -> None:
         self._by_provider_id: dict[str, str] = {}
         self._issued: set[str] = set()
+        self._provider_owned: set[str] = set()
 
-    def assign(self, content: Content) -> None:
-        if content.id is not None and content.id not in self._issued:
-            local_id = self._by_provider_id.get(content.id)
-            if local_id is None:
-                local_id = self._by_provider_id[content.id] = _generate_function_call_occurrence_id()
+    def assign(self, content: Content, *, finalized: bool = False) -> None:
+        if content.id is None or content.id in self._issued:
+            return
+        if local_id := self._by_provider_id.get(content.id):
             content.id = local_id
-            self._issued.add(local_id)
+        elif content.type == "function_call":
+            if not _is_actionable_function_call(content):
+                self._provider_owned.add(content.id)
+            elif finalized or not self.is_provider_owned(content):
+                local_id = self._by_provider_id[content.id] = _generate_function_call_occurrence_id()
+                content.id = local_id
+                self._issued.add(local_id)
+
+    def is_provider_owned(self, content: Content) -> bool:
+        return content.id is not None and content.id in self._provider_owned
 
     def assign_response(self, response: ChatResponse) -> None:
+        results: list[Content] = []
         for message in response.messages:
             for content in message.contents:
-                if _is_actionable_function_call(content):
-                    self.assign(content)
-                    self.remember(_ensure_function_call_identity(content)[0])
+                if content.type == "function_call":
+                    self.assign(content, finalized=True)
+                    if _is_actionable_function_call(content):
+                        self.remember(_ensure_function_call_identity(content)[0])
+                elif content.type == "function_result":
+                    results.append(content)
+        for result in results:
+            self.assign(result)
 
     def remember(self, occurrence_id: str) -> None:
         self._issued.add(occurrence_id)
@@ -7905,10 +7920,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     for content in update.contents:
                         if content.type != "function_call":
                             continue
-                        if not _is_actionable_function_call(content):
-                            continue
-                        if identities is not None:
+                        if identities is not None and content.type in ("function_call", "function_result"):
                             identities.assign(content)
+                        if not _is_actionable_function_call(content) or (
+                            identities is not None and identities.is_provider_owned(content)
+                        ):
+                            continue
                         had_occurrence_id = content.id is not None
                         provider_call_id = content.call_id
                         identity = streamed_identities_by_call_id.get(provider_call_id) if provider_call_id else None

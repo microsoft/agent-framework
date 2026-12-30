@@ -1111,8 +1111,8 @@ async def test_workflow_hitl_resume_keeps_repeated_yes_on_empty_messages() -> No
     assert len(yes_turns) >= 2
 
 
-@pytest.mark.parametrize("replay_ids", [True, False], ids=["with-ids", "without-ids"])
-async def test_workflow_hitl_resume_keeps_yes_when_messages_replay_prior_yes(replay_ids: bool) -> None:
+@pytest.mark.parametrize("replay_mode", ["with-ids", "without-ids", "before-latest-turn"])
+async def test_workflow_hitl_resume_keeps_yes_when_messages_replay_prior_yes(replay_mode: str) -> None:
     """Client-replayed prior 'yes' in messages must not drop a new resume interrupt yes."""
     from agent_framework_ag_ui import InMemoryAGUIThreadSnapshotStore
     from agent_framework_ag_ui._snapshots import _SNAPSHOT_SCOPE_INPUT_KEY, AGUIThreadSnapshot
@@ -1146,14 +1146,23 @@ async def test_workflow_hitl_resume_keeps_yes_when_messages_replay_prior_yes(rep
         snapshot=AGUIThreadSnapshot(messages=prior, state=None, interrupt=None),
     )
 
+    incoming_messages = (
+        [
+            {"id": "echo", "role": "user", "content": "yes"},
+            {"id": "new-turn", "role": "user", "content": "Next step"},
+        ]
+        if replay_mode == "before-latest-turn"
+        else [
+            {key: value for key, value in message.items() if replay_mode == "with-ids" or key != "id"}
+            for message in prior
+        ]
+    )
     resumed_events = await _run(
         agent,
         {
             "thread_id": "thread-hitl-replay-yes",
             "run_id": "run-yes-replay",
-            "messages": [
-                {key: value for key, value in message.items() if replay_ids or key != "id"} for message in prior
-            ],
+            "messages": incoming_messages,
             "resume": {
                 "interrupts": [
                     {
