@@ -116,6 +116,11 @@ _BLOCKED_RUNTIME_BASE_KEYS: frozenset[str] = frozenset({
     "agent_framework._tools:FunctionTool",
     "agent_framework._mcp:MCPTool",
     "agent_framework._workflows._functional:FunctionalWorkflow",
+    # Workflow definitions, step wrappers and skill scripts wrap a callable and resolve its type hints on
+    # construction; they are runtime objects, not checkpoint data.
+    "agent_framework._workflows._functional:FunctionalWorkflowDefinition",
+    "agent_framework._workflows._functional:StepWrapper",
+    "agent_framework._skills:SkillScript",
 })
 
 # Module-level helpers remain blocked even when their package prefix is otherwise auto-allowed.
