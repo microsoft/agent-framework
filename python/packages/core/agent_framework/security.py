@@ -25,19 +25,22 @@ import re
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar, Token
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import get_close_matches
 from enum import Enum
+from itertools import chain
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, cast
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, Field
 from typing_extensions import Sentinel
 
+from ._clients import _COMPACTION_INPUT_LABELER_KWARG, BaseChatClient  # pyright: ignore[reportPrivateUsage]
+from ._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY, CompactionProvider
 from ._feature_stage import ExperimentalFeature, experimental
 from ._middleware import (
     _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT,  # pyright: ignore[reportPrivateUsage]
@@ -78,6 +81,7 @@ from ._types import Content, Message
 
 if TYPE_CHECKING:
     from ._clients import SupportsChatGetResponse
+    from ._compaction import _SummaryInputs  # pyright: ignore[reportPrivateUsage]
     from ._mcp import MCPTool
     from ._skills import SkillsSource
 
@@ -1476,6 +1480,13 @@ def _replayed_function_call_argument_label(content: Content | None) -> ContentLa
     return ContentLabel(
         confidentiality=ConfidentialityLabel.PRIVATE,
         metadata={"source": "replayed_function_call_arguments"},
+    )
+
+
+def _is_compaction_summary(message: Message) -> bool:
+    annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
+    return isinstance(annotation, Mapping) and (
+        SUMMARY_OF_MESSAGE_IDS_KEY in annotation or SUMMARY_OF_GROUP_IDS_KEY in annotation
     )
 
 
@@ -4443,14 +4454,15 @@ class SecureAgentConfig(ContextProvider):
             message_labeler: Optional application-owned classifier for messages added by context providers.
                 The synchronous callback receives the authoritative ``source_id`` from the
                 ``SessionContext.context_messages`` bucket and the message in that bucket. It must return the
-                authoritative ``ContentLabel`` for that exact message. For summaries created by
-                ``CompactionProvider`` before this provider in the same run, FIDES combines labels from the
-                original messages instead. If compaction adds messages whose inputs cannot be verified,
-                the run fails. This labeling does not apply to the summarizer's own model call.
-                FIDES caches labels for the run without mutating or stamping messages.
+                authoritative ``ContentLabel`` for that exact message.
                 Register ``SecureAgentConfig`` as the last context provider.
             max_pending_approvals: Maximum pending policy approvals retained per session.
             pending_approval_ttl: Maximum age of an unconsumed approval. ``None`` disables expiry.
+
+        For summaries created by ``CompactionProvider``, FIDES combines the labels of verified inputs from
+        the current run instead of classifying the summary text. This also applies without a ``message_labeler``.
+        A saved summary without verified input labels cannot be replayed. Labels are cached for the run without
+        stamping messages. This policy does not apply to the summarizer's own model call.
         """
         if message_labeler is not None and not callable(message_labeler):
             raise TypeError("message_labeler must be callable or None.")
@@ -4811,9 +4823,9 @@ class SecureAgentConfig(ContextProvider):
         scope = _SecurityScope(state, scope_id=session.session_id)
         history_source_ids = self._history_source_ids(agent)
         configured_labeler = self._message_labeler
+        raw_providers = getattr(agent, "context_providers", None)
         provider_source_ids: set[str] = set()
         if configured_labeler is not None:
-            raw_providers = getattr(agent, "context_providers", None)
             if not isinstance(raw_providers, Sequence):
                 raise ValueError(
                     "SecureAgentConfig with message_labeler requires an ordered context provider sequence."
@@ -4835,6 +4847,7 @@ class SecureAgentConfig(ContextProvider):
         message_labels: dict[int, tuple[Message, ContentLabel]] = {}
         source_labels: dict[tuple[str, int], tuple[Message, ContentLabel]] = {}
         compaction_inputs = context._compaction_inputs  # pyright: ignore[reportPrivateUsage]
+        compacted_labels: dict[int, tuple[tuple[Content, ...], str, str | None, ContentLabel]] = {}
 
         def cached_provider_label(_: str, message: Message) -> ContentLabel | None:
             binding = message_labels.get(_builtin_id(message))
@@ -4858,21 +4871,9 @@ class SecureAgentConfig(ContextProvider):
 
         def classify_provider_message(source_id: str, message: Message) -> ContentLabel | None:
             cached = cached_provider_label(source_id, message)
-            if cached is not None or configured_labeler is None:
+            if cached is not None or configured_labeler is None or source_id not in provider_source_ids:
                 return cached
-
-            compacted = compaction_inputs.get(_builtin_id(message))
-            if compacted is not None:
-                origins = compacted[1]
-                if not origins or any(source not in provider_source_ids for source, _ in origins):
-                    raise ValueError("Cannot label a compacted message without verified context provider inputs.")
-                authoritative_label = combine_labels(
-                    *(label_original(configured_labeler, source, original) for source, original in origins)
-                )
-            elif source_id in provider_source_ids:
-                authoritative_label = label_original(configured_labeler, source_id, message)
-            else:
-                return None
+            authoritative_label = label_original(configured_labeler, source_id, message)
             message_labels[_builtin_id(message)] = (message, authoritative_label)
             return authoritative_label
 
@@ -4880,6 +4881,88 @@ class SecureAgentConfig(ContextProvider):
             session,
             context.input_messages,
         )
+
+        def remember_compaction_label(message: Message, label: ContentLabel) -> None:
+            message_labels[_builtin_id(message)] = (message, label)
+            if message.contents and _is_compaction_summary(message):
+                compacted_labels[_builtin_id(message.contents[0])] = (
+                    tuple(message.contents),
+                    message.role,
+                    message.author_name,
+                    label,
+                )
+
+        def verified_compaction_label(message: Message) -> ContentLabel | None:
+            # The function layer shares content objects, but token annotation can replace the group dict.
+            verified = compacted_labels.get(_builtin_id(message.contents[0])) if message.contents else None
+            if verified is None:
+                return None
+            contents, role, author_name, label = verified
+            if (
+                role != message.role
+                or author_name != message.author_name
+                or len(contents) != len(message.contents)
+                or any(left is not right for left, right in zip(contents, message.contents, strict=True))
+            ):
+                return None
+            return label
+
+        def fold_compacted_messages(messages: Iterable[Message]) -> None:
+            labels: list[ContentLabel] = []
+            for message in messages:
+                identity = _builtin_id(message)
+                compacted = compaction_inputs.get(identity)
+                if compacted is None or compacted[0] is not message:
+                    if not _is_compaction_summary(message):
+                        continue
+                    label = verified_compaction_label(message)
+                    if label is None:
+                        raise ValueError("Cannot use a compacted message without verified input labels.")
+                    message_labels[identity] = (message, label)
+                    labels.append(label)
+                    continue
+                cached = message_labels.get(identity)
+                if cached is not None and cached[0] is message:
+                    labels.append(cached[1])
+                    continue
+                origins = compacted[1]
+                if not origins or any(
+                    _is_compaction_summary(original)
+                    or (configured_labeler is not None and source not in provider_source_ids)
+                    for source, original in origins
+                ):
+                    raise ValueError("Cannot label a compacted message without verified context provider inputs.")
+                label = combine_labels(
+                    *(
+                        label_original(configured_labeler, source, original)
+                        if configured_labeler is not None
+                        else _replayed_message_label(original, reconstruct_unstamped=True, scope=scope)
+                        for source, original in origins
+                    )
+                )
+                remember_compaction_label(message, label)
+                labels.append(label)
+            if labels:
+                scope.context_label = combine_labels(scope.context_label, *labels)
+
+        def fold_client_compaction(messages: Sequence[Message], inputs: _SummaryInputs) -> None:
+            def label_input(message: Message) -> ContentLabel:
+                if _is_compaction_summary(message):
+                    if (label := verified_compaction_label(message)) is not None:
+                        return label
+                    binding = inputs.get(_builtin_id(message))
+                    if binding is None or binding[0] is not message or not binding[1]:
+                        raise ValueError("Cannot use a compacted message without verified input labels.")
+                    label = combine_labels(*(label_input(original) for original in binding[1]))
+                    remember_compaction_label(message, label)
+                    return label
+                return cached_provider_label("", message) or _replayed_message_label(
+                    message, reconstruct_unstamped=True, scope=scope
+                )
+
+            labels = [label_input(message) for message in messages if _is_compaction_summary(message)]
+            if labels:
+                scope.context_label = combine_labels(scope.context_label, *labels)
 
         def fold_run_context(*, validate_continuation: bool) -> None:
             if validate_continuation:
@@ -4889,13 +4972,8 @@ class SecureAgentConfig(ContextProvider):
                     context=context,
                     state=state,
                 )
+            fold_compacted_messages(chain.from_iterable(context.context_messages.values()))
             source_ids = provider_source_ids | history_source_ids
-            if configured_labeler is not None and compaction_inputs:
-                source_ids.update(
-                    source
-                    for source, messages in context.context_messages.items()
-                    if any(_builtin_id(message) in compaction_inputs for message in messages)
-                )
             if not source_ids:
                 return
             self._fold_provider_message_map(
@@ -4909,6 +4987,7 @@ class SecureAgentConfig(ContextProvider):
             )
 
         fold_run_context(validate_continuation=False)
+        fold_compacted_messages(context.input_messages)
         input_bound_call_keys = _bound_approval_call_keys(
             context.input_messages,
             scope=scope,
@@ -4949,6 +5028,7 @@ class SecureAgentConfig(ContextProvider):
             call_next: Callable[[], Awaitable[None]],
         ) -> None:
             fold_run_context(validate_continuation=True)
+            fold_compacted_messages(chat_context.messages)
             history_messages: dict[str, list[Message]] = {}
             for message in chat_context.messages:
                 attribution = message.additional_properties.get("_attribution")
@@ -4966,11 +5046,22 @@ class SecureAgentConfig(ContextProvider):
                 replay_state_source_id=self.source_id,
                 message_labeler=cached_provider_label,
             )
+            if isinstance(chat_context.client, BaseChatClient):
+                chat_context.kwargs[_COMPACTION_INPUT_LABELER_KWARG] = fold_client_compaction
             await call_next()
 
         continuation_present, _ = _get_service_continuation(context)
         if history_source_ids or continuation_present:
             middleware.insert(0, fold_loaded_provider_context)
+        if (
+            history_source_ids
+            or continuation_present
+            or compaction_inputs
+            or (
+                isinstance(raw_providers, Sequence)
+                and any(isinstance(provider, CompactionProvider) for provider in cast(Sequence[Any], raw_providers))
+            )
+        ):
             middleware.append(fold_replayed_history)
         self._provider_state_used = True
         context.extend_tools(self.source_id, self.get_tools())

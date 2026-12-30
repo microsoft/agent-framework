@@ -55,7 +55,11 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from ._agents import Agent
-    from ._compaction import CompactionStrategy, TokenizerProtocol
+    from ._compaction import (
+        CompactionStrategy,
+        TokenizerProtocol,
+        _SummaryInputs,  # pyright: ignore[reportPrivateUsage]
+    )
     from ._middleware import (
         MiddlewareTypes,
     )
@@ -68,6 +72,8 @@ InputT = TypeVar("InputT", contravariant=True)
 BaseChatClientT = TypeVar("BaseChatClientT", bound="BaseChatClient")
 
 logger = logging.getLogger("agent_framework")
+
+_COMPACTION_INPUT_LABELER_KWARG = "_agent_framework_compaction_input_labeler"
 
 
 # region SupportsChatGetResponse Protocol
@@ -599,6 +605,10 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
             tokenizer=tokenizer,
         )
         merged_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
+        label_compaction_inputs = cast(
+            "Callable[[Sequence[Message], _SummaryInputs], None] | None",
+            merged_client_kwargs.pop(_COMPACTION_INPUT_LABELER_KWARG, None),
+        )
         compaction_view = merged_client_kwargs.pop("_per_call_compaction_view", None)
         if compaction_view is not None and compaction_overrides.get("compaction_strategy") is not None:
             compaction_overrides["compaction_view"] = compaction_view
@@ -616,14 +626,27 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
                 **merged_client_kwargs,
             )
 
+        async def _prepare_request_messages() -> list[Message]:
+            if label_compaction_inputs is None or "compaction_strategy" not in compaction_overrides:
+                return await self._prepare_messages_for_model_call(messages, **compaction_overrides, options=options)
+
+            from ._compaction import _SUMMARY_INPUTS  # pyright: ignore[reportPrivateUsage]
+
+            summary_inputs: _SummaryInputs = {}
+            token = _SUMMARY_INPUTS.set(summary_inputs)
+            try:
+                prepared = await self._prepare_messages_for_model_call(
+                    messages, **compaction_overrides, options=options
+                )
+            finally:
+                _SUMMARY_INPUTS.reset(token)
+            label_compaction_inputs(prepared, summary_inputs)
+            return prepared
+
         if stream:
 
             async def _get_stream() -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
-                prepared_messages = await self._prepare_messages_for_model_call(
-                    messages,
-                    **compaction_overrides,
-                    options=options,
-                )
+                prepared_messages = await _prepare_request_messages()
                 stream_response = self._inner_get_response(
                     messages=prepared_messages,
                     stream=True,
@@ -640,11 +663,7 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
             return ResponseStream.from_awaitable(_get_stream())  # type: ignore[reportUnknownVariableType]
 
         async def _get_response() -> ChatResponse[Any]:
-            prepared_messages = await self._prepare_messages_for_model_call(
-                messages,
-                **compaction_overrides,
-                options=options,
-            )
+            prepared_messages = await _prepare_request_messages()
             return await self._inner_get_response(
                 messages=prepared_messages,
                 stream=False,

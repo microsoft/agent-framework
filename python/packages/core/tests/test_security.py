@@ -20,11 +20,15 @@ import pytest
 from pydantic import AfterValidator, BaseModel, field_validator
 
 from agent_framework import (
+    GROUP_ANNOTATION_KEY,
+    SUMMARY_OF_GROUP_IDS_KEY,
+    SUMMARY_OF_MESSAGE_IDS_KEY,
     Agent,
     AgentSession,
     ChatResponse,
     ChatResponseUpdate,
     CompactionProvider,
+    ContextProvider,
     ExperimentalFeature,
     FileSessionStore,
     FunctionInvocationContext,
@@ -52,6 +56,7 @@ from agent_framework._tools import (
     FunctionInvocationLayer,
     FunctionTool,
     _auto_invoke_function,
+    _copy_messages_for_function_invocation,
     _resolve_approval_responses,
     _store_pending_approval_requests,
     normalize_function_invocation_configuration,
@@ -4319,6 +4324,115 @@ class TestSecureAgentSessionIsolation:
         label = tracker.get_context_label()
         assert label.integrity == IntegrityLabel.UNTRUSTED
         assert label.confidentiality == ConfidentialityLabel.PRIVATE
+
+        replay = cast(ChatMiddlewareCallable, categorize_middleware(context.get_middleware())["chat"][0])
+        messages = _copy_messages_for_function_invocation(context.get_messages())
+        chat_context = ChatContext(client=cast(Any, SimpleNamespace()), messages=messages, options={}, session=session)
+        call_next = AsyncMock()
+        await replay(chat_context, call_next)
+
+        call_next.assert_awaited_once()
+        assert len(observed) == 4
+        replayed_label = tracker.get_context_label()
+        assert replayed_label.integrity == label.integrity
+        assert replayed_label.confidentiality == label.confidentiality
+
+        summary = next(
+            message
+            for message in messages
+            if SUMMARY_OF_MESSAGE_IDS_KEY in message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
+            or SUMMARY_OF_GROUP_IDS_KEY in message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
+        )
+        chat_context.messages = [Message.from_dict(summary.to_dict())]
+        with pytest.raises(ValueError, match="without verified input labels"):
+            await replay(chat_context, call_next)
+        call_next.assert_awaited_once()
+
+    @pytest.mark.parametrize("combined_source", [False, True])
+    async def test_default_labeling_preserves_compacted_input_restrictions(self, combined_source: bool) -> None:
+        history = InMemoryHistoryProvider(source_id="history")
+        context_source = ContextProvider(source_id="context") if combined_source else history
+        summary_source = "compaction" if combined_source else history.source_id
+        config = SecureAgentConfig()
+        session = AgentSession(session_id="compacted-labels")
+        summary = Message(role="assistant", contents=["summary"])
+        context = SessionContext(
+            session_id=session.session_id, input_messages=[], context_messages={summary_source: [summary]}
+        )
+        principals = _principal_metadata("user-a")
+        history_message = LabeledMessage(
+            role="user",
+            content="history",
+            security_label=ContentLabel(confidentiality=ConfidentialityLabel.USER_IDENTITY, metadata=principals),
+        )
+        context_message = LabeledMessage(
+            role="user",
+            content="context",
+            security_label=ContentLabel(integrity=IntegrityLabel.UNTRUSTED),
+        )
+        context._compaction_inputs[id(summary)] = (  # pyright: ignore[reportPrivateUsage]
+            summary,
+            ((history.source_id, history_message), (context_source.source_id, context_message)),
+        )
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[history, *([context_source] if combined_source else []), config]),
+            session=session,
+            context=context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        _, tracker, _ = categorize_middleware(context.get_middleware())["function"]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        assert label.metadata[_PRINCIPALS_KEY] == principals[_PRINCIPALS_KEY]
+
+    @pytest.mark.parametrize("summary_key", [SUMMARY_OF_MESSAGE_IDS_KEY, SUMMARY_OF_GROUP_IDS_KEY])
+    @pytest.mark.parametrize("delivery", ["loaded", "recompacted", "chat"])
+    async def test_compacted_messages_require_verified_input_labels(self, summary_key: str, delivery: str) -> None:
+        def label_message(_source: str, _message: Message) -> ContentLabel:
+            pytest.fail("A summary without verified input labels must not reach the provider labeler")
+
+        history = InMemoryHistoryProvider(source_id="history")
+        config = SecureAgentConfig(message_labeler=label_message)
+        session = AgentSession(session_id="compacted-replay")
+        context = SessionContext(session_id=session.session_id, input_messages=[])
+        agent = SimpleNamespace(context_providers=[history, config])
+        state = session.state.setdefault(config.source_id, {})
+        saved = Message.from_dict(
+            Message(
+                role="assistant",
+                contents=["saved summary"],
+                additional_properties={GROUP_ANNOTATION_KEY: {summary_key: ["input"]}},
+            ).to_dict()
+        )
+
+        if delivery == "chat":
+            await config.before_run(agent=agent, session=session, context=context, state=state)
+            replay = cast(ChatMiddlewareCallable, categorize_middleware(context.get_middleware())["chat"][0])
+            chat_context = ChatContext(client=cast(Any, SimpleNamespace()), messages=[saved], options={})
+            call_next = AsyncMock()
+
+            with pytest.raises(ValueError, match="without verified input labels"):
+                await replay(chat_context, call_next)
+            call_next.assert_not_awaited()
+        elif delivery == "recompacted":
+            summary = Message(role="assistant", contents=["current summary"])
+            context.context_messages[history.source_id] = [summary]
+            context._compaction_inputs[id(summary)] = (  # pyright: ignore[reportPrivateUsage]
+                summary,
+                ((history.source_id, saved),),
+            )
+
+            with pytest.raises(ValueError, match="without verified context provider inputs"):
+                await config.before_run(agent=agent, session=session, context=context, state=state)
+        else:
+            context.extend_messages(history, [saved])
+
+            with pytest.raises(ValueError, match="without verified input labels"):
+                await config.before_run(agent=agent, session=session, context=context, state=state)
 
     async def test_message_labeler_rejects_compacted_messages_without_verified_inputs(self) -> None:
         class InsertNote:
