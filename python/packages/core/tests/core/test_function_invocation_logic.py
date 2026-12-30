@@ -6390,13 +6390,28 @@ async def test_argument_validation_error_with_detailed_errors(chat_client_base: 
 
 
 async def test_argument_validation_error_without_detailed_errors(chat_client_base: SupportsChatGetResponse):
-    """Default validation diagnostics identify declared fields without echoing submitted values."""
+    """Pydantic errors identify fields with fixed reasons but never echo inputs or validator text."""
+
+    class Payload(BaseModel):
+        value: str
+
+        @field_validator("value")
+        @classmethod
+        def reject_value(cls, value: str) -> str:
+            raise ValueError(f"fixture rejected {value}")
 
     @tool(name="typed_function", approval_mode="never_require")
-    def typed_func(arg1: int) -> str:  # Expects int, not str
-        return f"Got {arg1}"
+    def typed_func(count: int, payload: Payload, mapping: dict[int, int]) -> str:
+        return f"{count}:{payload.value}:{mapping}"
 
     submitted_value = "fixture-value-not-to-be-echoed"
+    submitted_key = "fixture-mapping-key-not-to-be-echoed"
+    submitted_mapping_value = "fixture-mapping-value-not-to-be-echoed"
+    arguments = {
+        "count": submitted_value,
+        "payload": {"value": submitted_value},
+        "mapping": {submitted_key: submitted_mapping_value},
+    }
     chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
@@ -6405,7 +6420,7 @@ async def test_argument_validation_error_without_detailed_errors(chat_client_bas
                     Content.from_function_call(
                         call_id="1",
                         name="typed_function",
-                        arguments=json.dumps({"arg1": submitted_value}),
+                        arguments=json.dumps(arguments),
                     )
                 ],
             )
@@ -6428,17 +6443,21 @@ async def test_argument_validation_error_without_detailed_errors(chat_client_bas
     assert error_result.exception is not None
     assert "Argument parsing failed" in error_result.result
     assert "typed_function" in error_result.result
-    assert "arg1" in error_result.result
+    assert "count" in error_result.result
     assert "integer" in error_result.result
+    assert "payload" in error_result.result
+    assert "mapping" in error_result.result
+    assert "fixture rejected" not in error_result.result
     assert submitted_value not in error_result.result
+    assert submitted_key not in error_result.result
+    assert submitted_mapping_value not in error_result.result
     assert "Exception:" not in error_result.result  # No detailed error
 
 
-async def test_schema_argument_validation_does_not_echo_dynamic_keys_or_values(
+async def test_generic_argument_validation_error_stays_redacted(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    """Schema diagnostics use declared fields, not caller-chosen keys or values."""
-    executions = 0
+    """Generic schema failures remain generic and do not echo submitted keys or values."""
 
     @tool(
         name="schema_tool",
@@ -6451,13 +6470,11 @@ async def test_schema_argument_validation_does_not_echo_dynamic_keys_or_values(
         approval_mode="never_require",
     )
     def schema_tool(declared: str) -> str:
-        nonlocal executions
-        executions += 1
         return declared
 
-    dynamic_keys = [f"caller-extra-key-{index}" for index in range(40)]
-    submitted_value = "fixture-value-not-to-be-echoed"
-    arguments = {"declared": "ok", **{key: submitted_value for key in dynamic_keys}}
+    submitted_key = "fixture-extra-key-not-to-be-echoed"
+    submitted_value = "fixture-extra-value-not-to-be-echoed"
+    arguments = {"declared": "ok", submitted_key: submitted_value}
     chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
@@ -6482,420 +6499,10 @@ async def test_schema_argument_validation_does_not_echo_dynamic_keys_or_values(
     result = next(
         content for message in response.messages for content in message.contents if content.type == "function_result"
     )
-    assert executions == 0
     assert result.result is not None
-    assert "schema_tool" in result.result
-    assert "declared" in result.result
-    assert dynamic_keys[0] not in result.result
+    assert result.result == "Error: Argument parsing failed."
+    assert submitted_key not in result.result
     assert submitted_value not in result.result
-    assert len(result.result) <= 512
-
-
-async def test_schema_argument_validation_reports_required_without_properties(
-    chat_client_base: SupportsChatGetResponse,
-) -> None:
-    """A required field does not need a property schema to appear in the diagnostic."""
-
-    @tool(schema={"type": "object", "required": ["count"]}, approval_mode="never_require")
-    def required_only_tool(count: int) -> int:
-        return count
-
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[Content.from_function_call(call_id="required-only", name="required_only_tool", arguments={})],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [required_only_tool]},
-    )
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert "count is required" in result.result
-
-
-async def test_schema_argument_validation_uses_fixed_enum_reason(
-    chat_client_base: SupportsChatGetResponse,
-) -> None:
-    """Schema enum errors name the declared field, not submitted or allowed values."""
-
-    @tool(
-        name="enum_tool",
-        schema={
-            "type": "object",
-            "properties": {"mode": {"type": "string", "enum": ["brief", "complete"]}},
-            "required": ["mode"],
-        },
-        approval_mode="never_require",
-    )
-    def enum_tool(mode: str) -> str:
-        return mode
-
-    submitted_value = "fixture-unlisted-mode"
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(
-                        call_id="enum-validation",
-                        name="enum_tool",
-                        arguments=json.dumps({"mode": submitted_value}),
-                    )
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [enum_tool]},
-    )
-
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert "enum_tool" in result.result
-    assert "mode" in result.result
-    assert "declared option" in result.result
-    assert submitted_value not in result.result
-    assert "brief" not in result.result
-    assert "complete" not in result.result
-
-
-async def test_schema_argument_validation_uses_declared_type_reason(
-    chat_client_base: SupportsChatGetResponse,
-) -> None:
-    """Schema type errors identify the expected declared type without echoing the argument."""
-
-    @tool(
-        name="typed_schema_tool",
-        schema={
-            "type": "object",
-            "properties": {"count": {"type": "integer"}},
-            "required": ["count"],
-        },
-        approval_mode="never_require",
-    )
-    def typed_schema_tool(count: int) -> str:
-        return str(count)
-
-    submitted_value = "fixture-not-an-integer"
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(
-                        call_id="type-validation",
-                        name="typed_schema_tool",
-                        arguments=json.dumps({"count": submitted_value}),
-                    )
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [typed_schema_tool]},
-    )
-
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert "typed_schema_tool" in result.result
-    assert "count must be an integer" in result.result
-    assert submitted_value not in result.result
-
-
-async def test_argument_validation_error_does_not_echo_custom_validator_message(
-    chat_client_base: SupportsChatGetResponse,
-) -> None:
-    """Default diagnostics do not include custom Pydantic validator text."""
-    submitted_value = "fixture-value-not-to-be-echoed"
-
-    class ValidatorInput(BaseModel):
-        value: str
-
-        @field_validator("value")
-        @classmethod
-        def reject_value(cls, value: str) -> str:
-            raise ValueError(f"fixture rejected {value}")
-
-    @tool(name="validator_tool", approval_mode="never_require")
-    def validator_tool(payload: ValidatorInput) -> str:
-        return payload.value
-
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(
-                        call_id="validator-validation",
-                        name="validator_tool",
-                        arguments=json.dumps({"payload": {"value": submitted_value}}),
-                    )
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [validator_tool]},
-    )
-
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert "validator_tool" in result.result
-    assert "payload" in result.result
-    assert "fixture rejected" not in result.result
-    assert submitted_value not in result.result
-
-
-async def test_argument_validation_union_error_uses_declared_type_reason(
-    chat_client_base: SupportsChatGetResponse,
-) -> None:
-    """Top-level union errors report the declared alternatives without echoing input."""
-
-    @tool(name="union_tool", approval_mode="never_require")
-    def union_tool(value: int | str) -> str:
-        return str(value)
-
-    dynamic_key = "fixture-dynamic-key"
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(
-                        call_id="union-validation",
-                        name="union_tool",
-                        arguments=json.dumps({"value": {dynamic_key: "fixture-value"}}),
-                    )
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [union_tool]},
-    )
-
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert "union_tool" in result.result
-    assert "value must match one of its declared types" in result.result
-    assert dynamic_key not in result.result
-    assert "fixture-value" not in result.result
-
-
-@pytest.mark.parametrize(
-    ("arguments", "expected_reason"),
-    [
-        ({}, "nullable_value is required"),
-        ({"nullable_value": "fixture-not-an-integer"}, "nullable_value must be an integer"),
-    ],
-)
-async def test_argument_validation_nullable_union_reports_missing_and_type_errors(
-    chat_client_base: SupportsChatGetResponse,
-    arguments: dict[str, Any],
-    expected_reason: str,
-) -> None:
-    """Required nullable unions distinguish a missing field from a wrong type."""
-
-    @tool(name="nullable_union_tool", approval_mode="never_require")
-    def nullable_union_tool(nullable_value: int | None) -> str:
-        return str(nullable_value)
-
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(
-                        call_id="nullable-union-validation",
-                        name="nullable_union_tool",
-                        arguments=json.dumps(arguments),
-                    )
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [nullable_union_tool]},
-    )
-
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert expected_reason in result.result
-    assert "nullable_value must match one of its declared types" not in result.result
-    assert "fixture-not-an-integer" not in result.result
-
-
-@pytest.mark.parametrize(
-    ("arguments", "declared_field"),
-    [
-        ({"numbers": ["fixture-nested-value"] * 8, "mapping": {}}, "numbers"),
-        ({"numbers": [], "mapping": {"fixture-nested-key": "fixture-nested-value"}}, "mapping"),
-    ],
-)
-async def test_argument_validation_deduplicates_nested_errors_without_echoing_input(
-    chat_client_base: SupportsChatGetResponse,
-    arguments: dict[str, Any],
-    declared_field: str,
-) -> None:
-    """Nested errors disclose only the declared field and leave room for a later missing field."""
-
-    @tool(approval_mode="never_require")
-    def nested_tool(numbers: list[int], mapping: dict[int, int], count: int) -> int:
-        return len(numbers) + len(mapping) + count
-
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(call_id="nested-validation", name="nested_tool", arguments=arguments)
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [nested_tool]},
-    )
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert result.result.count(f"{declared_field} contains nested arguments") == 1
-    assert "count is required" in result.result
-    assert "fixture-nested-key" not in result.result
-    assert "fixture-nested-value" not in result.result
-    assert len(result.result) <= 512
-
-
-async def test_argument_validation_caps_diagnostic_items(
-    chat_client_base: SupportsChatGetResponse,
-) -> None:
-    """Validation results report a bounded number of missing declared fields."""
-
-    @tool(
-        name="bounded_items_tool",
-        approval_mode="never_require",
-    )
-    def bounded_items_tool(
-        field_0: str,
-        field_1: str,
-        field_2: str,
-        field_3: str,
-        field_4: str,
-        field_5: str,
-        field_6: str,
-    ) -> str:
-        return field_0 + field_1 + field_2 + field_3 + field_4 + field_5 + field_6
-
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(
-                        call_id="bounded-items-validation",
-                        name="bounded_items_tool",
-                        arguments="{}",
-                    )
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [bounded_items_tool]},
-    )
-
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert all(f"field_{index} is required" in result.result for index in range(5))
-    assert "field_5 is required" not in result.result
-    assert "and more validation issues" in result.result
-    assert len(result.result) <= 512
-
-
-async def test_argument_validation_caps_diagnostic_names_and_length(
-    chat_client_base: SupportsChatGetResponse,
-) -> None:
-    """Validation output caps schema names and the complete diagnostic length."""
-    field_names = [f"field_{index}_" + ("x" * 80) for index in range(5)]
-    tool_name = "bounded_tool_" + ("x" * 80)
-    parameters = ", ".join(f'{field_name}: Literal["declared"]' for field_name in field_names)
-    namespace: dict[str, Any] = {"Literal": Literal}
-    exec(f"def bounded_length_tool({parameters}):\n    return 'unused'\n", namespace)
-    bounded_length_tool = tool(name=tool_name, approval_mode="never_require")(namespace["bounded_length_tool"])
-
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-        ChatResponse(
-            messages=Message(
-                role="assistant",
-                contents=[
-                    Content.from_function_call(
-                        call_id="bounded-length-validation",
-                        name=tool_name,
-                        arguments=json.dumps({field_name: "fixture-not-declared" for field_name in field_names}),
-                    )
-                ],
-            )
-        ),
-        ChatResponse(messages=Message(role="assistant", contents=["done"])),
-    ]
-
-    response = await chat_client_base.get_response(
-        [Message(role="user", contents=["validate"])],
-        options={"tool_choice": "auto", "tools": [bounded_length_tool]},
-    )
-
-    result = next(
-        content for message in response.messages for content in message.contents if content.type == "function_result"
-    )
-    assert result.result is not None
-    assert len(result.result) <= 512
-    assert result.result.endswith("...")
-    assert field_names[0][:61] + "..." in result.result
-    assert field_names[0] not in result.result
-    assert tool_name[:61] + "..." in result.result
-    assert "fixture-not-declared" not in result.result
 
 
 async def test_function_middleware_repairs_raw_arguments_before_validation(

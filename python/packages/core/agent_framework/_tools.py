@@ -575,83 +575,23 @@ class _FunctionArgumentValidationError(TypeError):
         safe_message: str | None = None,
     ) -> None:
         super().__init__(message)
-        self.redacted_message = redacted_message or message
+        self.redacted_message = redacted_message or "Argument parsing failed."
         self.safe_message = safe_message or "Argument parsing failed."
 
 
 _VALIDATION_ERROR_PREFIX: Final[str] = "Error: "
-_MAX_VALIDATION_DIAGNOSTIC_LENGTH: Final[int] = 512
-_MAX_VALIDATION_DIAGNOSTIC_ITEMS: Final[int] = 5
-_MAX_VALIDATION_DIAGNOSTIC_NAME_LENGTH: Final[int] = 64
-
-_JSON_SCHEMA_VALIDATION_REASONS: Final[dict[str, str]] = {
-    "string": "must be a string",
-    "integer": "must be an integer",
-    "number": "must be a number",
-    "boolean": "must be a boolean",
-    "array": "must be an array",
-    "object": "must be an object",
-    "null": "must be null",
-}
 
 _PYDANTIC_VALIDATION_REASONS: Final[dict[str, str]] = {
     "missing": "is required",
-    "extra_forbidden": "is not a declared field",
-    "string_type": "must be a string",
-    "string_sub_type": "must be a string",
     "int_type": "must be an integer",
     "int_parsing": "must be an integer",
-    "float_type": "must be a number",
     "float_parsing": "must be a number",
+    "string_type": "must be a string",
     "bool_type": "must be a boolean",
+    "float_type": "must be a number",
     "list_type": "must be an array",
-    "tuple_type": "must be an array",
-    "set_type": "must be an array",
-    "frozenset_type": "must be an array",
     "dict_type": "must be an object",
-    "model_type": "must be an object",
-    "model_attributes_type": "must be an object",
-    "literal_error": "must match a declared option",
-    "enum": "must match a declared option",
 }
-
-
-def _bounded_validation_name(value: str) -> str:
-    """Keep schema-owned names short and single-line in model-visible diagnostics."""
-    normalized = " ".join(value.split())
-    if len(normalized) > _MAX_VALIDATION_DIAGNOSTIC_NAME_LENGTH:
-        return f"{normalized[: _MAX_VALIDATION_DIAGNOSTIC_NAME_LENGTH - 3]}..."
-    return normalized
-
-
-def _format_safe_validation_diagnostic(
-    *,
-    tool_name: str,
-    details: Iterable[str],
-) -> str:
-    """Bound a diagnostic assembled only from declared names and fixed reasons."""
-    safe_tool_name = _bounded_validation_name(tool_name)
-    detail_list: list[str] = []
-    seen: set[str] = set()
-    has_more = False
-    for detail in details:
-        if detail in seen:
-            continue
-        if len(detail_list) == _MAX_VALIDATION_DIAGNOSTIC_ITEMS:
-            has_more = True
-            break
-        seen.add(detail)
-        detail_list.append(detail)
-    summary = "; ".join(detail_list)
-    if has_more:
-        summary = f"{summary}; and more validation issues"
-    if not summary:
-        summary = "arguments do not match the declared schema"
-    message = f"Argument parsing failed for tool {safe_tool_name}: {summary}."
-    message_limit = _MAX_VALIDATION_DIAGNOSTIC_LENGTH - len(_VALIDATION_ERROR_PREFIX)
-    if len(message) > message_limit:
-        message = f"{message[: message_limit - 3]}..."
-    return message
 
 
 def _format_pydantic_validation_diagnostic(
@@ -660,98 +600,32 @@ def _format_pydantic_validation_diagnostic(
     schema: Mapping[str, Any],
     errors: Sequence[Mapping[str, Any]],
 ) -> str:
-    """Summarize Pydantic errors without rendering caller-controlled locations or messages."""
+    """Report top-level fields with fixed reasons, omitting raw messages and nested locations."""
     properties = schema.get("properties")
     declared_fields: Mapping[str, Any] = cast(Mapping[str, Any], properties) if isinstance(properties, Mapping) else {}
-    return _format_safe_validation_diagnostic(
-        tool_name=tool_name, details=_iter_safe_pydantic_diagnostics(declared_fields, errors)
-    )
-
-
-def _iter_safe_pydantic_diagnostics(
-    declared_fields: Mapping[str, Any],
-    errors: Iterable[Mapping[str, Any]],
-) -> Iterable[str]:
-    """Yield safe summaries so the output cap counts distinct issues, not raw errors."""
+    details: list[str] = []
     for error in errors:
         location: Any = error.get("loc")
-        field_name: str | None = None
-        top_level_error = False
-        if isinstance(location, tuple) and location:
-            location_field: Any = cast(Sequence[Any], location)[0]
-            if isinstance(location_field, str):
-                field_name = location_field
-                top_level_error = len(cast(Sequence[Any], location)) == 1
+        location_parts: Sequence[Any] = (
+            cast(Sequence[Any], location) if isinstance(location, (tuple, list)) else ()
+        )
+        field_name: Any = location_parts[0] if location_parts else None
         error_type = error.get("type")
-        reason = _PYDANTIC_VALIDATION_REASONS.get(
-            error_type if isinstance(error_type, str) else "",
-            "does not satisfy the declared constraints",
-        )
         if isinstance(field_name, str) and field_name in declared_fields:
-            field_schema = declared_fields[field_name]
-            is_union = isinstance(field_schema, Mapping) and ("anyOf" in field_schema or "oneOf" in field_schema)
-            if top_level_error:
-                field_reason = reason
-            elif is_union:
-                field_reason = "must match one of its declared types"
+            if len(location_parts) > 1:
+                reason = "contains invalid nested values"
             else:
-                field_reason = "contains nested arguments that do not meet declared constraints"
-            yield f"{_bounded_validation_name(field_name)} {field_reason}"
+                reason = _PYDANTIC_VALIDATION_REASONS.get(
+                    error_type if isinstance(error_type, str) else "",
+                    "does not satisfy its declared constraints",
+                )
+            details.append(f"{field_name} {reason}")
         elif error_type == "extra_forbidden":
-            yield "unexpected arguments are not allowed"
-        elif error_type == "missing":
-            yield "required arguments are missing"
+            details.append("unexpected arguments are not allowed")
         else:
-            yield "arguments do not match the declared schema"
-
-
-def _format_schema_validation_diagnostic(
-    *,
-    tool_name: str,
-    schema: Mapping[str, Any],
-    reason: Literal["missing", "unexpected", "enum", "type"],
-    fields: Sequence[str] = (),
-) -> str:
-    """Summarize schema validation using schema-declared fields and fixed reasons."""
-    properties = schema.get("properties")
-    declared_fields: Mapping[str, Any] = cast(Mapping[str, Any], properties) if isinstance(properties, Mapping) else {}
-    details: Iterable[str]
-    if reason == "missing":
-        # The validator supplies missing names from `required`, which need not appear in `properties`.
-        details = (f"{_bounded_validation_name(field)} is required" for field in fields)
-    elif reason == "unexpected":
-        details = ["unexpected arguments are not allowed"]
-        declared_names = sorted(field for field in declared_fields if isinstance(field, str))
-        if declared_names:
-            shown_names = declared_names[:_MAX_VALIDATION_DIAGNOSTIC_ITEMS]
-            declared_summary = ", ".join(_bounded_validation_name(field) for field in shown_names)
-            omitted = len(declared_names) - len(shown_names)
-            if omitted:
-                declared_summary = f"{declared_summary}, and {omitted} more"
-            details.append(f"declared fields: {declared_summary}")
-    elif reason == "enum":
-        details = (
-            f"{_bounded_validation_name(field_name)} must match a declared option"
-            for field_name in fields
-            if field_name in declared_fields
-        )
-    else:
-        details = []
-        for field_name in fields:
-            if field_name not in declared_fields:
-                continue
-            field_schema: Any = declared_fields[field_name]
-            schema_type: Any = None
-            if isinstance(field_schema, Mapping):
-                schema_type = cast(Mapping[str, Any], field_schema).get("type")
-            if isinstance(schema_type, str):
-                type_reason = _JSON_SCHEMA_VALIDATION_REASONS.get(schema_type, "must match its declared type")
-            elif isinstance(schema_type, list):
-                type_reason = "must match one of its declared types"
-            else:
-                type_reason = "must match its declared type"
-            details.append(f"{_bounded_validation_name(field_name)} {type_reason}")
-    return _format_safe_validation_diagnostic(tool_name=tool_name, details=details)
+            details.append("arguments do not match the declared schema")
+    summary = "; ".join(details) or "arguments do not match the declared schema"
+    return f"Argument parsing failed for tool {tool_name}: {summary}."
 
 
 class _UnknownFunctionCallError(KeyError):
@@ -1771,7 +1645,7 @@ class FunctionTool(SerializationMixin):
                 safe_message=_format_pydantic_validation_diagnostic(
                     tool_name=self.name,
                     schema=self.parameters(),
-                    # The formatter reads only locations and error types; it never renders Pydantic messages or inputs.
+                    # The formatter uses declared top-level names and fixed reasons, never error text or nested keys.
                     errors=exc.errors(),
                 ),
             ) from exc
@@ -1779,10 +1653,6 @@ class FunctionTool(SerializationMixin):
             raise _FunctionArgumentValidationError(
                 str(exc),
                 redacted_message=f"Invalid arguments for '{self.name}'.",
-                safe_message=_format_safe_validation_diagnostic(
-                    tool_name=self.name,
-                    details=["arguments do not match the declared schema"],
-                ),
             ) from exc
 
         if validated_by_model:
@@ -1800,14 +1670,7 @@ class FunctionTool(SerializationMixin):
         except TypeError as exc:
             raise _FunctionArgumentValidationError(
                 str(exc),
-                safe_message=(
-                    exc.safe_message
-                    if isinstance(exc, _FunctionArgumentValidationError)
-                    else _format_safe_validation_diagnostic(
-                        tool_name=self.name,
-                        details=["arguments do not match the declared schema"],
-                    )
-                ),
+                redacted_message=f"Invalid arguments for '{self.name}'.",
             ) from exc
 
     @staticmethod
@@ -2586,12 +2449,6 @@ def _validate_arguments_against_schema(
     if missing_fields:
         raise _FunctionArgumentValidationError(
             f"Missing required argument(s) for '{tool_name}': {', '.join(sorted(missing_fields))}",
-            safe_message=_format_schema_validation_diagnostic(
-                tool_name=tool_name,
-                schema=schema,
-                reason="missing",
-                fields=missing_fields,
-            ),
         )
 
     properties: Mapping[str, Any] = schema.get("properties", {})
@@ -2600,11 +2457,6 @@ def _validate_arguments_against_schema(
         if unexpected_fields:
             raise _FunctionArgumentValidationError(
                 f"Unexpected argument(s) for '{tool_name}': {', '.join(unexpected_fields)}",
-                safe_message=_format_schema_validation_diagnostic(
-                    tool_name=tool_name,
-                    schema=schema,
-                    reason="unexpected",
-                ),
             )
 
     for field_name, field_value in list(parsed_arguments.items()):
@@ -2615,12 +2467,6 @@ def _validate_arguments_against_schema(
         if isinstance(enum_values, list) and enum_values and field_value not in enum_values:
             raise _FunctionArgumentValidationError(
                 f"Invalid value for '{field_name}' in '{tool_name}': value is not in {enum_values!r}",
-                safe_message=_format_schema_validation_diagnostic(
-                    tool_name=tool_name,
-                    schema=schema,
-                    reason="enum",
-                    fields=[field_name],
-                ),
             )
 
         schema_type = properties.get(field_name, {}).get("type")
@@ -2629,12 +2475,6 @@ def _validate_arguments_against_schema(
                 raise _FunctionArgumentValidationError(
                     f"Invalid type for '{field_name}' in '{tool_name}': "
                     f"expected {schema_type}, got {type(field_value).__name__}",
-                    safe_message=_format_schema_validation_diagnostic(
-                        tool_name=tool_name,
-                        schema=schema,
-                        reason="type",
-                        fields=[field_name],
-                    ),
                 )
             parsed_arguments[field_name] = _normalize_json_schema_value(field_value, [schema_type])
             continue
@@ -2645,12 +2485,6 @@ def _validate_arguments_against_schema(
                 raise _FunctionArgumentValidationError(
                     f"Invalid type for '{field_name}' in '{tool_name}': expected one of "
                     f"{allowed_types}, got {type(field_value).__name__}",
-                    safe_message=_format_schema_validation_diagnostic(
-                        tool_name=tool_name,
-                        schema=schema,
-                        reason="type",
-                        fields=[field_name],
-                    ),
                 )
             parsed_arguments[field_name] = _normalize_json_schema_value(field_value, allowed_types)
 
