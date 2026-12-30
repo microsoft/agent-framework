@@ -1821,12 +1821,15 @@ tools:
         self, validated_function_tool: tuple[Any, list[str], list[Any]]
     ) -> None:
         """A serialized wrapper reloads with the injected registered tool and keeps its validation."""
+        from agent_framework import FunctionTool as AFFunctionTool
+
         from agent_framework_declarative import AgentFactory
 
         registered_tool, calls, _ = validated_function_tool
         wrapped_tool = AgentFactory(bindings={"validated_tool": registered_tool})._parse_tool(
             FunctionTool(name="declarative_action", bindings=[Binding(name="validated_tool")])
         )
+        assert isinstance(wrapped_tool, AFFunctionTool)
 
         restored_tool = type(wrapped_tool).from_dict(
             wrapped_tool.to_dict(), dependencies={"function_tool": {"func": registered_tool}}
