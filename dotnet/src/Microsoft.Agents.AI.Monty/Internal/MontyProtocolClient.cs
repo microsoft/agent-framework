@@ -123,7 +123,7 @@ internal sealed class MontyProtocolClient(
         {
             ScriptName = "codeact.py",
             Limits = CreateResourceLimits(options.ResourceLimits),
-            TypeCheck = options.EnableTypeChecking,
+            TypeCheck = !options.TypeCheckingDisabled,
             TypeCheckFormat = TypeCheckFormat.Concise,
             ProtocolVersion = ProtocolVersion,
             MontyVersion = "agent-framework-dotnet",

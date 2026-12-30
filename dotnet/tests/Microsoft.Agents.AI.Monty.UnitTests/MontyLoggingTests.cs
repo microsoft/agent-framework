@@ -13,6 +13,7 @@ using Microsoft.Agents.AI.Monty.Internal;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Monty.V1;
+using Moq;
 using Exception = System.Exception;
 
 namespace Microsoft.Agents.AI.Monty.UnitTests;
@@ -145,10 +146,9 @@ public sealed class MontyLoggingTests
             logging.SetMinimumLevel(LogLevel.Trace);
             logging.AddProvider(provider);
         });
-        var function = new MontyExecuteCodeFunction(new MontyCodeActProviderOptions
-        {
-            LoggerFactory = loggerFactory,
-        });
+        using var codeAct = new MontyCodeActProvider(loggerFactory: loggerFactory);
+        var context = await codeAct.InvokingAsync(new(Mock.Of<AIAgent>(), session: null, new AIContext()));
+        var function = Assert.IsAssignableFrom<AIFunction>(Assert.Single(context!.Tools!));
 
         // Act
         _ = await function.InvokeAsync(
@@ -176,10 +176,9 @@ public sealed class MontyLoggingTests
         var function = new MontyExecuteCodeFunction(new()
         {
             IncludeDetailedErrors = detailed,
-            LoggerFactory = loggerFactory,
             Tools = [AIFunctionFactory.Create((string input) => Task.FromException<int>(
                 new InvalidOperationException("private diagnostic: " + input)), name: "fail")],
-        });
+        }, loggerFactory: loggerFactory);
 
         // Act
         var result = await function.InvokeAsync(new AIFunctionArguments

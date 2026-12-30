@@ -4,7 +4,6 @@ using System;
 using System.Collections.Generic;
 using Microsoft.Agents.AI.Monty.Internal;
 using Microsoft.Extensions.AI;
-using Microsoft.Extensions.Logging;
 
 namespace Microsoft.Agents.AI.Monty;
 
@@ -86,9 +85,10 @@ public sealed class MontyCodeActProviderOptions
     public MontyResourceLimits ResourceLimits { get; set; } = new();
 
     /// <summary>
-    /// Gets or sets whether Monty's <c>ty</c>-based validation runs before code execution.
+    /// Gets or sets whether to skip Monty's <c>ty</c>-based validation before code execution.
+    /// Defaults to <see langword="false"/>, so type checking runs by default.
     /// </summary>
-    public bool EnableTypeChecking { get; set; } = true;
+    public bool TypeCheckingDisabled { get; set; }
 
     /// <summary>
     /// Gets or sets the parent-side execution timeout.
@@ -152,14 +152,6 @@ public sealed class MontyCodeActProviderOptions
     /// The parent environment is not inherited.
     /// </summary>
     public IReadOnlyDictionary<string, string>? WorkerEnvironment { get; set; }
-
-    /// <summary>
-    /// Gets or sets the logger factory used for Monty lifecycle and security-boundary events.
-    /// </summary>
-    /// <remarks>
-    /// Logs never include generated code, tool arguments, tool results, file contents, or host paths.
-    /// </remarks>
-    public ILoggerFactory? LoggerFactory { get; set; }
 
     /// <summary>
     /// Gets or sets the working directory used to start the Monty worker.

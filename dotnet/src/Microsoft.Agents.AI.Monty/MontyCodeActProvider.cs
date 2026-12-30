@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Monty.Internal;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Monty;
@@ -36,10 +37,11 @@ public sealed class MontyCodeActProvider : AIContextProvider, IDisposable
     /// Initializes a new instance of the <see cref="MontyCodeActProvider"/> class.
     /// </summary>
     /// <param name="options">Optional provider configuration.</param>
-    public MontyCodeActProvider(MontyCodeActProviderOptions? options = null)
+    /// <param name="loggerFactory">Optional logger factory for Monty lifecycle and security-boundary events.</param>
+    public MontyCodeActProvider(MontyCodeActProviderOptions? options = null, ILoggerFactory? loggerFactory = null)
     {
         options ??= new MontyCodeActProviderOptions();
-        this._executor = new MontyExecutor(options);
+        this._executor = new MontyExecutor(options, loggerFactory);
         this._tools = CollectTools(options.Tools);
         this._fileMounts = CollectMounts(options.FileMounts);
     }

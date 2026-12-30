@@ -181,14 +181,14 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task ExecuteCode_OnlyInvokesAwaitedToolsAsync(bool typeCheck)
+    public async Task ExecuteCode_OnlyInvokesAwaitedToolsAsync(bool typeCheckingDisabled)
     {
         // Arrange
         MontyTestRuntime.Require();
         int mutations = 0;
         var function = new MontyExecuteCodeFunction(new()
         {
-            EnableTypeChecking = typeCheck,
+            TypeCheckingDisabled = typeCheckingDisabled,
             Tools =
             [
                 AIFunctionFactory.Create(() => Interlocked.Increment(ref mutations), name: "mutate"),
@@ -249,7 +249,7 @@ public sealed class MontyExecuteCodeFunctionIntegrationTests
         int calls = 0;
         var function = new MontyExecuteCodeFunction(new()
         {
-            EnableTypeChecking = false,
+            TypeCheckingDisabled = true,
             Tools = [AIFunctionFactory.Create(() => Interlocked.Increment(ref calls), name: "record")],
         });
 

@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Monty.Internal;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 
 namespace Microsoft.Agents.AI.Monty;
 
@@ -32,8 +33,9 @@ public sealed class MontyExecuteCodeFunction : AIFunction
     /// Initializes a new instance of the <see cref="MontyExecuteCodeFunction"/> class.
     /// </summary>
     /// <param name="options">Optional function configuration.</param>
-    public MontyExecuteCodeFunction(MontyCodeActProviderOptions? options = null)
-        : this(new MontyExecutor(options ?? new()), options)
+    /// <param name="loggerFactory">Optional logger factory for Monty lifecycle and security-boundary events.</param>
+    public MontyExecuteCodeFunction(MontyCodeActProviderOptions? options = null, ILoggerFactory? loggerFactory = null)
+        : this(new MontyExecutor(options ?? new(), loggerFactory), options)
     {
     }
 

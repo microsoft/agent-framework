@@ -32,7 +32,6 @@ if (string.IsNullOrWhiteSpace(model))
 var workspace = PrepareWorkspace();
 builder.Services.AddSingleton(services => new MontyCodeActProvider(new MontyCodeActProviderOptions
 {
-    LoggerFactory = services.GetRequiredService<ILoggerFactory>(),
     Tools =
     [
         AIFunctionFactory.Create(GetSalesOrders, name: "get_sales_orders"),
@@ -47,7 +46,7 @@ builder.Services.AddSingleton(services => new MontyCodeActProvider(new MontyCode
             writeBytesLimit: 1024 * 1024,
             captureWrites: true),
     ],
-}));
+}, loggerFactory: services.GetRequiredService<ILoggerFactory>()));
 
 // DefaultAzureCredential is convenient for development. In production use a specific
 // credential such as ManagedIdentityCredential to avoid unintended credential probing.

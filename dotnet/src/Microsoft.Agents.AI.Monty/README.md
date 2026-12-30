@@ -71,8 +71,9 @@ Only provider-owned tools are visible to the guest. Use keyword arguments and `a
 Use `await call_tool("tool-name", value=1)` for a name that is not a usable Python identifier
 or is reserved, including builtins such as `sum`.
 `asyncio` is imported automatically. An unawaited tool coroutine does not start host work.
-Type checking is on by default. It uses signatures derived from tool schemas, not a full
-JSON Schema validator. The tool description includes complex parameter schemas in full.
+Type checking runs before execution by default. It uses signatures derived from tool schemas,
+not a full JSON Schema validator. Set `TypeCheckingDisabled = true` to skip it.
+The tool description includes complex parameter schemas in full.
 Set `UseFullToolSchema` to select additional tools for full descriptions.
 
 `MontyExecuteCodeFunction` is the standalone `AIFunction` alternative. Both surfaces return
@@ -146,8 +147,10 @@ and `runtimes/<rid>/native/` under it. The provider never searches `PATH`. It cl
 child environment except for required Windows variables and trusted `WorkerEnvironment` entries.
 Process separation isolates crashes; it does not replace OS-level isolation.
 
-Set `LoggerFactory` for structured logs under `Microsoft.Agents.AI.Monty`. Information events
-cover execution, worker startup, and capture counts. Debug adds tool calls. The activity source
-has the same name. The provider does not log source, arguments, results, file contents or
-host paths. `IncludeDetailedErrors` defaults to `false`. Enable it only for trusted debugging:
-the guest can catch and print host error details. It does not enable payload logging.
+For structured logs, pass an `ILoggerFactory` to either constructor, for example
+`new MontyCodeActProvider(options, loggerFactory: loggerFactory)`. The log category and
+activity source are both `Microsoft.Agents.AI.Monty`. Information events cover execution,
+worker startup, and capture counts. Debug adds tool calls. The provider does not log source,
+arguments, results, file contents or host paths. `IncludeDetailedErrors` defaults to `false`.
+Enable it only for trusted debugging: the guest can catch and print host error details.
+It does not enable payload logging.

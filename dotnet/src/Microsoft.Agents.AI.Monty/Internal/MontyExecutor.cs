@@ -21,10 +21,10 @@ internal sealed class MontyExecutor
     private readonly SemaphoreSlim _writableMountGate = new(1, 1);
     private readonly AsyncLocal<MountTurn?> _currentTurn = new();
 
-    public MontyExecutor(MontyCodeActProviderOptions options)
+    public MontyExecutor(MontyCodeActProviderOptions options, ILoggerFactory? loggerFactory)
     {
         this._options = options.Snapshot();
-        this.Logger = options.LoggerFactory?.CreateLogger("Microsoft.Agents.AI.Monty") ?? NullLogger.Instance;
+        this.Logger = loggerFactory?.CreateLogger("Microsoft.Agents.AI.Monty") ?? NullLogger.Instance;
         if (options.WorkspaceRoot is not null)
         {
             this._workspace = MontyFileMountHelper.Normalize(
