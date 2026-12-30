@@ -82,8 +82,9 @@ class A2AExecutor(AgentExecutor):
     and the A2A context ID. The resolver is required with persistence; the executor never uses
     the caller-controlled context ID as an unscoped store key. Turns sharing a resolved key are
     serialized across executor instances that share the same ``SessionStore`` object in this
-    process and event loop. Deployments sharing a store across processes or event loops must
-    provide their own turn coordination.
+    process and event loop. Other store objects, even when backed by the same data store, and
+    deployments sharing a store across processes or event loops require external turn
+    coordination.
 
     Example:
         .. code-block:: python

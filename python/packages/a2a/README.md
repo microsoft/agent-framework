@@ -88,10 +88,10 @@ The resolver receives the A2A server's `ServerCallContext` and the client-provid
 result from a stable, trusted caller identity and that context ID; never use the raw context ID alone to address
 persisted state. For unauthenticated callers, either keep persistence disabled or deliberately provide an isolated
 anonymous scope. Executors sharing the same `SessionStore` object serialize turns with the same resolved ID within
-one process and event loop. Store sharing across processes or event loops requires external turn coordination. The
-selected store owns persistence durability, retention and expiry. An absent or expired snapshot starts a fresh session.
-Successful runs save the full session snapshot before the A2A task is marked complete; failed or cancelled runs do not
-replace the previously stored snapshot.
+one process and event loop. Separate store objects (even if backed by the same data store), or sharing across processes
+or event loops, require external turn coordination. The selected store owns persistence durability, retention and
+expiry. An absent or expired snapshot starts a fresh session. Successful runs save the full session snapshot before the
+A2A task is marked complete; failed or cancelled runs do not replace the previously stored snapshot.
 
 ### Basic Usage Example
 
