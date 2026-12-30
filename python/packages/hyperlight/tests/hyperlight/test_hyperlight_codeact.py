@@ -12,6 +12,7 @@ import importlib.util
 import inspect
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -1092,6 +1093,49 @@ def test_collect_output_relative_paths_skips_symlinked_file(tmp_path: Path) -> N
     assert "leak.txt" not in relative_paths
 
 
+def test_collect_output_relative_paths_skips_files_with_multiple_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skipped_file = tmp_path / "skipped.txt"
+    skipped_file.touch()
+    (tmp_path / "report.txt").touch()
+    lstat = Path.lstat
+    metadata = lstat(skipped_file)
+    values = list(metadata)
+    values[stat.ST_NLINK] = 2
+    windows_fields = {
+        name: getattr(metadata, name) for name in ("st_file_attributes", "st_reparse_tag") if hasattr(metadata, name)
+    }
+    linked_metadata = os.stat_result(values, windows_fields)
+    monkeypatch.setattr(Path, "lstat", lambda path: linked_metadata if path == skipped_file else lstat(path))
+
+    assert execute_code_module._collect_output_relative_paths(root=tmp_path, max_output_files=1) == {"report.txt"}
+
+
+@pytest.mark.parametrize("use_dir_fd", [False, True])
+@pytest.mark.parametrize("link_count", [0, 2])
+def test_output_open_requires_a_single_link_on_the_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool, link_count: int
+) -> None:
+    if use_dir_fd and not execute_code_module._supports_secure_output_dir_fd():
+        pytest.skip("This platform does not support dir_fd opening.")
+    monkeypatch.setattr(execute_code_module, "_supports_secure_output_dir_fd", lambda: use_dir_fd)
+    (tmp_path / "report.txt").write_text("report", encoding="utf-8")
+    fstat = os.fstat
+
+    def stat_with_link_count(fd: int) -> os.stat_result:
+        values = list(fstat(fd))
+        values[stat.ST_NLINK] = link_count
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "fstat", stat_with_link_count)
+
+    with pytest.raises(OSError, match="not a single-link regular file"):
+        execute_code_module._read_output_file_bytes(
+            tmp_path, relative_path="report.txt", max_file_bytes=128, remaining_total_bytes=128, max_total_bytes=128
+        )
+
+
 def test_collect_output_relative_paths_skips_symlinked_directory(tmp_path: Path) -> None:
     """A symlinked directory in /output must not be descended into."""
     if not _symlinks_supported(tmp_path):
@@ -1944,23 +1988,47 @@ def test_hyperlight_output_limit_options_require_positive_integers(
 def test_execute_code_tool_allowed_domains_use_structured_entries_and_replace_by_target() -> None:
     execute_code = HyperlightExecuteCodeTool(_registry=_FakeRuntime())
 
-    execute_code.add_allowed_domains(["https://api.example.com/v1", ("github.com", "get")])
+    execute_code.add_allowed_domains(["https://API.example.com:443/v1/Reports/", ("github.com", "get")])
     execute_code.add_allowed_domains([
-        AllowedDomain("api.example.com", ("post", "get")),
-        ("github.com", ["head", "get"]),
+        AllowedDomain("https://api.example.com/v1/Reports", ("post", "get")),
+        AllowedDomain("https://api.example.com/v1/Other", ("get",)),
+        ("https://github.com/", ["head", "get"]),
     ])
 
     assert execute_code.get_allowed_domains() == [
-        AllowedDomain("api.example.com", ("GET", "POST")),
-        AllowedDomain("github.com", ("GET", "HEAD")),
+        AllowedDomain("https://api.example.com/v1/Other", ("GET",)),
+        AllowedDomain("https://api.example.com/v1/Reports", ("GET", "POST")),
+        AllowedDomain("https://github.com", ("GET", "HEAD")),
     ]
+    execute_code.remove_allowed_domain("api.example.com/v1/Reports/")
+    assert execute_code.get_allowed_domains() == [
+        AllowedDomain("https://api.example.com/v1/Other", ("GET",)),
+        AllowedDomain("https://github.com", ("GET", "HEAD")),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target", "error"),
+    [
+        ("https://", "HTTP\\(S\\) URLs or hosts"),
+        ("ftp://api.example.com", "HTTP\\(S\\) URLs or hosts"),
+        ("https://api.example.com:65536", "valid host and port"),
+        ("https://user@api.example.com", "credentials"),
+        ("https://api.example.com/report?", "queries"),
+        ("https://api.example.com/report#top", "fragments"),
+        ("https://api.example.com/v1/../reports", "dot segments"),
+    ],
+)
+def test_execute_code_tool_rejects_invalid_network_targets(target: str, error: str) -> None:
+    execute_code = HyperlightExecuteCodeTool(_registry=_FakeRuntime())
+    with pytest.raises(ValueError, match=error):
+        execute_code.add_allowed_domains([AllowedDomain("https://api.example.com/v1"), AllowedDomain(target)])
+    assert execute_code.get_allowed_domains() == []
 
 
 def test_execute_code_tool_normalizers_reject_invalid_inputs() -> None:
     with pytest.raises(ValueError, match="must not be empty"):
         execute_code_module._normalize_domain(" ")
-    with pytest.raises(ValueError, match="Could not normalize allowed domain entry"):
-        execute_code_module._normalize_domain("https://")
     with pytest.raises(ValueError, match="must not be empty"):
         execute_code_module._normalize_http_method(" ")
     assert execute_code_module._normalize_http_methods(None) is None
@@ -2390,7 +2458,7 @@ async def test_execute_code_tool_executes_with_structured_content(monkeypatch: p
     assert result[0].type == "text"
     assert result[0].text == "done\n"
     assert any(item.type == "data" for item in result)
-    assert _FakeSandbox.instances[0].allowed_domains == [("api.example.com", ["GET"])]
+    assert _FakeSandbox.instances[0].allowed_domains == [("https://api.example.com", ["GET"])]
     assert "compute" in _FakeSandbox.instances[0].registered_tools
 
 
@@ -2527,61 +2595,34 @@ async def test_execute_code_tool_failure_returns_error_content(
         _close_execute_code_registry(execute_code)
 
 
-async def test_execute_code_tool_retries_allowed_domains_with_urls_when_backend_rejects_host_targets(
+async def test_execute_code_tool_registers_run_scoped_network_rules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _FakeStrictNetworkSandbox:
-        instances: list[_FakeStrictNetworkSandbox] = []
+    _FakeSandbox.instances.clear()
+    monkeypatch.setattr(execute_code_module, "_load_sandbox_class", lambda: _FakeSandbox)
+    execute_code = HyperlightExecuteCodeTool(
+        allowed_domains=["api.example.com", ("https://api.example.com:8443/v1/Reports", "get")]
+    )
+    try:
+        https_run = execute_code.create_run_tool()
+        execute_code.remove_allowed_domain("https://api.example.com:8443/v1/Reports")
+        execute_code.add_allowed_domains(("http://api.example.com:8443/v1/Reports", "head"))
+        http_run = execute_code.create_run_tool()
 
-        def __init__(
-            self,
-            *,
-            input_dir: str | None = None,
-            output_dir: str | None = None,
-            backend: str = "wasm",
-            module: str | None = None,
-            module_path: str | None = None,
-            max_file_size: str | None = None,
-            max_total_size: str | None = None,
-            max_file_count: int | None = None,
-        ) -> None:
-            del input_dir, output_dir, backend, module, module_path
-            del max_file_size, max_total_size, max_file_count
-            self.allowed_domains: list[tuple[str, list[str] | None]] = []
-            _FakeStrictNetworkSandbox.instances.append(self)
+        assert https_run.build_serializable_state()["allowed_domains"] == [
+            {"target": "https://api.example.com", "methods": None},
+            {"target": "https://api.example.com:8443/v1/Reports", "methods": ["GET"]},
+        ]
+        await https_run.invoke(arguments={"code": "None"})
+        await http_run.invoke(arguments={"code": "None"})
+        await https_run.invoke(arguments={"code": "None"})
 
-        def register_tool(self, name_or_tool: Any, callback: Any | None = None) -> None:
-            del name_or_tool, callback
-
-        def allow_domain(self, target: str, methods: list[str] | None = None) -> None:
-            self.allowed_domains.append((target, methods))
-
-        def run(self, code: str) -> _FakeResult:
-            if code == "None" and any("://" not in target for target, _ in self.allowed_domains):
-                raise RuntimeError("invalid URL for network permission: ")
-            return _FakeResult(success=True)
-
-        def snapshot(self) -> str:
-            return "snapshot"
-
-        def interrupt_handle(self) -> SimpleNamespace:
-            return SimpleNamespace(kill=lambda: False)
-
-        def restore(self, snapshot: Any) -> None:
-            del snapshot
-
-    monkeypatch.setattr(execute_code_module, "_load_sandbox_class", lambda: _FakeStrictNetworkSandbox)
-
-    execute_code = HyperlightExecuteCodeTool(allowed_domains=[("127.0.0.1:8080", "get")])
-    result = await execute_code.invoke(arguments={"code": "None"})
-
-    assert result[0].type == "text"
-    assert len(_FakeStrictNetworkSandbox.instances) == 2
-    assert _FakeStrictNetworkSandbox.instances[0].allowed_domains == [("127.0.0.1:8080", ["GET"])]
-    assert _FakeStrictNetworkSandbox.instances[1].allowed_domains == [
-        ("http://127.0.0.1:8080", ["GET"]),
-        ("https://127.0.0.1:8080", ["GET"]),
-    ]
+        assert [sandbox.allowed_domains for sandbox in _FakeSandbox.instances] == [
+            [("https://api.example.com", None), ("https://api.example.com:8443/v1/Reports", ["GET"])],
+            [("http://api.example.com:8443/v1/Reports", ["HEAD"]), ("https://api.example.com", None)],
+        ]
+    finally:
+        _close_execute_code_registry(execute_code)
 
 
 def test_hyperlight_integration_runtime_skip_reason_reports_missing_hypervisor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2797,12 +2838,12 @@ def test_provider_delegates_file_mounts_and_allowed_domains_to_internal_tool(tmp
 
     provider.add_allowed_domains([("api.example.com", "get"), "github.com"])
     assert provider.get_allowed_domains() == [
-        AllowedDomain("api.example.com", ("GET",)),
-        AllowedDomain("github.com", None),
+        AllowedDomain("https://api.example.com", ("GET",)),
+        AllowedDomain("https://github.com", None),
     ]
 
     provider.remove_allowed_domain("github.com")
-    assert provider.get_allowed_domains() == [AllowedDomain("api.example.com", ("GET",))]
+    assert provider.get_allowed_domains() == [AllowedDomain("https://api.example.com", ("GET",))]
 
     provider.clear_allowed_domains()
     assert provider.get_allowed_domains() == []
@@ -2938,7 +2979,7 @@ async def test_provider_run_tool_pings_bing_with_real_sandbox() -> None:
     _skip_if_hyperlight_integration_runtime_disabled()
 
     provider = HyperlightCodeActProvider()
-    provider.add_allowed_domains("bing.com")
+    provider.add_allowed_domains("http://bing.com")
 
     context = _FakeSessionContext()
     state: dict[str, Any] = {}

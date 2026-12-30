@@ -33,6 +33,8 @@ class HyperlightCodeActProvider(ContextProvider):
             ``"compact"`` (default) or ``"json"``, globally or mapped by exact, case-sensitive tool name.
             Missing names use compact format; rich schemas fall back to full JSON Schema.
             Mappings are copied, including entries for tools registered later.
+        allowed_domains: Outbound hosts or HTTP(S) URLs with optional method restrictions. Bare hosts use HTTPS.
+            Explicit URLs can restrict requests by scheme, port, and case-sensitive path prefix.
         include_detailed_errors: Expose host exception and execution diagnostics only for a trusted
             channel. Defaults to ``False`` and is independent of outer-client error/logging settings.
         execution_timeout_seconds: Positive finite guest execution budget, in seconds. Defaults to 30.
