@@ -1713,6 +1713,54 @@ tools:
         assert parser_calls == ["done"]
         assert registered_tool.invocation_exception_count == 1
 
+    @pytest.mark.parametrize(
+        "declared_parameters",
+        [None, [Property(name="value", kind="string", required=True)]],
+        ids=["inferred_schema", "declared_schema"],
+    )
+    async def test_parse_registered_function_tool_validates_arguments(
+        self,
+        function_call_client: Any,
+        validated_function_tool: tuple[Any, list[str], list[Any]],
+        declared_parameters: list[Property] | None,
+    ) -> None:
+        """Registered input validation runs before model-chosen arguments reach the host tool."""
+        from agent_framework import ChatResponse, Content, Message
+
+        from agent_framework_declarative import AgentFactory
+
+        registered_tool, calls, _ = validated_function_tool
+        wrapped_tool = AgentFactory(bindings={"validated_tool": registered_tool})._parse_tool(
+            FunctionTool(
+                name="declarative_action",
+                bindings=[Binding(name="validated_tool")],
+                parameters=declared_parameters,
+            )
+        )
+
+        function_call_client.responses.extend([
+            ChatResponse(
+                messages=Message(
+                    role="assistant",
+                    contents=[
+                        Content.from_function_call(
+                            call_id="call-blocked", name="declarative_action", arguments={"value": "blocked"}
+                        ),
+                        Content.from_function_call(
+                            call_id="call-allowed", name="declarative_action", arguments={"value": " allowed "}
+                        ),
+                    ],
+                )
+            ),
+            ChatResponse(messages=Message(role="assistant", contents=["done"])),
+        ])
+        await function_call_client.get_response(
+            [Message(role="user", contents=["Run the action."])],
+            options={"tools": [wrapped_tool]},
+        )
+
+        assert calls == ["allowed"]
+
     def test_parse_file_search_tool_with_all_options(self):
         """Test parsing FileSearchTool with ranker and filters."""
         from unittest.mock import MagicMock
