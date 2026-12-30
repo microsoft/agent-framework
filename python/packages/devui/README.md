@@ -347,7 +347,8 @@ production, or for features beyond this sample app, build a custom interface and
 
 Auth is enabled by default. Unauthenticated mode is allowed only when DevUI is bound to `localhost` or `127.0.0.1`.
 Network-reachable binds such as `0.0.0.0`, LAN IPs, and hostnames require Bearer token authentication with an explicit
-token.
+token. Configured bearer tokens must contain ASCII characters only; unsupported token values are rejected before the
+server starts.
 
 **For shared development hosts:**
 

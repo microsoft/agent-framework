@@ -179,9 +179,13 @@ class DevServer:
                 )
             return None
         if auth_token:
+            if not auth_token.isascii():
+                raise ValueError("Configured DevUI authentication tokens must contain only ASCII characters.")
             return auth_token
         env_token = os.getenv("DEVUI_AUTH_TOKEN")
         if env_token:
+            if not env_token.isascii():
+                raise ValueError("Configured DevUI authentication tokens must contain only ASCII characters.")
             return env_token
         if not is_loopback:
             raise ValueError("DEVUI_AUTH_TOKEN or auth_token is required when DevUI is bound to a non-loopback host.")
@@ -475,7 +479,20 @@ class DevServer:
                         },
                     )
 
-                token = auth_header.replace("Bearer ", "", 1).strip()
+                token = auth_header.replace("Bearer ", "", 1)
+                if not token.isascii():
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "error": {
+                                "message": "Invalid authentication token",
+                                "type": "authentication_error",
+                                "code": "invalid_token",
+                            }
+                        },
+                    )
+
+                token = token.strip()
                 if not secrets.compare_digest(token, expected_token):
                     return JSONResponse(
                         status_code=401,
