@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Annotated, Any, Literal, get_args, get_origin
 from unittest.mock import Mock
@@ -12,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_serializer, field_validator
 
 import agent_framework._tools as tools_module
 from agent_framework import (
@@ -21,7 +22,7 @@ from agent_framework import (
     FunctionTool,
     tool,
 )
-from agent_framework._middleware import FunctionInvocationContext
+from agent_framework._middleware import FunctionInvocationContext, MiddlewareFailure
 from agent_framework._tools import (
     _auto_invoke_function,
     _format_tool_parameters,
@@ -457,6 +458,117 @@ async def test_invoke_omitted_optional_uses_function_default():
 
     result = await get_weather.invoke(arguments={"location": "Seattle"})
     assert result[0].text == "Seattle:C"
+
+
+@pytest.mark.parametrize("as_model", [False, True])
+async def test_invoke_preserves_inferred_nested_models_and_dataclasses(as_model: bool) -> None:
+    class Customer(BaseModel):
+        name: str
+        category: str = "regular"
+
+    @dataclass
+    class Address:
+        city: str
+
+    @tool
+    def describe(customer: Customer, addresses: list[Address], suffix: str = "!") -> str:
+        return f"{customer.name}:{customer.category}:{addresses[0].city}{suffix}"
+
+    payload = {"customer": {"name": "Ada"}, "addresses": [{"city": "Seattle"}]}
+    assert describe.input_model is not None
+    arguments = describe.input_model.model_validate(payload) if as_model else payload
+
+    assert (await describe.invoke(arguments=arguments))[0].text == "Ada:regular:Seattle!"
+    with pytest.raises(TypeError, match="Invalid arguments for 'describe'"):
+        await describe.invoke(arguments={**payload, "addresses": [{}]})
+
+
+async def test_inferred_nested_arguments_keep_normalized_context_and_defaults() -> None:
+    validations: list[str] = []
+    serializations: list[str] = []
+
+    class Customer(BaseModel):
+        name: str
+        category: str = "regular"
+
+        @field_validator("name")
+        @classmethod
+        def record_validation(cls, value: str) -> str:
+            validations.append(value)
+            return value
+
+        @field_serializer("name")
+        def record_serialization(self, value: str) -> str:
+            serializations.append(value)
+            return value
+
+    @tool
+    def describe(customer: Customer, suffix: str = "!") -> str:
+        return f"{customer.name}:{customer.category}{suffix}"
+
+    context = FunctionInvocationContext(function=describe, arguments={"customer": {"name": "Ada"}})
+
+    assert (await describe.invoke(context=context))[0].text == "Ada:regular!"
+    assert context.arguments == {"customer": {"name": "Ada", "category": "regular"}}
+    assert validations == serializations == ["Ada"]
+
+
+@pytest.mark.parametrize("injected_context", [False, True])
+async def test_inferred_nested_arguments_reject_lossy_context_projection(injected_context: bool) -> None:
+    class Customer(BaseModel):
+        name: str
+        internal_label: str = Field(exclude=True)
+
+    executed = False
+
+    def describe(customer: Customer) -> str:
+        nonlocal executed
+        executed = True
+        return customer.name
+
+    def describe_with_context(customer: Customer, context: FunctionInvocationContext) -> str:
+        return describe(customer)
+
+    arguments = {"customer": {"name": "Ada", "internal_label": "regular"}}
+    if injected_context:
+        with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
+            await tool(describe_with_context).invoke(arguments=arguments)
+    else:
+        wrapped = tool(describe)
+        context = FunctionInvocationContext(function=wrapped, arguments=arguments)
+        with pytest.raises(MiddlewareFailure, match="differ from the normalized mapping"):
+            await wrapped.invoke(context=context)
+
+    assert not executed
+
+
+async def test_inferred_nested_arguments_are_prepared_again_on_context_reuse() -> None:
+    class Counter(BaseModel):
+        value: int
+
+    @tool
+    def increment(counter: Counter) -> str:
+        counter.value += 1
+        return str(counter.value)
+
+    context = FunctionInvocationContext(function=increment, arguments={"counter": {"value": 1}})
+    for _ in range(2):
+        assert (await increment.invoke(context=context))[0].text == "2"
+        assert context.arguments == {"counter": {"value": 1}}
+
+
+async def test_explicit_schema_keeps_serialized_nested_arguments() -> None:
+    class Customer(BaseModel):
+        name: str
+
+    class Input(BaseModel):
+        customer: Customer
+
+    @tool(schema=Input)
+    def describe(customer: dict[str, str]) -> str:
+        return customer["name"]
+
+    assert (await describe.invoke(arguments=Input(customer=Customer(name="Ada"))))[0].text == "Ada"
 
 
 @pytest.mark.parametrize(
