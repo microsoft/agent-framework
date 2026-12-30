@@ -13,6 +13,7 @@ import struct
 import sys
 import typing
 import warnings
+import weakref
 from collections import Counter, deque
 from collections.abc import (
     AsyncIterable,
@@ -1085,6 +1086,14 @@ def _format_tool_parameters(  # pyright: ignore[reportUnusedFunction]
 ClassT = TypeVar("ClassT", bound="SerializationMixin")
 
 
+@dataclass
+class _FunctionToolCounterState:
+    """Mutable invocation counters shared by fresh bindings for one method owner."""
+
+    invocation_count: int = 0
+    invocation_exception_count: int = 0
+
+
 class FunctionTool(SerializationMixin):
     """A tool that wraps a Python function to make it callable by AI models.
 
@@ -1148,6 +1157,7 @@ class FunctionTool(SerializationMixin):
     }
     # A tool that ``BaseAgent.as_tool()`` made keeps pointing at its agent when copied, as its function does.
     _SHALLOW_COPY_FIELDS: ClassVar[set[str]] = {"raw_representation", "_wrapped_agent"}
+    _PICKLE_OMIT_FIELDS: ClassVar[set[str]] = {"raw_representation", "_bound_counter_states"}
 
     def __init__(
         self,
@@ -1174,8 +1184,12 @@ class FunctionTool(SerializationMixin):
             kind: Optional provider-agnostic tool classification
                 (for example ``"shell"``).
             max_invocations: The maximum number of times this function can be invoked
-                across the **lifetime of this tool instance**. If None (default),
-                there is no limit. Should be at least 1. If the tool is called multiple
+                across the **lifetime of this tool instance**. For a method tool, each
+                attribute access still returns a fresh bound tool; counters are shared
+                across those bindings for the same owner instance when it supports weak
+                references. For an owner that cannot be weakly referenced, retain the
+                bound tool to preserve its limits across calls. If None (default), there
+                is no limit. Should be at least 1. If the tool is called multiple
                 times in one iteration, those will execute, after that it will stop working. For example,
                 if max_invocations is 3 and the tool is called 5 times in a single iteration,
                 these will complete, but any subsequent calls to the tool (in the same or future iterations)
@@ -1191,7 +1205,8 @@ class FunctionTool(SerializationMixin):
                     for per-request limits instead.
 
             max_invocation_exceptions: The maximum number of exceptions allowed during invocations.
-                If None, there is no limit. Should be at least 1.
+                For method tools, the same owner-bound counter and fallback behavior as
+                :paramref:`max_invocations` applies. If None, there is no limit. Should be at least 1.
             additional_properties: Additional properties to set on the function.
             func: The function to wrap. When ``None``, creates a declaration-only tool
                 that has no implementation. Declaration-only tools are useful when you want
@@ -1263,13 +1278,88 @@ class FunctionTool(SerializationMixin):
         if max_invocation_exceptions is not None and max_invocation_exceptions < 1:
             raise ValueError("max_invocation_exceptions must be at least 1 or None.")
         self.max_invocations = max_invocations
-        self.invocation_count = 0
+        self._counter_state: _FunctionToolCounterState | None = None
+        self._invocation_count = 0
         self.max_invocation_exceptions = max_invocation_exceptions
-        self.invocation_exception_count = 0
+        self._invocation_exception_count = 0
+        self._bound_counter_states: list[tuple[weakref.ReferenceType[Any], _FunctionToolCounterState]] | None = None
         self._invocation_duration_histogram = _default_histogram()
         self.type: Literal["function_tool"] = "function_tool"
         self.result_parser = result_parser
         self._result_postprocessor: _FunctionResultPostprocessor | None = None
+
+    @property
+    def invocation_count(self) -> int:
+        """Return the invocation count for this tool or its bound method owner."""
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            return counter_state.invocation_count
+        return getattr(self, "_invocation_count", 0)
+
+    @invocation_count.setter
+    def invocation_count(self, value: int) -> None:
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            counter_state.invocation_count = value
+        else:
+            self._invocation_count = value
+
+    @property
+    def invocation_exception_count(self) -> int:
+        """Return the exception count for this tool or its bound method owner."""
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            return counter_state.invocation_exception_count
+        return getattr(self, "_invocation_exception_count", 0)
+
+    @invocation_exception_count.setter
+    def invocation_exception_count(self, value: int) -> None:
+        if (counter_state := getattr(self, "_counter_state", None)) is not None:
+            counter_state.invocation_exception_count = value
+        else:
+            self._invocation_exception_count = value
+
+    def __copy__(self) -> FunctionTool:
+        """Copy the tool with an independent counter state."""
+        result = cast(FunctionTool, super().__copy__())
+        result._counter_state = None
+        result._invocation_count = self.invocation_count
+        result._invocation_exception_count = self.invocation_exception_count
+        result._bound_counter_states = None
+        return result
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> FunctionTool:
+        """Deep-copy the tool with an independent counter state."""
+        result = cast(FunctionTool, super().__deepcopy__(memo))
+        result._counter_state = None
+        result._invocation_count = self.invocation_count
+        result._invocation_exception_count = self.invocation_exception_count
+        result._bound_counter_states = None
+        return result
+
+    def __setstate__(self, state: dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]) -> None:
+        """Restore serialized tool state without its runtime owner registry."""
+        self._counter_state = None
+        super().__setstate__(state)
+        self._bound_counter_states = None
+
+    def _counter_state_for_owner(self, owner: Any) -> _FunctionToolCounterState | None:
+        """Get counter state for a weak-referenceable owner, or None for fallback behavior."""
+        try:
+            owner_reference = weakref.ref(owner)
+        except TypeError:
+            return None
+
+        entries = self._bound_counter_states or []
+        live_entries: list[tuple[weakref.ReferenceType[Any], _FunctionToolCounterState]] = []
+        for reference, state in entries:
+            current_owner = reference()
+            if current_owner is owner:
+                return state
+            if current_owner is not None:
+                live_entries.append((reference, state))
+
+        state = _FunctionToolCounterState()
+        live_entries.append((owner_reference, state))
+        self._bound_counter_states = live_entries
+        return state
 
     def _discover_injected_parameters(self) -> None:
         """Inspect the wrapped function for runtime injection parameters."""
@@ -1340,6 +1430,7 @@ class FunctionTool(SerializationMixin):
 
                 bound_func = copy.copy(self)
                 bound_func._instance = obj
+                bound_func._counter_state = self._counter_state_for_owner(obj)
                 return bound_func
 
         return self
@@ -2050,9 +2141,12 @@ class FunctionTool(SerializationMixin):
     @override
     def to_dict(self, *, exclude: set[str] | None = None, exclude_none: bool = True) -> dict[str, Any]:
         as_dict = super().to_dict(exclude=exclude, exclude_none=exclude_none)
-        if exclude and "input_model" in exclude:
-            return as_dict
-        as_dict["input_model"] = self.parameters()  # Use cached parameters()
+        if not (exclude and "input_model" in exclude):
+            as_dict["input_model"] = self.parameters()  # Use cached parameters()
+        excluded_fields = self.DEFAULT_EXCLUDE | (exclude or set())
+        for field_name in ("invocation_count", "invocation_exception_count"):
+            if field_name not in excluded_fields:
+                as_dict[field_name] = getattr(self, field_name)
         return as_dict
 
 
