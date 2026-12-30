@@ -972,7 +972,8 @@ def _function_call_output_item(content: Content, *, status: str) -> ResponseOutp
             call_id=content.call_id or f"call_{uuid.uuid4().hex}",
             name=content.name or "tool",
             arguments=_arguments_to_str(content.arguments),
-            status=_message_status(content.status or status),  # type: ignore[arg-type]
+            # A parsed call is complete; clients treat an incomplete call item as invalidated output.
+            status=_message_status(content.status or ("in_progress" if status == "in_progress" else "completed")),  # type: ignore[arg-type]
         ),
     )
 

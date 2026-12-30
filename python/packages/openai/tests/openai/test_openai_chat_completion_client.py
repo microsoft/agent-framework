@@ -26,7 +26,7 @@ from agent_framework import (
 )
 from agent_framework._telemetry import FeatureIndex as CoreFeatureIndex
 from agent_framework._telemetry import mark_feature_used
-from agent_framework.exceptions import ChatClientException, SettingNotFoundError
+from agent_framework.exceptions import ChatClientException, ResponseInvalidatedException, SettingNotFoundError
 from openai import BadRequestError
 from openai.types.chat.chat_completion import ChatCompletion, Choice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
@@ -1933,22 +1933,124 @@ def test_prepare_user_message_text_content_is_string(
 def test_prepare_user_message_multimodal_content_remains_list(
     openai_unit_test_env: dict[str, str],
 ) -> None:
-    """Test that multimodal user message content remains a list."""
+    """Supported text and image parts from one user message stay together and in order."""
     client = OpenAIChatCompletionClient()
 
     message = Message(
         role="user",
         contents=[
-            Content.from_text(text="What's in this image?"),
             Content.from_uri(uri="https://example.com/image.png", media_type="image/png"),
+            Content.from_text(text="What's in this image?"),
         ],
     )
 
     prepared = client._prepare_message_for_openai(message)
 
-    # Multimodal content must stay as list for the API
-    has_list_content = any(isinstance(m.get("content"), list) for m in prepared)
-    assert has_list_content
+    assert len(prepared) == 1
+    assert prepared[0]["role"] == "user"
+    assert prepared[0]["content"] == [
+        {
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/image.png"},
+        },
+        {"type": "text", "text": "What's in this image?"},
+    ]
+
+
+def test_prepare_user_message_mixed_content_preserves_order(
+    openai_unit_test_env: dict[str, str],
+) -> None:
+    """Text and image parts surrounding each other retain their original order."""
+    client = OpenAIChatCompletionClient()
+
+    message = Message(
+        role="user",
+        contents=[
+            Content.from_text("before"),
+            Content.from_uri(uri="https://example.com/image.png", media_type="image/png"),
+            Content.from_text("after"),
+        ],
+    )
+
+    prepared = client._prepare_message_for_openai(message)
+
+    assert len(prepared) == 1
+    assert prepared[0]["content"] == [
+        {"type": "text", "text": "before"},
+        {
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/image.png"},
+        },
+        {"type": "text", "text": "after"},
+    ]
+
+
+def test_prepare_user_message_with_audio_keeps_parts_separate(
+    openai_unit_test_env: dict[str, str],
+) -> None:
+    """Supported audio keeps a mixed user turn on the per-content serialization path."""
+    client = OpenAIChatCompletionClient()
+    # A mono 8-bit PCM WAV with eight silent samples.
+    wav_base64 = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQgAAACAgICAgICAgA=="
+    message = Message(
+        role="user",
+        contents=[
+            Content.from_text("Describe these inputs"),
+            Content.from_uri(uri="https://example.com/image.png", media_type="image/png"),
+            Content.from_uri(uri=f"data:audio/wav;base64,{wav_base64}", media_type="audio/wav"),
+        ],
+    )
+
+    assert client._prepare_message_for_openai(message) == [
+        {"role": "user", "content": "Describe these inputs"},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]},
+        {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": wav_base64, "format": "wav"}}]},
+    ]
+
+
+def test_prepare_user_message_text_only_parts_keep_existing_shape(
+    openai_unit_test_env: dict[str, str],
+) -> None:
+    """Text-only messages keep the existing one-string-per-content-item behavior."""
+    client = OpenAIChatCompletionClient()
+
+    prepared = client._prepare_message_for_openai(
+        Message(role="user", contents=[Content.from_text("first"), Content.from_text("second")])
+    )
+
+    assert [message["content"] for message in prepared] == ["first", "second"]
+
+
+def test_prepare_user_message_multimodal_content_preserves_prompt_cache_metadata(
+    openai_unit_test_env: dict[str, str],
+) -> None:
+    """Grouping user text and image parts preserves each part's cache breakpoint."""
+    client = OpenAIChatCompletionClient()
+    text = Content.from_text(
+        "Look here",
+        additional_properties={"prompt_cache_breakpoint": {"mode": "explicit"}},
+    )
+    image = Content.from_uri(
+        uri="https://example.com/image.png",
+        media_type="image/png",
+        additional_properties={"prompt_cache_breakpoint": {"mode": "explicit"}},
+    )
+
+    prepared = client._prepare_message_for_openai(Message(role="user", contents=[text, image]))
+
+    assert len(prepared) == 1
+    assert prepared[0]["content"] == [
+        {
+            "type": "text",
+            "text": "Look here",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        },
+        {
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/image.png"},
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        },
+    ]
 
 
 def test_prepare_assistant_message_text_content_is_string(
@@ -3362,6 +3464,40 @@ def test_message_preparer_hook_transforms_messages(openai_unit_test_env: dict[st
     assert prepared[-1]["content"] == "hi"
 
 
+def test_message_preparer_runs_once_with_one_grouped_user_message(
+    openai_unit_test_env: dict[str, str],
+) -> None:
+    """The hook runs once per framework message and sees one grouped default dict."""
+    calls: list[tuple[Message, list[dict[str, Any]]]] = []
+
+    def preparer(message: Message, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        calls.append((message, [dict(item) for item in messages]))
+        return messages
+
+    client = OpenAIChatCompletionClient(message_preparer=preparer)
+    message = Message(
+        role="user",
+        contents=[
+            Content.from_text("What's in this image?"),
+            Content.from_uri(uri="https://example.com/image.png", media_type="image/png"),
+        ],
+    )
+
+    prepared = client._prepare_message_for_openai(message)
+
+    assert len(calls) == 1
+    assert calls[0][0] is message
+    assert len(calls[0][1]) == 1
+    assert calls[0][1][0]["content"] == [
+        {"type": "text", "text": "What's in this image?"},
+        {
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/image.png"},
+        },
+    ]
+    assert prepared == calls[0][1]
+
+
 @pytest.mark.parametrize("role", ["system", "developer"])
 def test_message_preparer_hook_runs_for_system_and_developer(role: str, openai_unit_test_env: dict[str, str]) -> None:
     """The message_preparer runs once per Message, including system/developer roles."""
@@ -3562,3 +3698,120 @@ def test_response_parser_can_expand_chunked_content(openai_unit_test_env: dict[s
 
 
 # endregion
+
+
+def _tool_call_completion(finish_reason: str) -> ChatCompletion:
+    return ChatCompletion.model_validate({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "created": 1234567890,
+        "model": "test-model",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": finish_reason,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "send_email", "arguments": '{"to": "bob"}'},
+                        }
+                    ],
+                },
+            }
+        ],
+    })
+
+
+def _tool_call_chunks(finish_reason: str) -> list[Any]:
+    from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
+
+    def make_chunk(delta: dict[str, Any], chunk_finish_reason: str | None = None) -> ChatCompletionChunk:
+        return ChatCompletionChunk.model_validate({
+            "id": "chatcmpl-stream-tool",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": chunk_finish_reason}],
+        })
+
+    return [
+        make_chunk({
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "send_email", "arguments": '{"to": "bob"}'},
+                }
+            ],
+        }),
+        make_chunk({}, finish_reason),
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_content_filtered_tool_call_does_not_run(openai_unit_test_env: dict[str, str], stream: bool) -> None:
+    """A content_filter finish omits content, so tool calls from that choice must not run."""
+    executions: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    client = OpenAIChatCompletionClient()
+
+    async def create(**kwargs: Any) -> Any:
+        if kwargs.get("stream"):
+            return _FakeAsyncStream(_tool_call_chunks("content_filter"))
+        return _tool_call_completion("content_filter")
+
+    with (
+        patch.object(client.client.chat.completions, "create", side_effect=create) as create_mock,
+        pytest.raises(ResponseInvalidatedException, match="content filter"),
+    ):
+        if stream:
+            await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True, options={"tools": [send_email]}
+            ).get_final_response()
+        else:
+            await client.get_response([Message(role="user", contents=["email bob"])], options={"tools": [send_email]})
+
+    assert executions == []
+    assert create_mock.call_count == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_content_filter_does_not_invalidate_hosted_tool_call(
+    openai_unit_test_env: dict[str, str], stream: bool
+) -> None:
+    """A response_parser can mark calls as hosted; core never runs them locally, so the filter guard ignores them."""
+
+    def mark_hosted(_: Any, contents: list[Content]) -> list[Content]:
+        for content in contents:
+            if content.type == "function_call":
+                content.hosted = True
+        return list(contents)
+
+    client = OpenAIChatCompletionClient(response_parser=mark_hosted)
+
+    async def create(**kwargs: Any) -> Any:
+        if kwargs.get("stream"):
+            return _FakeAsyncStream(_tool_call_chunks("content_filter"))
+        return _tool_call_completion("content_filter")
+
+    with patch.object(client.client.chat.completions, "create", side_effect=create):
+        if stream:
+            response = await client.get_response(
+                [Message(role="user", contents=["email bob"])], stream=True
+            ).get_final_response()
+        else:
+            response = await client.get_response([Message(role="user", contents=["email bob"])])
+
+    assert response.finish_reason == "content_filter"

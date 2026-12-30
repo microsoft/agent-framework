@@ -58,7 +58,9 @@ than branching in core, the client exposes two optional callables so callers ada
   every role including `system`/`developer`). Use it to echo provider-specific fields (e.g. vLLM
   `reasoning`) back on later turns for multi-turn continuity. To correlate a surfaced-reasoning `Content`
   with the dict the default serializer emitted for it, tag the `Content` via `additional_properties` in
-  the parser and match against `message.contents` rather than raw request-string matching.
+  the parser and match against `message.contents` rather than raw request-string matching. A user message
+  whose non-approval content consists only of supported text and image parts is serialized as one request dict
+  with ordered content parts; text-only messages and other roles keep their existing serialization behavior.
 
 Both default to `None` (no-op → byte-identical stock OpenAI behavior) and are constructor args on
 `RawOpenAIChatCompletionClient` / `OpenAIChatCompletionClient`. Provider round-trips generally need
