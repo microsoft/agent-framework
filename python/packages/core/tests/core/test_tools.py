@@ -6,7 +6,7 @@ import logging
 import threading
 from contextvars import ContextVar
 from datetime import date, datetime
-from typing import Annotated, Any, Literal, get_args, get_origin
+from typing import Annotated, Any, Literal, cast, get_args, get_origin
 from unittest.mock import Mock
 
 import pytest
@@ -978,6 +978,64 @@ def test_method_tool_counters_are_isolated_by_owner_and_method():
     assert first_owner.twice() == "twice"
     with pytest.raises(ToolException, match="maximum invocation limit"):
         first_owner.twice()
+
+
+def test_method_tool_state_registration_is_safe_for_concurrent_lookups(monkeypatch: pytest.MonkeyPatch):
+    from agent_framework.exceptions import ToolException
+
+    class Service:
+        @tool(max_invocations=1)
+        def ping(self) -> str:
+            return "pong"
+
+    service = Service()
+    barrier = threading.Barrier(2)
+    calls = 0
+    calls_lock = threading.Lock()
+
+    class DeadReference:
+        def __call__(self) -> None:
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+                should_wait = calls <= 2
+            if should_wait:
+                barrier.wait(timeout=5)
+
+    class CountingLock:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.acquisitions = 0
+
+        def __enter__(self) -> None:
+            self.lock.acquire()
+            self.acquisitions += 1
+
+        def __exit__(self, *_: Any) -> None:
+            self.lock.release()
+
+    registry_lock = CountingLock()
+    monkeypatch.setattr(tools_module, "_FUNCTION_TOOL_COUNTER_STATE_LOCK", registry_lock)
+    descriptor = Service.ping
+    descriptor._bound_counter_states = cast(
+        Any,
+        [(DeadReference(), tools_module._FunctionToolCounterState())],
+    )
+    bindings: list[FunctionTool] = []
+    workers = [threading.Thread(target=lambda: bindings.append(service.ping)) for _ in range(2)]
+
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert registry_lock.acquisitions == 2
+    assert len(bindings) == 2
+    assert bindings[0] is not bindings[1]
+    assert bindings[0]() == "pong"
+    with pytest.raises(ToolException, match="maximum invocation limit"):
+        bindings[1]()
 
 
 def test_method_tool_exception_limit_is_shared_across_fresh_lookups():

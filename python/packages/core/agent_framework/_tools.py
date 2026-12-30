@@ -11,6 +11,7 @@ import json
 import logging
 import struct
 import sys
+import threading
 import typing
 import warnings
 import weakref
@@ -1094,6 +1095,9 @@ class _FunctionToolCounterState:
     invocation_exception_count: int = 0
 
 
+_FUNCTION_TOOL_COUNTER_STATE_LOCK = threading.Lock()
+
+
 class FunctionTool(SerializationMixin):
     """A tool that wraps a Python function to make it callable by AI models.
 
@@ -1348,18 +1352,30 @@ class FunctionTool(SerializationMixin):
             return None
 
         entries = self._bound_counter_states or []
-        live_entries: list[tuple[weakref.ReferenceType[Any], _FunctionToolCounterState]] = []
         for reference, state in entries:
             current_owner = reference()
             if current_owner is owner:
                 return state
-            if current_owner is not None:
-                live_entries.append((reference, state))
+        with _FUNCTION_TOOL_COUNTER_STATE_LOCK:
+            entries = self._bound_counter_states or []
+            live_entries: list[tuple[weakref.ReferenceType[Any], _FunctionToolCounterState]] = []
+            matching_state: _FunctionToolCounterState | None = None
+            for reference, state in entries:
+                current_owner = reference()
+                if current_owner is owner:
+                    matching_state = state
+                elif current_owner is not None:
+                    live_entries.append((reference, state))
 
-        state = _FunctionToolCounterState()
-        live_entries.append((owner_reference, state))
-        self._bound_counter_states = live_entries
-        return state
+            if matching_state is not None:
+                live_entries.append((owner_reference, matching_state))
+                self._bound_counter_states = live_entries
+                return matching_state
+
+            state = _FunctionToolCounterState()
+            live_entries.append((owner_reference, state))
+            self._bound_counter_states = live_entries
+            return state
 
     def _discover_injected_parameters(self) -> None:
         """Inspect the wrapped function for runtime injection parameters."""
