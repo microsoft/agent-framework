@@ -475,10 +475,10 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
 
         # Attempt transport negotiation with the provided agent card
         try:
-            self.client = streaming_factory.create(agent_card, interceptors=interceptors)  # type: ignore
+            self.client = streaming_factory.create(agent_card, interceptors=interceptors)
             self._non_streaming_client = non_streaming_factory.create(
                 agent_card,
-                interceptors=interceptors,  # type: ignore
+                interceptors=interceptors,
             )
         except Exception as transport_error:
             # Transport negotiation failed - fall back to minimal agent card with JSONRPC
@@ -491,10 +491,10 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 ) from transport_error
             fallback_card = minimal_agent_card(fallback_url, bindings)
             try:
-                self.client = streaming_factory.create(fallback_card, interceptors=interceptors)  # type: ignore
+                self.client = streaming_factory.create(fallback_card, interceptors=interceptors)
                 self._non_streaming_client = non_streaming_factory.create(
                     fallback_card,
-                    interceptors=interceptors,  # type: ignore
+                    interceptors=interceptors,
                 )
             except Exception as fallback_error:
                 raise RuntimeError(
