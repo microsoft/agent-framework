@@ -67,9 +67,9 @@ Other adapters raise the same signal only after they exposed a local actionable 
 provider defines as failed, flagged, or malformed output:
 
 - OpenAI Responses: a terminal response status of `failed` or `cancelled`, `incomplete_details.reason` of
-  `content_filter`, a function call item whose own status is `in_progress` or `incomplete`, or a stream that ends
-  without a terminal response event. A missing item status counts as complete. Shell call status reports execution,
-  not completeness, so it is not checked.
+  `content_filter`, any Azure `content_filters` entry whose `blocked` value is exactly `true`, a function call item
+  whose own status is `in_progress` or `incomplete`, or a stream that ends without a terminal response event. A
+  missing item status counts as complete. Shell call status reports execution, not completeness, so it is not checked.
 - OpenAI Chat Completions: a `content_filter` finish reason on the choice that carries the call.
 - Bedrock: the `guardrail_intervened`, `content_filtered`, `malformed_tool_use`, and `malformed_model_output` stop
   reasons.
@@ -87,5 +87,5 @@ reasons and reasons that are unknown to the adapter keep the default, so complet
 - Anthropic local calls cannot execute after protocol evidence invalidates or fails to finalize them.
 - Direct streaming consumers receive an explicit discard signal without added buffering latency.
 - OpenAI Responses, OpenAI Chat Completions, Bedrock, Gemini, and Mistral local calls cannot execute after the listed
-  failure, filter, or malformed-output reasons.
+  failure, filter, or malformed-output reasons, including an explicit Azure blocked content-filter entry.
 - Other provider adapters remain unchanged unless their own protocol defines equivalent invalidation semantics.

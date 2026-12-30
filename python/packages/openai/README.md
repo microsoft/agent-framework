@@ -44,7 +44,8 @@ change the finish reason. The complete provider response remains available as
 `ChatResponse.raw_representation`; with the OpenAI Python SDK, Azure's extension fields can be read
 from its `model_extra`, including the original `content_filters` entries and their `source_type`.
 Streaming terminal updates use the same finish-reason mapping and retain the provider event in
-`ChatResponseUpdate.raw_representation`.
+`ChatResponseUpdate.raw_representation`. If a blocked result accompanies local function calls, both streaming and
+non-streaming execution raise `ResponseInvalidatedException` before those calls can run.
 
 ## Native search history
 
