@@ -70,6 +70,50 @@ app = Starlette(
 )
 ```
 
+`A2AExecutor` creates a fresh `AgentSession` for each request by default. To retain complete session snapshots across
+requests, explicitly pass a core `SessionStore` and a `session_id_resolver`:
+
+```python
+from agent_framework import SessionStore
+from agent_framework.a2a import A2AExecutor
+
+executor = A2AExecutor(
+    agent=my_agent,
+    session_store=SessionStore(),
+    session_id_resolver=resolve_trusted_caller_session_id,
+)
+```
+
+The resolver receives the A2A server's `ServerCallContext` and the client-provided conversation ID. Derive its opaque
+result from a stable, trusted caller identity and that context ID; never use the raw context ID alone to address
+persisted state. For unauthenticated callers, either keep persistence disabled or deliberately provide an isolated
+anonymous scope. The same executor instance serializes turns with the same resolved ID, but separate executor
+instances and processes do not share that lock. The selected store owns persistence durability, retention and expiry;
+an absent or expired snapshot starts a fresh session. Successful runs save the full session snapshot before the A2A
+task is marked complete; failed or cancelled runs do not replace the previously stored snapshot.
+
+`A2AExecutor` creates a fresh `AgentSession` for each request by default. To retain complete session snapshots across
+requests, explicitly pass a core `SessionStore` and a `session_id_resolver`:
+
+```python
+from agent_framework import SessionStore
+from agent_framework.a2a import A2AExecutor
+
+executor = A2AExecutor(
+    agent=my_agent,
+    session_store=SessionStore(),
+    session_id_resolver=resolve_trusted_caller_session_id,
+)
+```
+
+The resolver receives the A2A server's `ServerCallContext` and the client-provided conversation ID. Derive its opaque
+result from a stable, trusted caller identity and that context ID; never use the raw context ID alone to address
+persisted state. For unauthenticated callers, either keep persistence disabled or deliberately provide an isolated
+anonymous scope. The same executor instance serializes turns with the same resolved ID, but separate executor
+instances and processes do not share that lock. The selected store owns persistence durability, retention and expiry;
+an absent or expired snapshot starts a fresh session. Successful runs save the full session snapshot before the A2A
+task is marked complete; failed or cancelled runs do not replace the previously stored snapshot.
+
 ### Basic Usage Example
 
 See the [A2A agent examples](../../samples/04-hosting/a2a/) which demonstrate:

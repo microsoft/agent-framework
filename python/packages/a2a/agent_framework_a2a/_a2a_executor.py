@@ -3,10 +3,11 @@
 import base64
 import logging
 import uuid
-from asyncio import CancelledError
+from asyncio import CancelledError, Lock
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, cast
+from weakref import WeakValueDictionary
 
 from a2a.helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -196,6 +197,7 @@ class A2AExecutor(AgentExecutor):
             raise ValueError("session_store and session_id_resolver must be configured together.")
         self._session_store = session_store
         self._session_id_resolver = session_id_resolver
+        self._session_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
 
     @override
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -247,13 +249,24 @@ class A2AExecutor(AgentExecutor):
         try:
             await updater.start_work()
 
-            session = self._agent.create_session(session_id=task.context_id)
-
             run_kwargs = self._build_run_kwargs(context)
-            if self._stream:
-                await self._run_stream(query, session, updater, run_kwargs)
+            session_store = self._session_store
+            if session_store is None:
+                session = self._agent.create_session(session_id=task.context_id)
+                await self._run_agent(query, session, updater, run_kwargs)
             else:
-                await self._run(query, session, updater, run_kwargs)
+                resolver = self._session_id_resolver
+                if resolver is None:
+                    raise RuntimeError("A session ID resolver is required when session persistence is enabled.")
+                session_id = resolver(context.call_context, task.context_id)
+                SessionStore.validate_session_id(session_id)
+                session_lock = self._session_locks.setdefault(session_id, Lock())
+                async with session_lock:
+                    session = await session_store.get(session_id)
+                    if session is None:
+                        session = self._agent.create_session(session_id=session_id)
+                    await self._run_agent(query, session, updater, run_kwargs)
+                    await session_store.set(session_id, session)
 
             # Mark as complete
             await updater.complete()
@@ -272,6 +285,19 @@ class A2AExecutor(AgentExecutor):
                 # Exception details are logged server-side only when sensitive data logging is enabled.
                 message=updater.new_agent_message([Part(text="Agent execution failed.")]),
             )
+
+    async def _run_agent(
+        self,
+        query: Any,
+        session: AgentSession,
+        updater: TaskUpdater,
+        run_kwargs: Mapping[str, Any],
+    ) -> None:
+        """Run one agent turn and publish its result without changing session ownership."""
+        if self._stream:
+            await self._run_stream(query, session, updater, run_kwargs)
+        else:
+            await self._run(query, session, updater, run_kwargs)
 
     def _build_run_kwargs(self, context: RequestContext) -> dict[str, Any]:
         """Merge the accepted request kwargs under the configured ``run_kwargs``."""
