@@ -19,6 +19,7 @@ import agent_framework._telemetry as telemetry
 import pytest
 from agent_framework import (
     Agent,
+    AgentResponseUpdate,
     ChatResponse,
     ChatResponseUpdate,
     Content,
@@ -966,6 +967,103 @@ def test_filtered_function_invocation_response_skips_structured_parse() -> None:
         value = None
     assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
     assert value is None
+
+
+def test_function_invocation_response_retains_sdk_parsed_value() -> None:
+    """Keep the SDK-selected model instead of parsing concatenated output text."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    parsed_response = MagicMock(output_parsed=expected)
+
+    with patch.object(client, "_parse_terminal_response_from_updates", return_value=parsed_response):
+        response = client._finalize_function_invocation_updates(
+            [
+                ChatResponseUpdate(
+                    contents=[Content.from_text(expected.model_dump_json())],
+                    message_id="same-message",
+                ),
+                ChatResponseUpdate(
+                    contents=[Content.from_text(OutputStruct(location="Paris").model_dump_json())],
+                    message_id="same-message",
+                    finish_reason="stop",
+                ),
+            ],
+            response_format=OutputStruct,
+        )
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, f"expected SDK-parsed value {expected!r}; got {actual_value!r} ({actual_error!r})"
+
+
+def test_foundry_chat_agent_run_retains_sdk_parsed_value() -> None:
+    """Agent.run keeps the SDK-selected model across streamed update aggregation."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    parsed_response = MagicMock(output_parsed=expected)
+    updates = [
+        AgentResponseUpdate(
+            contents=[Content.from_text(expected.model_dump_json())],
+            raw_representation=ChatResponseUpdate(
+                contents=[Content.from_text(expected.model_dump_json())],
+                message_id="same-message",
+            ),
+        ),
+        AgentResponseUpdate(
+            contents=[Content.from_text(OutputStruct(location="Paris").model_dump_json())],
+            raw_representation=ChatResponseUpdate(
+                contents=[Content.from_text(OutputStruct(location="Paris").model_dump_json())],
+                message_id="same-message",
+                finish_reason="stop",
+            ),
+        ),
+    ]
+
+    with patch.object(client, "_parse_terminal_response_from_updates", return_value=parsed_response):
+        response = client._finalize_agent_response_updates(updates, response_format=OutputStruct)
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, (
+        f"expected Agent.run SDK-parsed value {expected!r}; got {actual_value!r} ({actual_error!r})"
+    )
+
+
+def test_function_invocation_uses_final_non_null_finish_reason() -> None:
+    """A later successful model turn retains structured parsing after a filtered tool turn."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle')],
+                message_id="filtered-turn",
+                finish_reason="content_filter",
+            ),
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"Sunny"}')],
+                message_id="final-turn",
+                finish_reason="stop",
+            ),
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "stop"
+    assert response.value == OutputStruct(location="Seattle", weather="Sunny")
 
 
 async def test_response_format_parse_path() -> None:
