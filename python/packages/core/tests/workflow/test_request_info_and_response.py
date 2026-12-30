@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+import pytest
+
 from agent_framework import (
     WorkflowBuilder,
     WorkflowContext,
@@ -322,3 +324,48 @@ class TestRequestInfoAndResponse:
         assert completed
         # Should not have any calculations performed due to invalid input
         assert len(executor.calculations_performed) == 0
+
+    async def test_duplicate_pending_request_id_is_rejected(self):
+        """A second request reusing a pending request ID must not take over the first request's response."""
+        fan_out = FanOutExecutor(id="fan_out")
+        first = SharedRequestIdExecutor(id="first")
+        second = SharedRequestIdExecutor(id="second")
+        workflow = WorkflowBuilder(start_executor=fan_out).add_fan_out_edges(fan_out, [first, second]).build()
+
+        with pytest.raises(ValueError, match="shared-request"):
+            await workflow.run("start")
+
+        pending = await workflow._runner_context.get_pending_request_info_events()  # pyright: ignore[reportPrivateUsage]
+        assert set(pending) == {"shared-request"}
+        original_owner = pending["shared-request"].source_executor_id
+        assert original_owner in {"first", "second"}
+
+        await workflow.run(responses={"shared-request": True})
+
+        owner, other = (first, second) if original_owner == "first" else (second, first)
+        assert owner.approved == [True]
+        assert other.approved == []
+
+
+class FanOutExecutor(Executor):
+    """Forward the input to every connected executor."""
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str]) -> None:
+        await ctx.send_message(message)
+
+
+class SharedRequestIdExecutor(Executor):
+    """Request approval using a caller-chosen request ID shared with another executor."""
+
+    def __init__(self, id: str):
+        super().__init__(id=id)
+        self.approved: list[bool] = []
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext) -> None:
+        await ctx.request_info(f"{self.id}: {message}", bool, request_id="shared-request")
+
+    @response_handler
+    async def on_approval(self, original_request: str, approved: bool, ctx: WorkflowContext) -> None:
+        self.approved.append(approved)

@@ -416,6 +416,9 @@ class WorkflowContext(Generic[OutT, W_OutT]):
             response_type: The expected type of the response, used for validation.
             request_id: Optional unique identifier for the request. If not provided,
                 a new UUID will be generated. This allows executors to track requests and responses.
+
+        Raises:
+            ValueError: If ``request_id`` matches a request that is still pending in the workflow.
         """
         request_type: type = type(request_data)
         if not self._executor.is_request_supported(request_type, response_type):
