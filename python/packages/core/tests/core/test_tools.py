@@ -1043,6 +1043,33 @@ def test_method_tool_state_registration_is_safe_for_concurrent_lookups(monkeypat
         bindings[1]()
 
 
+def test_method_tool_registration_releases_scanned_owners_after_unlocking(monkeypatch: pytest.MonkeyPatch):
+    class Service:
+        @tool
+        def ping(self) -> str:
+            return "pong"
+
+    registry_lock = threading.Lock()
+    monkeypatch.setattr(tools_module, "_FUNCTION_TOOL_COUNTER_STATE_LOCK", registry_lock)
+    finalized_under_lock: list[bool] = []
+
+    class Owner:
+        def __del__(self) -> None:
+            finalized_under_lock.append(registry_lock.locked())
+
+    owners = [Owner()]
+
+    def release_during_locked_scan() -> Owner | None:
+        # Model the last external reference disappearing during the locked scan.
+        return owners.pop() if registry_lock.locked() else None
+
+    state = tools_module._FunctionToolCounterState(invocation_count=0, invocation_exception_count=0)
+    Service.ping._bound_counter_states = cast(Any, [(release_during_locked_scan, state), (lambda: None, state)])
+
+    assert Service().ping() == "pong"
+    assert finalized_under_lock == [False]
+
+
 def test_method_tool_exception_limit_is_shared_across_fresh_lookups():
     from agent_framework.exceptions import ToolException
 
@@ -1102,7 +1129,7 @@ def test_copied_method_tool_counters_remain_independent_and_serializable():
     assert deep_copied_tool.invocation_count == 1
 
 
-def test_deep_copied_method_tool_preserves_noncopyable_histogram():
+def test_deep_copied_method_tool_preserves_noncopyable_histogram(monkeypatch: pytest.MonkeyPatch):
     class Service:
         @tool
         def ping(self) -> str:
@@ -1110,7 +1137,7 @@ def test_deep_copied_method_tool_preserves_noncopyable_histogram():
 
     bound_tool = Service().ping
     histogram = threading.Lock()
-    bound_tool._invocation_duration_histogram = histogram
+    monkeypatch.setattr(bound_tool, "_invocation_duration_histogram", histogram)
 
     deep_copied_tool = copy.deepcopy(bound_tool)
 

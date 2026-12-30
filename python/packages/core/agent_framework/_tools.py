@@ -1158,7 +1158,7 @@ class FunctionTool(SerializationMixin):
         "_invoke_sync_on_event_loop",
         "_result_postprocessor",
     }
-    # A tool that ``BaseAgent.as_tool()`` made keeps pointing at its agent when copied, as its function does.
+    # Copies keep their wrapped agent and runtime metrics instrument by reference.
     _SHALLOW_COPY_FIELDS: ClassVar[set[str]] = {
         "raw_representation",
         "_wrapped_agent",
@@ -1366,6 +1366,9 @@ class FunctionTool(SerializationMixin):
             current_owner = reference()
             if current_owner is owner:
                 return state
+        # Dropping the last reference can run a finalizer that binds another tool.
+        # Keep the owners seen by the locked scan alive until after unlocking.
+        scanned_owners: list[Any] = []
         with _FUNCTION_TOOL_COUNTER_STATE_LOCK:
             entries = self._bound_counter_states or []
             live_entries: list[tuple[weakref.ReferenceType[Any], _FunctionToolCounterState]] = []
@@ -1375,6 +1378,7 @@ class FunctionTool(SerializationMixin):
                 if current_owner is owner:
                     matching_state = state
                 elif current_owner is not None:
+                    scanned_owners.append(current_owner)
                     live_entries.append((reference, state))
 
             if matching_state is not None:
