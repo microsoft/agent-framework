@@ -1085,6 +1085,16 @@ def oauth_consent_error(contents: Iterable[Content]) -> RunErrorEvent | None:
     return None
 
 
+async def close_rejected_stream(stream: object) -> None:
+    """Close a stream abandoned after an invalid OAuth consent link without draining further items."""
+    if isinstance(stream, ResponseStream):
+        await cast(ResponseStream[Any, Any], stream).close(ValueError("Invalid OAuth consent link."))
+        return
+    close = getattr(stream, "aclose", None)
+    if close is not None:
+        await close()
+
+
 def _emit_oauth_consent(content: Content) -> list[BaseEvent]:
     """Emit an OAuth consent request as a custom event so frontends can render a consent link."""
     if error := oauth_consent_error((content,)):

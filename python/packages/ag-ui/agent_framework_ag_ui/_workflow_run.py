@@ -56,6 +56,7 @@ from ._run_common import (
     _iterate_with_context,
     _normalize_resume_interrupts,
     _resume_contract_error,
+    close_rejected_stream,
     oauth_consent_error,
 )
 from ._utils import _function_call_is_hosted, canonical_function_arguments, generate_event_id, make_json_safe
@@ -1381,6 +1382,29 @@ async def run_workflow_stream(
         events.extend(_drain_open_tool_calls())
         return events
 
+    pending_request_events: list[WorkflowEvent] = []
+
+    def _publish_request_events(request_events: list[WorkflowEvent]) -> list[BaseEvent]:
+        """Publish a validated request_info batch and clear it."""
+        events: list[BaseEvent] = []
+        for request_event in request_events:
+            request_payload = _request_payload_from_request_event(request_event)
+            if request_payload is None:
+                continue
+            request_id = str(request_payload["request_id"])
+            interrupt_entry = _interrupt_entry_for_request_event(request_event)
+            if interrupt_entry is not None:
+                interrupts.append(interrupt_entry)
+            events.append(ToolCallStartEvent(tool_call_id=request_id, tool_call_name="request_info"))
+            events.append(ToolCallArgsEvent(tool_call_id=request_id, delta=json.dumps(request_payload)))
+            events.append(ToolCallEndEvent(tool_call_id=request_id))
+            events.append(CustomEvent(name="request_info", value=request_payload))
+            interrupt_event_value = _workflow_interrupt_event_value(request_payload)
+            if interrupt_event_value is not None:
+                events.append(CustomEvent(name=_INTERRUPT_CARD_EVENT_NAME, value=interrupt_event_value))
+        request_events.clear()
+        return events
+
     fwd_kwargs: dict[str, Any] = {}
     if "forwarded_props" in input_data:
         forwarded_props = input_data["forwarded_props"]
@@ -1426,6 +1450,9 @@ async def run_workflow_stream(
 
         async for event in _iterate_with_context(event_stream, telemetry_context):
             event_type = getattr(event, "type", None)
+            if event_type not in {"request_info", "status"}:
+                for request_event in _publish_request_events(pending_request_events):
+                    yield request_event
 
             if event_type == "started":
                 if not run_started_emitted:
@@ -1456,6 +1483,8 @@ async def run_workflow_stream(
                 else:
                     state_value = str(getattr(state, "value", state))
                 if state_value in _TERMINAL_STATES and not terminal_emitted:
+                    for request_event in _publish_request_events(pending_request_events):
+                        yield request_event
                     # Close any open reasoning block and assistant text message before the
                     # terminal event so RUN_FINISHED is always the last emitted event.
                     for end_event in _drain_open_blocks():
@@ -1532,23 +1561,10 @@ async def run_workflow_stream(
                 request_data = getattr(event, "data", None)
                 if isinstance(request_data, Content) and (consent_error := oauth_consent_error((request_data,))):
                     yield consent_error
+                    await close_rejected_stream(event_stream)
                     return
-                request_payload = _request_payload_from_request_event(event)
-                if request_payload is None:
-                    continue
-                request_id = request_payload["request_id"]
-                interrupt_entry = _interrupt_entry_for_request_event(event)
-                if interrupt_entry is not None:
-                    interrupts.append(interrupt_entry)
-                args_delta = json.dumps(request_payload)
-
-                yield ToolCallStartEvent(tool_call_id=str(request_id), tool_call_name="request_info")
-                yield ToolCallArgsEvent(tool_call_id=str(request_id), delta=args_delta)
-                yield ToolCallEndEvent(tool_call_id=str(request_id))
-                yield CustomEvent(name="request_info", value=request_payload)
-                interrupt_event_value = _workflow_interrupt_event_value(request_payload)
-                if interrupt_event_value is not None:
-                    yield CustomEvent(name=_INTERRUPT_CARD_EVENT_NAME, value=interrupt_event_value)
+                # Executors emit one request_info per request in a batch; publish none until the batch is validated.
+                pending_request_events.append(event)
                 continue
 
             if event_type in {"output", "intermediate", "data"}:
@@ -1581,6 +1597,7 @@ async def run_workflow_stream(
                         for end_event in _drain_open_blocks():
                             yield end_event
                         yield consent_error
+                        await close_rejected_stream(event_stream)
                         return
                     if is_intermediate:
                         # Reasoning is a separate channel from the final assistant
@@ -1607,6 +1624,9 @@ async def run_workflow_stream(
 
             # Fall back to custom events for diagnostics, orchestration events, and custom workflow events.
             yield CustomEvent(name=_event_name(event), value=_custom_event_value(event))
+
+        for request_event in _publish_request_events(pending_request_events):
+            yield request_event
 
     except Exception as exc:
         failure_event = None

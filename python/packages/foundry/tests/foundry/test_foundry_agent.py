@@ -407,6 +407,19 @@ def test_raw_foundry_agent_chat_client_as_agent_preserves_client_type() -> None:
     assert cast(Any, named_agent.client).agent_name == "test-agent"
 
 
+@pytest.mark.parametrize("allowed_origins", [["https://consent.example.com"], []])
+def test_raw_foundry_agent_chat_client_as_agent_preserves_consent_origins(allowed_origins: list[str]) -> None:
+    mock_project = MagicMock()
+    mock_project.get_openai_client.return_value = MagicMock()
+    client = RawFoundryAgentChatClient(
+        project_client=mock_project, agent_name="test-agent", allowed_oauth_consent_origins=allowed_origins
+    )
+
+    agent = client.as_agent()
+
+    assert cast(Any, agent.client)._allowed_oauth_consent_origins == frozenset(allowed_origins)
+
+
 def test_raw_foundry_agent_chat_client_as_agent_uses_explicit_parameters() -> None:
     signature = inspect.signature(RawFoundryAgentChatClient.as_agent)
 

@@ -332,6 +332,7 @@ class RawFoundryAgentChatClient(
                 project_client=self.project_client,
                 agent_name=self.agent_name,
                 agent_version=self.agent_version,
+                allowed_oauth_consent_origins=tuple(self._allowed_oauth_consent_origins),
                 tools=function_tools,
                 context_providers=context_providers,
                 middleware=middleware,

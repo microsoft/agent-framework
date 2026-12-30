@@ -1289,6 +1289,9 @@ async def test_workflow_run_rejects_invalid_oauth_consent(request_info: bool) ->
     async def consent(message: Any, ctx: WorkflowContext[None, AgentResponseUpdate]) -> None:
         content = Content.from_oauth_consent_request(link)
         if request_info:
+            await ctx.request_info(
+                Content.from_oauth_consent_request("https://a.consent.azure-apihub.net/x"), str, request_id="valid"
+            )
             await ctx.request_info(content, str, request_id="consent")
         else:
             await ctx.yield_output(AgentResponseUpdate(contents=[content]))
@@ -1299,6 +1302,8 @@ async def test_workflow_run_rejects_invalid_oauth_consent(request_info: bool) ->
     assert isinstance(events[-1], RunErrorEvent)
     assert events[-1].code == "INVALID_OAUTH_CONSENT_LINK"
     assert not any(isinstance(event, RunFinishedEvent) for event in events)
+    assert not any(event.type == "TOOL_CALL_START" for event in events)
+    assert not any(event.type == "CUSTOM" and getattr(event, "name", None) == "request_info" for event in events)
     assert all(link not in event.model_dump_json() for event in events)
 
 

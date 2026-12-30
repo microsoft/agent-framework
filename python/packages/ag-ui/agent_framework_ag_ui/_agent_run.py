@@ -123,6 +123,7 @@ from ._run_common import (
     _resolve_ui_payload,  # type: ignore
     _track_tool_call_segment,  # type: ignore
     oauth_consent_error,
+    close_rejected_stream,
 )
 from ._session_ownership import (
     SCOPE_CONFLICT_CODE,
@@ -3938,6 +3939,7 @@ async def _run_agent_stream(
                     if tool_call_id := tool_call.get("id"):
                         yield ToolCallEndEvent(tool_call_id=tool_call_id)
                 yield consent_error
+                await close_rejected_stream(stream)
                 return
 
             # Feature #4: Detect tool-only messages (no text content)
