@@ -552,6 +552,7 @@ class _VectorModelRegistration:
     encoder: VectorModelEncoder
     decoder: VectorModelDecoder
     key_validator: Callable[[Any], Any] | None = None
+    stored_decoder: VectorModelDecoder | None = None
 
 
 _VECTOR_MODEL_REGISTRY: dict[type[Any], _VectorModelRegistration] = {}
@@ -576,7 +577,7 @@ def _default_vector_model_encoder(record_type: type[Any]) -> VectorModelEncoder:
 
 def _default_vector_model_decoder(
     record_type: type[Any], *, key_name: str | None = None
-) -> tuple[VectorModelDecoder, Callable[[Any], Any] | None]:
+) -> tuple[VectorModelDecoder, Callable[[Any], Any] | None, VectorModelDecoder | None]:
     if issubclass(record_type, BaseModel):
         model_fields = record_type.model_fields
         fields_with_alias_choices = {
@@ -593,15 +594,14 @@ def _default_vector_model_decoder(
             validate_by_name = record_type.model_config.get("populate_by_name")
         if validate_by_name is None:
             validate_by_name = not validate_by_alias
-        use_aliases = validate_by_alias or bool(record_type.model_config.get("populate_by_name"))
+        use_aliases = validate_by_alias
 
         key_field = model_fields[key_name] if key_name in fields_with_alias_choices else None
+        key_type = key_field.annotation if key_field is not None else None
+        while get_origin(key_type) is Annotated:
+            key_type = get_args(key_type)[0]
         try:
-            key_adapter = (
-                TypeAdapter(key_field.rebuild_annotation(), config=record_type.model_config)
-                if key_field is not None
-                else None
-            )
+            key_adapter = TypeAdapter(key_type, config=record_type.model_config) if key_type is not None else None
         except (PydanticSchemaGenerationError, PydanticUserError):
             # Keep models usable when the optional adapter cannot reproduce the field's
             # effective validation configuration.
@@ -654,6 +654,8 @@ def _default_vector_model_decoder(
         def validation_name(name: str) -> str:
             field = model_fields[name]
             validation_alias = field.validation_alias
+            if not validate_by_alias:
+                return name
             use_name = (
                 validate_by_name
                 and (
@@ -661,11 +663,7 @@ def _default_vector_model_decoder(
                     or not validate_by_alias
                     or isinstance(validation_alias, AliasChoices)
                 )
-            ) or (
-                validate_by_alias
-                and isinstance(validation_alias, AliasChoices)
-                and name in validation_alias.choices
-            )
+            ) or (validate_by_alias and isinstance(validation_alias, AliasChoices) and name in validation_alias.choices)
             if use_name and not alias_owners.get(name, set()).difference({name}):
                 return name
             if isinstance(validation_alias, str):
@@ -696,20 +694,23 @@ def _default_vector_model_decoder(
                     )
                 selected_owners[selected_name] = name
 
-        def decode_key_preserving_alias(value: Mapping[str, Any], decoded: Any) -> Any:
+        def decode_key_preserving_alias(
+            value: Mapping[str, Any], decoded: Any | None, *, stored_read: bool
+        ) -> Any | None:
             if key_field is None or key_name is None or key_name not in value:
                 return decoded
             selected_name = validation_name(key_name)
             choices = key_field.validation_alias.choices if isinstance(key_field.validation_alias, AliasChoices) else ()
-            if key_name in choices:
+            if not stored_read and key_name in choices:
                 return decoded
             stored_key = value[key_name]
-            current_key = getattr(decoded, key_name)
-            if current_key == stored_key:
-                return decoded
             expected_key = validate_key(stored_key)
-            if current_key == expected_key:
-                return decoded
+            if decoded is not None:
+                current_key = getattr(decoded, key_name)
+                if current_key == stored_key:
+                    return decoded
+                if current_key == expected_key:
+                    return decoded
             for alias in choices:
                 if not isinstance(alias, str) or alias == selected_name:
                     continue
@@ -736,12 +737,27 @@ def _default_vector_model_decoder(
         def decode_pydantic(value: Mapping[str, Any]) -> Any:
             validation_value = {validation_name(name): value[name] for name in model_fields if name in value}
             decoded = record_type.model_validate(validation_value)
-            return decode_key_preserving_alias(value, decoded)
+            return decode_key_preserving_alias(value, decoded, stored_read=False)
 
-        return decode_pydantic, validate_key if key_adapter is not None else None
+        def decode_stored_pydantic(value: Mapping[str, Any]) -> Any:
+            validation_value = {validation_name(name): value[name] for name in model_fields if name in value}
+            try:
+                decoded = record_type.model_validate(validation_value)
+            except ValidationError as original_error:
+                decoded = decode_key_preserving_alias(value, None, stored_read=True)
+                if decoded is None:
+                    raise original_error
+                return decoded
+            return decode_key_preserving_alias(value, decoded, stored_read=True)
+
+        return (
+            decode_pydantic,
+            validate_key if key_adapter is not None else None,
+            decode_stored_pydantic if key_field is not None else None,
+        )
     if is_dataclass(record_type) or issubclass(record_type, msgspec.Struct):
-        return lambda value: msgspec.convert(value, record_type), None
-    return lambda value: record_type(**value), None
+        return lambda value: msgspec.convert(value, record_type), None, None
+    return lambda value: record_type(**value), None, None
 
 
 @experimental(feature_id=ExperimentalFeature.VECTOR_STORES)
@@ -795,16 +811,20 @@ def register_vectorstoremodel(
         cast(VectorModelEncoder, encoder) if encoder is not None else _default_vector_model_encoder(record_type)
     )
     if decoder is None:
-        resolved_decoder, key_validator = _default_vector_model_decoder(record_type, key_name=definition.key_name)
+        resolved_decoder, key_validator, stored_decoder = _default_vector_model_decoder(
+            record_type, key_name=definition.key_name
+        )
     else:
         resolved_decoder = cast(VectorModelDecoder, decoder)
         key_validator = None
+        stored_decoder = None
     registration = _VectorModelRegistration(
         record_type=record_type,
         definition=definition,
         encoder=resolved_encoder,
         decoder=resolved_decoder,
         key_validator=key_validator,
+        stored_decoder=stored_decoder,
     )
     _VECTOR_MODEL_REGISTRY[record_type] = registration
 
@@ -1313,7 +1333,8 @@ class _VectorStoreRecordHandler(Generic[KeyT, ModelT]):
             return cast(ModelT, logical_record)
         if self._model_registration is None:
             raise RuntimeError(f"Vector model {self.record_type.__name__!r} is not registered.")
-        restored = self._model_registration.decoder(logical_record)
+        decoder = self._model_registration.stored_decoder or self._model_registration.decoder
+        restored = decoder(logical_record)
         key_validator = self._model_registration.key_validator
         key_name = self.definition.key_name
         if key_validator is not None and key_name in logical_record:
