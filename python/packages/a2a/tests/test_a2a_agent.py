@@ -1805,7 +1805,9 @@ async def test_terminal_status_keeps_output_identity_and_metadata_separate(
     response = AgentResponse.from_updates(updates)
 
     assert [message.message_id for message in response.messages] == ["output", "note"]
-    assert updates[0].additional_properties["a2a_metadata"]["source"] == ("artifact" if use_artifact else "history")
+    output_properties = updates[0].additional_properties
+    assert output_properties is not None
+    assert output_properties["a2a_metadata"]["source"] == ("artifact" if use_artifact else "history")
     assert response.additional_properties["a2a_metadata"]["source"] == "status"
 
 
