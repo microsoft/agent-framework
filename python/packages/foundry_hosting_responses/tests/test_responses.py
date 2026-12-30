@@ -13553,6 +13553,11 @@ class TestOAuthConsentLinkPolicy:
             "https://logic-apis-eastus.consent.azure-apihub.net:8443/login",
             "http://logic-apis-eastus.consent.azure-apihub.net/login",
             "javascript:alert(1)",
+            "https://.consent.azure-apihub.net/oauth",
+            "https://a..consent.azure-apihub.net/oauth",
+            "https://a_b.consent.azure-apihub.net/oauth",
+            "https://evil.example\\.consent.azure-apihub.net/oauth",
+            "https://a.consent.azure-apihub.net/oauth\\evil",
         ],
     )
     def test_omitted_allowlist_rejects_other_origins(self, consent_link: str) -> None:

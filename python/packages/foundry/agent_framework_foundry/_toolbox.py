@@ -31,7 +31,7 @@ from agent_framework import (
 )
 from agent_framework._feature_stage import ReleaseCandidateFeature, release_candidate
 from agent_framework._mcp import _MCP_IS_TOOL_KEY, _MCP_REMOTE_NAME_KEY  # pyright: ignore[reportPrivateUsage]
-from agent_framework._oauth_consent import normalize_allowed_oauth_consent_origins
+from agent_framework._oauth_consent import is_strict_https_url, normalize_allowed_oauth_consent_origins
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import (
     _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT,  # pyright: ignore[reportPrivateUsage]
@@ -102,18 +102,8 @@ def _validate_toolbox_endpoint(endpoint: str, *, allow_non_foundry_endpoint: boo
     """Keep the Toolbox bearer token and platform headers on Foundry hosts unless explicitly opted out."""
     if allow_non_foundry_endpoint:
         return
-    try:
-        parsed = urlsplit(endpoint)
-        host = (parsed.hostname or "").rstrip(".").lower()
-    except ValueError:
-        host, parsed = "", None
-    if (
-        parsed is None
-        or parsed.scheme.lower() != "https"
-        or parsed.username is not None
-        or parsed.password is not None
-        or not any(host.endswith(f".{suffix}") for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES)
-    ):
+    host = (urlsplit(endpoint).hostname or "").rstrip(".").lower() if is_strict_https_url(endpoint) else ""
+    if not any(host.endswith(f".{suffix}") for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES):
         raise ValueError(
             "The Foundry toolbox endpoint must be an HTTPS URL on a Foundry host "
             f"({', '.join(f'*.{suffix}' for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES)}) because it receives "

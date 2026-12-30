@@ -15,18 +15,27 @@ DEFAULT_OAUTH_CONSENT_ORIGINS: Final[tuple[str, ...]] = (
 """OAuth consent origins issued by the Foundry connector gateway."""
 
 _WILDCARD_ORIGIN_PREFIX = "https://*."
-_OAUTH_HOST_PATTERN = re.compile(r"^[A-Za-z0-9._~-]+$")
+_DNS_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
-def is_safe_oauth_consent_link(consent_link: object) -> TypeGuard[str]:
-    """Return whether a consent link is an absolute HTTPS URL safe to expose as an action."""
-    if not isinstance(consent_link, str) or not consent_link:
+def _is_dns_hostname(hostname: str) -> bool:
+    labels = hostname[:-1].split(".") if hostname.endswith(".") else hostname.split(".")
+    return all(_DNS_LABEL_PATTERN.fullmatch(label) for label in labels)
+
+
+def is_strict_https_url(url: object) -> TypeGuard[str]:
+    """Return whether a URL is absolute HTTPS with an unambiguous DNS or IPv6 host and no user information.
+
+    Rejects shapes that URL parsers resolve differently: backslashes, whitespace, control or non-ASCII
+    characters, percent-encoding in the authority, and empty or non-LDH hostname labels.
+    """
+    if not isinstance(url, str) or not url or not url.isascii() or "\\" in url:
         return False
-    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in consent_link):
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in url):
         return False
 
     try:
-        parsed = urlparse(consent_link)
+        parsed = urlparse(url)
         hostname = parsed.hostname
         _ = parsed.port
     except ValueError:
@@ -35,9 +44,9 @@ def is_safe_oauth_consent_link(consent_link: object) -> TypeGuard[str]:
     if parsed.scheme.lower() != "https" or not hostname or parsed.username is not None or parsed.password is not None:
         return False
 
-    if "%" in hostname:
-        return False
     authority = parsed.netloc
+    if "%" in authority:
+        return False
     if authority.startswith("["):
         closing_bracket = authority.find("]")
         if closing_bracket == -1:
@@ -53,7 +62,12 @@ def is_safe_oauth_consent_link(consent_link: object) -> TypeGuard[str]:
         return True
     if "[" in authority or "]" in authority or ":" in hostname:
         return False
-    return _OAUTH_HOST_PATTERN.fullmatch(hostname) is not None
+    return _is_dns_hostname(hostname)
+
+
+def is_safe_oauth_consent_link(consent_link: object) -> TypeGuard[str]:
+    """Return whether a consent link is an absolute HTTPS URL safe to expose as an action."""
+    return is_strict_https_url(consent_link)
 
 
 def normalize_oauth_consent_origin(value: str, *, require_origin_only: bool) -> str:

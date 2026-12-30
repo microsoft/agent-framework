@@ -724,6 +724,11 @@ def test_init_derives_name_and_defaults() -> None:
         "https://evilservices.ai.azure.com/toolboxes/sales/mcp",
         "https://user:secret@h.services.ai.azure.com/toolboxes/sales/mcp",
         "http://localhost:8080/toolboxes/sales/mcp",
+        "https://evil.example\\.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://evil.example%5c.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://evil.example%2f.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://h..services.ai.azure.com/toolboxes/sales/mcp",
     ],
 )
 @pytest.mark.parametrize("from_environment", [False, True])
@@ -739,6 +744,18 @@ def test_init_rejects_non_foundry_endpoint_unless_opted_out(
         FoundryToolbox(_FakeCredential(), url=url)  # type: ignore
 
     assert FoundryToolbox(_FakeCredential(), url=url, allow_non_foundry_endpoint=True).url == endpoint  # type: ignore
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://evil.example\xa0.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://h.services.ai.azure.com\t/toolboxes/sales/mcp",
+    ],
+)
+def test_init_rejects_endpoint_with_whitespace_in_url(endpoint: str) -> None:
+    with pytest.raises(ValueError, match="allow_non_foundry_endpoint"):
+        FoundryToolbox(_FakeCredential(), url=endpoint)  # type: ignore
 
 
 def test_init_accepts_cognitive_services_foundry_host() -> None:
