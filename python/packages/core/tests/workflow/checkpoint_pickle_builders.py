@@ -59,6 +59,18 @@ def build_on_global_class_pickle(module: str, name: str, attribute: str) -> byte
     return b"\x80\x04" + _stack_global(module, name) + _slot_state_build(attribute) + b"."
 
 
+def build_on_called_global_pickle(module: str, name: str, attribute: str) -> bytes:
+    """Hand-assemble a protocol-4 pickle equivalent to ``setattr(<global>(), attribute, 1)``."""
+    return b"\x80\x04" + _stack_global(module, name) + b")R" + _slot_state_build(attribute) + b"."
+
+
+def build_on_extension_pickle(code: int, attribute: str) -> bytes:
+    """Hand-assemble a protocol-4 pickle that resolves a global through a ``copyreg`` extension code
+    (``EXT4``) and applies ``BUILD`` to it.
+    """
+    return b"\x80\x04\x84" + code.to_bytes(4, "little") + _slot_state_build(attribute) + b"."
+
+
 def build_on_enum_member_pickle(module: str, enum_name: str, member: str, attribute: str) -> bytes:
     """Hand-assemble a protocol-4 pickle that resolves a shared enum member with
     ``getattr(EnumClass, member)`` and then applies ``BUILD`` to that singleton.

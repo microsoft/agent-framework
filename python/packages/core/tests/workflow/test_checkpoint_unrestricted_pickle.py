@@ -13,6 +13,7 @@ unpickler by default:
 
 import asyncio
 import base64
+import copyreg
 import enum
 import functools
 import importlib
@@ -39,7 +40,9 @@ from agent_framework._workflows._checkpoint_encoding import (
     encode_checkpoint_value,
 )
 from tests.workflow.checkpoint_pickle_builders import (
+    build_on_called_global_pickle,
     build_on_enum_member_pickle,
+    build_on_extension_pickle,
     build_on_global_class_pickle,
     dynamic_dict_subclass_pickle,
     metaclass_via_builtin_type_pickle,
@@ -814,6 +817,66 @@ def test_restricted_decode_blocks_build_on_shared_enum_member():
         decode_checkpoint_value(checkpoint_value, allowed_types=frozenset({enum_type_key}))
 
     assert not hasattr(_PopulatedColor.RED, "_checkpoint_build_probe")
+
+
+def test_restricted_decode_blocks_build_on_resolved_non_class_global():
+    """Resolved globals that are not classes, such as allowlisted reconstruction helpers, are shared too."""
+    payload = build_on_global_class_pickle("copyreg", "_reconstructor", "_checkpoint_build_probe")
+
+    with pytest.raises(WorkflowCheckpointException, match="deserialization blocked"):
+        decode_checkpoint_value(
+            {_PICKLE_MARKER: base64.b64encode(payload).decode("ascii"), _TYPE_MARKER: "builtins:object"},
+            allowed_types=frozenset(),
+        )
+
+    assert not hasattr(copyreg._reconstructor, "_checkpoint_build_probe")  # pyright: ignore[reportPrivateUsage]
+
+
+def test_restricted_decode_blocks_skip_parsing_singleton_factory():
+    """Calling the sentinel factory returns the shared ``SKIP_PARSING`` object rather than a new instance."""
+    from agent_framework._tools import SKIP_PARSING
+
+    payload = build_on_called_global_pickle("agent_framework._tools", "_SkipParsingSentinel", "_checkpoint_build_probe")
+
+    with pytest.raises(WorkflowCheckpointException, match="deserialization blocked"):
+        decode_checkpoint_value(
+            {_PICKLE_MARKER: base64.b64encode(payload).decode("ascii"), _TYPE_MARKER: "builtins:object"},
+            allowed_types=frozenset(),
+        )
+
+    assert not hasattr(SKIP_PARSING, "_checkpoint_build_probe")
+
+
+_TEST_EXTENSION_CODE = 0x7FFF_FF01
+
+
+@pytest.mark.parametrize("warm_cache", [False, True])
+@pytest.mark.parametrize(
+    ("module", "name", "match"),
+    [("copyreg", "_reconstructor", "shared class or global"), ("os", "getcwd", "os:getcwd")],
+)
+def test_restricted_decode_resolves_extension_codes_through_allowlist(
+    warm_cache: bool, module: str, name: str, match: str
+):
+    """Extension codes must go through this decoder's allowlist and global tracking even when another
+    unpickler already cached the resolved object process-wide.
+    """
+    copyreg.add_extension(module, name, _TEST_EXTENSION_CODE)
+    try:
+        resolved = getattr(importlib.import_module(module), name)
+        if warm_cache:
+            copyreg._extension_cache[_TEST_EXTENSION_CODE] = resolved  # pyright: ignore[reportPrivateUsage]
+        payload = build_on_extension_pickle(_TEST_EXTENSION_CODE, "_checkpoint_build_probe")
+
+        with pytest.raises(WorkflowCheckpointException, match=match):
+            decode_checkpoint_value(
+                {_PICKLE_MARKER: base64.b64encode(payload).decode("ascii"), _TYPE_MARKER: "builtins:object"},
+                allowed_types=frozenset(),
+            )
+
+        assert not hasattr(resolved, "_checkpoint_build_probe")
+    finally:
+        copyreg.remove_extension(module, name, _TEST_EXTENSION_CODE)
 
 
 @pytest.mark.parametrize("protocol", [2, 3])

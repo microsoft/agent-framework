@@ -49,6 +49,7 @@ application secrets or database credentials.
 from __future__ import annotations
 
 import base64
+import copyreg
 import io
 import logging
 import pickle  # nosec  # ruff:ignore[suspicious-pickle-import]
@@ -127,6 +128,8 @@ _BLOCKED_FRAMEWORK_GLOBAL_KEYS: frozenset[str] = frozenset({
     "agent_framework._workflows._checkpoint_encoding:encode_checkpoint_value",
     "agent_framework._workflows._checkpoint_encoding:ZoneInfo",
     "agent_framework._workflows._checkpoint_encoding:_ZONEINFO_TYPE",
+    # Calling this factory returns the shared SKIP_PARSING singleton rather than a new instance.
+    "agent_framework._tools:_SkipParsingSentinel",
 })
 
 # Built-in globals considered safe for checkpoint deserialization.
@@ -308,6 +311,15 @@ class _RestrictedUnpickler(pickle._Unpickler):  # pyright: ignore[reportPrivateU
     def _track_resolved_global(self, resolved: Any) -> Any:
         self._resolved_global_ids.add(id(resolved))
         return resolved
+
+    def get_extension(self, code: int) -> None:
+        # The base implementation reuses copyreg's process-wide extension cache, which would skip find_class
+        # (and so the allowlist and global tracking) once any decoder had resolved the same code.
+        inverted_registry: dict[int, tuple[str, str]] = cast(Any, copyreg)._inverted_registry
+        key = inverted_registry.get(code)
+        if not key:
+            raise pickle.UnpicklingError(f"Checkpoint deserialization blocked for unregistered extension code {code}.")
+        cast(Any, self).append(self.find_class(*key))
 
     def _is_allowed_type(self, resolved: type) -> bool:
         if _is_metaclass(resolved) or _is_unpopulated_enum(resolved):
