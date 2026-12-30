@@ -2134,15 +2134,30 @@ async def test_session_occurrence_assignment_preserves_a_provider_call_result_pa
     result = Content.from_function_result(call_id="item-call", result="Ready", id="adapter-item")
     script_turns(chat_client_base, [call("item-call", "lookup", occurrence_id="adapter-item"), result], stream=stream)
 
-    response = await run_agent(agent, "Show me the status", session, stream=stream)
+    if stream:
+        response_stream = agent.run("Show me the status", session=session, stream=True)
+        live_pairs = [
+            (content.type, content.id, content.call_id)
+            async for update in response_stream
+            for content in update.contents
+            if content.type in ("function_call", "function_result")
+        ]
+        response = await response_stream.get_final_response()
+    else:
+        response = await agent.run("Show me the status", session=session)
     contents = [content for message in response.messages for content in message.contents]
-    (paired_call,) = [content for content in contents if content.type == "function_call"]
-    (paired_result,) = [content for content in contents if content.type == "function_result"]
+    (paired_call,) = (content for content in contents if content.type == "function_call")
+    (paired_result,) = (content for content in contents if content.type == "function_result")
 
     assert paired_call.id is not None
     assert paired_call.id != "adapter-item"
     assert paired_result.id == paired_call.id
     assert paired_result.call_id == paired_call.call_id == "item-call"
+    if stream:
+        assert live_pairs == [
+            ("function_call", paired_call.id, "item-call"),
+            ("function_result", paired_call.id, "item-call"),
+        ]
     saved = session.state[history.source_id]["messages"]
     assert [content.id for message in saved for content in message.contents if content.call_id == "item-call"] == [
         paired_call.id,
@@ -2172,9 +2187,9 @@ async def test_streamed_hosted_call_keeps_its_identity_when_a_delta_omits_owners
     ]
 
     response = await run_agent(agent, "Show me the table", agent.create_session(), stream=True)
-    (function_call,) = [
+    (function_call,) = (
         content for message in response.messages for content in message.contents if content.type == "function_call"
-    ]
+    )
     assert function_call.hosted
     assert function_call.id == "hosted-id"
     assert function_call.parse_arguments() == {"item": "table"}

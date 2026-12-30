@@ -523,7 +523,11 @@ class AgentExecutor(Executor):
         if request_id is None or request_id not in self._pending_agent_requests:
             raise AgentInvalidResponseException("Response must match a pending user input request ID.")
         if response.approved is True and isinstance(response, _WorkflowApprovalResponse):
-            self._apply_approval_arguments(request_id, original_request, response)
+            from ._agent import WorkflowAgent
+
+            # WorkflowAgent forwards the response to the executor that owns the pending approval.
+            if not isinstance(self._agent, WorkflowAgent):
+                self._apply_approval_arguments(request_id, original_request, response)
         self._pending_agent_requests.pop(request_id)
         self._queue_pending_response(request_id, response)
 

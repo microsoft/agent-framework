@@ -7918,8 +7918,6 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             async with _ProviderStreamScope(inner_stream, owner):
                 async for update in _iterate_provider_stream(inner_stream, on_invalidated, on_failure):
                     for content in update.contents:
-                        if content.type != "function_call":
-                            continue
                         if identities is not None and content.type in ("function_call", "function_result"):
                             identities.assign(content)
                         if not _is_actionable_function_call(content) or (

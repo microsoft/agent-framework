@@ -11549,6 +11549,7 @@ class TestFunctionApprovalRoundTrip:
         from agent_framework._tools import (
             _load_collected_approval_response_ids,
             _load_pending_approval_ids,
+            _load_pending_approval_requests,
             _load_queued_approval_ids,
         )
 
@@ -11562,8 +11563,16 @@ class TestFunctionApprovalRoundTrip:
         assert json.loads(first_approval["arguments"])["path"] == "/safe"
         session = await store.get(first["id"])
         assert session is not None
-        assert _load_pending_approval_ids(session) == {"native-call", "native-call-1"}
-        assert _load_queued_approval_ids(session) == {"native-call-1"}
+        pending = _load_pending_approval_requests(session)
+        assert len(pending) == 2
+        pending_ids = {
+            request.function_call.call_id: request_id
+            for request_id, request in pending.items()
+            if request.function_call is not None
+        }
+        assert set(pending_ids) == {"provider-call", "provider-call-1"}
+        first_id, second_id = pending_ids["provider-call"], pending_ids["provider-call-1"]
+        assert _load_queued_approval_ids(session) == {second_id}
 
         second_response = await _post_json(
             server,
@@ -11584,9 +11593,9 @@ class TestFunctionApprovalRoundTrip:
         assert json.loads(second_approval["arguments"])["path"] == "/other"
         session = await store.get(second["id"])
         assert session is not None
-        assert _load_pending_approval_ids(session) == {"native-call", "native-call-1"}
+        assert _load_pending_approval_ids(session) == {first_id, second_id}
         assert _load_queued_approval_ids(session) == set()
-        assert _load_collected_approval_response_ids(session) == {"native-call"}
+        assert _load_collected_approval_response_ids(session) == {first_id}
 
         final_response = await _post_json(
             server,
@@ -11611,8 +11620,8 @@ class TestFunctionApprovalRoundTrip:
             if content.type == "function_approval_response"
         ]
         assert [(decision.id, decision.approved) for decision in decisions] == [
-            ("native-call", False),
-            ("native-call-1", True),
+            (first_id, False),
+            (second_id, True),
         ]
         assert len(calls) == 2
 
@@ -12001,7 +12010,9 @@ class TestFunctionApprovalRoundTrip:
         wire_id = next(item["id"] for item in first_body["output"] if item["type"] == "mcp_approval_request")
         session = await store.get(first_body["id"])
         assert session is not None
-        assert set(_load_pending_approval_requests(session)) == {"native-call"}
+        ((request_id, request),) = _load_pending_approval_requests(session).items()
+        assert request.function_call is not None
+        assert (request.function_call.id, request.function_call.call_id) == (request_id, "provider-call")
         assert executions == []
         await store.set(first_body["id"], AgentSession.from_dict(json.loads(json.dumps(session.to_dict()))))
 
@@ -12079,7 +12090,10 @@ class TestFunctionApprovalRoundTrip:
         assert [item["type"] for item in first_body["output"]] == ["function_call", "mcp_approval_request"]
         wire_id = next(item["id"] for item in first_body["output"] if item["type"] == "mcp_approval_request")
         session = await store.get(first_body["id"])
-        assert session is not None and set(_load_pending_approval_requests(session)) == {"native-call"}
+        assert session is not None
+        ((request_id, request),) = _load_pending_approval_requests(session).items()
+        assert request.function_call is not None
+        assert (request.function_call.id, request.function_call.call_id) == (request_id, "provider-call")
         assert executions == []
         await store.set(first_body["id"], AgentSession.from_dict(json.loads(json.dumps(session.to_dict()))))
 
@@ -12314,10 +12328,14 @@ class TestFunctionApprovalRoundTrip:
         session = await store.get(first["id"])
         assert session is not None
         pending = _load_pending_approval_requests(session)
+        by_call_id = {
+            request.function_call.call_id: request for request in pending.values() if request.function_call is not None
+        }
+        assert set(by_call_id) == {"provider-call", "provider-call-1"}
         _, _, waiting = _stage_approval_batch_responses(
-            session, [pending["native-call"].to_function_approval_response(approved=True)]
+            session, [by_call_id["provider-call"].to_function_approval_response(approved=True)]
         )
-        assert waiting is not None and [request.id for request in waiting] == ["native-call-1"]
+        assert waiting is not None and [request.id for request in waiting] == [by_call_id["provider-call-1"].id]
         await store.set(first["id"], session)
 
         response = await _post_json(

@@ -1054,8 +1054,11 @@ async def test_endpoint_workflow_as_agent_rejection_retries_after_transient_fail
     )
 
 
-async def test_workflow_endpoint_applies_canonical_approval_edited_args(streaming_chat_client_stub: Any) -> None:
-    """A checkpoint-restored agent executor invokes the tool with the final edited arguments."""
+@pytest.mark.parametrize("wrapped", [False, True], ids=["checkpoint", "workflow-agent"])
+async def test_workflow_endpoint_applies_canonical_approval_edited_args(
+    streaming_chat_client_stub: Any, wrapped: bool
+) -> None:
+    """A restored AgentExecutor or an agent inside a live workflow wrapper uses the edited arguments."""
     storage = InMemoryCheckpointStorage()
     received: list[tuple[str, float]] = []
     paused = False
@@ -1094,11 +1097,14 @@ async def test_workflow_endpoint_applies_canonical_approval_edited_args(streamin
             ],
         )
         workflow = WorkflowBuilder(name="refund-workflow", start_executor=agent).build()
+        if wrapped:
+            workflow = WorkflowBuilder(name="outer-workflow", start_executor=workflow.as_agent()).build()
         app = FastAPI()
         add_agent_framework_fastapi_endpoint(app, workflow, path="/workflow-approval", checkpoint_storage=storage)
         return app
 
-    pause_response = TestClient(build_endpoint()).post(
+    pause_client = TestClient(build_endpoint())
+    pause_response = pause_client.post(
         "/workflow-approval",
         json={
             "threadId": "thread-approval",
@@ -1106,17 +1112,20 @@ async def test_workflow_endpoint_applies_canonical_approval_edited_args(streamin
         },
     )
     assert pause_response.status_code == 200
-    (finished,) = [event for event in _decode_sse_events(pause_response) if event["type"] == "RUN_FINISHED"]
+    (finished,) = (event for event in _decode_sse_events(pause_response) if event["type"] == "RUN_FINISHED")
     (interrupt,) = _run_finished_interrupts(finished)
-    checkpoint_id = interrupt["metadata"]["agent_framework"]["checkpoint_id"]
+    checkpoint_id = interrupt["metadata"]["agent_framework"].get("checkpoint_id")
     assert received == []
 
-    resume_response = TestClient(build_endpoint()).post(
+    resume_client = pause_client if wrapped else TestClient(build_endpoint())
+    if not wrapped:
+        assert checkpoint_id is not None
+    resume_response = resume_client.post(
         "/workflow-approval",
         json={
             "threadId": "thread-approval",
             "messages": [],
-            "forwardedProps": {"checkpointId": checkpoint_id},
+            "forwardedProps": {} if wrapped else {"checkpointId": checkpoint_id},
             "resume": [
                 {
                     "interruptId": interrupt["id"],
@@ -1135,6 +1144,8 @@ async def test_workflow_endpoint_applies_canonical_approval_edited_args(streamin
     assert not [event for event in events if event.get("type") == "RUN_ERROR"]
     assert received == [("54321", 49.5)]
 
+    if wrapped:
+        return
     checkpoints = await storage.list_checkpoints(workflow_name="refund-workflow")
     (response_entry,) = (checkpoint for checkpoint in checkpoints if checkpoint.previous_checkpoint_id == checkpoint_id)
     replay_response = TestClient(build_endpoint()).post(
@@ -7793,7 +7804,7 @@ async def test_endpoint_approval_snapshot_keeps_every_result_for_reused_call_id(
         ]
 
     pause_events = post("run-pause", text="Run all three tools")
-    (finished,) = [event for event in pause_events if event["type"] == "RUN_FINISHED"]
+    (finished,) = (event for event in pause_events if event["type"] == "RUN_FINISHED")
     (interrupt,) = _run_finished_interrupts(finished)
     state["phase"] = "resume"
     resume_events = post("run-resume", interrupt_id=interrupt["id"])
