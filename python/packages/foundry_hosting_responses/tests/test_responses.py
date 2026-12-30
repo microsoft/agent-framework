@@ -94,6 +94,7 @@ from agent_framework_foundry_hosting._shared import (
 from azure.ai.agentserver.core import FoundryAgentRequestContext, get_request_context
 from azure.ai.agentserver.responses import (
     FileResponseStore,
+    FoundryResourceNotFoundError,
     InMemoryResponseProvider,
     ResponseContext,
     ResponseExitForRecovery,
@@ -2501,6 +2502,34 @@ class TestAgentSessionPersistence:
         assert third.json()["status"] == "completed", third.json()
         prior = ["first", "recorded", "second", "recorded"]
         assert [message.text for message in client.calls[-1]] == [*prior[-limit:], "third"]
+
+    @pytest.mark.parametrize("lookup_error", [KeyError, FoundryResourceNotFoundError])
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_continuation_fails_when_prior_output_cannot_be_verified(
+        self, lookup_error: type[Exception], stream: bool
+    ) -> None:
+        client = _RecordingHistoryClient()
+        response_store = InMemoryResponseProvider()
+        server = _make_server(Agent(client=client), response_store=response_store)
+        first = await _post(server, input_text="first")
+        assert first.json()["status"] == "completed"
+        previous_id = first.json()["id"]
+
+        with patch.object(response_store, "get_response", side_effect=lookup_error(previous_id)) as lookup:
+            continued = await _post(server, input_text="second", previous_response_id=previous_id, stream=stream)
+
+        lookup.assert_awaited_once()
+        assert lookup.await_args.args == (previous_id,)
+        assert continued.status_code == 200
+        if stream:
+            terminal = _parse_sse_events(continued.text)[-1]
+            assert terminal["event"] == "response.failed"
+            body = terminal["data"]["response"]
+        else:
+            body = continued.json()
+        assert body["status"] == "failed"
+        assert body["error"]["message"] == "Cannot verify stored Responses output. Start a new conversation."
+        assert len(client.calls) == 1
 
     async def test_agent_server_history_disables_service_storage(self) -> None:
         client = _ServiceStorageRecordingClient()
