@@ -482,6 +482,10 @@ class WorkflowAgent(BaseAgent):
         session_messages: list[Message] = session_context.get_messages(include_input=True)
         all_updates: list[AgentResponseUpdate] = []
         role_gate = _StreamingRoleGate()
+        current_message: tuple[str | None, str] | None = None
+        author: str | None = None
+        agent_id: str | None = None
+        source_response_id: str | None = None
         async for event in self._run_core(
             session_messages,
             checkpoint_id,
@@ -493,6 +497,23 @@ class WorkflowAgent(BaseAgent):
         ):
             updates = self._convert_workflow_event_to_agent_response_updates(response_id, event, role_gate)
             for update in updates:
+                if isinstance(event.data, AgentResponseUpdate) and update.message_id:
+                    message = (event.executor_id, update.message_id)
+                    if (
+                        message != current_message
+                        or (agent_id and update.agent_id and agent_id != update.agent_id)
+                        or (source_response_id and update.response_id and source_response_id != update.response_id)
+                    ):
+                        author = agent_id = source_response_id = None
+                    if author and not event.data.author_name:
+                        update.author_name = author
+                    current_message = message
+                    author = update.author_name
+                    agent_id = update.agent_id or agent_id
+                    source_response_id = update.response_id or source_response_id
+                elif update.message_id or update.author_name:
+                    # A usage-only update leaves the current message in progress.
+                    current_message = None
                 all_updates.append(update)
                 yield update
 
@@ -756,6 +777,7 @@ class WorkflowAgent(BaseAgent):
                     agent_id=data.agent_id,
                     response_id=data.response_id,
                     message_id=data.message_id,
+                    merge_mode=data.merge_mode,
                     created_at=data.created_at,
                     # The attribute is typed wider than the constructor accepts (custom
                     # connectors may set any string); forward the value unchanged.
