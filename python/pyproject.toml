@@ -48,10 +48,10 @@ tool-runtime = [
     "rich>=13.7.1,<16.0.0",
 ]
 tool-hooks = [
-    "prek==0.6.1",
+    "prek==0.6.2",
 ]
 tool-markdown = [
-    "pygments==2.21.0",
+    "pygments==2.21.1",
 ]
 
 [tool.uv]
