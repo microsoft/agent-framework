@@ -181,8 +181,8 @@ agent = Agent(
 
 ### File mounts and network access
 
-Mount host directories into the sandbox and allow outbound HTTP to specific
-domains:
+Mount host directories into the sandbox and allow outbound requests to specific
+hosts or HTTP(S) URLs:
 
 ```python
 from agent_framework_hyperlight import HyperlightCodeActProvider, FileMount
@@ -195,11 +195,19 @@ codeact = HyperlightCodeActProvider(
         FileMount("./config", "/input/config"),  # named tuple
     ],
     allowed_domains=[
-        "api.github.com",                             # all methods
-        ("internal.api.example.com", "GET"),           # GET only
+        "api.github.com",                                # HTTPS, all allowed methods
+        ("https://api.example.com/v1/Reports", "GET"),    # HTTPS, path prefix, GET only
     ],
 )
 ```
+
+Bare hosts use HTTPS. Set an explicit `http://` URL for an endpoint that requires
+plaintext HTTP. Rules match the scheme, host, port, and case-sensitive path prefix
+at a path segment boundary. Targets cannot include credentials, queries, fragments,
+or dot segments.
+`get_allowed_domains()` returns normalized URLs; add and remove rules by the
+same target. Reapply the original configuration when upgrading instead of using
+previously exported host-only targets.
 
 ### Sandbox tool parameter descriptions
 
@@ -241,10 +249,10 @@ execution, or runtime caching.
 
 ### Output attachment limits
 
-Files written under `/output` are returned as inline data attachments. Hyperlight
-limits each invocation to 20 files, 5 MiB per file, and 20 MiB of cumulative raw
-file data by default. Oversized output is returned as a structured execution error
-without partial data attachments.
+Single-link regular files written under `/output` are returned as inline data
+attachments. Hyperlight limits each invocation to 20 files, 5 MiB per file, and
+20 MiB of cumulative raw file data by default. Oversized output is returned as a
+structured execution error without partial data attachments.
 Output discovery also has finite internal entry and nesting-depth safeguards;
 directory-heavy output that exceeds them is rejected as an execution error.
 

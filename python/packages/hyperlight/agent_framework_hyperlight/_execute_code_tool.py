@@ -17,10 +17,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from ipaddress import IPv6Address
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any, Protocol, TypeGuard, TypeVar, cast
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from agent_framework import Content, FunctionTool
 from agent_framework._tools import (
@@ -670,12 +671,35 @@ def _normalize_domain(target: str) -> str:
     candidate = target.strip()
     if not candidate:
         raise ValueError("Allowed domain entries must not be empty.")
+    if any(char in candidate for char in "\\?#") or any(
+        char.isspace() or ord(char) < 32 or ord(char) == 127 for char in candidate
+    ):
+        raise ValueError("Allowed domain entries must not contain whitespace, backslashes, queries, or fragments.")
 
-    parsed = urlparse(candidate if "://" in candidate else f"//{candidate}")
-    normalized = (parsed.netloc or parsed.path).strip().rstrip("/")
-    if not normalized:
-        raise ValueError(f"Could not normalize allowed domain entry: {target!r}.")
-    return normalized.lower()
+    try:
+        parsed = urlsplit(candidate if "://" in candidate else f"https://{candidate}")
+        port = parsed.port
+        authority = parsed.netloc.lower()
+        host = authority if port is None else authority.rsplit(":", 1)[0]
+        if host.startswith("["):
+            if not host.endswith("]") or "%" in host:
+                raise ValueError("Invalid bracketed IPv6 host.")
+            host = f"[{IPv6Address(host[1:-1]).compressed}]"
+    except ValueError as exc:
+        raise ValueError("Allowed domain entries must have a valid host and port.") from exc
+
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Allowed domain entries must be HTTP(S) URLs or hosts.")
+    if "@" in parsed.netloc:
+        raise ValueError("Allowed domain entries must not contain credentials.")
+    if parsed.netloc.endswith(":"):
+        raise ValueError("Allowed domain entries must have a valid port.")
+    if any(unquote(part) in {".", ".."} for part in parsed.path.split("/")):
+        raise ValueError("Allowed domain paths must not contain dot segments.")
+
+    default_port = 443 if parsed.scheme == "https" else 80
+    authority = host if port in {None, default_port} else f"{host}:{port}"
+    return urlunsplit((parsed.scheme, authority, parsed.path.rstrip("/"), "", ""))
 
 
 def _normalize_http_method(method: str) -> str:
@@ -729,23 +753,6 @@ def _normalize_allowed_domain_input(allowed_domain: AllowedDomainInput) -> Allow
     return AllowedDomain(
         target=_normalize_domain(target),
         methods=_normalize_http_methods(methods),
-    )
-
-
-def _allowed_domain_registration_targets(*, target: str, expand_missing_scheme: bool) -> tuple[str, ...]:
-    if not expand_missing_scheme or "://" in target:
-        return (target,)
-    return (f"http://{target}", f"https://{target}")
-
-
-def _should_retry_allowed_domain_registration(
-    *,
-    error: RuntimeError,
-    allowed_domains: Sequence[AllowedDomain],
-) -> bool:
-    message = str(error).lower()
-    return "invalid url for network permission" in message and any(
-        "://" not in domain.target for domain in allowed_domains
     )
 
 
@@ -944,10 +951,14 @@ def _supports_secure_output_dir_fd() -> bool:
     )
 
 
+def _is_single_link_regular_file(file_stat: os.stat_result) -> bool:
+    return stat.S_ISREG(file_stat.st_mode) and file_stat.st_nlink == 1
+
+
 def _open_direct_output_file(*, root: Path, file_name: str) -> tuple[int, os.stat_result]:
     file_path = root / file_name
     pre_stat = file_path.lstat()
-    if _is_link_or_reparse_point(file_path, pre_stat) or not stat.S_ISREG(pre_stat.st_mode):
+    if _is_link_or_reparse_point(file_path, pre_stat) or not _is_single_link_regular_file(pre_stat):
         raise OSError(f"refusing to read linked, reparse-point, or non-regular output file: {file_path}")
 
     fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -956,8 +967,8 @@ def _open_direct_output_file(*, root: Path, file_name: str) -> tuple[int, os.sta
         opened_stat = os.fstat(fd)
         if (opened_stat.st_dev, opened_stat.st_ino) != (pre_stat.st_dev, pre_stat.st_ino):
             raise OSError(f"output file changed between validation and read: {file_path}")
-        if not stat.S_ISREG(opened_stat.st_mode):
-            raise OSError(f"refusing to read non-regular output file: {file_path}")
+        if not _is_single_link_regular_file(opened_stat):
+            raise OSError(f"refusing to read output that is not a single-link regular file: {file_path}")
         keep_fd = True
         return fd, opened_stat
     finally:
@@ -994,15 +1005,15 @@ def _open_output_file_with_dir_fd(*, root: Path, path_parts: tuple[str, ...]) ->
 
         file_name = path_parts[-1]
         pre_stat = os.stat(file_name, dir_fd=parent_fd, follow_symlinks=False)
-        if stat.S_ISLNK(pre_stat.st_mode) or not stat.S_ISREG(pre_stat.st_mode):
+        if not _is_single_link_regular_file(pre_stat):
             raise OSError(f"refusing to read linked or non-regular output file: {file_name}")
 
         file_fd = os.open(file_name, file_flags, dir_fd=parent_fd)
         opened_stat = os.fstat(file_fd)
         if (opened_stat.st_dev, opened_stat.st_ino) != (pre_stat.st_dev, pre_stat.st_ino):
             raise OSError(f"output file changed while opening: {file_name}")
-        if not stat.S_ISREG(opened_stat.st_mode):
-            raise OSError(f"refusing to read non-regular output file: {file_name}")
+        if not _is_single_link_regular_file(opened_stat):
+            raise OSError(f"refusing to read output that is not a single-link regular file: {file_name}")
 
         keep_file_fd = True
         return file_fd, opened_stat
@@ -1106,7 +1117,7 @@ def _is_safe_output_file(*, root: Path, host_path: Path) -> bool:
     ``Path.is_file`` follows symlinks, so this validator instead walks each path
     component from ``root`` to ``host_path`` with ``lstat`` and rejects the path
     if any component is a symlink, requiring the final entry to be a regular
-    file. ``..``/``.`` components are rejected up front because
+    file with exactly one link. ``..``/``.`` components are rejected up front because
     ``Path.relative_to`` is purely lexical and would otherwise allow a listing
     such as ``root / ".." / "secret.txt"`` to escape ``root`` without any
     symlink. This mirrors the symlink-hardening already applied to the input
@@ -1141,7 +1152,7 @@ def _is_safe_output_file(*, root: Path, host_path: Path) -> bool:
         return False
     if _is_link_or_reparse_point(current, final_stat):
         return False
-    return stat.S_ISREG(final_stat.st_mode)
+    return _is_single_link_regular_file(final_stat)
 
 
 def _output_traversal_entry_limit(max_output_files: int) -> int:
@@ -1194,7 +1205,7 @@ def _iter_bounded_output_files(
 
             if _is_link_or_reparse_point(child, child_stat):
                 continue
-            if stat.S_ISREG(child_stat.st_mode):
+            if _is_single_link_regular_file(child_stat):
                 yield child
                 continue
             if not stat.S_ISDIR(child_stat.st_mode):
@@ -1621,38 +1632,22 @@ class _SandboxRegistry(SandboxRuntime):
                     "Install a compatible backend package, such as `hyperlight-sandbox-backend-wasm`."
                 ) from exc
 
-        def _configure_sandbox(*, sandbox: Any, expand_missing_scheme: bool) -> None:
+        def _build_sandbox() -> tuple[Any, Any]:
+            control.start()
+            sandbox = _create_sandbox()
+
             for tool_obj in config.tools:
                 sandbox.register_tool(
                     tool_obj.name,
                     _make_sandbox_callback(tool_obj, include_detailed_errors=config.include_detailed_errors),
                 )
-
             for allowed_domain in config.allowed_domains:
-                for target in _allowed_domain_registration_targets(
-                    target=allowed_domain.target,
-                    expand_missing_scheme=expand_missing_scheme,
-                ):
-                    sandbox.allow_domain(
-                        target,
-                        methods=list(allowed_domain.methods) if allowed_domain.methods is not None else None,
-                    )
+                sandbox.allow_domain(
+                    allowed_domain.target,
+                    methods=list(allowed_domain.methods) if allowed_domain.methods is not None else None,
+                )
 
-        def _build_sandbox() -> tuple[Any, Any]:
-            control.start()
-            sandbox = _create_sandbox()
-            _configure_sandbox(sandbox=sandbox, expand_missing_scheme=False)
-
-            try:
-                control.run(sandbox, "None")
-            except RuntimeError as exc:
-                if not _should_retry_allowed_domain_registration(error=exc, allowed_domains=config.allowed_domains):
-                    raise
-
-                sandbox = _create_sandbox()
-                _configure_sandbox(sandbox=sandbox, expand_missing_scheme=True)
-                control.run(sandbox, "None")
-
+            control.run(sandbox, "None")
             snapshot = sandbox.snapshot()
             # Initialization and execution are separate worker submissions; do not
             # charge the invocation for queue time between them.
@@ -1721,6 +1716,8 @@ class HyperlightExecuteCodeTool(FunctionTool):
             or ``"json"``, globally or mapped by exact, case-sensitive tool name. Missing names use
             compact format. Schemas that cannot be represented faithfully in compact form use JSON Schema.
             Mappings are copied, including entries for tools registered later.
+        allowed_domains: Outbound hosts or HTTP(S) URLs with optional method restrictions. Bare hosts use HTTPS.
+            Explicit URLs can restrict requests by scheme, port, and case-sensitive path prefix.
         include_detailed_errors: Expose host exception and execution diagnostics only for a trusted
             channel. Defaults to ``False`` and is independent of outer-client error/logging settings.
         execution_timeout_seconds: Positive finite guest execution budget, in seconds. Defaults to 30.
@@ -1897,7 +1894,7 @@ class HyperlightExecuteCodeTool(FunctionTool):
             self._file_mounts.clear()
 
     def add_allowed_domains(self, domains: AllowedDomainInput | Sequence[AllowedDomainInput]) -> None:
-        """Add one or more outbound allow-list entries."""
+        """Add or replace outbound allow-list entries by normalized URL."""
         if isinstance(domains, (str, AllowedDomain)) or _is_allowed_domain_pair(domains):
             normalized_domains = [_normalize_allowed_domain_input(domains)]
         else:
@@ -1915,7 +1912,7 @@ class HyperlightExecuteCodeTool(FunctionTool):
             return sorted(self._allowed_domains.values(), key=lambda value: value.target)
 
     def remove_allowed_domain(self, domain: str) -> None:
-        """Remove one outbound allow-list entry."""
+        """Remove one outbound allow-list entry by normalized URL."""
         normalized_domain = _normalize_domain(domain)
         with self._state_lock:
             if normalized_domain not in self._allowed_domains:

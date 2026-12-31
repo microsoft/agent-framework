@@ -19,7 +19,10 @@ FileMountInput: TypeAlias = str | tuple[FileMountHostPath, str] | FileMount
 
 
 class AllowedDomain(NamedTuple):
-    """Allow outbound requests to one target, optionally restricted to specific HTTP methods."""
+    """Allow requests to a host or HTTP(S) URL, optionally restricted by HTTP method.
+
+    Bare hosts use HTTPS. A URL may include a port and a case-sensitive path prefix.
+    """
 
     target: str
     methods: tuple[str, ...] | None = None
