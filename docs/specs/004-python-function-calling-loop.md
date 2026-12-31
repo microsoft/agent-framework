@@ -269,9 +269,11 @@ the tool-call group, and provider adapters serialize or reconstruct the provider
 ### Approval correlation, replay, and reused ids
 
 `call_id` is the provider/service correlation identifier and is not globally unique forever. `Content.id` on a
-`function_call` is the Agent Framework identity for one locally actionable occurrence. New actionable calls receive
-that occurrence id once and preserve it through streaming aggregation, serialization, and replay; existing ids are
-never regenerated. Deserializing a legacy stored call without `Content.id` does not manufacture a new identity.
+`function_call` is the Agent Framework identity for one locally actionable occurrence. An authoritative session
+assigns a fresh local occurrence id to a new actionable model call, even when the adapter supplies a correlation id
+for it. The call keeps that occurrence id through streaming aggregation, history persistence, serialization, and
+replay. Existing stored ids are never regenerated. Deserializing a legacy stored call without `Content.id` does not
+manufacture a new identity.
 
 `Content.id` on a `function_result`, when present, identifies the occurrence it settles. An exact result occurrence
 identity takes precedence over `call_id`; an id-less Host result is a compatibility form that binds only when the

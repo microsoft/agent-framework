@@ -43,6 +43,7 @@ from ._message_adapters import (
 from ._run_common import (
     _cancelled_resume_interrupt_ids,
     _extract_resume_payload,
+    _filter_untrusted_suffix,
     _is_snapshot_hydration_request,
     _normalize_resume_interrupts,
     _reconstruct_messages_from_thread_snapshot,
@@ -786,7 +787,6 @@ class AgentFrameworkWorkflow:
         raw_messages = list(cast(list[dict[str, Any]], input_data.get("messages", []) or []))
         # Preserve the client-supplied transcript for content-only dedupe of HITL
         # resume turns. Stored history is not a confirmed client-replay overlap.
-        client_request_messages = list(raw_messages)
         resume_payload = _extract_resume_payload(input_data)
         snapshot_session = await ThreadSnapshotSession.open(
             store=self.snapshot_store,
@@ -910,15 +910,33 @@ class AgentFrameworkWorkflow:
             yield RunErrorEvent(message=SCOPE_CONFLICT_MESSAGE, code=SCOPE_CONFLICT_CODE)
             return
 
-        # Seed follow-up turns so the workflow runs with the full persisted thread
-        # history instead of just the latest request messages.
-        if stored_snapshot is not None and resume_payload is None:
-            raw_messages = _reconstruct_messages_from_thread_snapshot(
-                stored_messages=stored_snapshot.messages,
-                incoming_messages=raw_messages,
-                stored_interrupt=stored_snapshot.interrupt,
-            )
-            input_data["messages"] = raw_messages
+        builder_seed_messages = raw_messages
+        if snapshot_session.enabled:
+            stored_messages = stored_snapshot.messages if stored_snapshot is not None else []
+            stored_interrupt = stored_snapshot.interrupt if stored_snapshot is not None else None
+            if raw_messages:
+                # Resume dispatch needs only new input, but it must verify the same input the snapshot will keep.
+                builder_seed_messages = (
+                    _reconstruct_messages_from_thread_snapshot(
+                        stored_messages=stored_messages,
+                        incoming_messages=raw_messages,
+                        stored_interrupt=stored_interrupt,
+                    )
+                    if stored_messages
+                    else _filter_untrusted_suffix(
+                        raw_messages,
+                        stored_messages=stored_messages,
+                        stored_interrupt=stored_interrupt,
+                    )
+                )
+                input_data = {
+                    **input_data,
+                    "messages": builder_seed_messages
+                    if resume_payload is None
+                    else builder_seed_messages[len(stored_messages) :],
+                }
+            elif resume_payload is not None or checkpoint_id is not None:
+                builder_seed_messages = snapshot_session.resume_seeded_messages(raw_messages)
 
         effective_state = snapshot_session.effective_state(
             request_state=input_data.get("state"),
@@ -928,18 +946,6 @@ class AgentFrameworkWorkflow:
             input_data["state"] = effective_state
 
         run_checkpoint_storage = owned_checkpoint_storage
-        builder_seed_messages = raw_messages
-        if resume_payload is not None or (checkpoint_id is not None and not raw_messages):
-            # Resume / checkpoint-only requests need stored history. Empty input prepends;
-            # non-empty/replayed transcripts overlap-merge (#8140).
-            if builder_seed_messages:
-                builder_seed_messages = _reconstruct_messages_from_thread_snapshot(
-                    stored_messages=stored_snapshot.messages if stored_snapshot is not None else [],
-                    incoming_messages=builder_seed_messages,
-                    stored_interrupt=stored_snapshot.interrupt if stored_snapshot is not None else None,
-                )
-            else:
-                builder_seed_messages = snapshot_session.resume_seeded_messages(builder_seed_messages)
         snapshot_builder = _WorkflowSnapshotBuilder(builder_seed_messages) if snapshot_session.enabled else None
 
         def append_conversational_responses(values: list[Any]) -> None:
@@ -949,7 +955,8 @@ class AgentFrameworkWorkflow:
                 return
             hitl_messages = [message for value in values for message in _snapshot_messages_from_resume_value(value)]
             current_turn_client_messages = _current_turn_client_messages(
-                stored_snapshot.messages if stored_snapshot is not None else [], client_request_messages
+                stored_snapshot.messages if stored_snapshot is not None else [],
+                cast(list[dict[str, Any]], input_data.get("messages") or []),
             )
             snapshot_builder.append_resume_messages(
                 hitl_messages,

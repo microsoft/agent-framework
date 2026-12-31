@@ -52,6 +52,9 @@ from agent_framework._tools import (
     FunctionInvocationLayer,
     _ALREADY_APPROVED_APPROVAL_REQUEST_GROUPS_KEY,  # type: ignore
     _APPROVAL_REQUEST_ID_KEY,  # pyright: ignore[reportPrivateUsage]
+    _FUNCTION_INVOCATION_BUDGET_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
+    _FUNCTION_RESULT_PAYLOAD_BUDGET_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
+    _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
     _collect_approval_responses,  # type: ignore
     _get_tool_map,  # type: ignore
     _is_hosted_tool_approval,  # type: ignore
@@ -2704,6 +2707,9 @@ def _request_state_protected_keys(agent: SupportsAgentRun) -> set[str]:
     agent_middleware = categorize_middleware(getattr(agent, "middleware", None))["agent"]
     return {
         _TOOL_APPROVAL_STATE_KEY,
+        _FUNCTION_INVOCATION_BUDGET_STATE_KEY,
+        _FUNCTION_RESULT_PAYLOAD_BUDGET_STATE_KEY,
+        _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,
         InMemoryHistoryProvider.DEFAULT_SOURCE_ID,
         MESSAGE_INJECTION_PENDING_MESSAGES_STATE_KEY,
         *(provider.source_id for provider in context_providers),

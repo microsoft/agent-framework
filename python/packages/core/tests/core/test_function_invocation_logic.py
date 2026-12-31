@@ -8823,7 +8823,8 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
         for content in message.contents
         if content.type == "function_call" and content.user_input_request
     ]
-    assert [request.id for request in host_requests] == ["host-occurrence-1", "host-occurrence-2"]
+    first_request, second_request = host_requests
+    assert first_request.id and second_request.id and first_request.id != second_request.id
     assert execution_order == []
     assert _FUNCTION_INVOCATION_BUDGET_STATE_KEY not in session.state
     pending_batch = session.state["tool_approval"][_PENDING_MIXED_PAUSE_BATCH_KEY]
@@ -8834,7 +8835,7 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
     assert budget_snapshot["attempt_count"] == 1
 
     first_result = Content.from_function_result(call_id="shared-host", result="first host result")
-    first_result.id = "host-occurrence-1"
+    first_result.id = first_request.id
     partial_response = await agent.run(first_result, session=session)
     assert partial_response.messages == []
     assert execution_order == []
@@ -8842,7 +8843,7 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
 
     session = AgentSession.from_dict(json.loads(json.dumps(session.to_dict())))
     second_result = Content.from_function_result(call_id="shared-host", result="second host result")
-    second_result.id = "host-occurrence-2"
+    second_result.id = second_request.id
     if resume_stream:
         chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant", finish_reason="stop")]
@@ -12215,8 +12216,7 @@ async def test_oauth_consent_is_not_settled_beside_pending_host_or_computer_call
     ] == ["pending"]
     results = [content for content in contents if content.type == "function_result"]
     assert [(result.call_id, result.id) for result in results] == [
-        ("completed", "occurrence-completed"),
-        ("consent", "occurrence-consent"),
+        (content.call_id, content.id) for content in calls[1:]
     ]
     assert results[0].result == "preserved-result"
     assert "OAuth consent is required" in results[1].result

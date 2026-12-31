@@ -360,11 +360,12 @@ async def test_agent_tool_rejects_input_pauses(pause: str, include_text: bool, w
             requests = [content for message in messages for content in message.contents if content.user_input_request]
             assert len(requests) == 1
             request = requests[0]
-            assert request.id == "call-1"
+            assert request.id and request.id != "call-1"
 
             if pause == "approval":
                 assert request.type == "function_approval_request"
                 assert request.function_call is not None
+                assert request.function_call.id == request.id
                 assert request.function_call.call_id == "call-1"
                 assert request.function_call.name == "gated"
                 resumed = await agent.run(

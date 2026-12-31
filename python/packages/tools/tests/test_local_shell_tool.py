@@ -997,8 +997,9 @@ async def test_as_function_preserves_structured_shell_result() -> None:
 async def test_variable_shell_approval_executes_only_the_reviewed_command() -> None:
     agent, session, request, variable_id, _ = await _request_variable_shell_approval("exact-shell-approval")
 
-    assert request.id == "shell-call-occurrence"
+    assert request.id and request.id != "shell-call-occurrence"
     assert request.function_call is not None
+    assert request.function_call.id == request.id
     assert request.function_call.call_id == "provider-shell-call"
     assert request.function_call.name == "run_shell"
     assert request.function_call.parse_arguments() == {"command": f"[{variable_id}]"}

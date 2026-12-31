@@ -528,6 +528,7 @@ _DEFERRED_BUDGET_STATE_KEY: Final[str] = "deferred_budget_state"
 _BUDGET_ELAPSED_SECONDS_KEY: Final[str] = "elapsed_seconds"
 _BUDGET_PAUSED_AT_KEY: Final[str] = "paused_at"
 _APPROVAL_REQUEST_ID_KEY: Final[str] = "_approval_request_id"
+_LOCAL_FUNCTION_CALL_IDENTITIES_KWARG: Final[str] = "_local_function_call_identities"
 _FUNCTION_INVOCATION_BUDGET_STATE_KEY: Final[str] = "_function_invocation_budget_state"
 _FUNCTION_RESULT_CARRIER_CONTEXT_KEY: Final[str] = "_function_result_carrier"
 _FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY: Final[str] = "_function_result_payload_budget"
@@ -5930,6 +5931,54 @@ def _ensure_function_call_identity(item: Content) -> tuple[str, str]:
     return item.id, item.call_id
 
 
+class _LocalFunctionCallIdentities:
+    """Keep local occurrence IDs consistent across one model response and its persistence."""
+
+    def __init__(self) -> None:
+        self._by_provider_id: dict[str, str] = {}
+        self._issued: set[str] = set()
+        self._provider_owned: set[str] = set()
+
+    def assign(self, content: Content, *, finalized: bool = False) -> None:
+        if content.id is None or content.id in self._issued:
+            return
+        if local_id := self._by_provider_id.get(content.id):
+            content.id = local_id
+        elif content.type == "function_call":
+            if not _is_actionable_function_call(content):
+                self._provider_owned.add(content.id)
+            elif finalized or not self.is_provider_owned(content):
+                local_id = self._by_provider_id[content.id] = _generate_function_call_occurrence_id()
+                content.id = local_id
+                self._issued.add(local_id)
+
+    def is_provider_owned(self, content: Content) -> bool:
+        return content.id is not None and content.id in self._provider_owned
+
+    def assign_response(self, response: ChatResponse) -> None:
+        results: list[Content] = []
+        for message in response.messages:
+            for content in message.contents:
+                if content.type == "function_call":
+                    self.assign(content, finalized=True)
+                    if _is_actionable_function_call(content):
+                        self.remember(_ensure_function_call_identity(content)[0])
+                elif content.type == "function_result":
+                    results.append(content)
+        for result in results:
+            self.assign(result)
+
+    def remember(self, occurrence_id: str) -> None:
+        self._issued.add(occurrence_id)
+
+    def client_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        from ._sessions import PerServiceCallHistoryPersistingMiddleware
+
+        if any(isinstance(item, PerServiceCallHistoryPersistingMiddleware) for item in kwargs.get("middleware", ())):
+            return {**kwargs, _LOCAL_FUNCTION_CALL_IDENTITIES_KWARG: self}
+        return kwargs
+
+
 def _extract_function_calls(response: ChatResponse) -> list[Content]:
     completed_occurrence_ids: set[str] = set()
     open_occurrence_ids_by_call_id: dict[str, deque[str]] = {}
@@ -6212,10 +6261,15 @@ def _record_function_calls(
     return total_function_calls
 
 
+def _tool_choice_has_mode(options: Mapping[str, Any] | None, mode: str) -> bool:
+    tool_choice = options.get("tool_choice") if options is not None else None
+    return tool_choice == mode or (
+        isinstance(tool_choice, Mapping) and cast(Mapping[str, Any], tool_choice).get("mode") == mode
+    )
+
+
 def _reset_required_tool_choice(options: dict[str, Any]) -> None:
-    tool_choice = options.get("tool_choice")
-    required_mode = isinstance(tool_choice, Mapping) and cast(Mapping[str, Any], tool_choice).get("mode") == "required"
-    if tool_choice == "required" or required_mode:
+    if _tool_choice_has_mode(options, "required"):
         options["tool_choice"] = None
 
 
@@ -6723,12 +6777,6 @@ async def _resolve_approval_responses(
         consume=False,
         staged_response_ids=staged_response_ids,
     )
-    active_pending_ids = (
-        set(_load_pending_approval_requests(approval_session))
-        if _has_authoritative_approval_session(approval_session)
-        else None
-    )
-
     # 1. Restore safe siblings hidden with a prior approval batch.
     if staged_responses:
         prepared_messages.append(Message(role="user", contents=staged_responses))
@@ -6891,8 +6939,9 @@ async def _resolve_approval_responses(
             max_errors=max_errors,
         )
 
-    # 4. Snapshot unanswered siblings before normalization removes their wrappers, then merge them with
-    # replacement requests produced while resolving this response.
+    # 4. Transcript normalization must not write new authority into a session. Without an authoritative
+    # session, the transcript still supplies the unanswered siblings to present on a replacement request.
+    authoritative = _has_authoritative_approval_session(approval_session)
     produced_replacement_request = any(
         content.type == "function_approval_request"
         and content.additional_properties.get("_replacement_approval_request") is True
@@ -6900,12 +6949,8 @@ async def _resolve_approval_responses(
         for content in result_group
     )
     pending_before_normalization = (
-        [
-            request
-            for request in _collect_unanswered_approval_requests(prepared_messages)
-            if active_pending_ids is None or request.id in active_pending_ids
-        ]
-        if produced_replacement_request
+        _collect_unanswered_approval_requests(prepared_messages)
+        if not authoritative and produced_replacement_request
         else []
     )
     terminal_contents = _replace_approval_contents_with_results(
@@ -6914,11 +6959,29 @@ async def _resolve_approval_responses(
         execution_result_groups,
         non_approval_result_ids=host_result_ids,
     )
-    pending_by_id = {
-        request.id: request
-        for request in (*pending_before_normalization, *_collect_unanswered_approval_requests(prepared_messages))
-        if request.id is not None
-    }
+    transcript_pending = _collect_unanswered_approval_requests(prepared_messages)
+    if authoritative:
+        session_pending = _load_pending_approval_requests(approval_session)
+        followup_approvals = {
+            request.id: request
+            for request in terminal_contents
+            if request.type == "function_approval_request" and request.id is not None
+        }
+        if followup_approvals:
+            session_pending.update(followup_approvals)
+            _store_pending_approval_requests(approval_session, list(session_pending.values()))
+        visible_ids = {request.id for request in transcript_pending}
+        pending_by_id = {
+            request_id: request
+            for request_id, request in session_pending.items()
+            if produced_replacement_request or request_id in visible_ids
+        }
+    else:
+        pending_by_id = {
+            request.id: request
+            for request in (*pending_before_normalization, *transcript_pending)
+            if request.id is not None
+        }
     if pending_by_id:
         surfaced_request_ids = {
             content.id for content in terminal_contents if content.type == "function_approval_request"
@@ -6926,7 +6989,6 @@ async def _resolve_approval_responses(
         terminal_contents.extend(
             request for request_id, request in pending_by_id.items() if request_id not in surfaced_request_ids
         )
-        _store_pending_approval_requests(approval_session, list(pending_by_id.values()))
 
     # 5. Return role-correct output and tell the outer loop whether to return, stop tools, or call the model.
     requires_user_input = any(
@@ -7464,6 +7526,9 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         caller_owned_results = approval_processing.caller_owned_results
         for attempt_idx in range(attempt_start, max_iterations):
             budget_state["attempt_count"] = attempt_idx + 1
+            identities = (
+                _LocalFunctionCallIdentities() if approval_session_is_authoritative and invocation_session else None
+            )
             on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state)
             on_failure = self._model_failure_handler(
                 target,
@@ -7483,9 +7548,13 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     options=options,
                     compaction_strategy=compaction_strategy,
                     tokenizer=tokenizer,
-                    client_kwargs=request_kwargs,
+                    client_kwargs=(
+                        identities.client_kwargs(request_kwargs) if identities is not None else request_kwargs
+                    ),
                 ),
             )
+            if identities is not None:
+                identities.assign_response(response)
             self._clear_service_recovery_after_request(
                 invocation_session,
                 prepared_messages,
@@ -7886,6 +7955,9 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         caller_owned_results = approval_processing.caller_owned_results
         for attempt_idx in range(attempt_start, max_iterations):
             budget_state["attempt_count"] = attempt_idx + 1
+            identities = (
+                _LocalFunctionCallIdentities() if approval_session_is_authoritative and invocation_session else None
+            )
             on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state, invalidation_error)
             on_failure = self._model_failure_handler(
                 target,
@@ -7905,7 +7977,9 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     options=options,
                     compaction_strategy=compaction_strategy,
                     tokenizer=tokenizer,
-                    client_kwargs=request_kwargs,
+                    client_kwargs=(
+                        identities.client_kwargs(request_kwargs) if identities is not None else request_kwargs
+                    ),
                 ),
             )
             drop_unexecutable_calls = options.get("tool_choice") == "none" and budget_state.get("truncated")
@@ -7916,9 +7990,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             async with _ProviderStreamScope(inner_stream, owner):
                 async for update in _iterate_provider_stream(inner_stream, on_invalidated, on_failure):
                     for content in update.contents:
-                        if content.type != "function_call":
-                            continue
-                        if not _is_actionable_function_call(content):
+                        if identities is not None and content.type in ("function_call", "function_result"):
+                            identities.assign(content)
+                        if not _is_actionable_function_call(content) or (
+                            identities is not None and identities.is_provider_owned(content)
+                        ):
                             continue
                         had_occurrence_id = content.id is not None
                         provider_call_id = content.call_id
@@ -7948,6 +8024,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                             effective_call_id = provider_call_id
 
                         content.id = occurrence_id
+                        if identities is not None:
+                            identities.remember(occurrence_id)
                         if not content.call_id and not had_occurrence_id:
                             content.call_id = effective_call_id
                             if identity is None and occurrence_id not in warned_empty_call_ids:
@@ -7972,6 +8050,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     yield project_cumulative_usage(update)
 
                 response = await _await_provider_call(inner_stream.get_final_response, on_invalidated)
+            if identities is not None:
+                identities.assign_response(response)
             self._clear_service_recovery_after_request(
                 invocation_session,
                 prepared_messages,
@@ -8274,6 +8354,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 function_invocation_kwargs=function_invocation_kwargs,
                 client_kwargs=request_kwargs,
             )
+        if _tool_choice_has_mode(mutable_options, "none"):
+            mutable_options["tool_choice"] = "none"
         # Establish a single, run-local mutable tools list so that tools can add or remove
         # tools during the run (progressive tool exposure). A fresh list is created via
         # normalize_tools so the caller's original tools container is never mutated, while

@@ -181,8 +181,8 @@ class WorkflowAgent(BaseAgent):
             name: Optional name for the agent.
             description: Optional description of the agent.
             context_providers: Optional sequence of context providers. Provider lifecycle hooks
-                run, and provider-contributed messages are passed to the workflow. Provider-
-                contributed instructions, tools, and chat or function middleware are not
+                run, and provider-contributed messages are passed to the workflow for new inputs,
+                not when answering pending requests. Instructions, tools, and chat or function middleware are not
                 propagated to executors; configure them on the agents or clients within the
                 workflow instead.
             **kwargs: Additional keyword arguments passed to BaseAgent. Middleware stored by
@@ -391,12 +391,9 @@ class WorkflowAgent(BaseAgent):
                 context=session_context,
                 state=provider_session.state.setdefault(provider.source_id, {}),
             )
-        # combine the messages
-        session_messages: list[Message] = session_context.get_messages(include_input=True)
-
         output_events: list[WorkflowEvent[Any]] = []
         async for event in self._run_core(
-            session_messages,
+            session_context,
             checkpoint_id,
             checkpoint_storage,
             streaming=False,
@@ -477,13 +474,10 @@ class WorkflowAgent(BaseAgent):
                 context=session_context,
                 state=provider_session.state.setdefault(provider.source_id, {}),
             )
-        # combine the messages
-
-        session_messages: list[Message] = session_context.get_messages(include_input=True)
         all_updates: list[AgentResponseUpdate] = []
         role_gate = _StreamingRoleGate()
         async for event in self._run_core(
-            session_messages,
+            session_context,
             checkpoint_id,
             checkpoint_storage,
             streaming=True,
@@ -504,7 +498,7 @@ class WorkflowAgent(BaseAgent):
 
     async def _run_core(
         self,
-        input_messages: Sequence[Message],
+        session_context: SessionContext,
         checkpoint_id: str | None,
         checkpoint_storage: CheckpointStorage | None,
         streaming: bool,
@@ -518,7 +512,7 @@ class WorkflowAgent(BaseAgent):
         """Core implementation that yields workflow events for both streaming and non-streaming modes.
 
         Args:
-            input_messages: Normalized input messages to process.
+            session_context: Current input and context-provider messages.
             checkpoint_id: ID of checkpoint to restore from.
             checkpoint_storage: Runtime checkpoint storage.
             streaming: Whether to use streaming workflow methods.
@@ -529,6 +523,7 @@ class WorkflowAgent(BaseAgent):
         Yields:
             WorkflowEvent objects from the workflow execution.
         """
+        session_messages = session_context.get_messages(include_input=True)
         # Restore the workflow state if a checkpoint is provided
         if checkpoint_id is not None:
             if checkpoint_storage is None:
@@ -549,7 +544,7 @@ class WorkflowAgent(BaseAgent):
                     checkpoint_storage=checkpoint_storage,
                     tools=tools,
                 )
-            if not input_messages:
+            if not session_messages:
                 logger.info("No input messages provided; the workflow has been restored to the checkpoint state.")
                 return
 
@@ -564,7 +559,8 @@ class WorkflowAgent(BaseAgent):
             # and we will let the workflow to handle this -- the agent does not
             # have an opinion on this.
             pending_requests = await self.workflow._runner_context.get_pending_request_info_events()  # pyright: ignore[reportPrivateUsage]
-            function_responses = self._extract_function_responses(input_messages, pending_requests)
+            # Context-provider history is not part of the current response to pending requests.
+            function_responses = self._extract_function_responses(session_context.input_messages, pending_requests)
             if streaming:
                 async for event in self.workflow.run(
                     responses=function_responses,
@@ -587,7 +583,7 @@ class WorkflowAgent(BaseAgent):
         elif final_state == WorkflowRunState.IDLE:
             if streaming:
                 async for event in self.workflow.run(
-                    message=input_messages,
+                    message=session_messages,
                     stream=True,
                     checkpoint_storage=checkpoint_storage,
                     tools=tools,
@@ -597,7 +593,7 @@ class WorkflowAgent(BaseAgent):
                     yield event
             else:
                 for event in await self.workflow.run(
-                    message=input_messages,
+                    message=session_messages,
                     checkpoint_storage=checkpoint_storage,
                     tools=tools,
                     function_invocation_kwargs=function_invocation_kwargs,

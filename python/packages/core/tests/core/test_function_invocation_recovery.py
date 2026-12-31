@@ -12,7 +12,7 @@ import copy
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
@@ -32,6 +32,7 @@ from agent_framework import (
     MiddlewareTermination,
     ResponseInvalidatedException,
     SessionContext,
+    ToolMode,
     tool,
 )
 from agent_framework._sessions import InMemoryHistoryProvider
@@ -2095,8 +2096,110 @@ async def test_approval_response_with_another_occurrence_identity_keeps_the_pend
 
 
 @stream_modes
-async def test_approved_resume_without_tools_answers_the_call_with_an_error_result(
+async def test_new_session_approvals_use_distinct_local_occurrence_ids(
     chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    @tool(name="lookup", approval_mode="always_require")
+    def lookup() -> str:
+        return "found"
+
+    agent = Agent(client=chat_client_base, tools=[lookup])
+    session = agent.create_session()
+    request_ids: list[str] = []
+    for call_id in ("first", "second"):
+        script_turns(chat_client_base, [call(call_id, "lookup", occurrence_id="adapter-item")], stream=stream)
+        paused = await run_agent(agent, "Look up a value", session, stream=stream)
+        request = paused.user_input_requests[0]
+        assert request.function_call is not None
+        assert request.function_call.call_id == call_id
+        assert request.id is not None
+        assert request.id == request.function_call.id
+        request_ids.append(request.id)
+
+        script_turns(chat_client_base, ["Done"], stream=stream)
+        await run_agent(agent, approval_response_message(paused), session, stream=stream)
+
+    assert request_ids[0] != request_ids[1]
+
+
+@stream_modes
+async def test_session_occurrence_assignment_preserves_a_provider_call_result_pair(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    history = InMemoryHistoryProvider()
+    agent = Agent(
+        client=chat_client_base, context_providers=[history], require_per_service_call_history_persistence=True
+    )
+    session = agent.create_session()
+    result = Content.from_function_result(call_id="item-call", result="Ready", id="adapter-item")
+    script_turns(chat_client_base, [call("item-call", "lookup", occurrence_id="adapter-item"), result], stream=stream)
+
+    if stream:
+        response_stream = agent.run("Show me the status", session=session, stream=True)
+        live_pairs = [
+            (content.type, content.id, content.call_id)
+            async for update in response_stream
+            for content in update.contents
+            if content.type in ("function_call", "function_result")
+        ]
+        response = await response_stream.get_final_response()
+    else:
+        live_pairs = []
+        response = await agent.run("Show me the status", session=session)
+    contents = [content for message in response.messages for content in message.contents]
+    (paired_call,) = (content for content in contents if content.type == "function_call")
+    (paired_result,) = (content for content in contents if content.type == "function_result")
+
+    assert paired_call.id is not None
+    assert paired_call.id != "adapter-item"
+    assert paired_result.id == paired_call.id
+    assert paired_result.call_id == paired_call.call_id == "item-call"
+    if stream:
+        assert live_pairs == [
+            ("function_call", paired_call.id, "item-call"),
+            ("function_result", paired_call.id, "item-call"),
+        ]
+    saved = session.state[history.source_id]["messages"]
+    assert [content.id for message in saved for content in message.contents if content.call_id == "item-call"] == [
+        paired_call.id,
+        paired_call.id,
+    ]
+
+
+async def test_streamed_hosted_call_keeps_its_identity_when_a_delta_omits_ownership(
+    chat_client_base: "MockBaseChatClient",
+) -> None:
+    agent = Agent(client=chat_client_base)
+    chat_client_base.streaming_responses = [
+        [
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        "lookup-call", "lookup", arguments='{"item": ', id="hosted-id", hosted=True
+                    )
+                ],
+            ),
+            ChatResponseUpdate(
+                role="assistant",
+                contents=[Content.from_function_call("lookup-call", "lookup", arguments='"table"}', id="hosted-id")],
+            ),
+        ]
+    ]
+
+    response = await run_agent(agent, "Show me the table", agent.create_session(), stream=True)
+    (function_call,) = (
+        content for message in response.messages for content in message.contents if content.type == "function_call"
+    )
+    assert function_call.hosted
+    assert function_call.id == "hosted-id"
+    assert function_call.parse_arguments() == {"item": "table"}
+
+
+@stream_modes
+@pytest.mark.parametrize("tool_choice", ["none", {"mode": "none"}], ids=["literal", "mapping"])
+async def test_approved_resume_without_tools_answers_the_call_with_an_error_result(
+    chat_client_base: "MockBaseChatClient", stream: bool, tool_choice: Literal["none"] | ToolMode
 ) -> None:
     """No tool may run when the resume forbids tools. The consumed approval still needs a result for its call."""
     runs: list[str] = []
@@ -2115,7 +2218,7 @@ async def test_approved_resume_without_tools_answers_the_call_with_an_error_resu
     approval = approval_response_message(await run_agent(agent, "go", session, stream=stream))
 
     script_turns(chat_client_base, ["plain answer"], stream=stream)
-    await run_agent(agent, approval, session, stream=stream, options={"tool_choice": "none"})
+    await run_agent(agent, approval, session, stream=stream, options={"tool_choice": tool_choice})
 
     assert runs == []
     messages = session.state[provider.source_id]["messages"]

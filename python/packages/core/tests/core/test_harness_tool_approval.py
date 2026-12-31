@@ -467,7 +467,9 @@ async def test_policy_approval_resume_supports_enum_arguments(
 
     assert received == []
     request = first_response.user_input_requests[0]
-    assert request.id == "enum-occurrence"
+    assert request.id is not None
+    assert request.function_call is not None
+    assert request.id == request.function_call.id
 
     if streaming:
         resumed_stream = agent.run(request.to_function_approval_response(True), stream=True, session=session)
@@ -491,6 +493,7 @@ async def test_policy_approval_resume_supports_enum_arguments(
     ]
     result = resumed.messages[0].contents[0]
     assert result.call_id == "enum-call"
+    assert result.id == request.id
     model_contents = [content for message in captured_model_calls[-1] for content in message.contents]
     model_calls = [content for content in model_contents if content.type == "function_call"]
     model_results = [content for content in model_contents if content.type == "function_result"]
@@ -771,8 +774,10 @@ async def test_principal_change_requires_visible_second_approval(
     ]
 
 
+@pytest.mark.parametrize("load_history", [True, False], ids=["loaded-history", "session-only"])
 async def test_replacement_approval_preserves_unanswered_reused_call_id_sibling(
     chat_client_base: MockBaseChatClient,
+    load_history: bool,
 ) -> None:
     """Replacing one approval must not discard an unanswered sibling occurrence."""
     calls = 0
@@ -798,7 +803,7 @@ async def test_replacement_approval_preserves_unanswered_reused_call_id_sibling(
         client=chat_client_base,
         tools=[guarded_sink],
         middleware=[tracker, policy],
-        context_providers=[InMemoryHistoryProvider()],
+        context_providers=[InMemoryHistoryProvider(load_messages=load_history)],
     )
     chat_client_base.run_responses = [
         ChatResponse(
@@ -823,8 +828,7 @@ async def test_replacement_approval_preserves_unanswered_reused_call_id_sibling(
     ]
 
     first = await agent.run("run both", session=session)
-    first_request = next(request for request in first.user_input_requests if request.id == "first-occurrence")
-    second_request = next(request for request in first.user_input_requests if request.id == "second-occurrence")
+    first_request, second_request = first.user_input_requests
     security_state = session.state["__agent_framework_fides_security__"]
     security_state["variables"][first_variable]["content"] = json.dumps("changed")
 
@@ -834,7 +838,7 @@ async def test_replacement_approval_preserves_unanswered_reused_call_id_sibling(
     replacement = next(
         request
         for request in resumed.user_input_requests
-        if request.function_call is not None and request.function_call.id == "first-occurrence"
+        if request.function_call is not None and request.function_call.id == first_request.id
     )
     assert replacement.id != first_request.id
     assert second_request in resumed.user_input_requests
