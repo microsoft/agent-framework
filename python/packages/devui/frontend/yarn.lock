@@ -728,20 +728,20 @@
     "@radix-ui/react-use-layout-effect" "1.1.6"
     "@radix-ui/utils" "0.0.5"
 
-"@radix-ui/react-scroll-area@^1.4.4":
-  version "1.4.4"
-  resolved "https://registry.yarnpkg.com/@radix-ui/react-scroll-area/-/react-scroll-area-1.4.4.tgz#f5dd50b9f6883ccc64f4612005f1648df70c9904"
-  integrity sha512-3V6WR2I37vU9nbAxKH7/rcEbBtYlykSvrdBTW7wuCOE1dLlR880UHXYALj7E4qbFTRYMwBSfvZIWmMu2gmpLAw==
+"@radix-ui/react-scroll-area@^1.4.5":
+  version "1.4.5"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-scroll-area/-/react-scroll-area-1.4.5.tgz#63622fa3676c991799c6776862bee743426927b3"
+  integrity sha512-F+f+PCBAiyC+BRl5wY8ku3UMniyMjwG5Rq+K7JzsGVxjzqu5GoT14YV2gIcxYqUI53mEy7aakN2YmvR6GwCrMg==
   dependencies:
     "@radix-ui/react-compose-refs" "1.1.7"
     "@radix-ui/react-context" "1.3.2"
     "@radix-ui/react-direction" "1.2.2"
-    "@radix-ui/react-presence" "1.1.14"
-    "@radix-ui/react-primitive" "2.2.3"
-    "@radix-ui/react-slot" "1.5.3"
+    "@radix-ui/react-presence" "1.1.15"
+    "@radix-ui/react-primitive" "2.2.4"
+    "@radix-ui/react-slot" "1.5.4"
     "@radix-ui/react-use-callback-ref" "1.1.7"
     "@radix-ui/react-use-layout-effect" "1.1.6"
-    "@radix-ui/utils" "0.0.5"
+    "@radix-ui/utils" "0.0.6"
 
 "@radix-ui/react-select@^2.5.1":
   version "2.5.1"
