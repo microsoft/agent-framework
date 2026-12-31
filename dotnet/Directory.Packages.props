@@ -7,7 +7,7 @@
   </PropertyGroup>
   <PropertyGroup>
     <!-- Aspire -->
-    <AspireVersion>17.0.1</AspireVersion>
+    <AspireVersion>17.0.2</AspireVersion>
     <BCLVersion>11.0.1</BCLVersion>
     <ExtensionsVersion>11.1.0</ExtensionsVersion>
   </PropertyGroup>
