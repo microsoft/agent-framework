@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Compaction;
@@ -2268,6 +2269,122 @@ public class HarnessAgentTests
         // Assert
         Assert.Same(retainedMessage, Assert.Single(reduced));
         customReducer.Verify(reducer => reducer.ReduceAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verify that <see cref="ToolResultReductionCompactionStrategy"/> reduces oversized tool results
+    /// inside the <see cref="HarnessAgent"/> tool loop while preserving call/result parity, incremental
+    /// updates across turns, and full unreduced chat history when an explicit history provider is supplied.
+    /// </summary>
+    [Fact]
+    public async Task Compaction_ToolResultReductionPreservesCallResultParityAndFullHistoryAsync()
+    {
+        // Arrange
+        static string RetrieveChunks(string topic)
+        {
+            string[] chunks = [.. Enumerable.Range(1, 8).Select(i => $"{{\"rank\":{i},\"text\":\"{topic} passage {i} {new string('P', 90)}\"}}")];
+            return "[" + string.Join(",", chunks) + "]";
+        }
+
+        int reducerInvocations = 0;
+        ToolResultReductionCompactionStrategy reductionStrategy = new(
+            new Dictionary<string, ToolResultReducer>
+            {
+                [nameof(RetrieveChunks)] = (context, _) =>
+                {
+                    reducerInvocations++;
+                    string? raw = context.GetResultAsString();
+                    if (string.IsNullOrEmpty(raw))
+                    {
+                        return new ValueTask<FunctionResultContent?>((FunctionResultContent?)null);
+                    }
+
+                    using JsonDocument doc = JsonDocument.Parse(raw);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() <= 2)
+                    {
+                        return new ValueTask<FunctionResultContent?>((FunctionResultContent?)null);
+                    }
+
+                    string topTwo = "[" + string.Join(",", doc.RootElement.EnumerateArray().Take(2).Select(e => e.GetRawText())) + "]";
+                    return new ValueTask<FunctionResultContent?>(context.CreateReducedResult(topTwo));
+                },
+            },
+            CompactionTriggers.TokensExceed(100));
+
+        PipelineCompactionStrategy pipeline = new(
+            reductionStrategy,
+            new ToolResultCompactionStrategy(CompactionTriggers.TokensExceed(10_000), minimumPreservedGroups: 2));
+
+        List<List<ChatMessage>> observedRequests = [];
+        int callNumber = 0;
+        Mock<IChatClient> mockClient = new();
+        mockClient
+            .Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) =>
+            {
+                observedRequests.Add([.. messages.Select(m => m.Clone())]);
+                return ++callNumber switch
+                {
+                    1 => new ChatResponse(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("harness-call-1", nameof(RetrieveChunks), new Dictionary<string, object?> { ["topic"] = "harness" })])),
+                    2 => new ChatResponse(new ChatMessage(ChatRole.Assistant, "Summarized from the top 2 passages.")),
+                    _ => new ChatResponse(new ChatMessage(ChatRole.Assistant, "Follow-up complete.")),
+                };
+            });
+
+        HarnessAgentOptions options = CreateAllDisabledOptions();
+        options.CompactionStrategy = pipeline;
+        // Supply an unreduced history provider so full tool outputs remain stored while the model sees reduced payloads.
+        options.ChatHistoryProvider = new InMemoryChatHistoryProvider();
+        options.ChatOptions = new ChatOptions
+        {
+            Tools = [AIFunctionFactory.Create(RetrieveChunks, nameof(RetrieveChunks))],
+        };
+
+        HarnessAgent agent = new(mockClient.Object, options);
+        AgentSession session = await agent.CreateSessionAsync(TestContext.Current.CancellationToken);
+
+        // Act
+        await agent.RunAsync("Research harness compaction", session, cancellationToken: TestContext.Current.CancellationToken);
+        await agent.RunAsync("What else?", session, cancellationToken: TestContext.Current.CancellationToken);
+
+        // Assert — 3 model calls, reducer ran once (incremental Update preserved state on Turn 2)
+        Assert.Equal(3, observedRequests.Count);
+        Assert.Equal(1, reducerInvocations);
+
+        // In-loop call 2 kept FunctionCallContent + FunctionResultContent parity and sent only 2 chunks
+        ChatMessage sentCallMsg = Assert.Single(observedRequests[1], m => m.Role == ChatRole.Assistant && m.Contents.OfType<FunctionCallContent>().Any());
+        ChatMessage sentToolMsg = Assert.Single(observedRequests[1], m => m.Role == ChatRole.Tool);
+        Assert.Equal("harness-call-1", Assert.Single(sentCallMsg.Contents.OfType<FunctionCallContent>()).CallId);
+        FunctionResultContent sentResult = Assert.Single(sentToolMsg.Contents.OfType<FunctionResultContent>());
+        Assert.Equal("harness-call-1", sentResult.CallId);
+        using (JsonDocument sentDoc = JsonDocument.Parse(sentResult.Result!.ToString()!))
+        {
+            Assert.Equal(2, sentDoc.RootElement.GetArrayLength());
+        }
+
+        // Turn 2 (call 3) still sees the reduced 2-chunk result with intact call/result parity
+        ChatMessage turn2ToolMsg = Assert.Single(observedRequests[2], m => m.Role == ChatRole.Tool);
+        FunctionResultContent turn2Result = Assert.Single(turn2ToolMsg.Contents.OfType<FunctionResultContent>());
+        Assert.Equal("harness-call-1", turn2Result.CallId);
+        using (JsonDocument turn2Doc = JsonDocument.Parse(turn2Result.Result!.ToString()!))
+        {
+            Assert.Equal(2, turn2Doc.RootElement.GetArrayLength());
+        }
+
+        // PerServiceCallChatHistoryPersistingChatClient stored all original messages including the full 8-chunk result
+        Assert.True(session.TryGetInMemoryChatHistory(out List<ChatMessage>? history));
+        Assert.NotNull(history);
+        Assert.Equal(6, history!.Count); // User1, Assistant(Call), Tool(8 chunks), Assistant1, User2, Assistant2
+        ChatMessage storedToolMsg = Assert.Single(history, m => m.Role == ChatRole.Tool);
+        FunctionResultContent storedResult = Assert.Single(storedToolMsg.Contents.OfType<FunctionResultContent>());
+        string storedJson = storedResult.Result is JsonElement je && je.ValueKind == JsonValueKind.String
+            ? je.GetString()!
+            : storedResult.Result!.ToString()!;
+        using JsonDocument storedDoc = JsonDocument.Parse(storedJson);
+        Assert.Equal(8, storedDoc.RootElement.GetArrayLength());
     }
 
     #endregion

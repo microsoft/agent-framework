@@ -94,6 +94,12 @@ public abstract class CompactionStrategy
     protected abstract ValueTask<bool> CompactCoreAsync(CompactionMessageIndex index, ILogger logger, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Gets a value indicating whether this strategy can compact an index containing a single non-system group
+    /// (for example, structure-preserving tool-result reduction on a standalone tool-call exchange).
+    /// </summary>
+    internal virtual bool SupportsSingleGroupCompaction => false;
+
+    /// <summary>
     /// Evaluates the <see cref="Trigger"/> and, when it fires, delegates to
     /// <see cref="CompactCoreAsync"/> and reports compaction metrics.
     /// </summary>
@@ -109,7 +115,8 @@ public abstract class CompactionStrategy
         using Activity? activity = CompactionTelemetry.ActivitySource.StartActivity(CompactionTelemetry.ActivityNames.Compact);
         activity?.SetTag(CompactionTelemetry.Tags.Strategy, strategyName);
 
-        if (index.IncludedNonSystemGroupCount <= 1 || !this.Trigger(index))
+        int minimumGroups = this.SupportsSingleGroupCompaction ? 1 : 2;
+        if (index.IncludedNonSystemGroupCount < minimumGroups || !this.Trigger(index))
         {
             activity?.SetTag(CompactionTelemetry.Tags.Triggered, false);
             logger.LogCompactionSkipped(strategyName);

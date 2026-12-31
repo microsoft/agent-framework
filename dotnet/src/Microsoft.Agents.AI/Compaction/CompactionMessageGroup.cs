@@ -49,8 +49,19 @@ public sealed class CompactionMessageGroup
     /// <param name="turnIndex">
     /// The user turn this group belongs to, or <see langword="null"/> for <see cref="CompactionGroupKind.System"/>.
     /// </param>
+    /// <param name="isDerived">
+    /// <see langword="true"/> when this group was generated or derived by a compaction strategy rather than
+    /// originating directly from raw conversation input; otherwise <see langword="false"/>.
+    /// Defaults to <see langword="false"/> so previously serialized groups without this field deserialize safely.
+    /// </param>
     [JsonConstructor]
-    internal CompactionMessageGroup(CompactionGroupKind kind, IReadOnlyList<ChatMessage> messages, int byteCount, int tokenCount, int? turnIndex = null)
+    internal CompactionMessageGroup(
+        CompactionGroupKind kind,
+        IReadOnlyList<ChatMessage> messages,
+        int byteCount,
+        int tokenCount,
+        int? turnIndex = null,
+        bool isDerived = false)
     {
         this.Kind = kind;
         this.Messages = messages;
@@ -58,12 +69,24 @@ public sealed class CompactionMessageGroup
         this.ByteCount = byteCount;
         this.TokenCount = tokenCount;
         this.TurnIndex = turnIndex;
+        this.IsDerived = isDerived;
     }
 
     /// <summary>
     /// Gets the kind of this message group.
     /// </summary>
     public CompactionGroupKind Kind { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether this group was generated or derived by a compaction strategy
+    /// rather than originating directly from the input conversation messages.
+    /// </summary>
+    /// <remarks>
+    /// Derived groups (such as reduced tool-call groups or summaries) are excluded from
+    /// <see cref="CompactionMessageIndex.RawMessageCount"/> and incremental message tracking so that
+    /// <see cref="CompactionProvider"/> preserves compaction state across invocations.
+    /// </remarks>
+    public bool IsDerived { get; }
 
     /// <summary>
     /// Gets the messages in this group.

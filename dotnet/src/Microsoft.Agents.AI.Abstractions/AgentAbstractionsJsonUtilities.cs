@@ -81,6 +81,8 @@ public static partial class AgentAbstractionsJsonUtilities
     [JsonSerializable(typeof(AgentResponse[]))]
     [JsonSerializable(typeof(AgentResponseUpdate))]
     [JsonSerializable(typeof(AgentResponseUpdate[]))]
+    [JsonSerializable(typeof(AgentRequestMessageSourceAttribution))]
+    [JsonSerializable(typeof(AgentRequestMessageSourceType))]
     [JsonSerializable(typeof(InMemoryChatHistoryProvider.State))]
     [JsonSerializable(typeof(AgentSessionStateBag))]
     [JsonSerializable(typeof(ConcurrentDictionary<string, AgentSessionStateBagValue>))]
