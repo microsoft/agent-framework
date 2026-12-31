@@ -569,6 +569,12 @@ class InProcRunnerContext:
         """
         if event.type != "request_info":
             raise ValueError("Event type must be 'request_info'")
+        existing = self._pending_request_info_events.get(event.request_id)
+        if existing is not None:
+            raise ValueError(
+                f"A request with request_id '{event.request_id}' is already pending from executor "
+                f"'{existing.source_executor_id}'. Request IDs must be unique among pending requests."
+            )
         self._pending_request_info_events[event.request_id] = event
         await self.add_event(event)
 
