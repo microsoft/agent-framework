@@ -100,8 +100,8 @@ Use first-class host parameters rather than importing an AgentServer SDK options
 | `max_stored_output_bytes: int = 4194304` | Both workflow hosts | A positive limit, in UTF-8 bytes, on the output that one turn stores for replay (Invocations) or recovery (Responses). A turn that passes it still completes. See [Workflow checkpoints](#workflow-checkpoints). |
 | `background_recovery: bool = False` | Both Responses hosts; regular-agent host requires inference-service history and background | Permits the AgentServer SDK to recover eligible stored background responses after a host restart. When false, the host does not resume them after a restart. This is a reliability option, not an access-control or security feature; recovery can replay work and does not guarantee exactly-once side effects. |
 
-`prefix`, `response_store`, and `background_recovery` exist only on the Responses hosts. The AgentServer
-Invocations SDK serves fixed routes (`/invocations` and its documentation routes). The Invocations protocol
+[`prefix`](#responses-route-prefix), `response_store`, and `background_recovery` exist only on the Responses hosts.
+The AgentServer Invocations SDK serves fixed routes (`/invocations` and its documentation routes). The Invocations protocol
 defines no response object, and the Invocations hosts register no route that reads a stored result. The
 Invocations hosts have no background mode. `openapi_spec` exists only on the Invocations hosts.
 
@@ -123,6 +123,45 @@ The AgentServer SDK recovery setting itself is provider-independent; the inferen
 of the regular-agent adapter, which currently resumes only saved provider continuations.
 Follow the AgentServer SDK's task-subsystem and persistent-store requirements. Neither outer workflow background execution nor
 recovery permission enables provider background on constituent agents.
+
+### Responses route prefix
+
+`prefix: str = ""` on `ResponsesHostServer` and `ResponsesWorkflowHostServer` puts the Responses routes under a URL
+path. Both hosts pass it unchanged to the AgentServer SDK's `ResponsesAgentServerHost`, which registers the routes:
+
+```python
+from agent_framework.foundry import ResponsesHostServer
+
+# Default: POST http://localhost:8088/responses
+server = ResponsesHostServer(agent)
+
+# Custom prefix: POST http://localhost:8088/api/v1/responses
+server = ResponsesHostServer(agent, prefix="/api/v1")
+```
+
+| Operation | Default route | Route with `prefix="/api/v1"` |
+| --- | --- | --- |
+| Create a response | `POST /responses` | `POST /api/v1/responses` |
+| Get a response, or replay its stream | `GET /responses/{response_id}` | `GET /api/v1/responses/{response_id}` |
+| Delete a response | `DELETE /responses/{response_id}` | `DELETE /api/v1/responses/{response_id}` |
+| Cancel a response | `POST /responses/{response_id}/cancel` | `POST /api/v1/responses/{response_id}/cancel` |
+| List input items | `GET /responses/{response_id}/input_items` | `GET /api/v1/responses/{response_id}/input_items` |
+
+- The prefix replaces the default routes: with `prefix="/api/v1"`, `POST /responses` returns HTTP 404.
+- Routes that are not part of the Responses protocol, such as the `/readiness` health check, do not move.
+- Both hosts wrap the AgentServer SDK's create route to add their own checks, such as
+  [one turn at a time](#one-turn-at-a-time). The wrapped route has the same path, so these checks also apply under a
+  prefix. The other four routes are the AgentServer SDK's own.
+- `"api/v1"`, `"/api/v1"`, and `"/api/v1/"` give the same routes. Do not add surrounding spaces or a second leading
+  slash: the host then does not find the create route and raises `RuntimeError` during construction.
+- Keep the default for an agent that you deploy to Foundry Hosted Agents, where the Responses protocol uses the
+  container route [`/responses`](https://learn.microsoft.com/azure/foundry/agents/how-to/deploy-hosted-agent). Use a
+  prefix when you run the server yourself, for example behind a reverse proxy that forwards the full path.
+
+For the upstream definitions, see the `prefix` parameter in the
+[`ResponsesAgentServerHost` reference](https://learn.microsoft.com/python/api/azure-ai-agentserver-responses/azure.ai.agentserver.responses.responsesagentserverhost)
+and the route mapping in the AgentServer SDK's
+[handler implementation guide](https://github.com/Azure/azure-sdk-for-python/blob/main/sdk/agentserver/azure-ai-agentserver-responses/docs/handler-implementation-guide.md#route-mapping).
 
 ### What runs again on recovery
 
