@@ -1249,7 +1249,7 @@ class RawOpenAIChatClient(
         if pydantic_response_format is not None and not has_content_filter:
             if parsed_response is not None:
                 response = self._retain_parsed_response_value(response, parsed_response, pydantic_response_format)
-            else:
+            elif not self._is_incomplete_terminal_update(self._get_terminal_response_update(updates)):
                 try:
                     # Preserve eager validation for stream fixtures without a terminal response snapshot.
                     _ = response.value
@@ -1435,13 +1435,10 @@ class RawOpenAIChatClient(
         response._response_format = response_format  # pyright: ignore[reportPrivateUsage]
         return response
 
-    def _parse_terminal_response_from_updates(
-        self,
-        updates: Sequence[ChatResponseUpdate],
-        response_format: type[BaseModel],
-    ) -> ParsedResponse[BaseModel] | None:
-        """Parse and retain the terminal SDK response on its event for outer finalizers."""
-        terminal_update = next(
+    @staticmethod
+    def _get_terminal_response_update(updates: Sequence[ChatResponseUpdate]) -> ChatResponseUpdate | None:
+        """Get the last update that carries a terminal Responses API event."""
+        return next(
             (
                 update
                 for update in reversed(updates)
@@ -1450,6 +1447,23 @@ class RawOpenAIChatClient(
             ),
             None,
         )
+
+    @staticmethod
+    def _is_incomplete_terminal_update(update: ChatResponseUpdate | None) -> bool:
+        """Check whether the response was cut off, so its structured output may be truncated."""
+        return update is not None and getattr(update.raw_representation, "type", None) == "response.incomplete"
+
+    def _parse_terminal_response_from_updates(
+        self,
+        updates: Sequence[ChatResponseUpdate],
+        response_format: type[BaseModel],
+    ) -> ParsedResponse[BaseModel] | None:
+        """Parse and retain the terminal SDK response on its event for outer finalizers.
+
+        An incomplete response can hold truncated JSON. If it does not validate, return ``None`` so the
+        error is raised when the caller reads ``value`` instead of discarding the partial response.
+        """
+        terminal_update = self._get_terminal_response_update(updates)
         if terminal_update is None:
             return None
 
@@ -1460,7 +1474,12 @@ class RawOpenAIChatClient(
         if not isinstance(terminal_response, OpenAIResponse):
             return None
 
-        parsed_response = self._parse_response_with_format(terminal_response, response_format)
+        try:
+            parsed_response = self._parse_response_with_format(terminal_response, response_format)
+        except ValidationError:
+            if self._is_incomplete_terminal_update(terminal_update):
+                return None
+            raise
         if isinstance(terminal_event, BaseModel):
             terminal_update.raw_representation = terminal_event.model_copy(update={"response": parsed_response})
         return parsed_response

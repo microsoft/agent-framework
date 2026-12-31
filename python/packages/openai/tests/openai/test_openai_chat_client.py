@@ -73,6 +73,7 @@ from openai.types.responses import (
     ResponseOutputTextAnnotationAddedEvent,
     ResponseStreamEvent,
 )
+from openai.types.responses.response_incomplete_event import ResponseIncompleteEvent
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
 from openai.types.responses.response_reasoning_summary_text_delta_event import (
@@ -91,7 +92,7 @@ from openai.types.responses.response_refusal_delta_event import ResponseRefusalD
 from openai.types.responses.response_refusal_done_event import ResponseRefusalDoneEvent
 from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
 from openai.types.responses.response_text_done_event import ResponseTextDoneEvent
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pytest import param
 
 from agent_framework_openai import (
@@ -1656,9 +1657,12 @@ def _structured_response_payload(
     text: str,
     *,
     filtered: bool = False,
+    incomplete_reason: str | None = None,
     phase: str | None = None,
 ) -> dict[str, Any]:
     """Build a synthetic Responses payload for structured-output parsing tests."""
+    if filtered:
+        incomplete_reason = "content_filter"
     output_item: dict[str, Any] = {
         "id": "msg_structured",
         "type": "message",
@@ -1673,11 +1677,11 @@ def _structured_response_payload(
         "object": "response",
         "created_at": 1,
         "model": "test-model",
-        "status": "incomplete" if filtered else "completed",
+        "status": "incomplete" if incomplete_reason else "completed",
         "output": [output_item],
     }
-    if filtered:
-        response["incomplete_details"] = {"reason": "content_filter"}
+    if incomplete_reason:
+        response["incomplete_details"] = {"reason": incomplete_reason}
     return response
 
 
@@ -1832,6 +1836,93 @@ async def test_agent_run_pydantic_response_format_preserves_content_filter(strea
         f"expected Agent.run to preserve the content_filter response; actual error: {actual_error!r}"
     )
     assert response.finish_reason == "content_filter"
+    assert response.value is None
+
+
+@pytest.mark.parametrize("use_agent", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected_value"),
+    [
+        ('{"location":"Seattle","weather":"par', None),
+        ('{"location":"Seattle","weather":"Sunny"}', OutputStruct(location="Seattle", weather="Sunny")),
+    ],
+)
+async def test_streaming_pydantic_response_format_preserves_token_limited_outcome(
+    use_agent: bool, text: str, expected_value: OutputStruct | None
+) -> None:
+    """A token-limited structured stream keeps its text and finish reason; truncated JSON fails only on value."""
+    body = _structured_response_sse(_structured_response_payload(text, incomplete_reason="max_output_tokens"))
+
+    def handler(_: Any) -> Any:
+        return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        stream: Any
+        if use_agent:
+            stream = Agent(client=client, name="test-agent").run(
+                "hi", options={"response_format": OutputStruct}, stream=True
+            )
+        else:
+            stream = client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+                stream=True,
+            )
+        response: Any = None
+        actual_error: ChatClientException | None = None
+        try:
+            _ = [update async for update in stream]
+            response = await stream.get_final_response()
+        except ChatClientException as ex:
+            actual_error = ex
+
+    assert response is not None, f"expected a length response; actual error: {actual_error!r}"
+    assert response.finish_reason == "length"
+    assert response.text == text
+    if expected_value is None:
+        with pytest.raises(ValidationError):
+            _ = response.value
+    else:
+        assert response.value == expected_value
+
+
+@pytest.mark.parametrize("text", [None, "Checking the forecast."])
+def test_token_limited_turn_without_final_answer_has_no_structured_value(text: str | None) -> None:
+    """A cut-off turn with no final answer must not parse its commentary or reuse an earlier turn's value."""
+    payload = _structured_response_payload(text or "", incomplete_reason="max_output_tokens", phase="commentary")
+    if text is None:
+        payload["output"] = []
+    payload.update(parallel_tool_calls=True, tool_choice="auto", tools=[])
+    terminal_event = ResponseIncompleteEvent.model_validate({
+        "type": "response.incomplete",
+        "sequence_number": 1,
+        "response": payload,
+    })
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"Sunny"}')],
+                role="assistant",
+                message_id="earlier-turn",
+                finish_reason="tool_calls",
+            ),
+            ChatResponseUpdate(
+                contents=[Content.from_text(text)] if text else [],
+                role="assistant",
+                message_id="msg_structured",
+                finish_reason="length",
+                raw_representation=terminal_event,
+            ),
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "length"
     assert response.value is None
 
 
