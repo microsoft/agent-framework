@@ -13,6 +13,12 @@ the Agent Framework Python SDK. Entries are reviewed against the
 > repository and issue tracker.
 > For security concerns, follow the maintainer's security reporting guidance.
 
+## Tools
+
+| Name | Brief description | Scenarios | Project | Issues |
+| --- | --- | --- | --- | --- |
+| Agent Commerce Gateway | Function tools for the API endpoints behind a self-hosted Agent Commerce Gateway, which pay with x402 within spending limits set in code. | Discover a gateway's endpoints as function tools; per-call and daily USDC limits checked before a payment is signed; tool approval before paid calls | [agent-framework-agent-commerce](https://acg.devlab.group/docs/integrations/microsoft-agent-framework) | [Open an issue](https://github.com/devlab-group/agent-commerce-clients/issues/new) |
+
 ## Context providers
 
 | Name | Brief description | Scenarios | Project | Issues |
