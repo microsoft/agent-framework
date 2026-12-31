@@ -22,7 +22,7 @@ from agent_framework import (
 )
 from agent_framework_hosting import AgentState, WorkflowState
 from google.protobuf.json_format import ParseDict
-from pytest import raises
+from pytest import mark, raises
 
 from agent_framework_hosting_a2a import AgentA2AAdapter, WorkflowA2AAdapter
 
@@ -102,6 +102,32 @@ async def test_agent_card_requires_public_metadata_and_interface() -> None:
             version="1.0.0",
             supported_interfaces=[AgentInterface(url="https://example.com/a2a", protocol_binding="JSONRPC")],
         ).get_card()
+
+
+@mark.parametrize("mode", ["text/plain", "text/*"])
+async def test_agent_card_text_modes_allow_text_conversion(mode: str) -> None:
+    target = cast("SupportsAgentRun", SimpleNamespace(name="Text Agent", description="Processes text."))
+    adapter = AgentA2AAdapter(
+        target,
+        version="1.0.0",
+        supported_interfaces=[AgentInterface(url="https://example.com/a2a", protocol_binding="JSONRPC")],
+        default_input_modes=[mode],
+        default_output_modes=[mode, "application/json"],
+    )
+    card = await adapter.get_card()
+
+    assert card.default_input_modes == [mode]
+    assert card.default_output_modes == [mode, "application/json"]
+    messages = adapter.a2a_to_run(A2AMessage(message_id="message-1", role=Role.ROLE_USER, parts=[Part(text="hello")]))[
+        "messages"
+    ]
+    assert isinstance(messages, list)
+    assert isinstance(messages[0], Message)
+    assert messages[0].text == "hello"
+    parts = adapter.a2a_from_run(Message("assistant", ["hi"]))
+    assert len(parts) == 1
+    assert parts[0].WhichOneof("content") == "text"
+    assert parts[0].text == "hi"
 
 
 async def test_agent_card_infers_agent_framework_skills_and_can_disable_inference() -> None:
