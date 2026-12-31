@@ -53,10 +53,15 @@ internal static class ApprovalRequirement
                 continue;
             }
 
+            var canonicalFunction = FunctionInvocationDelegatingAgent.UnwrapMiddleware(function);
+
             if (seenByName.TryGetValue(function.Name, out var existing))
             {
-                // The same instance offered twice is not ambiguous, so it is allowed.
-                if (!ReferenceEquals(existing, function))
+                // The same underlying instance offered twice (including once wrapped by function invocation
+                // middleware in ChatOptions.Tools and once raw in AdditionalTools) is not ambiguous.
+                // Unwrapping stops at non-middleware wrappers such as ApprovalRequiredAIFunction so a
+                // gated wrapper and its raw inner function are still rejected as duplicates.
+                if (!ReferenceEquals(existing, canonicalFunction))
                 {
                     throw new InvalidOperationException(
                         $"Duplicate tool name '{function.Name}'. Tool names must be unique.");
@@ -65,7 +70,7 @@ internal static class ApprovalRequirement
                 continue;
             }
 
-            seenByName[function.Name] = function;
+            seenByName[function.Name] = canonicalFunction;
 
             if (function.GetService<ApprovalRequiredAIFunction>() is null)
             {

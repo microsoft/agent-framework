@@ -39,6 +39,14 @@ internal sealed class FunctionInvocationDelegatingAgent : DelegatingAIAgent
     internal static AIFunction WrapWithPendingMiddleware(FunctionInvocationContext context, AIFunction function)
         => MiddlewareEnabledFunction.WrapWithPendingMiddleware(context, function);
 
+    /// <summary>
+    /// Removes framework-injected <see cref="MiddlewareEnabledFunction"/> wrappers so identity checks can
+    /// recognize the same underlying <see cref="AIFunction"/> across wrapped and unwrapped collections,
+    /// while preserving all other wrappers such as <see cref="ApprovalRequiredAIFunction"/>.
+    /// </summary>
+    internal static AIFunction UnwrapMiddleware(AIFunction function)
+        => MiddlewareEnabledFunction.Unwrap(function);
+
     // Work on a per-run copy so adding callback support does not change options that the caller may reuse.
     private ChatClientAgentRunOptions AgentRunOptionsWithFunctionMiddleware(AgentRunOptions? options)
     {
@@ -195,6 +203,16 @@ internal sealed class FunctionInvocationDelegatingAgent : DelegatingAIAgent
         private static readonly AsyncLocal<InvocationScope?> s_invocationScope = new();
         private readonly FunctionInvocationDelegatingAgent _middleware = middleware;
         private readonly FunctionInvocationDelegatingAgent[] _middlewareChain = middlewareChain;
+
+        internal static AIFunction Unwrap(AIFunction function)
+        {
+            while (function is MiddlewareEnabledFunction middlewareFunction)
+            {
+                function = middlewareFunction.InnerFunction;
+            }
+
+            return function;
+        }
 
         internal static AIFunction Wrap(AIFunction function, FunctionInvocationDelegatingAgent middleware, FunctionInvocationDelegatingAgent[] middlewareChain)
         {

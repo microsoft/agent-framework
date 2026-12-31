@@ -69,7 +69,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
 
         var fccNormal = new FunctionCallContent("call1", "normalTool");
         var fccApproval = new FunctionCallContent("call2", "approvalTool");
-        var approvalNormal = new ToolApprovalRequestContent("req1", fccNormal);
+        var approvalNormal = CreateCollateralApprovalRequest("req1", fccNormal);
         var approvalRequired = new ToolApprovalRequestContent("req2", fccApproval);
 
         var innerClient = CreateMockChatClient((_, _, _) =>
@@ -101,7 +101,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
 
         var fccNormal = new FunctionCallContent("call1", "normalTool");
         var fccApproval = new FunctionCallContent("call2", "approvalTool");
-        var approvalNormal = new ToolApprovalRequestContent("req1", fccNormal);
+        var approvalNormal = CreateCollateralApprovalRequest("req1", fccNormal);
         var approvalRequired = new ToolApprovalRequestContent("req2", fccApproval);
 
         var innerClient = CreateMockChatClient((_, _, _) =>
@@ -131,7 +131,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
         var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
 
         var fccNormal = new FunctionCallContent("call1", "normalTool");
-        var approvalNormal = new ToolApprovalRequestContent("req1", fccNormal);
+        var approvalNormal = CreateCollateralApprovalRequest("req1", fccNormal);
 
         var innerClient = CreateMockChatClient((_, _, _) =>
             Task.FromResult(new ChatResponse([
@@ -313,7 +313,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
         var innerClient = CreateMockStreamingChatClient((_, _, _) => UpdatesThenThrowAsync(
             new InvalidOperationException("Service failure."),
             new ChatResponseUpdate(ChatRole.Assistant, [
-                new ToolApprovalRequestContent("req2", new FunctionCallContent("call2", "normalTool"))])));
+                CreateCollateralApprovalRequest("req2", new FunctionCallContent("call2", "normalTool"))])));
 
         var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
         var options = new ChatOptions { Tools = [AIFunctionFactory.Create(() => "result", "normalTool")] };
@@ -331,9 +331,9 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
     [Fact]
     public async Task GetResponseAsync_UnknownTool_TreatedAsApprovalRequiredAsync()
     {
-        // Arrange — tool is not in ChatOptions.Tools
+        // Arrange — tool is not in ChatOptions.Tools (and FICC sets RequiresConfirmation = false for unknown tools).
         var fccUnknown = new FunctionCallContent("call1", "unknownTool");
-        var approvalUnknown = new ToolApprovalRequestContent("req1", fccUnknown);
+        var approvalUnknown = CreateCollateralApprovalRequest("req1", fccUnknown);
 
         var innerClient = CreateMockChatClient((_, _, _) =>
             Task.FromResult(new ChatResponse([
@@ -351,6 +351,193 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
         Assert.Single(response.Messages);
         Assert.Single(response.Messages[0].Contents);
         Assert.IsType<ToolApprovalRequestContent>(response.Messages[0].Contents[0]);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_ToolAddedMidRun_BypassesNewApprovalFreeToolAsync()
+    {
+        // Arrange — lateTool is added to options.Tools during the inner client call, simulating a tool
+        // unlocked on an earlier iteration of FunctionInvokingChatClient.
+        var approvalTool = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() => "result", "approvalTool"));
+        var lateTool = AIFunctionFactory.Create(() => "result", "lateTool");
+
+        var approvalRequired = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "approvalTool"));
+        var approvalLate = CreateCollateralApprovalRequest("req2", new FunctionCallContent("call2", "lateTool"));
+
+        var innerClient = CreateMockChatClient((_, opts, _) =>
+        {
+            opts!.Tools!.Add(lateTool);
+            return Task.FromResult(new ChatResponse([
+                new ChatMessage(ChatRole.Assistant, [approvalRequired, approvalLate])
+            ]));
+        });
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [approvalTool] };
+
+        // Act
+        var response = await RunWithAgentContextAsync(decorator, session, options);
+
+        // Assert — lateTool is bypassed and stored in the session; only approvalTool remains surfaced.
+        var remaining = Assert.Single(response.Messages.Single().Contents);
+        Assert.Equal("req1", Assert.IsType<ToolApprovalRequestContent>(remaining).RequestId);
+        Assert.True(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(
+            ApprovalNotRequiredFunctionBypassingChatClient.StateBagKey, out var stored, AgentJsonUtilities.DefaultOptions));
+        Assert.Equal("req2", Assert.Single(stored!).RequestId);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_ToolBecomesApprovalRequiredMidRun_SurfacesApprovalRequestAsync()
+    {
+        // Arrange — targetTool starts approval-free, then is replaced with an ApprovalRequiredAIFunction
+        // during the inner call before the model requests it.
+        var freeTool = AIFunctionFactory.Create(() => "result", "targetTool");
+        var gatedTool = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() => "result", "targetTool"));
+        var approval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "targetTool"));
+
+        var innerClient = CreateMockChatClient((_, opts, _) =>
+        {
+            opts!.Tools = [gatedTool];
+            return Task.FromResult(new ChatResponse([
+                new ChatMessage(ChatRole.Assistant, [approval])
+            ]));
+        });
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [freeTool] };
+
+        // Act
+        var response = await RunWithAgentContextAsync(decorator, session, options);
+
+        // Assert — the newly gated tool must not be stripped using the stale pre-call tool snapshot.
+        var surfaced = Assert.IsType<ToolApprovalRequestContent>(Assert.Single(response.Messages.Single().Contents));
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_ToolRemovedMidRun_SurfacesApprovalRequestAsync()
+    {
+        // Arrange — targetTool starts approval-free, then is removed during the inner call.
+        var freeTool = AIFunctionFactory.Create(() => "result", "targetTool");
+        var approval = CreateCollateralApprovalRequest("req1", new FunctionCallContent("call1", "targetTool"));
+
+        var innerClient = CreateMockChatClient((_, opts, _) =>
+        {
+            opts!.Tools!.Clear();
+            return Task.FromResult(new ChatResponse([
+                new ChatMessage(ChatRole.Assistant, [approval])
+            ]));
+        });
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [freeTool] };
+
+        // Act
+        var response = await RunWithAgentContextAsync(decorator, session, options);
+
+        // Assert — a tool no longer present at the end of the run fails closed and stays surfaced.
+        var surfaced = Assert.IsType<ToolApprovalRequestContent>(Assert.Single(response.Messages.Single().Contents));
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_DuplicateToolAddedMidRun_ThrowsAndRetainsStoredAutoApprovalsAsync()
+    {
+        // Arrange — an earlier stored auto-approval is pending, and the inner call introduces a
+        // duplicate executable tool name before returning an approval request.
+        var session = new ChatClientAgentSession();
+        session.StateBag.SetValue(
+            ApprovalNotRequiredFunctionBypassingChatClient.StateBagKey,
+            new List<ToolApprovalRequestContent> { new("req0", new FunctionCallContent("call0", "normalTool")) },
+            AgentJsonUtilities.DefaultOptions);
+
+        var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
+        var duplicateNormalTool = AIFunctionFactory.Create(() => "other", "normalTool");
+
+        var innerClient = CreateMockChatClient((_, opts, _) =>
+        {
+            opts!.Tools!.Add(duplicateNormalTool);
+            return Task.FromResult(new ChatResponse([
+                new ChatMessage(ChatRole.Assistant, [new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "normalTool"))])
+            ]));
+        });
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var options = new ChatOptions { Tools = [normalTool] };
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => RunWithAgentContextAsync(decorator, session, options));
+
+        // Assert — the duplicate is rejected and the prior stored auto-approval is preserved for retry.
+        Assert.Equal("Duplicate tool name 'normalTool'. Tool names must be unique.", exception.Message);
+        Assert.True(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(
+            ApprovalNotRequiredFunctionBypassingChatClient.StateBagKey, out var stored, AgentJsonUtilities.DefaultOptions));
+        Assert.Equal("req0", Assert.Single(stored!).RequestId);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_RequiresConfirmationTrue_DoesNotBypassEvenWhenToolIsApprovalFreeAsync()
+    {
+        // Arrange — the approval request explicitly requires confirmation (default RequiresConfirmation = true),
+        // even though options.Tools currently exposes an approval-free tool with the same name.
+        var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
+        var approval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "normalTool"))
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = true,
+#pragma warning restore MEAI001
+        };
+
+        var innerClient = CreateMockChatClient((_, _, _) =>
+            Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, [approval])])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [normalTool] };
+
+        // Act
+        var response = await RunWithAgentContextAsync(decorator, session, options);
+
+        // Assert — a confirmation-requiring request must remain surfaced and never be stored as auto-approved.
+        var surfaced = Assert.IsType<ToolApprovalRequestContent>(Assert.Single(response.Messages.Single().Contents));
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_InformationalOnlyFunctionCallApprovalRequest_PassesThroughUnchangedAsync()
+    {
+        // Arrange — an approval request carrying an InformationalOnly function call must not be stripped
+        // or re-injected (SnapshotRequest clears InformationalOnly on re-injection).
+        var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
+        var informationalCall = new FunctionCallContent("call1", "normalTool") { InformationalOnly = true };
+        var approval = new ToolApprovalRequestContent("req1", informationalCall)
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = false,
+#pragma warning restore MEAI001
+        };
+
+        var innerClient = CreateMockChatClient((_, _, _) =>
+            Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, [approval])])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [normalTool] };
+
+        // Act
+        var response = await RunWithAgentContextAsync(decorator, session, options);
+
+        // Assert
+        var surfaced = Assert.IsType<ToolApprovalRequestContent>(Assert.Single(response.Messages.Single().Contents));
+        Assert.Equal("req1", surfaced.RequestId);
         Assert.Equal(0, session.StateBag.Count);
     }
 
@@ -580,7 +767,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
 
         var fccNormal = new FunctionCallContent("call1", "normalTool");
         var fccApproval = new FunctionCallContent("call2", "approvalTool");
-        var approvalNormal = new ToolApprovalRequestContent("req1", fccNormal);
+        var approvalNormal = CreateCollateralApprovalRequest("req1", fccNormal);
         var approvalRequired = new ToolApprovalRequestContent("req2", fccApproval);
 
         var innerClient = CreateMockStreamingChatClient((_, _, _) =>
@@ -615,7 +802,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
 
         var fccNormal = new FunctionCallContent("call1", "normalTool");
         var fccApproval = new FunctionCallContent("call2", "approvalTool");
-        var approvalNormal = new ToolApprovalRequestContent("req1", fccNormal);
+        var approvalNormal = CreateCollateralApprovalRequest("req1", fccNormal);
         var approvalRequired = new ToolApprovalRequestContent("req2", fccApproval);
 
         var innerClient = CreateMockStreamingChatClient((_, _, _) =>
@@ -645,7 +832,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
         var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
 
         var fccNormal = new FunctionCallContent("call1", "normalTool");
-        var approvalNormal = new ToolApprovalRequestContent("req1", fccNormal);
+        var approvalNormal = CreateCollateralApprovalRequest("req1", fccNormal);
 
         var innerClient = CreateMockStreamingChatClient((_, _, _) =>
             ToAsyncEnumerableAsync(
@@ -663,6 +850,222 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
         // Assert — the approval update should be skipped entirely
         Assert.Single(updates);
         Assert.Equal("text", updates[0].Text);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_ToolAddedMidRun_BypassesNewApprovalFreeToolAsync()
+    {
+        // Arrange — lateTool is added to options.Tools while the inner stream runs, before the approval batch arrives.
+        var approvalTool = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() => "result", "approvalTool"));
+        var lateTool = AIFunctionFactory.Create(() => "result", "lateTool");
+
+        var approvalRequired = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "approvalTool"));
+        var approvalLate = CreateCollateralApprovalRequest("req2", new FunctionCallContent("call2", "lateTool"));
+
+        var innerClient = CreateMockStreamingChatClient((_, opts, _) => MutateThenYieldAsync(
+            () => opts!.Tools!.Add(lateTool),
+            new ChatResponseUpdate(ChatRole.Assistant, "text"),
+            new ChatResponseUpdate { Contents = [approvalRequired, approvalLate] }));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [approvalTool] };
+
+        // Act
+        var updates = new List<ChatResponseUpdate>();
+        await RunStreamingWithAgentContextAsync(decorator, session, updates, options);
+
+        // Assert — lateTool is bypassed and stored in the session; only approvalTool remains surfaced.
+        Assert.Equal(2, updates.Count);
+        var surfaced = Assert.Single(updates[1].Contents.OfType<ToolApprovalRequestContent>());
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.True(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(
+            ApprovalNotRequiredFunctionBypassingChatClient.StateBagKey, out var stored, AgentJsonUtilities.DefaultOptions));
+        Assert.Equal("req2", Assert.Single(stored!).RequestId);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_ToolBecomesApprovalRequiredMidRun_SurfacesApprovalRequestAsync()
+    {
+        // Arrange — targetTool starts approval-free, then is replaced with an ApprovalRequiredAIFunction during the stream.
+        var freeTool = AIFunctionFactory.Create(() => "result", "targetTool");
+        var gatedTool = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() => "result", "targetTool"));
+        var approval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "targetTool"));
+
+        var innerClient = CreateMockStreamingChatClient((_, opts, _) => MutateThenYieldAsync(
+            () => opts!.Tools = [gatedTool],
+            new ChatResponseUpdate(ChatRole.Assistant, [approval])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [freeTool] };
+
+        // Act
+        var updates = new List<ChatResponseUpdate>();
+        await RunStreamingWithAgentContextAsync(decorator, session, updates, options);
+
+        // Assert — the newly gated tool must not be stripped using the stale pre-call snapshot.
+        var surfaced = Assert.Single(updates.SelectMany(u => u.Contents).OfType<ToolApprovalRequestContent>());
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_ToolRemovedMidRun_SurfacesApprovalRequestAsync()
+    {
+        // Arrange — targetTool starts approval-free, then is removed during the stream before the approval arrives.
+        var freeTool = AIFunctionFactory.Create(() => "result", "targetTool");
+        var approval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "targetTool"))
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = false,
+#pragma warning restore MEAI001
+        };
+
+        var innerClient = CreateMockStreamingChatClient((_, opts, _) => MutateThenYieldAsync(
+            () => opts!.Tools!.Clear(),
+            new ChatResponseUpdate(ChatRole.Assistant, [approval])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [freeTool] };
+
+        // Act
+        var updates = new List<ChatResponseUpdate>();
+        await RunStreamingWithAgentContextAsync(decorator, session, updates, options);
+
+        // Assert
+        var surfaced = Assert.Single(updates.SelectMany(u => u.Contents).OfType<ToolApprovalRequestContent>());
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_DuplicateToolAddedMidRun_ThrowsAndRetainsStoredAutoApprovalsAsync()
+    {
+        // Arrange — an earlier stored auto-approval is pending, and the inner stream adds a duplicate tool name.
+        var session = new ChatClientAgentSession();
+        session.StateBag.SetValue(
+            ApprovalNotRequiredFunctionBypassingChatClient.StateBagKey,
+            new List<ToolApprovalRequestContent> { new("req0", new FunctionCallContent("call0", "normalTool")) },
+            AgentJsonUtilities.DefaultOptions);
+
+        var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
+        var duplicateNormalTool = AIFunctionFactory.Create(() => "other", "normalTool");
+        var approval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "normalTool"))
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = false,
+#pragma warning restore MEAI001
+        };
+
+        var innerClient = CreateMockStreamingChatClient((_, opts, _) => MutateThenYieldAsync(
+            () => opts!.Tools!.Add(duplicateNormalTool),
+            new ChatResponseUpdate(ChatRole.Assistant, [approval])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var options = new ChatOptions { Tools = [normalTool] };
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => RunStreamingWithAgentContextAsync(decorator, session, [], options));
+
+        // Assert
+        Assert.Equal("Duplicate tool name 'normalTool'. Tool names must be unique.", exception.Message);
+        Assert.True(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(
+            ApprovalNotRequiredFunctionBypassingChatClient.StateBagKey, out var stored, AgentJsonUtilities.DefaultOptions));
+        Assert.Equal("req0", Assert.Single(stored!).RequestId);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_RequiresConfirmationTrue_DoesNotBypassEvenWhenToolIsApprovalFreeAsync()
+    {
+        // Arrange
+        var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
+        var approval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "normalTool"))
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = true,
+#pragma warning restore MEAI001
+        };
+
+        var innerClient = CreateMockStreamingChatClient((_, _, _) =>
+            ToAsyncEnumerableAsync(new ChatResponseUpdate(ChatRole.Assistant, [approval])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [normalTool] };
+
+        // Act
+        var updates = new List<ChatResponseUpdate>();
+        await RunStreamingWithAgentContextAsync(decorator, session, updates, options);
+
+        // Assert
+        var surfaced = Assert.Single(updates.SelectMany(u => u.Contents).OfType<ToolApprovalRequestContent>());
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_InformationalOnlyFunctionCallApprovalRequest_PassesThroughUnchangedAsync()
+    {
+        // Arrange
+        var normalTool = AIFunctionFactory.Create(() => "result", "normalTool");
+        var informationalCall = new FunctionCallContent("call1", "normalTool") { InformationalOnly = true };
+        var approval = new ToolApprovalRequestContent("req1", informationalCall)
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = false,
+#pragma warning restore MEAI001
+        };
+
+        var innerClient = CreateMockStreamingChatClient((_, _, _) =>
+            ToAsyncEnumerableAsync(new ChatResponseUpdate(ChatRole.Assistant, [approval])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [normalTool] };
+
+        // Act
+        var updates = new List<ChatResponseUpdate>();
+        await RunStreamingWithAgentContextAsync(decorator, session, updates, options);
+
+        // Assert
+        var surfaced = Assert.Single(updates.SelectMany(u => u.Contents).OfType<ToolApprovalRequestContent>());
+        Assert.Equal("req1", surfaced.RequestId);
+        Assert.Equal(0, session.StateBag.Count);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponseAsync_NonFunctionApprovalBeforeToolMutation_DoesNotFreezeToolSnapshotAsync()
+    {
+        // Arrange — an earlier non-function (MCP) approval request arrives before targetTool is removed from options.Tools.
+        var freeTool = AIFunctionFactory.Create(() => "result", "targetTool");
+        var mcpApproval = new ToolApprovalRequestContent("mcp1", new McpServerToolCallContent("m1", "remote", "srv"));
+        var targetApproval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "targetTool"))
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = false,
+#pragma warning restore MEAI001
+        };
+
+        var innerClient = CreateMockStreamingChatClient((_, opts, _) => YieldMutateThenYieldAsync(
+            new ChatResponseUpdate(ChatRole.Assistant, [mcpApproval]),
+            () => opts!.Tools!.Clear(),
+            new ChatResponseUpdate(ChatRole.Assistant, [targetApproval])));
+
+        var decorator = new ApprovalNotRequiredFunctionBypassingChatClient(innerClient);
+        var session = new ChatClientAgentSession();
+        var options = new ChatOptions { Tools = [freeTool] };
+
+        // Act
+        var updates = new List<ChatResponseUpdate>();
+        await RunStreamingWithAgentContextAsync(decorator, session, updates, options);
+
+        // Assert — both approvals remain surfaced; the earlier MCP request did not freeze the tool snapshot.
+        var surfacedIds = updates.SelectMany(u => u.Contents).OfType<ToolApprovalRequestContent>().Select(r => r.RequestId).ToList();
+        Assert.Equal(["mcp1", "req1"], surfacedIds);
+        Assert.Equal(0, session.StateBag.Count);
     }
 
     #endregion
@@ -896,7 +1299,7 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
     {
         // Arrange
         var noApprovalTool = AIFunctionFactory.Create(() => "result", "plainTool");
-        var approval = new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "plainTool"));
+        var approval = CreateCollateralApprovalRequest("req1", new FunctionCallContent("call1", "plainTool"));
         var usage = new UsageDetails { InputTokenCount = 9, OutputTokenCount = 4, TotalTokenCount = 13 };
 
         var innerClient = CreateMockStreamingChatClient((_, _, _) =>
@@ -922,6 +1325,14 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
     #endregion
 
     #region Helpers
+
+    private static ToolApprovalRequestContent CreateCollateralApprovalRequest(string requestId, FunctionCallContent call) =>
+        new(requestId, call)
+        {
+#pragma warning disable MEAI001
+            RequiresConfirmation = false,
+#pragma warning restore MEAI001
+        };
 
     private static async Task<ChatResponse> RunWithAgentContextAsync(
         ApprovalNotRequiredFunctionBypassingChatClient decorator,
@@ -1001,6 +1412,30 @@ public class ApprovalNotRequiredFunctionBypassingChatClientTests
             yield return update;
         }
 
+        await Task.CompletedTask;
+    }
+
+    private static async IAsyncEnumerable<ChatResponseUpdate> MutateThenYieldAsync(
+        Action mutate,
+        params ChatResponseUpdate[] updates)
+    {
+        mutate();
+        foreach (var update in updates)
+        {
+            yield return update;
+        }
+
+        await Task.CompletedTask;
+    }
+
+    private static async IAsyncEnumerable<ChatResponseUpdate> YieldMutateThenYieldAsync(
+        ChatResponseUpdate firstUpdate,
+        Action mutate,
+        ChatResponseUpdate secondUpdate)
+    {
+        yield return firstUpdate;
+        mutate();
+        yield return secondUpdate;
         await Task.CompletedTask;
     }
 

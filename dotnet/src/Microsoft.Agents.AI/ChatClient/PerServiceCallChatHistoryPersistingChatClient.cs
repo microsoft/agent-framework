@@ -100,6 +100,10 @@ public sealed class PerServiceCallChatHistoryPersistingChatClient : DelegatingCh
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        // Record before StripLocalHistoryConversationId clones options so approval bypassing observes
+        // the exact ChatOptions instance FunctionInvokingChatClient uses for this iteration.
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+
         var (agent, session) = GetRequiredAgentAndSession();
         options = StripLocalHistoryConversationId(options);
 
@@ -158,6 +162,8 @@ public sealed class PerServiceCallChatHistoryPersistingChatClient : DelegatingCh
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+
         var (agent, session) = GetRequiredAgentAndSession();
         var runOptions = AIAgent.CurrentRunContext?.RunOptions;
         options = StripLocalHistoryConversationId(options);
