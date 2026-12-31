@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+import sys
 from collections.abc import Callable, Generator
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -8,6 +10,12 @@ from openai import AsyncAzureOpenAI
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pytest import FixtureRequest, fixture, skip
+
+# Lets tests import helper modules by name when pytest runs with --import-mode=importlib.
+# Appended, not inserted first: other packages import their own ``conftest`` by name in the same run.
+_TEST_DIR = str(Path(__file__).parent)
+if _TEST_DIR not in sys.path:
+    sys.path.append(_TEST_DIR)
 
 # Temporarily skips every OpenAI integration test while the CI OpenAI API key is rejected.
 # Set to None to run the OpenAI integration tests again.
