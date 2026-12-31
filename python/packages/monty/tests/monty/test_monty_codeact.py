@@ -1497,6 +1497,8 @@ def test_capture_written_files_rechecks_path_after_opening(
     mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
     safety_checks = iter([artifact.lstat(), None if recheck_result == "unsafe" else other.lstat()])
 
+    # The recheck guards platforms without descriptor-relative opens.
+    monkeypatch.setattr(execute_code_module, "_supports_anchored_open", lambda: False)
     monkeypatch.setattr(
         execute_code_module,
         "_safe_capture_file_stat",
@@ -1506,6 +1508,50 @@ def test_capture_written_files_rechecks_path_after_opening(
     captured = execute_code_module._capture_written_files([mount], {"/input": {}})
 
     assert captured == []
+
+
+def test_capture_written_files_does_not_follow_a_directory_swapped_for_a_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_framework_monty import FileMount
+
+    _skip_without_symlinks(tmp_path)
+    if not execute_code_module._supports_anchored_open():
+        pytest.skip("Descriptor-relative opens are not supported on this platform.")
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("HOST_SECRET", encoding="utf-8")
+    (writable / "sub").symlink_to(outside, target_is_directory=True)
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+    # Every path-based check sees a real directory, as when the link is swapped in right after each check.
+    monkeypatch.setattr(execute_code_module, "_is_link_or_reparse_point", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(execute_code_module, "_iter_real_files", lambda root: iter([root / "sub" / "secret.txt"]))
+
+    captured = execute_code_module._capture_written_files([mount], {"/input": {}})
+
+    assert captured == []
+
+
+def test_capture_written_files_skips_files_with_another_hard_link(tmp_path: Path) -> None:
+    from agent_framework_monty import FileMount
+
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("HOST_SECRET", encoding="utf-8")
+    try:
+        os.link(outside, writable / "linked.txt")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Hard links are not supported in this environment: {exc!r}")
+    (writable / "own.txt").write_text("own", encoding="utf-8")
+    mount = FileMount(host_path=writable, mount_path="/input", mode="read-write")
+
+    captured = execute_code_module._capture_written_files([mount], {"/input": {}})
+
+    assert [(item.additional_properties or {}).get("path") for item in captured] == ["/input/own.txt"]
 
 
 @pytest.mark.parametrize("replacement_kind", ["file", "directory"])
@@ -1630,9 +1676,11 @@ def test_capture_written_files_rejects_growth_before_opening(
         artifact.write_bytes(b"x" * 6)
 
     _swap_after_first_validation(monkeypatch, grow)
+    open_fd = MagicMock(wraps=os.open)
     open_reader = MagicMock(wraps=os.fdopen)
     close = MagicMock(wraps=os.close)
     encode = MagicMock(wraps=Content.from_data)
+    monkeypatch.setattr(os, "open", open_fd)
     monkeypatch.setattr(os, "fdopen", open_reader)
     monkeypatch.setattr(os, "close", close)
     monkeypatch.setattr(Content, "from_data", encode)
@@ -1643,7 +1691,7 @@ def test_capture_written_files_rejects_growth_before_opening(
     assert _decode_content_bytes(captured[0]) == b"ok"
     assert captured[1].type == "text"
     assert open_reader.call_count == 1
-    assert close.call_count == 2
+    assert close.call_count == open_fd.call_count
     assert encode.call_count == 1
 
 

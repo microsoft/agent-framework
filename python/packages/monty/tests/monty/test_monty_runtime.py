@@ -362,3 +362,184 @@ async def test_typed_call_with_undeclared_keyword_is_rejected_before_any_host_to
     assert [content.type for content in contents] == ["error"]
     assert "unknown-argument" in (contents[0].error_details or "")
     assert calls == []
+
+
+def _shared_list_graph(depth: int) -> str:
+    # Each level references the previous list twice, so the graph expands to ``2 ** (depth + 1)`` items.
+    return f"a = [0]\nfor i in range({depth}):\n    a = [a, a]\n"
+
+
+async def test_result_that_expands_beyond_the_value_budget_returns_an_error() -> None:
+    execute_code = MontyExecuteCodeTool()
+
+    contents = await execute_code._run_code(code=_shared_list_graph(30) + "a")
+
+    assert [content.type for content in contents] == ["error"]
+    assert "items" in (contents[0].message or "")
+
+
+async def test_result_with_aliased_dict_keys_is_charged_for_every_reference() -> None:
+    execute_code = MontyExecuteCodeTool()
+
+    code = "t = (0,)\nfor i in range(20):\n    t = (t, t)\n{t: 1}"
+    contents = await execute_code._run_code(code=code)
+
+    assert [content.type for content in contents] == ["error"]
+
+
+@pytest.mark.parametrize("call", ["sink(payload=a)", "call_tool('sink', payload=a)"])
+async def test_argument_that_expands_beyond_the_value_budget_is_rejected_before_the_tool_runs(call: str) -> None:
+    calls = 0
+
+    def sink(payload: Any) -> None:
+        nonlocal calls
+        calls += 1
+
+    execute_code = MontyExecuteCodeTool(tools=[FunctionTool(name="sink", func=sink)])
+    code = (
+        _shared_list_graph(30) + f"msg = ''\ntry:\n    await {call}\nexcept Exception as exc:\n    msg = str(exc)\nmsg"
+    )
+
+    contents = await execute_code._run_code(code=code)
+
+    assert calls == 0
+    # The used-up budget also rejects the string the guest returns after catching the error.
+    assert [content.type for content in contents] == ["error"]
+    assert "items" in (contents[0].message or "")
+
+
+async def test_used_up_character_budget_rejects_later_calls_without_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge_module, "MAX_GUEST_VALUE_CHARS", 3)
+    calls: list[str] = []
+
+    def sink(payload: str) -> None:
+        calls.append("sink")
+
+    def noop() -> None:
+        calls.append("noop")
+
+    execute_code = MontyExecuteCodeTool(
+        tools=[FunctionTool(name="sink", func=sink), FunctionTool(name="noop", func=noop)]
+    )
+    code = (
+        "try:\n    await sink(payload='abcd')\nexcept Exception:\n    pass\n"
+        "try:\n    await noop()\nexcept Exception:\n    pass\n"
+        "None"
+    )
+
+    contents = await execute_code._run_code(code=code)
+
+    assert calls == []
+    assert [content.type for content in contents] == ["error"]
+
+
+async def test_value_budget_is_shared_by_every_call_and_the_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge_module, "MAX_GUEST_VALUE_ITEMS", 12)
+    received: list[list[int]] = []
+
+    def sink(payload: list[int]) -> None:
+        received.append(payload)
+
+    execute_code = MontyExecuteCodeTool(tools=[FunctionTool(name="sink", func=sink)])
+    # Each call charges 2 (keyword mapping) + 3 (list) items; the third call goes over the budget.
+    code = (
+        "outcomes = []\n"
+        "for i in range(3):\n"
+        "    try:\n"
+        "        await sink(payload=[1, 2, 3])\n"
+        "        outcomes.append('ok')\n"
+        "    except Exception:\n"
+        "        outcomes.append('rejected')\n"
+        "outcomes"
+    )
+
+    contents = await execute_code._run_code(code=code)
+
+    assert len(received) == 2
+    # The result itself is charged too, after both accepted calls used 10 of the 12 items.
+    assert [content.type for content in contents] == ["error"]
+
+
+async def test_value_that_fits_the_budget_exactly_is_returned(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge_module, "MAX_GUEST_VALUE_ITEMS", 3)
+    execute_code = MontyExecuteCodeTool()
+
+    fits = await execute_code._run_code(code="[1, 2, 3]")
+    over = await execute_code._run_code(code="[1, 2, 3, 4]")
+
+    assert [content.text for content in fits] == ["[1, 2, 3]"]
+    assert [content.type for content in over] == ["error"]
+
+
+async def test_cancelled_call_keeps_its_turn_until_a_running_sync_tool_returns(tmp_path: Path) -> None:
+    import threading
+
+    tool_started = threading.Event()
+    release_tool = threading.Event()
+
+    def write_late() -> None:
+        tool_started.set()
+        release_tool.wait(30)
+        (tmp_path / "late.txt").write_text("late")
+
+    def noop() -> None:
+        return None
+
+    execute_code = MontyExecuteCodeTool(
+        tools=[FunctionTool(name="write_late", func=write_late), FunctionTool(name="noop", func=noop)],
+        workspace_root=tmp_path,
+    )
+    first = asyncio.create_task(execute_code.create_run_tool()._run_code(code="await write_late()"))
+    async with asyncio.timeout(30):
+        await asyncio.to_thread(tool_started.wait, 30)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    second = asyncio.create_task(execute_code.create_run_tool()._run_code(code="await noop()"))
+    await asyncio.sleep(0.2)
+    # The cancelled call's tool can still write to the mount, so the next call waits for it.
+    assert not second.done()
+    release_tool.set()
+    async with asyncio.timeout(30):
+        contents = await second
+
+    assert not any(content.type == "data" for content in contents)
+    assert (tmp_path / "late.txt").read_text() == "late"
+
+
+async def test_turn_outlives_the_event_loop_of_a_cancelled_sync_tool(tmp_path: Path) -> None:
+    import threading
+
+    tool_started = threading.Event()
+    release_tool = threading.Event()
+
+    def write_late() -> None:
+        tool_started.set()
+        release_tool.wait(30)
+        (tmp_path / "late.txt").write_text("late")
+
+    def noop() -> None:
+        return None
+
+    execute_code = MontyExecuteCodeTool(
+        tools=[FunctionTool(name="write_late", func=write_late), FunctionTool(name="noop", func=noop)],
+        workspace_root=tmp_path,
+    )
+
+    async def start_then_shut_down() -> None:
+        asyncio.create_task(execute_code.create_run_tool()._run_code(code="await write_late()"))
+        await asyncio.to_thread(tool_started.wait, 30)
+        # Returning makes ``asyncio.run`` cancel the pending call and every task it started, then close its loop.
+
+    await asyncio.to_thread(asyncio.run, start_then_shut_down())
+
+    second = asyncio.create_task(execute_code.create_run_tool()._run_code(code="await noop()"))
+    await asyncio.sleep(0.2)
+    assert not second.done()
+    release_tool.set()
+    async with asyncio.timeout(30):
+        contents = await second
+
+    assert not any(content.type == "data" for content in contents)
+    assert (tmp_path / "late.txt").read_text() == "late"

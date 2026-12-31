@@ -83,6 +83,12 @@ Tool-management methods on both classes: `add_tools`, `get_tools`,
   tool with a `read-write` mount take turns through a `MountGate`. The tool
   hands its gate to every run-scoped copy from `create_run_tool()`, so all runs
   of one provider share it. Tools and mounts are read once a call has its turn.
+  Synchronous host tools run in worker threads that cancellation cannot stop, so
+  their callbacks run on their own event loop in a helper thread and keep the
+  call's turn (`MountGate.keep_turn_while`) until that thread finishes, even if
+  the caller's loop shuts down. Capture opens each file relative to the mount-root
+  descriptor without following links where `os.open` supports `dir_fd`, and
+  skips files with more than one hard link.
 - **`_mount_gate.py`** — `MountGate`, a first-in-first-out turn gate that works
   across event loops and threads (a lock bound to one event loop would not). A
   call that a host tool starts while its own call has the turn is part of that
@@ -104,7 +110,11 @@ Tool-management methods on both classes: `add_tools`, `get_tools`,
   `**kwargs`, and the bridge rejects positional arguments), the `call_tool`
   fallback, `asyncio.gather` fan-out, and forwards
   ``limits`` / type-check options via `pool.checkout(...)`, and ``mount`` /
-  ``print_callback`` via `session.feed_start(...)`.
+  ``print_callback`` via `session.feed_start(...)`. A per-call
+  `_GuestValueBudget` charges host-tool arguments and the final result without
+  copying them (shared references count every time) and raises
+  `GuestValueTooLargeError` past `MAX_GUEST_VALUE_ITEMS` / `MAX_GUEST_VALUE_CHARS`;
+  argument rejections reach the guest as `ValueError` and the tool does not run.
 - **`_instructions.py`** — dynamic instruction / tool-description builders
   (include filesystem capability summaries when mounts are configured).
 

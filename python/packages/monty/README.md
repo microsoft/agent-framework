@@ -235,6 +235,9 @@ codeact = MontyCodeActProvider(
 - Files omitted by capture limits produce one text summary, not one warning
   per file. Omission does not undo filesystem writes. These limits bound
   attachment capture, not filesystem traversal, disk use, or all host memory.
+- Capture skips links and reparse points at every directory level, and files
+  with more than one hard link. On Linux and macOS each file is opened one
+  directory at a time from the mount root without following links.
 - `overlay` mounts buffer writes in memory (nothing leaks to the host and
   nothing is captured). `read-only` mounts reject writes.
 - **`resource_limits`** accepts Monty 1.x
@@ -257,6 +260,14 @@ codeact = MontyCodeActProvider(
   (`TimeoutError: feed time limit exceeded`). Concurrent `execute_code` calls
   overlap and each starts its own worker process, so bound concurrency in your
   application when serving many callers.
+- Guest values that reach the host, namely host-tool arguments and the final
+  result, share a budget of **250,000 items and 32 Mi string characters per
+  call**. A value referenced more than once counts every time it is referenced,
+  so a small guest object graph cannot expand into a much larger host copy. A
+  host-tool call over the budget raises `ValueError` in the guest without
+  running the tool, and a result over the budget returns an error. Once the
+  budget is used up, later host-tool calls and the result of that call are
+  rejected too.
 - Calls that can write to the same host files take turns, so captured files stay
   attributed to the right call. A tool with a `read-write` mount (including
   `workspace_root`) serves one call at a time. This covers every run of one
@@ -266,7 +277,9 @@ codeact = MontyCodeActProvider(
   turn, such as a sub-agent that uses the same provider, is part of that call
   and does not wait; the outer call also returns the files that the inner call
   wrote. The turn lasts until the call and every call it started have ended,
-  even when a host tool leaves one running in the background. Separate tools or
+  even when a host tool leaves one running in the background. A synchronous
+  host tool runs in a worker thread that cancellation cannot stop, so a
+  cancelled call keeps its turn until such a tool has returned. Separate tools or
   providers that mount the same host directory do not take turns with each
   other, so give each one its own directory.
 
