@@ -768,12 +768,12 @@
     "@radix-ui/utils" "0.0.6"
     react-remove-scroll "^2.7.2"
 
-"@radix-ui/react-separator@^1.2.3":
-  version "1.2.3"
-  resolved "https://registry.yarnpkg.com/@radix-ui/react-separator/-/react-separator-1.2.3.tgz#d561e26be8bcf9bd34d50442ef572111e01dd491"
-  integrity sha512-Q3eS/4ysqeuegMTh44OAOVuRds/NEBkKwUrUnOGsjmaqsvUeOpUcUziZGLuj99MMkejOUlNqIqj0bEdLQiDVZw==
+"@radix-ui/react-separator@^1.2.4":
+  version "1.2.4"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-separator/-/react-separator-1.2.4.tgz#b1fe995ff54f1b36772a2cd1ef48623360137382"
+  integrity sha512-Qjw1TiSmmgpUg5Z5SecaUsH/Z80QgTPvqWq/ocLdluSlfnWkE7elXXCzzPV5pidl6cOKLZEunMHPC5b1ifNOkQ==
   dependencies:
-    "@radix-ui/react-primitive" "2.2.3"
+    "@radix-ui/react-primitive" "2.2.4"
 
 "@radix-ui/react-slot@1.5.0":
   version "1.5.0"
