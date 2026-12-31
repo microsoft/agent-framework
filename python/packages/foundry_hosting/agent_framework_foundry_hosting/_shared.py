@@ -73,6 +73,38 @@ def _validate_uri_scheme_filter(values: Collection[str]) -> frozenset[str]:
     return frozenset(value.lower() for value in values)
 
 
+def _is_allowed_attachment_uri(uri: object, allowed_uri_schemes: Collection[str]) -> bool:
+    if not isinstance(uri, str) or not uri:
+        return False
+    inline_data = uri.startswith("data:")
+    if not inline_data and len(uri) > _MAX_ATTACHMENT_URI_LENGTH:
+        return False
+    if _INVALID_URI_CHARACTERS.search(uri) is not None:
+        return False
+    if inline_data:
+        return "data" in allowed_uri_schemes
+    separator = uri.find(":")
+    if separator <= 0:
+        return False
+    scheme = uri[:separator]
+    if not (scheme[0].isascii() and scheme[0].isalpha()) or any(
+        not (character.isascii() and (character.isalnum() or character in "+-.")) for character in scheme[1:]
+    ):
+        return False
+    scheme = scheme.lower()
+    if scheme not in allowed_uri_schemes or scheme == "data":
+        return False
+    try:
+        parsed_uri = urlsplit(uri)
+        hostname = parsed_uri.hostname if scheme == "https" else None
+        port = parsed_uri.port if scheme == "https" else None
+    except ValueError:
+        return False
+    return parsed_uri.scheme.lower() == scheme and (
+        scheme != "https" or (bool(hostname) and (port is None or 0 <= port <= 65535))
+    )
+
+
 def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str | None:
     if not isinstance(part, Mapping):
         return None
@@ -86,43 +118,9 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         if field not in fields:
             continue
         uri = fields.get(field)
-        if not isinstance(uri, str) or not uri:
+        if not isinstance(uri, str) or not _is_allowed_attachment_uri(uri, allowed_uri_schemes):
             return field
-        inline_data = uri.startswith("data:")
-        if not inline_data and len(uri) > _MAX_ATTACHMENT_URI_LENGTH:
-            return field
-        if _INVALID_URI_CHARACTERS.search(uri) is not None:
-            return field
-        if inline_data:
-            if "data" not in allowed_uri_schemes:
-                return field
-            continue
-        if field == "file_data":
-            return field
-        separator = uri.find(":")
-        if separator <= 0:
-            return field
-        scheme = uri[:separator]
-        if not (scheme[0].isascii() and scheme[0].isalpha()) or any(
-            not (character.isascii() and (character.isalnum() or character in "+-.")) for character in scheme[1:]
-        ):
-            return field
-        scheme = scheme.lower()
-        if scheme not in allowed_uri_schemes:
-            return field
-        if scheme == "data":
-            return field
-        try:
-            parsed_uri = urlsplit(uri)
-            hostname = parsed_uri.hostname if scheme == "https" else None
-            port = parsed_uri.port if scheme == "https" else None
-        except ValueError:
-            return field
-        if (
-            parsed_uri.scheme.lower() != scheme
-            or (scheme == "https" and not hostname)
-            or (scheme == "https" and port is not None and not 0 <= port <= 65535)
-        ):
+        if field == "file_data" and not uri.startswith("data:"):
             return field
     return None
 
@@ -248,12 +246,12 @@ def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunctio
             # Only typed Content/Message is validated; plain application fields are traversed, not checked.
             remaining.extend(_workflow_reply_children(reply))
             continue
-        if reply.type in ("uri", "data"):
-            invalid_field = _input_uri_error({"type": "input_image", "image_url": reply.uri}, allowed)
-            if invalid_field is not None:
-                raise InvalidHostedRequest(
-                    "A typed content workflow reply contains an invalid or disallowed attachment URI."
-                )
+        if (reply.uri is not None or reply.type in ("uri", "data")) and not _is_allowed_attachment_uri(
+            reply.uri, allowed
+        ):
+            raise InvalidHostedRequest(
+                "A typed content workflow reply contains an invalid or disallowed attachment URI."
+            )
         remaining.extend([
             reply.screenshot,
             reply.function_call,

@@ -1107,7 +1107,9 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
     ("response_type", "output"),
     [
         (Content, {"type": "uri", "uri": "gs://bucket/file.pdf"}),
+        (Content, {"type": "hosted_file", "file_id": "provider:file-1", "uri": "urn:example:attachment"}),
         (list[Content], '[{"type":"uri","uri":"gs://bucket/file.pdf"}]'),
+        (Message, '{"role":"user","contents":[{"type":"input_image","uri":"urn:example:attachment"}]}'),
         (Message, '{"role":"user","contents":[{"type":"uri","uri":"gs://bucket/file.pdf"}]}'),
         (
             Message,
@@ -1133,7 +1135,9 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
     ],
     ids=[
         "content",
+        "hosted-file-with-uri",
         "json-list",
+        "message-with-image-uri",
         "message",
         "message-nested-items",
         "nested-items",
@@ -1195,7 +1199,9 @@ async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_clai
     assert rejected_binding is None
 
     safe_reply: Any = [{"type": "input_file", "file_url": "https://example.com/file.pdf"}]
-    if response_type == list[Content]:
+    if isinstance(output, dict) and output.get("type") == "hosted_file":
+        safe_reply = json.dumps({"type": "hosted_file", "file_id": "provider:file-1"})
+    elif response_type == list[Content]:
         safe_reply = json.dumps([{"type": "uri", "uri": "https://example.com/file.pdf"}])
     elif response_type is Message:
         safe_reply = json.dumps({
