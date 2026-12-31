@@ -4,7 +4,9 @@ This document describes the .NET realization of the CodeAct design in
 [`docs/decisions/0031-codeact-integration.md`](../../decisions/0031-codeact-integration.md).
 
 This document is intentionally focused on the .NET design and public API surface.
-The initial public .NET type described here is `HyperlightCodeActProvider`. Future .NET backends, such as Monty, should follow the same conceptual model with their own concrete provider types rather than through a public abstract base class or a public executor parameter.
+The concrete .NET providers include `HyperlightCodeActProvider`, `LocalCodeActProvider`, and
+`MontyCodeActProvider`. Each follows the same conceptual model with backend-specific public types
+rather than a public abstract base class or a public executor parameter.
 
 ## What is the goal of this feature?
 
@@ -56,7 +58,7 @@ Implications:
 
 #### Managing tools and capabilities after provider construction
 
-There is no separate runtime setup object in the .NET design. CodeAct tools, file mounts, and outbound network allow-list state are managed directly on the provider through CRUD-style registry methods.
+There is no separate runtime setup object in the .NET design. CodeAct tools, file mounts, and (where supported) outbound network allow-list state are managed directly on the provider through CRUD-style registry methods. Monty has no outbound network allow list.
 
 Preferred pattern:
 - `AddTools(params AIFunction[] tools) -> void`
@@ -120,7 +122,7 @@ On each run:
 5. Returns an `AIContext` containing the instructions and `execute_code` tool.
 6. When `execute_code` is invoked by the model, the run-scoped function creates or reuses an execution environment.
 7. If the current provider mode exposes host tools, `call_tool(...)` is bound only to the provider-owned tool registry snapshot.
-8. Code is executed and results converted to a JSON result string.
+8. The backend returns execution output through the function, including typed file content where supported.
 
 Caching rules:
 - The Hyperlight backend supports snapshots: the provider caches a reusable clean snapshot after the first sandbox initialization.
@@ -130,7 +132,42 @@ Caching rules:
 
 ### .NET public API
 
-#### Core types
+#### Monty
+
+[`Microsoft.Agents.AI.Monty`](../../../dotnet/src/Microsoft.Agents.AI.Monty/README.md) provides
+`MontyCodeActProvider` and the standalone `MontyExecuteCodeFunction`. Both take
+`MontyCodeActProviderOptions` and use the bundled approval model above. The provider snapshots
+the effective registrations each run; a standalone function uses its construction-time snapshot.
+If the snapshot did not require approval, Monty rechecks the tools in that snapshot before
+starting the program and before each host tool call. A new approval requirement stops execution
+and requires a fresh snapshot.
+
+Each invocation starts a fresh Rust worker (`monty subprocess`, version 1.7.0). The .NET host
+exchanges length-prefixed protocol 9 protobuf messages over pipes. No Python installation is
+required. Type checking uses keyword-only tool signatures. Guest code awaits typed functions
+or `call_tool` for fallback names. A guest coroutine defers a call until it is awaited.
+The host can resume `asyncio.gather` with one result while other tools are still running.
+
+Only executions with mounts start the second native process, which handles file operations
+using `monty-fs`. `MontyFileMount` supports read-only, read-write, overlay and private memory
+mounts. `WorkspaceRoot` maps a dedicated directory read-write at `/input` unless explicitly
+overridden. On macOS, host-backed mounts cannot have nested mounts. Runs using a writable
+host directory take turns on the same provider. `RequestTimeout` includes the wait. Sequential
+reentrant calls share the turn; concurrent nested access is rejected. After cancellation
+or a timeout, the provider can release the workspace before a .NET host tool stops.
+The tool can still write during the next run. Separate providers do not coordinate.
+Use separate writable directories for unrelated callers. Direct writes persist on failure;
+overlays and private memory do not.
+
+The result is a list of `AIContent`: text for stdout, stderr and the JSON final expression,
+and `DataContent` for captured files with the virtual path in `AdditionalProperties["path"]`.
+Execution errors, including host result conversion and limit failures, surface as exceptions.
+Guest code can catch host tool invocation errors, which are redacted unless `IncludeDetailedErrors`
+is enabled. See the
+[hosted sample](../../../dotnet/samples/04-hosting/FoundryHostedAgents/responses/Hosted-MontyCodeAct/)
+for build-time native provisioning, logging, and Foundry session storage.
+
+#### Hyperlight core types
 
 ```csharp
 /// <summary>
@@ -330,7 +367,7 @@ Required override:
 
 These steps run on every invocation rather than once at construction time because the provider supports CRUD mutations between runs, concurrent runs need independent snapshots, and the effective approval and instructions depend on the tool registry state captured at run start.
 
-The provider overrides `StateKeys` to return the configured `StateKey` from options, enabling multiple provider instances on the same agent without key collisions.
+The Hyperlight provider overrides `StateKeys` to return the configured `StateKey` from options, enabling multiple provider instances on the same agent without key collisions.
 
 Mutating the provider after `ProvideAIContextAsync(...)` has captured a run-scoped snapshot is allowed, but it affects subsequent runs only. Provider implementations synchronize state capture and CRUD operations so shared provider instances remain safe across concurrent runs.
 
@@ -349,7 +386,7 @@ Bridging strategy:
   - The FFI callback runs on a worker thread with no synchronization context.
 - If the Hyperlight .NET SDK later adds async tool registration, the bridge should migrate to that.
 
-#### Runtime behavior
+#### Hyperlight runtime behavior
 
 - `ProvideAIContextAsync(...)` adds a short CodeAct guidance block through `AIContext.Instructions`.
 - `ProvideAIContextAsync(...)` adds `execute_code` through `AIContext.Tools`.
@@ -390,7 +427,7 @@ Backends may implement stricter semantics than these top-level settings.
 
 #### Execution output representation
 
-Backend execution output maps to a JSON result string returned from the `execute_code` `AIFunction`:
+The Hyperlight design maps execution output to a JSON result string returned from the `execute_code` `AIFunction`:
 
 ```json
 {
@@ -423,7 +460,7 @@ Execution failures should surface readable error text in the `stderr` field and 
 - All CRUD methods (`AddTools`, `RemoveTools`, `AddFileMounts`, etc.) are synchronized via an internal lock.
 - `ProvideAIContextAsync(...)` acquires the lock to snapshot current state, then releases it before building the run-scoped function. The run-scoped function closes over the immutable snapshot, not mutable provider state.
 - Concurrent `execute_code` invocations from different runs use independent sandbox instances or synchronized access to a shared sandbox with snapshot/restore.
-- Workspace directories (`WorkspaceRoot`, `FileMounts`) are external shared state: concurrent runs against the same workspace can race on files. This is the user's responsibility to manage (e.g., by using per-run output directories or separate provider instances).
+- Workspace directories (`WorkspaceRoot`, `FileMounts`) are external shared state: concurrent runs against the same workspace can race on files. Use separate directories for independent callers, even when using separate providers.
 
 ### HyperlightExecuteCodeFunction
 

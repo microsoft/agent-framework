@@ -1,0 +1,36 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+
+name: hosted-monty-codeact
+services:
+    ai-project:
+        host: azure.ai.project
+    hosted-monty-codeact:
+        project: .
+        host: azure.ai.agent
+        language: docker
+        docker:
+            remoteBuild: true
+        uses:
+            - ai-project
+        env:
+            AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
+            # Trusted operator configuration only. Never populate this from user or model input.
+            MONTY_WORKSPACE_HOST_PATH: ${MONTY_WORKSPACE_HOST_PATH}
+        container:
+            resources:
+                cpu: "1"
+                memory: 2Gi
+        description: |
+            A Contoso retail operations analyst that uses Monty CodeAct to combine regional sales, warehouse inventory, mounted targets, and generated JSON reports.
+        kind: hosted
+        metadata:
+            tags:
+                - AI Agent Hosting
+                - Azure AI AgentServer
+                - Agent Framework
+                - CodeAct
+                - Monty
+        name: hosted-monty-codeact
+        protocols:
+            - protocol: responses
+              version: 2.0.0

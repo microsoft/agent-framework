@@ -252,7 +252,8 @@ only to approved first-party endpoints.
 | 73 | `hosting.a2a` | A2A hosting endpoints | `Microsoft.AspNetCore.Builder.A2AEndpointRouteBuilderExtensions.MapA2AJsonRpc` |
 | 74 | `hosting.openai` | OpenAI-compatible hosting endpoints | `Microsoft.AspNetCore.Builder.MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExtensions.MapOpenAIResponses` |
 | 75 | `microsoft_copilot` | Microsoft Copilot agent | `Microsoft.Agents.AI.Copilot.MicrosoftCopilotAgent` |
-| 76–127 | _reserved_ | future packages | — |
+| 76 | `monty` | Monty CodeAct provider | `Microsoft.Agents.AI.Monty.MontyCodeActProvider` |
+| 77–127 | _reserved_ | future packages | — |
 
 ## Opt-out
 

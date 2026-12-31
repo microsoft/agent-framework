@@ -46,6 +46,7 @@ framework_projects=(
     Microsoft.Agents.AI.Hosting
     Microsoft.Agents.AI.Harness
     Microsoft.Agents.AI.LocalCodeAct
+    Microsoft.Agents.AI.Monty
     Microsoft.Agents.AI.Mcp
     Microsoft.Agents.AI.Foundry
     Microsoft.Agents.AI.Foundry.Hosting

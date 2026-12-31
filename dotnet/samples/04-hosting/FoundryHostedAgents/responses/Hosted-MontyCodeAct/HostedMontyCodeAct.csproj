@@ -1,0 +1,36 @@
+﻿<Project>
+
+  <PropertyGroup>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk.Web" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks></TargetFrameworks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>HostedMontyCodeAct</RootNamespace>
+    <AssemblyName>HostedMontyCodeAct</AssemblyName>
+    <!-- Until Monty is published, run the local-feed helper on the deployment copy. -->
+    <AgentFrameworkVersion>1.30.0-preview.261228.1</AgentFrameworkVersion>
+    <LocalAgentFrameworkRoot>$(MSBuildThisFileDirectory)..\..\..\..\..\src</LocalAgentFrameworkRoot>
+    <UseLocalAgentFramework Condition="'$(UseLocalAgentFramework)' == '' and Exists('$(LocalAgentFrameworkRoot)\Microsoft.Agents.AI.Monty\Microsoft.Agents.AI.Monty.csproj')">true</UseLocalAgentFramework>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(UseLocalAgentFramework)' == 'true'">
+    <ProjectReference Include="$(LocalAgentFrameworkRoot)\Microsoft.Agents.AI.Foundry\Microsoft.Agents.AI.Foundry.csproj" />
+    <ProjectReference Include="$(LocalAgentFrameworkRoot)\Microsoft.Agents.AI.Foundry.Hosting.Responses\Microsoft.Agents.AI.Foundry.Hosting.Responses.csproj" />
+    <ProjectReference Include="$(LocalAgentFrameworkRoot)\Microsoft.Agents.AI.Monty\Microsoft.Agents.AI.Monty.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(UseLocalAgentFramework)' != 'true'">
+    <PackageReference Include="Microsoft.Agents.AI.Foundry" Version="$(AgentFrameworkVersion)" />
+    <PackageReference Include="Microsoft.Agents.AI.Foundry.Hosting.Responses" Version="$(AgentFrameworkVersion)" />
+    <PackageReference Include="Microsoft.Agents.AI.Monty" Version="$(AgentFrameworkVersion)" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk.Web" />
+
+</Project>

@@ -1,0 +1,50 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <VersionSuffix>preview</VersionSuffix>
+    <TargetFrameworks>$(TargetFrameworksCore)</TargetFrameworks>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <InjectSharedCodeAct>true</InjectSharedCodeAct>
+    <InjectSharedThrow>true</InjectSharedThrow>
+  </PropertyGroup>
+
+  <Import Project="$(RepoRoot)/dotnet/nuget/nuget-package.props" />
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Microsoft.Agents.AI.Abstractions\Microsoft.Agents.AI.Abstractions.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="ThirdParty\monty.proto" GrpcServices="None" Access="Internal" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <Title>Microsoft Agent Framework - Monty CodeAct integration</Title>
+    <Description>Provides Monty-backed CodeAct sandbox integration for Microsoft Agent Framework.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="/" />
+    <None Include="ThirdParty\*.LICENSE" Pack="true" PackagePath="licenses/" />
+    <None Include="ThirdParty\*THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="licenses/" />
+    <None Include="ThirdParty\README.md" Pack="true" PackagePath="licenses/" />
+    <None Include="native\install.sh" Pack="true" PackagePath="native/" />
+    <None Include="native\fs-bridge\Cargo.toml" Pack="true" PackagePath="native/fs-bridge/" />
+    <None Include="native\fs-bridge\Cargo.lock" Pack="true" PackagePath="native/fs-bridge/" />
+    <None Include="native\fs-bridge\src\**\*.rs" Pack="true" PackagePath="native/fs-bridge/src/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Microsoft.Agents.AI.Monty.UnitTests" />
+  </ItemGroup>
+
+</Project>

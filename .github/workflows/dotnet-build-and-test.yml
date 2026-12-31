@@ -38,6 +38,7 @@ jobs:
       cosmosDbChanges: ${{ steps.filter.outputs.cosmosdb }}
       azureStorageChanges: ${{ steps.filter.outputs.azurestorage }}
       foundryHostingChanges: ${{ steps.filter.outputs.foundryHosting }}
+      montyChanges: ${{ steps.filter.outputs.monty }}
       coreChanged: ${{ steps.filter.outputs.core }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,6 +51,12 @@ jobs:
               - '.github/workflows/dotnet-build-and-test.yml'
             cosmosdb:
               - 'dotnet/src/Microsoft.Agents.AI.CosmosNoSql/**'
+            monty:
+              - 'dotnet/src/Microsoft.Agents.AI.Monty/**'
+              - 'dotnet/src/Shared/CodeAct/**'
+              - 'dotnet/tests/Microsoft.Agents.AI.Monty.UnitTests/**'
+              - 'dotnet/samples/04-hosting/FoundryHostedAgents/responses/Hosted-MontyCodeAct/**'
+              - '.github/workflows/dotnet-build-and-test.yml'
             azurestorage:
               - 'dotnet/src/Microsoft.Agents.AI.Hosting.AzureStorage/**'
               - 'dotnet/tests/Microsoft.Agents.AI.Hosting.AzureStorage.IntegrationTests/**'
@@ -187,6 +194,7 @@ jobs:
           pushd consoleapp
           dotnet add packcheck.csproj package Microsoft.Agents.AI --prerelease
           dotnet add packcheck.csproj package Microsoft.Agents.AI.LocalCodeAct --prerelease
+          dotnet add packcheck.csproj package Microsoft.Agents.AI.Monty --prerelease
           dotnet build -f ${{ matrix.targetFramework }} -c ${{ matrix.configuration }} packcheck.csproj
 
           # Clean up
@@ -408,6 +416,28 @@ jobs:
           ./dotnet/eng/scripts/New-FilteredSolution.ps1 @commonArgs `
             -TestProjectNameIncludeFilter "*IntegrationTests*" `
             -OutputPath dotnet/filtered-integration.slnx
+
+      - name: Build and test native Monty assets
+        if: ${{ runner.os == 'Linux' && !matrix.integration-tests && (needs.paths-filter.outputs.montyChanges == 'true' || github.event_name != 'pull_request') }}
+        working-directory: dotnet/src/Microsoft.Agents.AI.Monty/native
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.1
+          CARGO_TARGET_DIR: ${{ runner.temp }}/monty-target
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          cargo fmt --manifest-path fs-bridge/Cargo.toml --check
+          cargo clippy --release --locked --manifest-path fs-bridge/Cargo.toml --all-targets -- -D warnings
+          cargo test --release --locked --manifest-path fs-bridge/Cargo.toml
+          # Exercise the assets that ship to consumers. Only the matrix TFM is built in this job.
+          dotnet pack ../Microsoft.Agents.AI.Monty.csproj --no-build -c Release \
+            -p:TargetFrameworks=${{ matrix.targetFramework }} -o "$RUNNER_TEMP/monty-pack"
+          unzip -q "$RUNNER_TEMP"/monty-pack/*.nupkg -d "$RUNNER_TEMP/monty-package"
+          bash "$RUNNER_TEMP/monty-package/native/install.sh" "$RUNNER_TEMP/monty"
+          test -x "$RUNNER_TEMP/monty/monty"
+          test -x "$RUNNER_TEMP/monty/agent-framework-monty-fs-bridge"
+          echo "MONTY_EXECUTABLE_PATH=$RUNNER_TEMP/monty/monty" >> "$GITHUB_ENV"
+          echo "MONTY_FS_BRIDGE_PATH=$RUNNER_TEMP/monty/agent-framework-monty-fs-bridge" >> "$GITHUB_ENV"
 
       - name: Run Unit Tests
         if: ${{ !matrix.integration-tests }}

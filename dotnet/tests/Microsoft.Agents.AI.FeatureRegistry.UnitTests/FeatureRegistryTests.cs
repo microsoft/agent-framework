@@ -78,6 +78,7 @@ public sealed class FeatureRegistryTests
             ["tools.shell"] = "Microsoft.Agents.AI.Tools.Shell",
             ["hyperlight"] = "Microsoft.Agents.AI.Hyperlight",
             ["local_codeact"] = "Microsoft.Agents.AI.LocalCodeAct",
+            ["monty"] = "Microsoft.Agents.AI.Monty",
             ["hosting.a2a"] = "Microsoft.Agents.AI.Hosting.A2A.AspNetCore",
             ["hosting.openai"] = "Microsoft.Agents.AI.Hosting.OpenAI",
         };
