@@ -109,4 +109,13 @@ internal static partial class CompactionLogMessages
         this ILogger logger,
         int groupCount,
         string errorMessage);
+
+    /// <summary>
+    /// Logs when prompt-cache prefix reuse is skipped because the summarization chat client metadata does not match the agent's client.
+    /// </summary>
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Prompt-cache prefix reuse skipped because the summarization ChatClient metadata does not match the agent's ChatClient; falling back to the default summarization request.")]
+    public static partial void LogPromptCachePrefixSkippedClientMismatch(
+        this ILogger logger);
 }

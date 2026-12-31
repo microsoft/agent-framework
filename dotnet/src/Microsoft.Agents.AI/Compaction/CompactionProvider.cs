@@ -165,6 +165,36 @@ public sealed class CompactionProvider : AIContextProvider
             messageIndex = CompactionMessageIndex.Create(messageList);
         }
 
+        IList<AITool>? requestTools = context.AIContext.Tools as IList<AITool> ?? context.AIContext.Tools?.ToList();
+
+        // Carry the current request's instructions, tools, and client metadata so strategies that invoke a model
+        // can reuse the agent's prompt-cache prefix only when targeting a compatible endpoint and model.
+        // Skip populating request context when ChatClientAgentRunOptions.ChatClientFactory is set, because
+        // ChatClientAgent invokes that factory after context providers run and may route the turn to a different
+        // endpoint or model than context.Agent.GetService<IChatClient>() reports.
+        AgentRunContext? currentRunContext = AIAgent.CurrentRunContext;
+        if ((currentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatClientFactory is null)
+        {
+            // Prefer the active AIContextProviderChatClient per-call ToolMode when registered via
+            // UseAIContextProviders for this exact run context (so upstream chat-client middleware
+            // overrides like ChatToolMode.None are preserved without leaking into nested agent runs);
+            // otherwise fall back to run-level or agent-level ChatOptions.ToolMode.
+            ChatToolMode? effectiveToolMode =
+                AIContextProviderChatClient.CurrentCallContext.Value is { } callContext &&
+                ReferenceEquals(callContext.RunContext, currentRunContext)
+                    ? callContext.ToolMode
+                    : (currentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatOptions?.ToolMode ??
+                      context.Agent.GetService<ChatOptions>()?.ToolMode;
+
+            messageIndex.RequestOptions = new ChatOptions
+            {
+                Instructions = context.AIContext.Instructions,
+                Tools = requestTools is not null ? [.. requestTools] : null,
+                ToolMode = effectiveToolMode,
+            };
+            messageIndex.RequestClientMetadata = context.Agent.GetService<IChatClient>()?.GetService<ChatClientMetadata>();
+        }
+
         string strategyName = this._compactionStrategy.GetType().Name;
         int beforeMessages = messageIndex.IncludedMessageCount;
         logger.LogCompactionProviderApplying(beforeMessages, strategyName);
@@ -203,7 +233,7 @@ public sealed class CompactionProvider : AIContextProvider
         {
             Instructions = context.AIContext.Instructions,
             Messages = messageIndex.GetIncludedMessages(),
-            Tools = context.AIContext.Tools
+            Tools = requestTools
         };
     }
 
