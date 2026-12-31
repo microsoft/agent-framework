@@ -31,7 +31,7 @@ internal sealed class ToolApprovalRequestEventGenerator(
         MCPApprovalRequestItemResource? mcpApprovalItem = null;
         switch (approvalRequest.ToolCall)
         {
-            case FunctionCallContent functionCall:
+            case FunctionCallContent { InformationalOnly: false } functionCall:
                 functionCallInfo = new FunctionCallInfo
                 {
                     Id = functionCall.CallId,

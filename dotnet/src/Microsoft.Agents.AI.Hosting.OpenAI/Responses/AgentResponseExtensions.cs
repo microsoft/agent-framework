@@ -41,10 +41,27 @@ internal static class AgentResponseExtensions
             });
         }
 
-        Dictionary<string, McpServerToolCallContent> pendingMcpCalls = new(StringComparer.Ordinal);
-        foreach (ChatMessage msg in agentResponse.Messages)
+        IList<AIContent>?[] messageContents = new IList<AIContent>?[agentResponse.Messages.Count];
+        for (int i = 0; i < agentResponse.Messages.Count; i++)
         {
-            output.AddRange(ToItemResourceCore(msg, context.IdGenerator, context.JsonSerializerOptions, pendingMcpCalls));
+            messageContents[i] = agentResponse.Messages[i].Contents;
+        }
+
+        var suppressionTracker = new InformationalFunctionCallTracker();
+        HashSet<(int ListIndex, int ContentIndex)>? suppressedResults = suppressionTracker.EvaluateBatch(
+            messageContents,
+            isEndOfStream: true);
+
+        Dictionary<string, McpServerToolCallContent> pendingMcpCalls = new(StringComparer.Ordinal);
+        for (int i = 0; i < agentResponse.Messages.Count; i++)
+        {
+            output.AddRange(ToItemResourceCore(
+                agentResponse.Messages[i],
+                context.IdGenerator,
+                context.JsonSerializerOptions,
+                pendingMcpCalls,
+                listIndex: i,
+                suppressedResults));
         }
 
         foreach (McpServerToolCallContent pendingCall in pendingMcpCalls.Values)
@@ -102,8 +119,13 @@ internal static class AgentResponseExtensions
     /// <returns>An enumerable of ItemResource objects.</returns>
     public static IEnumerable<ItemResource> ToItemResource(this ChatMessage message, IdGenerator idGenerator, JsonSerializerOptions jsonSerializerOptions)
     {
+        var suppressionTracker = new InformationalFunctionCallTracker();
+        HashSet<(int ListIndex, int ContentIndex)>? suppressedResults = suppressionTracker.EvaluateBatch(
+            [message.Contents],
+            isEndOfStream: true);
+
         Dictionary<string, McpServerToolCallContent> pendingMcpCalls = new(StringComparer.Ordinal);
-        foreach (ItemResource item in ToItemResourceCore(message, idGenerator, jsonSerializerOptions, pendingMcpCalls))
+        foreach (ItemResource item in ToItemResourceCore(message, idGenerator, jsonSerializerOptions, pendingMcpCalls, listIndex: 0, suppressedResults))
         {
             yield return item;
         }
@@ -121,15 +143,26 @@ internal static class AgentResponseExtensions
         ChatMessage message,
         IdGenerator idGenerator,
         JsonSerializerOptions jsonSerializerOptions,
-        Dictionary<string, McpServerToolCallContent> pendingMcpCalls)
+        Dictionary<string, McpServerToolCallContent> pendingMcpCalls,
+        int listIndex,
+        HashSet<(int ListIndex, int ContentIndex)>? suppressedResults)
     {
         List<ItemContent> contents = [];
-        foreach (AIContent content in message.Contents)
+        for (int contentIndex = 0; contentIndex < message.Contents.Count; contentIndex++)
         {
+            AIContent content = message.Contents[contentIndex];
             switch (content)
             {
+                case FunctionCallContent { InformationalOnly: true }:
+                case ToolApprovalRequestContent { ToolCall: FunctionCallContent { InformationalOnly: true } }:
+                    // Server-executed calls are notifications rather than client execution requests,
+                    // so they must not be emitted as OpenAI Responses function_call items.
+                    break;
                 case FunctionCallContent functionCallContent:
                     yield return functionCallContent.ToFunctionToolCallItemResource(idGenerator.GenerateFunctionCallId(), jsonSerializerOptions);
+                    break;
+                case FunctionResultContent when suppressedResults?.Contains((listIndex, contentIndex)) == true:
+                    // Omit results paired with a suppressed server-executed function call.
                     break;
                 case FunctionResultContent functionResultContent:
                     yield return functionResultContent.ToFunctionToolCallOutputItemResource(
