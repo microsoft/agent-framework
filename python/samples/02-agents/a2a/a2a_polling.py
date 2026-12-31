@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from urllib.parse import urlsplit
 
 import httpx
 from a2a.client import A2ACardResolver
@@ -48,6 +49,9 @@ async def main() -> None:
         name=agent_card.name,
         agent_card=agent_card,
         url=a2a_agent_host,
+        # The card may only point back to the configured host; accept http only if that host uses it.
+        allowed_hosts=[urlsplit(a2a_agent_host).netloc],
+        allow_insecure_http=urlsplit(a2a_agent_host).scheme == "http",
     ) as agent:
         # 2. Start a background task — the agent returns immediately.
         print("Starting background task...")

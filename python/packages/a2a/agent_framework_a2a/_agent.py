@@ -7,12 +7,14 @@ import json
 import uuid
 import warnings
 from collections.abc import AsyncIterable, Awaitable, Mapping, Sequence
+from enum import Enum
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Final, Literal, TypeAlias, TypedDict, cast, overload
 
 import httpx
 from a2a.client import Client, ClientConfig, ClientFactory, minimal_agent_card
 from a2a.client.auth.interceptor import AuthInterceptor
+from a2a.client.interceptors import AfterArgs, BeforeArgs, ClientCallInterceptor
 from a2a.types import (
     AgentCard,
     Artifact,
@@ -54,11 +56,35 @@ from agent_framework.observability import AgentTelemetryLayer
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
 
+from ._agent_card_validation import AllowedAgentCardHosts, filter_agent_card_interfaces
 from ._feature_usage import FeatureIndex
 from ._utils import AGENT_FRAMEWORK_METADATA_KEY, get_uri_data
 
 _A2A_METADATA_KEY: Final = "a2a"
 _LEGACY_A2A_METADATA_KEY: Final = "a2a_metadata"
+
+
+class _Unset(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Final = _Unset.UNSET
+
+
+class _OriginalAgentCardInterceptor(ClientCallInterceptor):
+    """Pass the original card to interceptors while the client uses a filtered card."""
+
+    def __init__(self, interceptor: ClientCallInterceptor, agent_card: AgentCard) -> None:
+        self._interceptor = interceptor
+        self._agent_card = agent_card
+
+    async def before(self, args: BeforeArgs) -> None:
+        args.agent_card = self._agent_card
+        await self._interceptor.before(args)
+
+    async def after(self, args: AfterArgs) -> None:
+        args.agent_card = self._agent_card
+        await self._interceptor.after(args)
 
 
 class A2AServiceSessionId(TypedDict):
@@ -312,6 +338,8 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         timeout: float | httpx.Timeout | None = None,
         supported_protocol_bindings: list[Literal["JSONRPC", "GRPC", "HTTP+JSON"] | str] | None = None,
         forwarded_kwargs: Sequence[str] | None = None,
+        allowed_hosts: Sequence[str] | Literal[_Unset.UNSET] | None = _UNSET,
+        allow_insecure_http: bool | Literal[_Unset.UNSET] = _UNSET,
         **kwargs: Any,
     ) -> None:
         """Initialize the A2AAgent.
@@ -321,12 +349,19 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             id: The unique identifier for the agent, will be created automatically if not provided.
             description: A brief description of the agent's purpose. Defaults to agent_card.description
                 if agent_card is provided.
-            agent_card: The agent card for the agent.
-            url: The URL for the A2A server.
+            agent_card: The agent card for the agent. When the agent builds its own client from the card,
+                ``allowed_hosts`` is required and only the card's interface URLs that pass validation are used.
+                Treat cards fetched from a remote peer as untrusted: they decide where requests, prompts, and any
+                credentials from ``auth_interceptor`` or ``http_client`` are sent. Interface URLs containing user
+                information are rejected so card credentials cannot override caller authentication.
+            url: The URL for the A2A server. A caller-supplied URL is trusted and is not checked against
+                ``allowed_hosts``.
             client: The A2A client for the agent.
             http_client: Optional httpx.AsyncClient to use. Agent-created clients do not persist
                 response cookies; supplied clients retain their configured cookie behavior and
-                remain caller-owned, including when ``client`` is also supplied.
+                remain caller-owned, including when ``client`` is also supplied. When ``client`` is
+                omitted, a supplied HTTP client must have ``follow_redirects=False``. Keep redirects
+                disabled for the lifetime of the agent so requests stay on the selected endpoint.
             auth_interceptor: Optional authentication interceptor for secured endpoints.
             timeout: Request timeout configuration. Can be a float (applied to all timeout components),
                 httpx.Timeout object (for full control), or None (uses 10.0s connect, 60.0s read,
@@ -341,8 +376,43 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 +/-2**53 (protobuf ``Struct`` stores numbers as doubles), otherwise
                 ``AgentInvalidRequestException`` is raised. The receiving ``A2AExecutor`` decides
                 which keys it accepts.
+            allowed_hosts: Hosts that the ``agent_card`` interface URLs may point to. Required when the agent
+                creates its client from ``agent_card``; not accepted otherwise. Each entry is a DNS name or IP
+                literal with an optional port (bracket IPv6 literals that include a port), for example
+                ``"agent.example.com"`` or ``"agent.example.com:8443"``. An entry without a port allows any port
+                on that host. ``None`` allows any host; an empty sequence allows none. Interfaces that point
+                elsewhere are skipped, and ``ValueError`` is raised if none remain.
+            allow_insecure_http: Also accept ``http`` interface URLs from ``agent_card``, for example for local
+                development. By default only absolute ``https`` URLs are used. This option is only accepted when
+                creating the client from ``agent_card``.
             kwargs: any additional properties, passed to BaseAgent.
+
+        Raises:
+            ValueError: If neither ``agent_card`` nor ``url`` is provided, if ``allowed_hosts`` is missing or
+                invalid when the client is created from ``agent_card``, if ``allowed_hosts`` or
+                ``allow_insecure_http`` is explicitly provided when the client is not created from ``agent_card``,
+                or if the card lists no acceptable interface URL. Also raised if ``http_client`` has redirects
+                enabled and ``client`` is omitted.
+            TypeError: If ``allowed_hosts`` is a single string instead of a sequence of hosts.
         """
+        creates_client_from_card = client is None and agent_card is not None
+        if client is None and http_client is not None and http_client.follow_redirects:
+            raise ValueError("'http_client' must have follow_redirects=False when A2AAgent creates its A2A client.")
+        if not creates_client_from_card and (allowed_hosts is not _UNSET or allow_insecure_http is not _UNSET):
+            raise ValueError(
+                "'allowed_hosts' and 'allow_insecure_http' apply only when A2AAgent creates its client from "
+                "'agent_card'."
+            )
+        validated_hosts: AllowedAgentCardHosts | None = None
+        if creates_client_from_card:
+            if allowed_hosts is _UNSET:
+                raise ValueError(
+                    "'allowed_hosts' is required when A2AAgent creates its client from 'agent_card'. List the hosts "
+                    "the card's interface URLs may point to, or pass None to allow any host."
+                )
+            if allowed_hosts is not None:
+                validated_hosts = AllowedAgentCardHosts(allowed_hosts)
+
         # Default name/description from agent_card when not explicitly provided
         if agent_card is not None:
             if name is None:
@@ -361,11 +431,19 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             self.client = client
             self._non_streaming_client: Client | None = None
             return
+        interceptor_agent_card: AgentCard | None = None
         if agent_card is None:
             if url is None:
                 raise ValueError("Either agent_card or url must be provided")
             # Create minimal agent card from URL
             agent_card = minimal_agent_card(url, bindings)
+        else:
+            interceptor_agent_card = agent_card
+            agent_card = filter_agent_card_interfaces(
+                agent_card,
+                allowed_hosts=validated_hosts,
+                allow_insecure_http=allow_insecure_http is True,
+            )
 
         # Create or use provided httpx client
         if http_client is None:
@@ -378,7 +456,11 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             self._http_client = http_client  # Store for cleanup
             self._close_http_client = True
 
-        interceptors = [auth_interceptor] if auth_interceptor is not None else None
+        interceptors: list[ClientCallInterceptor] | None = [auth_interceptor] if auth_interceptor is not None else None
+        if interceptor_agent_card is not None and interceptors is not None:
+            interceptors = [
+                _OriginalAgentCardInterceptor(interceptor, interceptor_agent_card) for interceptor in interceptors
+            ]
 
         # Create streaming client (SSE transport for stream=True)
         streaming_config = ClientConfig(
@@ -397,10 +479,10 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
 
         # Attempt transport negotiation with the provided agent card
         try:
-            self.client = streaming_factory.create(agent_card, interceptors=interceptors)  # type: ignore
+            self.client = streaming_factory.create(agent_card, interceptors=interceptors)
             self._non_streaming_client = non_streaming_factory.create(
                 agent_card,
-                interceptors=interceptors,  # type: ignore
+                interceptors=interceptors,
             )
         except Exception as transport_error:
             # Transport negotiation failed - fall back to minimal agent card with JSONRPC
@@ -413,10 +495,10 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 ) from transport_error
             fallback_card = minimal_agent_card(fallback_url, bindings)
             try:
-                self.client = streaming_factory.create(fallback_card, interceptors=interceptors)  # type: ignore
+                self.client = streaming_factory.create(fallback_card, interceptors=interceptors)
                 self._non_streaming_client = non_streaming_factory.create(
                     fallback_card,
-                    interceptors=interceptors,  # type: ignore
+                    interceptors=interceptors,
                 )
             except Exception as fallback_error:
                 raise RuntimeError(

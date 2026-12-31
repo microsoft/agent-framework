@@ -24,6 +24,10 @@ from agent_framework.a2a import A2AAgent
 # Connect to a remote A2A agent
 a2a_agent = A2AAgent(url="http://remote-agent/a2a")
 response = await a2a_agent.run("Hello!")
+
+# Create the client from a resolved (untrusted) agent card: allowed_hosts is required, and only https
+# interface URLs are used unless allow_insecure_http=True.
+a2a_agent = A2AAgent(agent_card=card, allowed_hosts=["agent.example.com"])
 ```
 
 ### A2AExecutor (Server/Bridge)
