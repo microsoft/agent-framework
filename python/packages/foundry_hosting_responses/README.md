@@ -18,7 +18,8 @@ ResponsesHostServer(agent).run()
 
 Shared hosting concepts, such as state stores, user isolation, sessions, checkpoints, approvals and the security
 model, live in the [`agent-framework-foundry-hosting` README](../foundry_hosting/README.md). Its Responses sections
-document request parsing, history and storage options, citations, and request failures.
+document the [route prefix](../foundry_hosting/README.md#responses-route-prefix), request parsing, history and
+storage options, citations, and request failures.
 
 ## Relationship to `agent-framework-hosting-responses`
 

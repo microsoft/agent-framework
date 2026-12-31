@@ -636,7 +636,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
                 sequence replaces them, and an empty sequence rejects all origins. Entries are origins
                 such as `"https://auth.example.com"`, or `"https://*.example.com"` for any subdomain.
-            prefix: URL prefix for Responses routes.
+            prefix: URL prefix for the Responses routes, passed to the AgentServer SDK. By default the host serves
+                `POST /responses`; with `prefix="/api/v1"` it serves `POST /api/v1/responses` instead. The get,
+                delete, cancel, and input-items routes under `/responses/{response_id}` move with it. Other
+                routes, such as `/readiness`, do not. See the AgentServer SDK's `ResponsesAgentServerHost`.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
