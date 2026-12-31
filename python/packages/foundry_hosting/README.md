@@ -1152,6 +1152,11 @@ replay those items: it tracks the committed history boundary in the session snap
 by failed turns, and applies `max_history_items` to the committed items only. The failed items still exist in the
 response store, so clients that read conversation items directly can see them until the AgentServer SDK fix ships.
 
+If the host pauses for OAuth consent before the agent runs, the pending input is not part of model history.
+After granting consent, resend any input the agent should process. Host-managed history only replays prior
+agent output that the response store can verify. The host reads each response that contributed output to the
+selected history once per request. Use `max_history_items` to limit the history window.
+
 See the [custom storage provider sample](../../samples/04-hosting/foundry-hosted-agents/responses/custom_storage/)
 for an example that uses an in-memory session store locally and Azure Cosmos DB when hosted.
 

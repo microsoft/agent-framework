@@ -94,6 +94,7 @@ from agent_framework_foundry_hosting._shared import (
 from azure.ai.agentserver.core import FoundryAgentRequestContext, get_request_context
 from azure.ai.agentserver.responses import (
     FileResponseStore,
+    FoundryResourceNotFoundError,
     InMemoryResponseProvider,
     ResponseContext,
     ResponseExitForRecovery,
@@ -2501,6 +2502,34 @@ class TestAgentSessionPersistence:
         assert third.json()["status"] == "completed", third.json()
         prior = ["first", "recorded", "second", "recorded"]
         assert [message.text for message in client.calls[-1]] == [*prior[-limit:], "third"]
+
+    @pytest.mark.parametrize("lookup_error", [KeyError, FoundryResourceNotFoundError])
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_continuation_fails_when_prior_output_cannot_be_verified(
+        self, lookup_error: type[Exception], stream: bool
+    ) -> None:
+        client = _RecordingHistoryClient()
+        response_store = InMemoryResponseProvider()
+        server = _make_server(Agent(client=client), response_store=response_store)
+        first = await _post(server, input_text="first")
+        assert first.json()["status"] == "completed"
+        previous_id = first.json()["id"]
+
+        with patch.object(response_store, "get_response", side_effect=lookup_error(previous_id)) as lookup:
+            continued = await _post(server, input_text="second", previous_response_id=previous_id, stream=stream)
+
+        lookup.assert_awaited_once()
+        assert lookup.await_args_list[0].args == (previous_id,)
+        assert continued.status_code == 200
+        if stream:
+            terminal = _parse_sse_events(continued.text)[-1]
+            assert terminal["event"] == "response.failed"
+            body = terminal["data"]["response"]
+        else:
+            body = continued.json()
+        assert body["status"] == "failed"
+        assert body["error"]["message"] == "Cannot verify stored Responses output. Start a new conversation."
+        assert len(client.calls) == 1
 
     async def test_agent_server_history_disables_service_storage(self) -> None:
         client = _ServiceStorageRecordingClient()
@@ -13935,36 +13964,50 @@ class TestOAuthConsentSurfacing:
         assert error.get("message") == "An internal server error occurred."
         agent.run.assert_not_called()
 
-    async def test_retry_after_consent_succeeds(self) -> None:
+    @pytest.mark.parametrize("named_conversation", [False, True])
+    @pytest.mark.parametrize("custom_parser", [False, True])
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_retry_after_consent_does_not_replay_paused_input(
+        self,
+        named_conversation: bool,
+        custom_parser: bool,
+        stream: bool,
+        passthrough_parse_input: Callable[[ResponsesRequest], Awaitable[ParsedHostedAgentRequest[Any]]],
+    ) -> None:
         agent = _make_agent(
             response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("hello!")])])
         )
         agent.__aenter__.side_effect = [_make_consent_error("https://test.consent.azure-apihub.net/auth"), None]
-        server = _make_server(agent)
+        server = _make_server(agent, parse_input=passthrough_parse_input if custom_parser else None)
+        conversation = {"conversation": f"conv_{'0' * 50}"} if named_conversation else {}
 
         # First request surfaces consent; agent.run is not called.
-        resp1 = await _post(server, input_text="first", stream=False)
+        resp1 = await _post_json(server, {"input": "paused question", "stream": stream, **conversation})
         assert resp1.status_code == 200
-        body1 = resp1.json()
+        body1 = _parse_sse_events(resp1.text)[-1]["data"]["response"] if stream else resp1.json()
         oauth = [it for it in body1["output"] if it["type"] == "oauth_consent_request"]
         assert len(oauth) == 1
         agent.run.assert_not_called()
 
         # After the user authenticates, the next request enters successfully.
-        resp2 = await _post(server, input_text="second", stream=False, previous_response_id=body1["id"])
+        continuation = conversation if named_conversation else {"previous_response_id": body1["id"]}
+        resp2 = await _post_json(server, {"input": "retry question", "stream": stream, **continuation})
         assert resp2.status_code == 200
-        body2 = resp2.json()
+        body2 = _parse_sse_events(resp2.text)[-1]["data"]["response"] if stream else resp2.json()
         assert body2["status"] == "completed"
         assert any(it["type"] == "message" for it in body2["output"])
         assert agent.__aenter__.await_count == 2
         agent.run.assert_called_once()
+        messages = agent.run.call_args.kwargs["messages"]
+        assert [(message.role, message.text) for message in messages] == [("user", "retry question")]
 
     async def test_connect_time_consent_preserves_an_existing_session(self) -> None:
         agent = _make_agent(
             response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("hello!")])])
         )
         session_store = SessionStore()
-        server = _make_server(agent, session_store=session_store)
+        response_store = InMemoryResponseProvider()
+        server = _make_server(agent, session_store=session_store, response_store=response_store, max_history_items=2)
 
         first = await _post(server, input_text="first", stream=False)
         first_response_id = first.json()["id"]
@@ -13986,6 +14029,17 @@ class TestOAuthConsentSurfacing:
         preserved = await session_store.get(consent.json()["id"])
         assert preserved is not None
         assert preserved.state["marker"] == "preserved"
+
+        agent.__aenter__.side_effect = None
+        restarted = _make_server(agent, session_store=session_store, response_store=response_store, max_history_items=2)
+        resumed = await _post(restarted, input_text="third", stream=False, previous_response_id=consent.json()["id"])
+        assert resumed.json()["status"] == "completed"
+        messages = agent.run.call_args.kwargs["messages"]
+        assert [(message.role, message.text) for message in messages] == [
+            ("user", "first"),
+            ("assistant", "hello!"),
+            ("user", "third"),
+        ]
 
     async def test_recovered_consent_is_tracked_and_not_emitted_twice(self) -> None:
         from azure.ai.agentserver.responses._id_generator import IdGenerator
@@ -14681,10 +14735,17 @@ class TestParallelRequestReads:
         server = _make_server(_make_agent())
         server._uses_agent_server_history = True  # pyright: ignore[reportPrivateUsage]
 
-        # Host output carries its response ID; stored caller input does not.
         history_msg = cast(
-            OutputItem, {"type": "output_message", "role": "assistant", "content": [], "response_id": "resp_prior"}
+            OutputItem,
+            {
+                "id": "msg_prior",
+                "type": "output_message",
+                "role": "assistant",
+                "content": [],
+                "response_id": IdGenerator.new_response_id(),
+            },
         )
+        excluded_msg = cast(OutputItem, {**history_msg, "id": "msg_missing_from_output"})
         input_msg = cast(Item, {"type": "message", "role": "user", "content": "I"})
 
         input_started = asyncio.Event()
@@ -14699,12 +14760,16 @@ class TestParallelRequestReads:
         async def get_history() -> list[OutputItem]:
             history_started.set()
             await release.wait()
-            return [history_msg]
+            return [history_msg, excluded_msg]
 
         context = MagicMock(spec=ResponseContext)
         context.get_input_items = get_input_items
         context.get_history = get_history
         context.conversation_id = None
+        context.platform_context = None
+        provider = AsyncMock(spec=InMemoryResponseProvider)
+        provider.get_response.return_value = {"output": [history_msg]}
+        context._provider = provider  # pyright: ignore[reportPrivateUsage]
 
         task = asyncio.ensure_future(server._load_request_messages(context))  # pyright: ignore[reportPrivateUsage]
         try:
