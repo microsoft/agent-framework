@@ -20,7 +20,6 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.Conversations;
 /// </remarks>
 internal sealed class IsolationKeyScopedConversationStorage : IConversationStorage
 {
-    private readonly IConversationStorage _innerStorage;
     private readonly IsolationKeyResolver _resolver;
 
     /// <summary>
@@ -30,9 +29,11 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
     /// <param name="resolver">The resolver used to scope conversation identifiers.</param>
     public IsolationKeyScopedConversationStorage(IConversationStorage innerStorage, IsolationKeyResolver resolver)
     {
-        this._innerStorage = Throw.IfNull(innerStorage);
+        this.InnerStorage = Throw.IfNull(innerStorage);
         this._resolver = Throw.IfNull(resolver);
     }
+
+    internal IConversationStorage InnerStorage { get; }
 
     /// <inheritdoc />
     public async Task<Conversation> CreateConversationAsync(Conversation conversation, CancellationToken cancellationToken = default)
@@ -41,7 +42,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
 
         var key = await this._resolver.GetKeyAsync(cancellationToken).ConfigureAwait(false);
 
-        var created = await this._innerStorage.CreateConversationAsync(ScopeConversation(conversation, key), cancellationToken).ConfigureAwait(false);
+        var created = await this.InnerStorage.CreateConversationAsync(ScopeConversation(conversation, key), cancellationToken).ConfigureAwait(false);
 
         return UnscopeConversation(created, key);
     }
@@ -51,7 +52,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
     {
         var key = await this._resolver.GetKeyAsync(cancellationToken).ConfigureAwait(false);
 
-        var conversation = await this._innerStorage.GetConversationAsync(IsolationKeyResolver.ScopeId(conversationId, key), cancellationToken).ConfigureAwait(false);
+        var conversation = await this.InnerStorage.GetConversationAsync(IsolationKeyResolver.ScopeId(conversationId, key), cancellationToken).ConfigureAwait(false);
 
         return conversation is null ? null : UnscopeConversation(conversation, key);
     }
@@ -63,7 +64,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
 
         var key = await this._resolver.GetKeyAsync(cancellationToken).ConfigureAwait(false);
 
-        var updated = await this._innerStorage.UpdateConversationAsync(ScopeConversation(conversation, key), cancellationToken).ConfigureAwait(false);
+        var updated = await this.InnerStorage.UpdateConversationAsync(ScopeConversation(conversation, key), cancellationToken).ConfigureAwait(false);
 
         return updated is null ? null : UnscopeConversation(updated, key);
     }
@@ -73,7 +74,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
     {
         var scopedId = await this._resolver.ScopeIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
-        return await this._innerStorage.DeleteConversationAsync(scopedId, cancellationToken).ConfigureAwait(false);
+        return await this.InnerStorage.DeleteConversationAsync(scopedId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -81,7 +82,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
     {
         var scopedId = await this._resolver.ScopeIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
-        await this._innerStorage.AddItemsAsync(scopedId, items, cancellationToken).ConfigureAwait(false);
+        await this.InnerStorage.AddItemsAsync(scopedId, items, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -89,7 +90,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
     {
         var scopedId = await this._resolver.ScopeIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
-        return await this._innerStorage.GetItemAsync(scopedId, itemId, cancellationToken).ConfigureAwait(false);
+        return await this.InnerStorage.GetItemAsync(scopedId, itemId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -97,7 +98,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
     {
         var scopedId = await this._resolver.ScopeIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
-        return await this._innerStorage.ListItemsAsync(scopedId, limit, order, after, cancellationToken).ConfigureAwait(false);
+        return await this.InnerStorage.ListItemsAsync(scopedId, limit, order, after, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -105,7 +106,7 @@ internal sealed class IsolationKeyScopedConversationStorage : IConversationStora
     {
         var scopedId = await this._resolver.ScopeIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
-        return await this._innerStorage.DeleteItemAsync(scopedId, itemId, cancellationToken).ConfigureAwait(false);
+        return await this.InnerStorage.DeleteItemAsync(scopedId, itemId, cancellationToken).ConfigureAwait(false);
     }
 
     private static Conversation ScopeConversation(Conversation conversation, string? key)

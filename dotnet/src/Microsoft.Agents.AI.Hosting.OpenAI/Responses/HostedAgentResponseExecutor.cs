@@ -45,6 +45,7 @@ internal sealed class HostedAgentResponseExecutor : IResponseExecutor
     /// <inheritdoc/>
     public async ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        ResolvedIsolationKey isolationKey = default,
         CancellationToken cancellationToken = default)
     {
         // Extract agent name from agent.name or model parameter
@@ -111,13 +112,23 @@ internal sealed class HostedAgentResponseExecutor : IResponseExecutor
 
             return await AgentResponseExecution.ValidatePendingApprovalResponsesAsync(
                 agent,
-                // Validation runs during the HTTP request, so the provider can identify the caller.
-                async ct => sessionStore is null
-                    ? null
-                    : new ResponseSessionStorage(
-                        await IsolationKeyScopedAgentSessionStoreFactory.Create(services, registrationKey)
-                            .CreateStoreAsync(sessionStore, ct).ConfigureAwait(false),
-                        registrationKey),
+                async ct =>
+                {
+                    if (sessionStore is null)
+                    {
+                        return null;
+                    }
+
+                    AgentSessionStore scopedStore = isolationKey.IsResolved
+                        ? IsolationKeyScopedAgentSessionStoreFactory
+                            .CreateForDeferredProvider(services, registrationKey, isolationKey.HasProvider)
+                            .CreateStore(sessionStore, isolationKey.Key)
+                        : await IsolationKeyScopedAgentSessionStoreFactory
+                            .Create(services, registrationKey)
+                            .CreateStoreAsync(sessionStore, new IsolationKeyContext(services: services), ct)
+                            .ConfigureAwait(false);
+                    return new ResponseSessionStorage(scopedStore, registrationKey);
+                },
                 request,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -142,13 +153,14 @@ internal sealed class HostedAgentResponseExecutor : IResponseExecutor
 #pragma warning disable MAAI001
             AgentSessionStore? sessionStore = services.GetKeyedService<AgentSessionStore>(registrationKey);
 #pragma warning restore MAAI001
-            // The agent is picked per request, so its isolation settings are read per run. Background work cannot
-            // safely query IHttpContextAccessor after the request has ended, so the run's store uses the trusted
-            // isolation key captured by InMemoryResponsesService before detaching.
+            // The agent is picked per request, so its isolation settings are read per run. Background work
+            // detaches from the originating HTTP request, so the run's store uses the immutable isolation key
+            // captured before detaching without resolving providers inside this detached scope.
             ResponseSessionStorage? sessionStorage = sessionStore is null
                 ? null
                 : new ResponseSessionStorage(
-                    IsolationKeyScopedAgentSessionStoreFactory.Create(services, registrationKey)
+                    IsolationKeyScopedAgentSessionStoreFactory
+                        .CreateForDeferredProvider(services, registrationKey, context.HasIsolationKeyProvider || context.IsolationKey is not null)
                         .CreateStore(sessionStore, context.IsolationKey),
                     registrationKey);
 

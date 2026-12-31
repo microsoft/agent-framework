@@ -150,6 +150,52 @@ public class IsolationKeyScopedAgentSessionStoreFactoryTests
             IsolationKeyScopedAgentSessionStoreFactory.Create(services, "strict").CreateStore(inner, isolationKey: null));
     }
 
+    [Fact]
+    public async Task CreateStoreAsync_PassesExplicitContextToProviderAsync()
+    {
+        // Arrange
+        var keyProvider = new TestAgentIsolationKeyProvider("alice");
+        using ServiceProvider services = CreateServices(keyProvider);
+        var inner = new InMemoryAgentSessionStore();
+        var context = new IsolationKeyContext(rawRepresentation: new object());
+
+        // Act
+        AgentSessionStore store = await IsolationKeyScopedAgentSessionStoreFactory
+            .Create(services, agentName: null)
+            .CreateStoreAsync(inner, context);
+
+        // Assert
+        Assert.NotSame(inner, store);
+        Assert.Same(context, keyProvider.LastContext);
+    }
+
+    [Fact]
+    public void CreateForDeferredProvider_DoesNotResolveScopedProviderFromRootContainer()
+    {
+        // Arrange
+        int constructions = 0;
+        var serviceCollection = new ServiceCollection();
+        serviceCollection.AddScoped<IsolationKeyProvider>(_ =>
+        {
+            constructions++;
+            return new TestAgentIsolationKeyProvider("alice");
+        });
+        serviceCollection.AddAIAgent("agent", (_, _) => new TestEchoAgent(name: "agent"))
+            .WithInMemorySessionStore();
+        using ServiceProvider services = serviceCollection.BuildServiceProvider(validateScopes: true);
+        var inner = new InMemoryAgentSessionStore();
+
+        // Act
+        IsolationKeyScopedAgentSessionStoreFactory factory = IsolationKeyScopedAgentSessionStoreFactory
+            .CreateForDeferredProvider(services, "agent", hasIsolationKeyProvider: true);
+        AgentSessionStore scopedStore = factory.CreateStore(inner, "alice");
+
+        // Assert
+        Assert.Equal(0, constructions);
+        Assert.NotSame(inner, scopedStore);
+        Assert.Throws<InvalidOperationException>(() => factory.CreateStore(inner, isolationKey: null));
+    }
+
     private static ServiceProvider CreateServices(IsolationKeyProvider keyProvider)
         => new ServiceCollection()
             .AddSingleton(keyProvider)
@@ -159,9 +205,14 @@ public class IsolationKeyScopedAgentSessionStoreFactoryTests
     {
         public int CallCount { get; private set; }
 
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        public IsolationKeyContext? LastContext { get; private set; }
+
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            IsolationKeyContext context,
+            CancellationToken cancellationToken = default)
         {
             this.CallCount++;
+            this.LastContext = context;
             return new(key);
         }
     }

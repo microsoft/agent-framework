@@ -19,7 +19,6 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.Conversations;
 /// </remarks>
 internal sealed class IsolationKeyScopedAgentConversationIndex : IAgentConversationIndex
 {
-    private readonly IAgentConversationIndex _innerIndex;
     private readonly IsolationKeyResolver _resolver;
 
     /// <summary>
@@ -29,16 +28,18 @@ internal sealed class IsolationKeyScopedAgentConversationIndex : IAgentConversat
     /// <param name="resolver">The resolver used to scope agent identifiers.</param>
     public IsolationKeyScopedAgentConversationIndex(IAgentConversationIndex innerIndex, IsolationKeyResolver resolver)
     {
-        this._innerIndex = Throw.IfNull(innerIndex);
+        this.InnerIndex = Throw.IfNull(innerIndex);
         this._resolver = Throw.IfNull(resolver);
     }
+
+    internal IAgentConversationIndex InnerIndex { get; }
 
     /// <inheritdoc />
     public async Task AddConversationAsync(string agentId, string conversationId, CancellationToken cancellationToken = default)
     {
         string scopedConversationId = await this._resolver.ScopeIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
-        await this._innerIndex.AddConversationAsync(agentId, scopedConversationId, cancellationToken).ConfigureAwait(false);
+        await this.InnerIndex.AddConversationAsync(agentId, scopedConversationId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -46,14 +47,14 @@ internal sealed class IsolationKeyScopedAgentConversationIndex : IAgentConversat
     {
         string scopedConversationId = await this._resolver.ScopeIdAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
-        await this._innerIndex.RemoveConversationAsync(agentId, scopedConversationId, cancellationToken).ConfigureAwait(false);
+        await this.InnerIndex.RemoveConversationAsync(agentId, scopedConversationId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task<ListResponse<string>> GetConversationIdsAsync(string agentId, CancellationToken cancellationToken = default)
     {
         string? key = await this._resolver.GetKeyAsync(cancellationToken).ConfigureAwait(false);
-        ListResponse<string> response = await this._innerIndex.GetConversationIdsAsync(agentId, cancellationToken).ConfigureAwait(false);
+        ListResponse<string> response = await this.InnerIndex.GetConversationIdsAsync(agentId, cancellationToken).ConfigureAwait(false);
 
         if (key is null)
         {

@@ -37,7 +37,7 @@ builder.AddOpenAIResponses();
 //
 // Multi-user hosts must also configure authentication and enforce authorization on every exposed protocol,
 // for example with RequireAuthorization() on its mapping. For claims-based isolation, register
-// AddHttpContextAccessor() and use a unique caller claim. Responses, conversations, and A2A tasks retain
+// UseClaimsBasedAgentIsolation() with a unique caller claim. Responses, conversations, and A2A tasks retain
 // their own state even without an agent session store. DevUI access controls do not replace these controls.
 // See the shared hosting guide in dotnet/samples/04-hosting/README.md for configuration and client requirements.
 

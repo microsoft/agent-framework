@@ -18,7 +18,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// </para>
 /// <para>
 /// To supply isolation keys, register an <see cref="IsolationKeyProvider"/> in the service collection:
-/// for example, call <c>services.AddHttpContextAccessor()</c> and <c>services.UseClaimsBasedAgentIsolation(...)</c>
+/// for example, call <c>services.UseClaimsBasedAgentIsolation(...)</c>
 /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> to use a unique claim of the authenticated caller, or register
 /// your own subclass of <see cref="IsolationKeyProvider"/>.
 /// </para>

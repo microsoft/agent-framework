@@ -2693,7 +2693,7 @@ public sealed class A2AAgentHandlerTests
             .Setup(x => x.SaveSessionAsync(It.IsAny<AIAgent>(), It.IsAny<AgentSessionStoreKey>(), It.IsAny<AgentSession>(), It.IsAny<CancellationToken>()))
             .Returns(ValueTask.CompletedTask);
         var keyProvider = new Mock<IsolationKeyProvider>();
-        keyProvider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync("alice");
+        keyProvider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>())).ReturnsAsync("alice");
         using ServiceProvider services = new ServiceCollection().AddSingleton(keyProvider.Object).BuildServiceProvider();
 
         AgentResponse response = new([new ChatMessage(ChatRole.Assistant, "Done!")]);

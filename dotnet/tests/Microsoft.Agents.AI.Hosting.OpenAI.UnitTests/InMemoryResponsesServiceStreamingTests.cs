@@ -37,7 +37,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
         {
             Input = ResponseInput.FromText("hello"),
             Background = true
-        }, timeout.Token);
+        }, cancellationToken: timeout.Token);
         await executor.ContinuationRegistered.Task.WaitAsync(timeout.Token);
 
         // Observe the private publication lock without introducing a production test hook.
@@ -85,7 +85,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
         Assert.Equal($"response.{outcome}", reader.Current.Type);
         var terminal = Assert.IsAssignableFrom<IStreamingResponseEventWithResponse>(reader.Current);
         Assert.True(terminal.Response.IsTerminal);
-        Assert.Same(terminal.Response, await service.GetResponseAsync(response.Id, timeout.Token));
+        Assert.Same(terminal.Response, await service.GetResponseAsync(response.Id, cancellationToken: timeout.Token));
         Assert.False(await reader.MoveNextAsync());
     }
 
@@ -110,7 +110,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
         {
             Input = ResponseInput.FromText("hello"),
             Background = true
-        }, timeout.Token);
+        }, cancellationToken: timeout.Token);
         await executor.ContinuationRegistered.Task.WaitAsync(timeout.Token);
         await using IAsyncEnumerator<StreamingResponseEvent> first = service.GetResponseStreamingAsync(response.Id)
             .GetAsyncEnumerator(timeout.Token);
@@ -137,7 +137,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
             // Act
             if (outcome == "cancelled")
             {
-                cancellation = service.CancelResponseAsync(response.Id, timeout.Token);
+                cancellation = service.CancelResponseAsync(response.Id, cancellationToken: timeout.Token);
                 executionCancellationRequested = executor.ExecutionCancellationToken.IsCancellationRequested;
                 cancellationCompletedBeforePublication = cancellation.IsCompleted;
             }
@@ -167,7 +167,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
         Assert.Equal(2, terminalEvent.SequenceNumber);
         var terminal = Assert.IsAssignableFrom<IStreamingResponseEventWithResponse>(terminalEvent);
         Assert.Same(output, Assert.Single(terminal.Response.Output));
-        Assert.Same(terminal.Response, await service.GetResponseAsync(response.Id, timeout.Token));
+        Assert.Same(terminal.Response, await service.GetResponseAsync(response.Id, cancellationToken: timeout.Token));
         if (outcome == "failed")
         {
             Assert.NotNull(terminal.Response.Error);
@@ -268,7 +268,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
         {
             Input = ResponseInput.FromText("hello"),
             Background = true
-        }, timeout.Token);
+        }, cancellationToken: timeout.Token);
         await executor.ContinuationRegistered.Task.WaitAsync(timeout.Token);
 
         // Act
@@ -290,7 +290,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
         Assert.NotNull(suppliedEvent);
         Assert.Equal(42, suppliedEvent.SequenceNumber);
         var terminal = Assert.IsAssignableFrom<IStreamingResponseEventWithResponse>(suppliedEvent);
-        Assert.Same(terminal.Response, await service.GetResponseAsync(initialResponse.Id, timeout.Token));
+        Assert.Same(terminal.Response, await service.GetResponseAsync(initialResponse.Id, cancellationToken: timeout.Token));
     }
 
     [Theory]
@@ -346,7 +346,7 @@ public sealed class InMemoryResponsesServiceStreamingTests
             await executor.ContinuationRegistered.Task.WaitAsync(timeout.Token);
             executor.Complete("completed");
             await storage.WriteStarted.Task.WaitAsync(timeout.Token);
-            responseDuringWrite = await service.GetResponseAsync(executor.ResponseId, timeout.Token);
+            responseDuringWrite = await service.GetResponseAsync(executor.ResponseId, cancellationToken: timeout.Token);
             next = reader.MoveNextAsync().AsTask();
             completedBeforeWrite = next.IsCompleted;
         }
@@ -447,7 +447,10 @@ public sealed class InMemoryResponsesServiceStreamingTests
 
         public CancellationToken ExecutionCancellationToken { get; private set; }
 
-        public ValueTask<ResponseError?> ValidateRequestAsync(CreateResponse request, CancellationToken cancellationToken = default)
+        public ValueTask<ResponseError?> ValidateRequestAsync(
+            CreateResponse request,
+            ResolvedIsolationKey isolationKey = default,
+            CancellationToken cancellationToken = default)
             => ValueTask.FromResult<ResponseError?>(null);
 
         public IAsyncEnumerable<StreamingResponseEvent> ExecuteAsync(

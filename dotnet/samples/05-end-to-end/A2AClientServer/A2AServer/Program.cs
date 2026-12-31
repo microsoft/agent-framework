@@ -56,7 +56,7 @@ AgentCard policyAgentCard = PolicyAgentCard.Create(agentUrl);
 //
 // This sample does not authenticate A2A callers. Configure authentication and enforce authorization
 // on both enabled protocol bindings, for example with RequireAuthorization() on each mapping.
-// For claims-based isolation, also call AddHttpContextAccessor() and use a unique caller claim.
+// For claims-based isolation, register UseClaimsBasedAgentIsolation() with a unique caller claim.
 
 // By default, NoopAgentSessionStore is used — sessions are not persisted across requests.
 // To enable multi-turn conversations, register a session store explicitly, e.g.:

@@ -170,7 +170,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         var mockKeyProvider = new Mock<IsolationKeyProvider>();
         mockKeyProvider
-            .Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
+            .Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(IsolationKey);
         services.AddSingleton(mockKeyProvider.Object);
 
@@ -208,7 +208,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         var mockKeyProvider = new Mock<IsolationKeyProvider>();
         mockKeyProvider
-            .Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
+            .Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(IsolationKey);
 
         // Pre-wrap the task store

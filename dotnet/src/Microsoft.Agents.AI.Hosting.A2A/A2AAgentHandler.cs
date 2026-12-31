@@ -150,7 +150,7 @@ internal sealed class A2AAgentHandler : IAgentHandler
 #pragma warning restore MAAI001
         var contextId = context.ContextId ?? Guid.NewGuid().ToString("N");
         var sessionKey = this.CreateSessionKey(contextId);
-        var sessionStore = await this._isolationFactory.CreateStoreAsync(this._sessionStore, cancellationToken).ConfigureAwait(false);
+        var sessionStore = await this.ResolveSessionStoreAsync(cancellationToken).ConfigureAwait(false);
         var session = await sessionStore.GetOrCreateSessionAsync(this._agent, sessionKey, cancellationToken).ConfigureAwait(false);
 
         // AIAgent does not support resuming from arbitrary prior tasks.
@@ -215,7 +215,7 @@ internal sealed class A2AAgentHandler : IAgentHandler
 #pragma warning restore MAAI001
         var contextId = context.ContextId ?? Guid.NewGuid().ToString("N");
         var sessionKey = this.CreateSessionKey(contextId);
-        var sessionStore = await this._isolationFactory.CreateStoreAsync(this._sessionStore, cancellationToken).ConfigureAwait(false);
+        var sessionStore = await this.ResolveSessionStoreAsync(cancellationToken).ConfigureAwait(false);
         var session = await sessionStore.GetOrCreateSessionAsync(this._agent, sessionKey, cancellationToken).ConfigureAwait(false);
 
         List<ChatMessage> chatMessages = ExtractChatMessagesFromTaskHistory(context.Task);
@@ -454,6 +454,18 @@ internal sealed class A2AAgentHandler : IAgentHandler
             Role = Role.Agent,
             Parts = [new Part { Text = "The agent encountered an unexpected error and could not complete the request." }]
         };
+
+    private ValueTask<AgentSessionStore> ResolveSessionStoreAsync(CancellationToken cancellationToken)
+    {
+        // Prefer the immutable key captured at the A2A entry boundary so session operations stay
+        // decoupled from HttpContext and survive detached runs that outlive the HTTP request.
+        if (A2AIsolationKeyScope.Current is { IsResolved: true } resolved)
+        {
+            return new ValueTask<AgentSessionStore>(this._isolationFactory.CreateStore(this._sessionStore, resolved.Key));
+        }
+
+        return this._isolationFactory.CreateStoreAsync(this._sessionStore, IsolationKeyContext.Empty, cancellationToken);
+    }
 
     private AgentSessionStoreKey CreateSessionKey(string contextId) =>
         new AgentSessionStoreKey(contextId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, this._agent.Name!);

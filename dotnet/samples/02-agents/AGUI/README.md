@@ -254,7 +254,6 @@ using Microsoft.Agents.AI.Hosting;
 
 // Keep the application's authentication scheme registration here.
 builder.Services.AddAuthorization();
-builder.Services.AddHttpContextAccessor();
 builder.Services.UseClaimsBasedAgentIsolation();
 ```
 

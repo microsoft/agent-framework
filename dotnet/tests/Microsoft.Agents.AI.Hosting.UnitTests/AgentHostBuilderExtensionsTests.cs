@@ -100,7 +100,7 @@ public sealed class AgentHostBuilderExtensionsTests
         var agent = new Mock<AIAgent>().Object;
         var builder = services.AddAIAgent("test-agent", (sp, name) => agent);
         var provider = new Mock<IsolationKeyProvider>();
-        provider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync("tenant-1");
+        provider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>())).ReturnsAsync("tenant-1");
         var innerStore = new Mock<AgentSessionStore>();
         var session = new TestAgentSession();
         innerStore.Setup(s => s.GetSessionAsync(agent, It.IsAny<AgentSessionStoreKey>(), It.IsAny<CancellationToken>()))
@@ -146,7 +146,7 @@ public sealed class AgentHostBuilderExtensionsTests
         const string ConversationId = "conversation";
         var services = new ServiceCollection();
         var isolationKeyProvider = new Mock<IsolationKeyProvider>();
-        isolationKeyProvider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync("local-caller");
+        isolationKeyProvider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<IsolationKeyContext>(), It.IsAny<CancellationToken>())).ReturnsAsync("local-caller");
         services.AddSingleton(isolationKeyProvider.Object);
         services.AddAIAgent(AgentName, (_, name) => new TestEchoAgent(name: name), ServiceLifetime.Scoped)
             .WithInMemorySessionStore();

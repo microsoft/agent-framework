@@ -69,7 +69,6 @@ Configure caller isolation for retained agent sessions. Reference
 ```csharp
 using Microsoft.Agents.AI.Hosting;
 
-builder.Services.AddHttpContextAccessor();
 builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = "sub" });
 ```
 

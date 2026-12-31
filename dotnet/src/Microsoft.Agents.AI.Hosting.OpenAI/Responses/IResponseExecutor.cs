@@ -18,10 +18,12 @@ internal interface IResponseExecutor
     /// Validates a create response request before execution.
     /// </summary>
     /// <param name="request">The create response request to validate.</param>
+    /// <param name="isolationKey">Optional caller isolation key resolved from the originating request.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A <see cref="ResponseError"/> if validation fails, null if validation succeeds.</returns>
     ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        ResolvedIsolationKey isolationKey = default,
         CancellationToken cancellationToken = default);
 
     /// <summary>
