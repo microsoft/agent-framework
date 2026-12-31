@@ -8,9 +8,9 @@ The .NET hosting packages expose agents through several protocols. Authenticatio
 | --- | --- | --- |
 | AG-UI | Protect the endpoints returned by `MapAGUIServer`. | Persisted agent sessions, including continuation and approval state. Without a session store, sessions are ephemeral. |
 | A2A | Protect both HTTP+JSON and JSON-RPC endpoints when both are exposed. | Agent sessions by default. Tasks are only supported with a custom A2A handler. |
-| OpenAI Responses / Conversations | Protect every mapped Responses and Conversations route group. | Responses, conversations, conversation listings, and configured agent sessions. Response/conversation storage does not depend on explicitly registering an `AgentSessionStore`. The mapping does not wrap a configured agent session store; register it with an isolation-enabled helper or wrap it explicitly. |
+| OpenAI Responses / Conversations | Protect every mapped Responses and Conversations route group. | Responses, conversations, conversation listings, and configured agent sessions. Response/conversation storage does not depend on explicitly registering an `AgentSessionStore`. Built-in endpoints apply caller isolation to configured agent session stores automatically. |
 | OpenAI Chat Completions | Protect the endpoints returned by `MapOpenAIChatCompletions`. | This adapter does not itself persist conversations across requests. Any additional application-owned state needs its own isolation. |
-| Core Hosting / AzureStorage | These libraries do not expose HTTP endpoints. The host owns access control. | Session-store helpers can wrap stores with caller isolation; storage credentials alone do not identify the caller. |
+| Core Hosting / AzureStorage | These libraries do not expose HTTP endpoints. The host owns access control. | Session-store helpers (`WithSessionStore`, `WithInMemorySessionStore`, `WithAzureBlobSessionStore`) wrap registered stores with caller isolation by default; storage credentials alone do not identify the caller. |
 | DevUI / Aspire DevUI | Development only; protect both the UI/proxy and the backend services. | Backend Responses/Conversations endpoints still require their own caller isolation. See [Development tools](#development-tools). |
 
 ## Authentication, authorization, and isolation
@@ -90,7 +90,7 @@ A web frontend signing in a user does not automatically authenticate its outboun
 
 The [bring-your-own-route samples](af-hosting/README.md) use `OpenAIResponses` conversion helpers rather than the built-in endpoint/storage wiring. Registering an isolation provider alone does not make arbitrary dictionaries, workflow checkpoints, or manually created stores caller-aware.
 
-The application must authenticate and authorize the request, bind continuation identifiers to the trusted caller, and partition every application-owned store or wrap it explicitly. The same applies to memory, retrieval data, files, and caches outside the hosting stores.
+The application must authenticate and authorize the request, bind continuation identifiers to the trusted caller, and partition every manually created store (or register the agent's store through `WithSessionStore`, `WithInMemorySessionStore`, or `WithAzureBlobSessionStore`, which enforces `AgentSessionIsolationOptions` on the keyed `AgentSessionStore` registered in DI). The same applies to memory, retrieval data, files, and caches outside the hosting stores.
 
 ## Development tools
 

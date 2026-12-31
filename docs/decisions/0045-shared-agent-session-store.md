@@ -72,12 +72,14 @@ request builds the complete key, and stores only read it:
   treat it specially; Azure Blob Storage and Foundry State Store map it to the agent component they already
   used, so existing data keeps its physical key.
 - Conventional Hosting adds the value from `IsolationKeyProvider` under the `isolation` partition.
+  `WithSessionStore(...)` (and the related `With...SessionStore` helpers) wraps the keyed
+  `AgentSessionStore` registered in DI with an internal ambient isolation decorator so direct DI consumers
+  (such as application-owned endpoints) honor `AgentSessionIsolationOptions` (`DisableIsolationKeyProvider`,
+  `AllowMissingIsolationKey`) automatically.
   Hosting endpoints build keys with only the session id and `agentId`. At the start of each run, they read
-  the caller's key once and wrap the agent's store in an internal store that adds that key as the
-  `isolation` partition to every key used during the run. Background work uses the key read during the
-  original request.
-  The per-store `AgentSessionIsolationOptions` (`DisableIsolationKeyProvider`, `AllowMissingIsolationKey`), set through the `configureIsolation`
-  callback of `WithSessionStore(...)`, decide whether, and how strictly, it applies.
+  the caller's key once, unwrap any DI-level ambient isolation decorator, and wrap the underlying store in an
+  internal store that pins that key as the `isolation` partition for the whole run. Background work uses the
+  key read during the original request.
 - Protocol-specific hosting can add named partitions such as `user`, `tenant`, or `chat` before loading the
   session. Foundry hosting sets `agentId` to its existing `name:{Name}` or `default` identity.
 

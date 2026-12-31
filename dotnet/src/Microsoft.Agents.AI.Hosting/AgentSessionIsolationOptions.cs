@@ -6,15 +6,16 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Microsoft.Agents.AI.Hosting;
 
 /// <summary>
-/// Options that control how hosting endpoints isolate one agent's persisted sessions by caller, using the key from
+/// Options that control how a hosted agent's persisted sessions are isolated by caller, using the key from
 /// an <see cref="IsolationKeyProvider"/>.
 /// </summary>
 /// <remarks>
 /// <para>
-/// By default, hosting endpoints add the caller's isolation key to every session key of the agent, so one caller can
-/// never load another caller's session, and they reject requests for which no isolation key is available.
-/// The agent's own partition (<see cref="AgentSessionStoreKey.AgentIdPartitionName"/>) is always added and is not
-/// affected by these options.
+/// By default, the session store registered for the agent adds the caller's isolation key to every session key,
+/// so one caller can never load another caller's session, and rejects operations for which no isolation key is
+/// available. This applies both when resolving <see cref="AgentSessionStore"/> directly from dependency injection
+/// and when running through hosting endpoints. The agent's own partition
+/// (<see cref="AgentSessionStoreKey.AgentIdPartitionName"/>) is not affected by these options.
 /// </para>
 /// <para>
 /// To supply isolation keys, register an <see cref="IsolationKeyProvider"/> in the service collection:

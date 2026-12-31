@@ -27,11 +27,15 @@ public class IsolationKeyScopedAgentSessionStoreFactoryTests
         AgentSession session = await store.GetOrCreateSessionAsync(agent, s_key);
         await store.SaveSessionAsync(agent, s_key, session);
         AgentSession? restored = await store.GetSessionAsync(agent, s_key);
+        AgentSession? storedUnderAlice = await inner.GetSessionAsync(agent, s_key.WithPartition(IsolationKeyScopedAgentSessionStore.IsolationPartitionName, "alice"));
+        await store.DeleteSessionAsync(agent, s_key);
+        AgentSession? afterDelete = await inner.GetSessionAsync(agent, s_key.WithPartition(IsolationKeyScopedAgentSessionStore.IsolationPartitionName, "alice"));
 
         // Assert
         Assert.Equal(1, keyProvider.CallCount);
         Assert.NotNull(restored);
-        Assert.NotNull(await inner.GetSessionAsync(agent, s_key.WithPartition(IsolationKeyScopedAgentSessionStore.IsolationPartitionName, "alice")));
+        Assert.NotNull(storedUnderAlice);
+        Assert.Null(afterDelete);
     }
 
     [Fact]
@@ -148,6 +152,41 @@ public class IsolationKeyScopedAgentSessionStoreFactoryTests
         Assert.Same(inner, lenientStore);
         Assert.Throws<InvalidOperationException>(() =>
             IsolationKeyScopedAgentSessionStoreFactory.Create(services, "strict").CreateStore(inner, isolationKey: null));
+    }
+
+    [Fact]
+    public async Task CreateStore_AndScopedStore_ValidateArgumentsAsync()
+    {
+        // Arrange
+        using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
+        var factory = IsolationKeyScopedAgentSessionStoreFactory.Create(services, agentName: null);
+        var inner = new InMemoryAgentSessionStore();
+        var agent = new TestEchoAgent(name: "agent");
+        var scopedStore = new IsolationKeyScopedAgentSessionStore(inner, "alice");
+
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>(() => IsolationKeyScopedAgentSessionStoreFactory.Create(services: null!, agentName: null));
+        Assert.Throws<ArgumentNullException>(() => factory.CreateStore(store: null!, isolationKey: "alice"));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => factory.CreateStoreAsync(store: null!).AsTask());
+        Assert.Throws<ArgumentException>(() => new IsolationKeyScopedAgentSessionStore(inner, "   "));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => scopedStore.GetSessionAsync(agent, key: null!).AsTask());
+    }
+
+    [Fact]
+    public void CreateStore_StrictAmbientStoreWithoutAgentOptions_FailsClosed()
+    {
+        // Arrange
+        var serviceCollection = new ServiceCollection();
+        serviceCollection.AddAIAgent("strict", (_, _) => new TestEchoAgent(name: "strict")).WithInMemorySessionStore();
+        using ServiceProvider services = serviceCollection.BuildServiceProvider();
+        AgentSessionStore strictStore = services.GetRequiredKeyedService<AgentSessionStore>("strict");
+
+        // Act & Assert - unwrapping a strict ambient store under an agent without its own options must still require a key.
+        var unnamedFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(services, agentName: null);
+        var aliasFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(services, "alias-without-options");
+
+        Assert.Throws<InvalidOperationException>(() => unnamedFactory.CreateStore(strictStore, isolationKey: null));
+        Assert.Throws<InvalidOperationException>(() => aliasFactory.CreateStore(strictStore, isolationKey: null));
     }
 
     private static ServiceProvider CreateServices(IsolationKeyProvider keyProvider)

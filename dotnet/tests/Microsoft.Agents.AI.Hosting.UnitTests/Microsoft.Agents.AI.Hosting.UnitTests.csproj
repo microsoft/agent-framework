@@ -3,7 +3,6 @@
   <PropertyGroup>
     <TargetFrameworks>$(TestTargetFrameworksCore)</TargetFrameworks>
     <InjectSharedUnitTestCode>true</InjectSharedUnitTestCode>
-    <InjectSharedSessionIsolation>true</InjectSharedSessionIsolation>
   </PropertyGroup>
 
   <ItemGroup>

@@ -35,7 +35,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Microsoft.Agents.AI.Hosting.A2A" />
+    <InternalsVisibleTo Include="Microsoft.Agents.AI.Hosting.AGUI.AspNetCore" />
+    <InternalsVisibleTo Include="Microsoft.Agents.AI.Hosting.OpenAI" />
     <InternalsVisibleTo Include="Microsoft.Agents.AI.Hosting.UnitTests" />
+    <InternalsVisibleTo Include="Microsoft.Agents.AI.Hosting.A2A.UnitTests" />
+    <InternalsVisibleTo Include="Microsoft.Agents.AI.Hosting.OpenAI.UnitTests" />
   </ItemGroup>
 
   <PropertyGroup>
