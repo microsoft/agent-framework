@@ -960,7 +960,9 @@ class FileCheckpointStorage:
                     # A concurrent delete between globbing and opening is an ordinary
                     # scan race; the file no longer belongs to the available set.
                     continue
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as ex:
+                except (OSError, ValueError, RecursionError) as ex:
+                    # The parser can raise a plain ValueError or RecursionError as well
+                    # as the ValueError subclasses JSONDecodeError and UnicodeDecodeError.
                     # Without readable root metadata, ownership cannot be attributed
                     # to this workflow. Do not let an unrelated file poison recovery.
                     logger.warning(f"Failed to read checkpoint metadata from {file_path}: {ex}")

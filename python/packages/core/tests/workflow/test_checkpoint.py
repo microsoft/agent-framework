@@ -2044,6 +2044,42 @@ async def test_file_checkpoint_storage_get_latest_ignores_child_storage_director
     assert latest.checkpoint_id == parent_checkpoint.checkpoint_id
 
 
+@pytest.mark.parametrize("parser_error", [ValueError("parser limit"), RecursionError("parser depth")])
+async def test_file_checkpoint_storage_get_latest_skips_unrelated_file_when_parser_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    parser_error: Exception,
+) -> None:
+    storage = FileCheckpointStorage(tmp_path)
+    checkpoint = WorkflowCheckpoint(
+        checkpoint_id="valid",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+    )
+    await storage.save(checkpoint)
+    unrelated_path = tmp_path / "unrelated.json"
+    unrelated_path.write_text("{}", encoding="utf-8")
+    original_load = json.load
+
+    def fail_for_unrelated_file(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(file.name) == unrelated_path:
+            raise parser_error
+        return original_load(file, *args, **kwargs)
+
+    monkeypatch.setattr("agent_framework._workflows._checkpoint.json.load", fail_for_unrelated_file)
+
+    with caplog.at_level(logging.WARNING, logger="agent_framework._workflows._checkpoint"):
+        try:
+            latest = await storage.get_latest(workflow_name="test-workflow")
+        except type(parser_error) as ex:
+            pytest.fail(f"expected checkpoint 'valid', but get_latest raised {ex!r}")
+
+    assert latest is not None
+    assert latest.checkpoint_id == checkpoint.checkpoint_id
+    assert f"Failed to read checkpoint metadata from {unrelated_path}: {parser_error}" in caplog.text
+
+
 async def test_file_checkpoint_storage_get_latest_ignores_checkpoint_deleted_during_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
