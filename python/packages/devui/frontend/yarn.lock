@@ -790,13 +790,21 @@
     "@radix-ui/react-compose-refs" "1.1.7"
     "@radix-ui/utils" "0.0.5"
 
-"@radix-ui/react-slot@1.5.4", "@radix-ui/react-slot@^1.5.0":
+"@radix-ui/react-slot@1.5.4":
   version "1.5.4"
   resolved "https://registry.yarnpkg.com/@radix-ui/react-slot/-/react-slot-1.5.4.tgz#e09227f452571e55dbbdd61f27d6aa6fc7819d0a"
   integrity sha512-S6syyy1ZBPCbkySPhdIPZ+3KrtQbghub6CE8tqioQr91yp7plc14vmv3tz28JPQrVk1mMxu24ypfFQCT5u1tIg==
   dependencies:
     "@radix-ui/react-compose-refs" "1.1.7"
     "@radix-ui/utils" "0.0.6"
+
+"@radix-ui/react-slot@^1.5.4":
+  version "1.5.6"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-slot/-/react-slot-1.5.6.tgz#3effefe8f3b34f3d761b56c7c45423f39c48f6d3"
+  integrity sha512-+5t2MtYBO7toEjd5qM+VbYdRJj7q1pBZm0QuPweGew8zuGNHG8Vkjx6HIjUESQY2IwD87MFqt45iPJDYTRvVig==
+  dependencies:
+    "@radix-ui/react-compose-refs" "1.1.7"
+    "@radix-ui/utils" "0.0.8"
 
 "@radix-ui/react-switch@^1.4.1":
   version "1.4.1"
@@ -968,6 +976,11 @@
   version "0.0.6"
   resolved "https://registry.yarnpkg.com/@radix-ui/utils/-/utils-0.0.6.tgz#5f527ce10abb55fba0f644db90307ed9d4ad6dac"
   integrity sha512-gfiIWTTtCgsc9NdT89uJy7FVFpWQrmDUkhM1sPrT4t3EXuNTUzUH7g2HoLm3VH8IMOFoBCQ6E5bM8UMtIl+vzQ==
+
+"@radix-ui/utils@0.0.8":
+  version "0.0.8"
+  resolved "https://registry.yarnpkg.com/@radix-ui/utils/-/utils-0.0.8.tgz#b06224ddeaa4893136e5c7b38a998bfaa5dbc450"
+  integrity sha512-gPR3zp3NHMuo43ZrcBil2u5m6VaA3FwA7adu+sX18ZWAiP0DXKq0ImYbgpkP8gD6483kWXXqRpr+ogMxLWjntA==
 
 "@rolldown/binding-android-arm-eabi@1.5.1":
   version "1.5.1"
