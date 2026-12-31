@@ -21,6 +21,7 @@ from agent_framework import (
     GROUP_ANNOTATION_KEY,
     GROUP_TOKEN_COUNT_KEY,
     Agent,
+    AgentLoopMiddleware,
     AgentResponse,
     AgentResponseUpdate,
     AgentSession,
@@ -6367,6 +6368,38 @@ async def test_fides_rejected_continuation_clears_stale_reconstruction_state(str
         assert "service_continuation_identity" not in session.state[security.source_id]
 
     assert client.call_count == 0
+
+
+@_psc_stream_params
+async def test_fides_fresh_context_loop_keeps_reconstructed_continuation_binding(stream: bool) -> None:
+    """State reconstructed from verified local history stays bound to the continuation each pass restores."""
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(
+        provider=provider,
+        stores_by_default=True,
+        script=[("text", "first"), ("text", "pass one"), ("text", "pass two")],
+        conversation_ids=["conv-baseline", "conv-pass-one", "conv-pass-two"],
+    )
+    security = SecureAgentConfig()
+    agent = Agent(
+        client=cast(SupportsChatGetResponse, client),
+        context_providers=[security, provider],
+    )
+    session = agent.create_session()
+    assert await _psc_run(agent, "Start", session, stream=stream) == "first"
+    session.state.pop(security.source_id)
+
+    loop = AgentLoopMiddleware(lambda **_: True, fresh_context=True, max_iterations=2)
+    if stream:
+        await agent.run("Continue", session=session, stream=True, middleware=[loop]).get_final_response()
+    else:
+        await agent.run("Continue", session=session, middleware=[loop])
+
+    assert client.call_count == 3
+    assert [options.get("conversation_id") for options in client.received_options[1:]] == [
+        "conv-baseline",
+        "conv-baseline",
+    ]
 
 
 @_psc_stream_params

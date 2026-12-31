@@ -50,6 +50,7 @@ from ._middleware import (
     MiddlewareFailure,
     MiddlewareTermination,
     MiddlewareTypes,
+    categorize_middleware,
     chat_middleware,
     function_middleware,
 )
@@ -70,6 +71,7 @@ from ._tools import (
     _FUNCTION_RESULT_CARRIER_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
     _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT,  # pyright: ignore[reportPrivateUsage]
     _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+    _SECURITY_REDACT_ERROR_DETAILS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
     FunctionTool,
     _argument_authority_token,  # pyright: ignore[reportPrivateUsage]
     _bind_approval_response_to_pending_request,  # pyright: ignore[reportPrivateUsage]
@@ -1634,6 +1636,7 @@ _STATE_AUDIT_LOG = "audit_log"
 _STATE_PENDING_APPROVALS = "pending_policy_approvals"
 _STATE_HISTORY_RECONSTRUCTION_COVERAGE = "history_reconstruction_coverage"
 _STATE_SERVICE_CONTINUATION_IDENTITY = "service_continuation_identity"
+_STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY = "validated_service_continuation_identity"
 _STANDALONE_SESSION_STATE_KEY = "__agent_framework_fides_security__"
 _RESTORED_CONTEXT_LABEL_METADATA_KEY = "_agent_framework_fides_restored_context_label"
 
@@ -2948,6 +2951,7 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
             context.metadata["context_label"] = context_label
             context.metadata["argument_label"] = argument_label
             context.metadata[_SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY] = fallback_label
+            context.metadata[_SECURITY_REDACT_ERROR_DETAILS_CONTEXT_KEY] = True
             context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
             context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             context.metadata["effective_invocation_label"] = combine_labels(context_label, argument_label)
@@ -4790,6 +4794,7 @@ class SecureAgentConfig(ContextProvider):
         """Validate service continuation authority against restored state or loaded history."""
         restored_context_label = context.metadata.get(_RESTORED_CONTEXT_LABEL_METADATA_KEY) is True
         continuation_present, continuation_identity = _get_initial_service_continuation(context)
+        state.pop(_STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY, None)
         if not continuation_present:
             return
         bound_identity = self._service_continuation_identity(state)
@@ -4814,6 +4819,8 @@ class SecureAgentConfig(ContextProvider):
             )
 
         self._store_service_continuation_identity(state, continuation_identity)
+        # Agent loops that restore this run's starting continuation rebind the state to it.
+        state[_STATE_VALIDATED_SERVICE_CONTINUATION_IDENTITY] = state[_STATE_SERVICE_CONTINUATION_IDENTITY]
 
     async def before_run(
         self,
@@ -6329,6 +6336,52 @@ def _link_delegated_security_scope(scope: _SecurityScope) -> ContentLabel | None
     if not isinstance(outer_label, ContentLabel):
         return None
     return combine_labels(outer_label, *earlier_labels) if earlier_labels else outer_label
+
+
+def _session_security_state_keys(  # pyright: ignore[reportUnusedFunction]
+    state: Mapping[str, Any], session_id: str
+) -> frozenset[str]:
+    """Return the session-state keys that hold a FIDES scope owned by the session ``session_id``."""
+    return frozenset(
+        key
+        for key, value in state.items()
+        if isinstance(value, dict) and cast(dict[str, Any], value).get(_STATE_SCOPE_ID) == session_id
+    )
+
+
+def _security_session_state_keys(  # pyright: ignore[reportUnusedFunction]
+    agent: object, run_middleware: object = None
+) -> frozenset[str]:
+    """Return the session-state keys that hold FIDES state for ``agent``; empty when it does not use FIDES.
+
+    ``run_middleware`` is the run-level function and chat middleware forwarded to the chat client.
+    """
+    keys: set[str] = set()
+    providers: object = getattr(agent, "context_providers", None)
+    if isinstance(providers, Sequence):
+        keys.update(
+            provider.source_id
+            for provider in cast(Sequence[object], providers)
+            if isinstance(provider, SecureAgentConfig)
+        )
+    client = getattr(agent, "client", None)
+    sources: list[Any] = []
+    for source in (
+        getattr(agent, "middleware", None),
+        getattr(client, "function_middleware", None),
+        getattr(client, "chat_middleware", None),
+        run_middleware,
+    ):
+        if source is not None and not isinstance(source, (str, bytes)):
+            sources.append(source)
+    categorized = categorize_middleware(*sources)
+    keys.update(
+        item._security_session_state_key  # pyright: ignore[reportPrivateUsage]
+        for item in (*categorized["function"], *categorized["chat"])
+        if isinstance(item, (LabelTrackingFunctionMiddleware, PolicyEnforcementFunctionMiddleware))
+        and not item._security_scope_is_fixed  # pyright: ignore[reportPrivateUsage]
+    )
+    return frozenset(keys)
 
 
 def _record_nested_mcp_restriction(restriction: ContentLabel, function: FunctionTool) -> None:

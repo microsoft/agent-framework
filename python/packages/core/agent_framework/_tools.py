@@ -534,6 +534,8 @@ _FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY: Final[str] = "_function_result_payl
 _FUNCTION_RESULT_PAYLOAD_BUDGET_STATE_KEY: Final[str] = "_function_result_payload_budget"
 _APPROVED_ARGUMENTS_CONTEXT_KEY: Final[str] = "_approved_function_arguments"
 _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY: Final[str] = "_security_function_arguments"
+# Set by FIDES label tracking: error text is not labeled, so it must not reach the model.
+_SECURITY_REDACT_ERROR_DETAILS_CONTEXT_KEY: Final[str] = "_security_redact_error_details"
 _PREPARED_ARGUMENTS_CONTEXT_KEY: Final[str] = "_prepared_function_arguments"
 _AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY: Final[str] = "_auto_prepare_function_arguments"
 _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY: Final[str] = "_classified_without_approval"
@@ -2848,8 +2850,15 @@ def _function_execution_error_result(
             recommendation,
         )
     message = "Error: Function failed."
+    raw_carrier = context.metadata.get(_FUNCTION_RESULT_CARRIER_CONTEXT_KEY) if context is not None else None
+    # Labeled error carriers (for example MCP errors) keep their details under their own label.
+    redact_details = (
+        context is not None
+        and context.metadata.get(_SECURITY_REDACT_ERROR_DETAILS_CONTEXT_KEY) is True
+        and not (isinstance(raw_carrier, _FunctionResultCarrier) and raw_carrier.error_result_finalizer is not None)
+    )
     if include_detailed_errors:
-        message = f"{message} Exception: {exception}"
+        message = f"{message} Exception: {type(exception).__name__ if redact_details else exception}"
     return _finalize_function_result(
         call_id=function_call.call_id,  # type: ignore[arg-type]
         id=function_call.id,

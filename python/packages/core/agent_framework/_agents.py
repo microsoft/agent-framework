@@ -850,7 +850,11 @@ class BaseAgent(SerializationMixin):
                     _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                     _TOOL_APPROVAL_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                 )
+                from .security import _session_security_state_keys  # pyright: ignore[reportPrivateUsage]
 
+                parent_state = parent_session.state
+                # FIDES scopes stay with the session that owns them; delegated runs link to them by label instead.
+                parent_security_state_keys = _session_security_state_keys(parent_state, parent_session.session_id)
                 excluded_state_keys = frozenset({
                     _TOOL_APPROVAL_STATE_KEY,
                     _FUNCTION_INVOCATION_BUDGET_STATE_KEY,
@@ -862,8 +866,8 @@ class BaseAgent(SerializationMixin):
                     *parent_service_session_state_keys,
                     *child_approval_source_ids,
                     *parent_approval_source_ids,
+                    *parent_security_state_keys,
                 })
-                parent_state = parent_session.state
                 child_state = {key: value for key, value in parent_state.items() if key not in excluded_state_keys}
                 initial_child_state = dict(child_state)
                 session = AgentSession(session_id=parent_session.session_id)
@@ -921,11 +925,14 @@ class BaseAgent(SerializationMixin):
                 return final_response.text
             finally:
                 if parent_state is not None and initial_child_state is not None:
+                    from .security import _session_security_state_keys  # pyright: ignore[reportPrivateUsage]
+
                     _merge_delegated_session_state(
                         parent_state,
                         initial_child_state,
                         session.state,
-                        excluded_keys=excluded_state_keys,
+                        excluded_keys=excluded_state_keys
+                        | _session_security_state_keys(session.state, session.session_id),
                     )
 
         from ._tools import FunctionTool
