@@ -49,7 +49,7 @@ from agent_framework._sessions import (
     SessionContext,
     _filter_approval_control_messages,
 )
-from agent_framework._types import _get_operation_state
+from agent_framework._types import _get_operation_state, map_chat_to_agent_update
 from agent_framework._workflows._checkpoint_encoding import decode_checkpoint_value, encode_checkpoint_value
 from agent_framework.exceptions import (
     ChatClientException,
@@ -94,6 +94,10 @@ from openai.types.responses.response_text_delta_event import ResponseTextDeltaEv
 from openai.types.responses.response_text_done_event import ResponseTextDoneEvent
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pytest import param
+from structured_response_helpers import (  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
+    structured_response_payload,
+    structured_response_sse,
+)
 
 from agent_framework_openai import (
     OpenAIChatClient,
@@ -1653,107 +1657,12 @@ async def test_streaming_text_format_preserves_final_structured_output() -> None
     assert response.value == OutputStruct(location="Seattle", weather="Sunny")
 
 
-def _structured_response_payload(
-    text: str,
-    *,
-    filtered: bool = False,
-    incomplete_reason: str | None = None,
-    phase: str | None = None,
-) -> dict[str, Any]:
-    """Build a synthetic Responses payload for structured-output parsing tests."""
-    if filtered:
-        incomplete_reason = "content_filter"
-    output_item: dict[str, Any] = {
-        "id": "msg_structured",
-        "type": "message",
-        "role": "assistant",
-        "status": "completed",
-        "content": [{"type": "output_text", "text": text, "annotations": []}],
-    }
-    if phase is not None:
-        output_item["phase"] = phase
-    response: dict[str, Any] = {
-        "id": "resp_structured",
-        "object": "response",
-        "created_at": 1,
-        "model": "test-model",
-        "status": "incomplete" if incomplete_reason else "completed",
-        "output": [output_item],
-    }
-    if incomplete_reason:
-        response["incomplete_details"] = {"reason": incomplete_reason}
-    return response
-
-
-def _structured_response_sse(payload: dict[str, Any]) -> str:
-    """Build synthetic Responses SSE events for one structured output message."""
-    output_item = payload["output"][0]
-    response_created = {
-        **payload,
-        "status": "in_progress",
-        "output": [],
-    }
-    output_item_added = {
-        **output_item,
-        "status": "in_progress",
-        "content": [],
-    }
-    events: list[dict[str, Any]] = [
-        {"type": "response.created", "response": response_created},
-        {"type": "response.output_item.added", "output_index": 0, "item": output_item_added},
-    ]
-    for content_index, content in enumerate(output_item["content"]):
-        text = content["text"]
-        events.extend([
-            {
-                "type": "response.content_part.added",
-                "item_id": output_item["id"],
-                "output_index": 0,
-                "content_index": content_index,
-                "part": {"type": "output_text", "text": "", "annotations": []},
-            },
-            {
-                "type": "response.output_text.delta",
-                "item_id": output_item["id"],
-                "output_index": 0,
-                "content_index": content_index,
-                "delta": text,
-                "logprobs": [],
-            },
-            {
-                "type": "response.output_text.done",
-                "item_id": output_item["id"],
-                "output_index": 0,
-                "content_index": content_index,
-                "text": text,
-                "logprobs": [],
-            },
-            {
-                "type": "response.content_part.done",
-                "item_id": output_item["id"],
-                "output_index": 0,
-                "content_index": content_index,
-                "part": content,
-            },
-        ])
-    events.extend([
-        {"type": "response.output_item.done", "output_index": 0, "item": output_item},
-        {
-            "type": "response.incomplete" if payload["status"] == "incomplete" else "response.completed",
-            "response": payload,
-        },
-    ])
-    return "".join(
-        f"data: {json.dumps({**event, 'sequence_number': number})}\n\n" for number, event in enumerate(events)
-    )
-
-
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_pydantic_response_format_preserves_content_filter_outcome(streaming: bool) -> None:
     """A filtered, truncated structured response must retain its filter outcome, not raise a parse error."""
     text = '{"location":"Seattle","weather":"par'
-    payload = _structured_response_payload(text, filtered=True)
-    body = _structured_response_sse(payload) if streaming else None
+    payload = structured_response_payload(text, filtered=True)
+    body = structured_response_sse(payload) if streaming else None
     request_bodies: list[dict[str, Any]] = []
 
     def handler(request: Any) -> Any:
@@ -1797,8 +1706,8 @@ async def test_pydantic_response_format_preserves_content_filter_outcome(streami
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_agent_run_pydantic_response_format_preserves_content_filter(streaming: bool) -> None:
     """Agent.run must not reapply structured parsing after a filtered chat response."""
-    payload = _structured_response_payload('{"location":"Seattle","weather":"par', filtered=True)
-    body = _structured_response_sse(payload) if streaming else None
+    payload = structured_response_payload('{"location":"Seattle","weather":"par', filtered=True)
+    body = structured_response_sse(payload) if streaming else None
 
     def handler(_: Any) -> Any:
         if body is not None:
@@ -1851,7 +1760,7 @@ async def test_streaming_pydantic_response_format_preserves_token_limited_outcom
     use_agent: bool, text: str, expected_value: OutputStruct | None
 ) -> None:
     """A token-limited structured stream keeps its text and finish reason; truncated JSON fails only on value."""
-    body = _structured_response_sse(_structured_response_payload(text, incomplete_reason="max_output_tokens"))
+    body = structured_response_sse(structured_response_payload(text, incomplete_reason="max_output_tokens"))
 
     def handler(_: Any) -> Any:
         return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
@@ -1893,7 +1802,7 @@ async def test_streaming_pydantic_response_format_preserves_token_limited_outcom
 @pytest.mark.parametrize("text", [None, "Checking the forecast."])
 def test_token_limited_turn_without_final_answer_has_no_structured_value(text: str | None) -> None:
     """A cut-off turn with no final answer must not parse its commentary or reuse an earlier turn's value."""
-    payload = _structured_response_payload(text or "", incomplete_reason="max_output_tokens", phase="commentary")
+    payload = structured_response_payload(text or "", incomplete_reason="max_output_tokens", phase="commentary")
     if text is None:
         payload["output"] = []
     payload.update(parallel_tool_calls=True, tool_choice="auto", tools=[])
@@ -1924,6 +1833,48 @@ def test_token_limited_turn_without_final_answer_has_no_structured_value(text: s
 
     assert response.finish_reason == "length"
     assert response.value is None
+
+
+@pytest.mark.parametrize("text", ["", " \n "])
+@pytest.mark.parametrize("finalizer", ["chat", "function_invocation", "agent"])
+def test_token_limited_blank_answer_does_not_reuse_earlier_value(finalizer: str, text: str) -> None:
+    """A blank cut-off answer must not make value return an earlier schema-valid message."""
+    earlier_text = '{"location":"Seattle","weather":"Sunny"}'
+    payload = structured_response_payload(text, incomplete_reason="max_output_tokens", phase="final_answer")
+    payload.update(parallel_tool_calls=True, tool_choice="auto", tools=[])
+    updates = [
+        ChatResponseUpdate(contents=[Content.from_text(earlier_text)], role="assistant", message_id="earlier"),
+        ChatResponseUpdate(
+            contents=[Content.from_text(text)],
+            role="assistant",
+            message_id="msg_structured",
+            finish_reason="length",
+            raw_representation=ResponseIncompleteEvent.model_validate({
+                "type": "response.incomplete",
+                "sequence_number": 1,
+                "response": payload,
+            }),
+        ),
+    ]
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response: Any
+    if finalizer == "chat":
+        response = client._finalize_response_updates(updates, response_format=OutputStruct)
+    elif finalizer == "function_invocation":
+        response = client._finalize_function_invocation_updates(updates, response_format=OutputStruct)
+    else:
+        response = client._finalize_agent_response_updates(
+            [map_chat_to_agent_update(update, agent_name="test-agent") for update in updates],
+            response_format=OutputStruct,
+        )
+
+    assert response.finish_reason == "length"
+    assert [message.text for message in response.messages] == [earlier_text, text]
+    if text:
+        with pytest.raises(ValidationError):
+            _ = response.value
+    else:
+        assert response.value is None
 
 
 def test_filtered_function_invocation_response_skips_structured_parse() -> None:
@@ -1985,8 +1936,8 @@ async def test_pydantic_response_format_preserves_normal_validation(
     streaming: bool, text: str, expected_value: OutputStruct | None
 ) -> None:
     """Normal structured responses still validate, including malformed completed output."""
-    payload = _structured_response_payload(text)
-    body = _structured_response_sse(payload) if streaming else None
+    payload = structured_response_payload(text)
+    body = structured_response_sse(payload) if streaming else None
     request_bodies: list[dict[str, Any]] = []
 
     def handler(request: Any) -> Any:
@@ -2041,13 +1992,13 @@ async def test_pydantic_response_format_preserves_normal_validation(
 async def test_pydantic_response_format_retains_sdk_parsed_value(streaming: bool) -> None:
     """Retain the SDK-selected parsed model instead of reparsing concatenated output text."""
     expected = OutputStruct(location="Seattle", weather="Sunny")
-    payload = _structured_response_payload(expected.model_dump_json())
+    payload = structured_response_payload(expected.model_dump_json())
     payload["output"][0]["content"].append({
         "type": "output_text",
         "text": OutputStruct(location="Paris", weather="Cloudy").model_dump_json(),
         "annotations": [],
     })
-    body = _structured_response_sse(payload) if streaming else None
+    body = structured_response_sse(payload) if streaming else None
 
     def handler(_: Any) -> Any:
         if body is not None:
@@ -2086,13 +2037,13 @@ async def test_pydantic_response_format_retains_sdk_parsed_value(streaming: bool
 async def test_agent_run_pydantic_response_format_retains_sdk_parsed_value(streaming: bool) -> None:
     """Agent.run keeps the SDK-selected model for multi-part structured responses."""
     expected = OutputStruct(location="Seattle", weather="Sunny")
-    payload = _structured_response_payload(expected.model_dump_json())
+    payload = structured_response_payload(expected.model_dump_json())
     payload["output"][0]["content"].append({
         "type": "output_text",
         "text": OutputStruct(location="Paris", weather="Cloudy").model_dump_json(),
         "annotations": [],
     })
-    body = _structured_response_sse(payload) if streaming else None
+    body = structured_response_sse(payload) if streaming else None
 
     def handler(_: Any) -> Any:
         if body is not None:
@@ -2127,8 +2078,8 @@ async def test_agent_run_pydantic_response_format_retains_sdk_parsed_value(strea
 async def test_pydantic_response_format_skips_commentary_phase(streaming: bool) -> None:
     """The SDK ignores commentary-phase text when parsing a structured response."""
     text = "Let me check that for you."
-    payload = _structured_response_payload(text, phase="commentary")
-    body = _structured_response_sse(payload) if streaming else None
+    payload = structured_response_payload(text, phase="commentary")
+    body = structured_response_sse(payload) if streaming else None
 
     def handler(_: Any) -> Any:
         if body is not None:
@@ -2177,7 +2128,7 @@ def test_pydantic_response_format_skips_commentary_for_legacy_sdk_parser(monkeyp
     monkeypatch.setattr(parsing, "parse_response", legacy_parse_response)
     monkeypatch.setattr(chat_client_module, "signature", lambda _: inspect.Signature())
 
-    payload = _structured_response_payload('{"location":"Seattle","weather":"Sunny"}')
+    payload = structured_response_payload('{"location":"Seattle","weather":"Sunny"}')
     payload.update({"parallel_tool_calls": False, "tool_choice": "auto", "tools": []})
     final_answer = payload["output"][0]
     final_answer["phase"] = "final_answer"
@@ -2206,7 +2157,7 @@ def test_pydantic_response_format_skips_commentary_for_legacy_sdk_parser(monkeyp
 
 async def test_pydantic_response_format_does_not_eagerly_parse_background_poll() -> None:
     """An in-progress background response may contain partial structured output."""
-    payload = _structured_response_payload('{"location":"Seattle","weather":"par')
+    payload = structured_response_payload('{"location":"Seattle","weather":"par')
     payload["status"] = "in_progress"
 
     def handler(_: Any) -> Any:
@@ -2232,7 +2183,7 @@ async def test_pydantic_response_format_does_not_eagerly_parse_background_poll()
 
 async def test_pydantic_response_format_does_not_eagerly_parse_background_create() -> None:
     """A fresh background create may return partial JSON and a continuation token."""
-    payload = _structured_response_payload('{"location":"Seattle","weather":"par')
+    payload = structured_response_payload('{"location":"Seattle","weather":"par')
     payload["status"] = "in_progress"
 
     def handler(_: Any) -> Any:

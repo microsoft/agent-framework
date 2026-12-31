@@ -3279,7 +3279,12 @@ def _parse_structured_response_value(text: str, response_format: Any | None) -> 
     return None
 
 
-def _last_non_empty_assistant_message_text(messages: Sequence[Message]) -> str:
+def _last_non_empty_assistant_message_text(messages: Sequence[Message], *, truncated: bool = False) -> str:
+    """Get the assistant text that holds the structured value.
+
+    Blank text is skipped, unless the response was ``truncated``: the last assistant text is then the
+    cut-off answer, and an earlier message must not be returned in its place.
+    """
     for message in reversed(messages):
         if message.role != "assistant":
             continue
@@ -3288,12 +3293,13 @@ def _last_non_empty_assistant_message_text(messages: Sequence[Message]) -> str:
             for content in message.contents
         ):
             return ""
-        text = "".join(
-            (content.text or "")
+        text_parts = [
+            content.text or ""
             for content in message.contents
             if content.type == "text" and _model_output_kind(content.additional_properties) != _MODEL_OUTPUT_REFUSAL
-        )
-        if text.strip():
+        ]
+        text = "".join(text_parts)
+        if text.strip() or (truncated and text_parts):
             return text
     return ""
 
@@ -3622,6 +3628,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
 
         If a response_format was provided and parsing hasn't been attempted yet,
         this will attempt to parse the last non-empty assistant message text into the specified type.
+        If ``finish_reason`` is ``"length"``, blank text is not skipped, because it is the cut-off answer.
 
         Raises:
             ValidationError: If the assistant message text doesn't match the expected schema.
@@ -3633,7 +3640,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
             self._value = cast(
                 ResponseModelT,
                 _parse_structured_response_value(
-                    _last_non_empty_assistant_message_text(self.messages),
+                    _last_non_empty_assistant_message_text(self.messages, truncated=self.finish_reason == "length"),
                     self._response_format,
                 ),
             )
@@ -3938,6 +3945,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
 
         If a response_format was provided and parsing hasn't been attempted yet,
         this will attempt to parse the last non-empty assistant message text into the specified type.
+        If ``finish_reason`` is ``"length"``, blank text is not skipped, because it is the cut-off answer.
 
         Raises:
             ValidationError: If the assistant message text doesn't match the expected schema.
@@ -3949,7 +3957,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
             self._value = cast(
                 ResponseModelT,
                 _parse_structured_response_value(
-                    _last_non_empty_assistant_message_text(self.messages),
+                    _last_non_empty_assistant_message_text(self.messages, truncated=self.finish_reason == "length"),
                     self._response_format,
                 ),
             )

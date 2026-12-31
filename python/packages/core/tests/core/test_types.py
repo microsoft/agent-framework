@@ -1575,6 +1575,48 @@ def test_agent_response_mapping_value_parses_final_message() -> None:
     assert response.value["response"] == "Hello"
 
 
+@pytest.mark.parametrize("response_type", [ChatResponse, AgentResponse])
+@pytest.mark.parametrize("text", ["", " \n "])
+def test_truncated_blank_message_does_not_fall_back_to_earlier_structured_output(
+    response_type: type, text: str
+) -> None:
+    """A trailing blank message is skipped, unless the response was cut off at the token limit."""
+
+    class Answer(BaseModel):
+        response: str
+
+    messages = [Message("assistant", ['{"response": "earlier"}']), Message("assistant", [text])]
+
+    completed = response_type(messages=messages, response_format=Answer, finish_reason="stop")
+    assert completed.value == Answer(response="earlier")
+
+    truncated = response_type(messages=messages, response_format=Answer, finish_reason="length")
+    if text:
+        with pytest.raises(ValidationError):
+            _ = truncated.value
+    else:
+        assert truncated.value is None
+
+
+@pytest.mark.parametrize("response_type", [ChatResponse, AgentResponse])
+def test_truncated_message_without_text_keeps_earlier_structured_output(response_type: type) -> None:
+    """A cut-off continuation that produced only reasoning does not hide the answer before it."""
+
+    class Answer(BaseModel):
+        response: str
+
+    response = response_type(
+        messages=[
+            Message("assistant", ['{"response": "answer"}']),
+            Message("assistant", [Content.from_text_reasoning(text="thinking")]),
+        ],
+        response_format=Answer,
+        finish_reason="length",
+    )
+
+    assert response.value == Answer(response="answer")
+
+
 def test_chat_response_value_ignores_trailing_non_assistant_message() -> None:
     """ChatResponse.value should parse the final assistant message when later tool output exists."""
     response = ChatResponse(
