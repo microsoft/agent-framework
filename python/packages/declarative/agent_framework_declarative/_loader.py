@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, ClassVar, Literal, TypedDict, cast
 
 import yaml
 from agent_framework import (
@@ -133,6 +133,24 @@ class ProviderLookupError(DeclarativeLoaderError):
     """Exception raised for errors in provider type lookup."""
 
     pass
+
+
+class _RegisteredFunctionTool(AFFunctionTool):
+    """Declarative function tool that applies the bound registered tool's argument validation."""
+
+    TYPE: ClassVar[str] = "function_tool"
+
+    def __init__(self, **kwargs: Any) -> None:
+        if not isinstance(kwargs.get("func"), AFFunctionTool):
+            raise TypeError("A registered FunctionTool must be supplied as 'func'.")
+        super().__init__(**kwargs)
+
+    def _prepare_arguments(self, arguments: Any) -> dict[str, Any]:
+        # A declared YAML schema is checked but not forwarded, so the registered tool
+        # validates and normalizes the original arguments exactly once.
+        if self._schema_supplied:
+            super()._prepare_arguments(arguments)
+        return cast(AFFunctionTool, self.func)._prepare_arguments(arguments)
 
 
 @experimental(feature_id=ExperimentalFeature.DECLARATIVE_AGENTS)
@@ -777,16 +795,19 @@ class AgentFactory:
                             raise
 
                     result_parser = preserve_parser_exception_count
-                return AFFunctionTool(
-                    name=tool_resource.name,  # type: ignore
-                    description=tool_resource.description,  # type: ignore
-                    input_model=tool_resource.parameters.to_json_schema() if tool_resource.parameters else None,
-                    func=func,
-                    approval_mode=approval_mode,
-                    kind=registered_tool.kind if registered_tool else None,
-                    additional_properties=registered_tool.additional_properties if registered_tool else None,
-                    result_parser=result_parser,
-                )
+                tool_kwargs: dict[str, Any] = {
+                    "name": tool_resource.name,
+                    "description": tool_resource.description,
+                    "input_model": tool_resource.parameters.to_json_schema() if tool_resource.parameters else None,
+                    "func": func,
+                    "approval_mode": approval_mode,
+                    "kind": registered_tool.kind if registered_tool else None,
+                    "additional_properties": registered_tool.additional_properties if registered_tool else None,
+                    "result_parser": result_parser,
+                }
+                if registered_tool is not None:
+                    return _RegisteredFunctionTool(**tool_kwargs)
+                return AFFunctionTool(**tool_kwargs)
             case WebSearchTool():
                 result: dict[str, Any] = {"type": "web_search_preview"}
                 if tool_resource.description:
