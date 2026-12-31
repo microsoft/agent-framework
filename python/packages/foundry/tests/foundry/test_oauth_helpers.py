@@ -22,46 +22,9 @@ from agent_framework import (
 )
 
 from agent_framework_foundry._oauth_helpers import (
-    _validate_consent_link,
     parse_oauth_consent_output_items,
     try_parse_oauth_consent_event,
 )
-
-# region _validate_consent_link tests
-
-
-def test_validate_consent_link_accepts_valid_https() -> None:
-    """A valid HTTPS URL with a netloc passes validation."""
-    link = "https://consent.example.com/auth?code=123"
-    assert _validate_consent_link(link, "item-1") == link
-
-
-def test_validate_consent_link_rejects_http(caplog: pytest.LogCaptureFixture) -> None:
-    """An HTTP link is rejected and a warning is logged."""
-    with caplog.at_level(logging.WARNING):
-        result = _validate_consent_link("http://insecure.example.com/login", "item-2")
-    assert result == ""
-    assert "non-HTTPS" in caplog.text
-    assert "item-2" in caplog.text
-
-
-def test_validate_consent_link_rejects_empty_netloc(caplog: pytest.LogCaptureFixture) -> None:
-    """An HTTPS URL with an empty netloc (e.g. https:///path) is rejected."""
-    with caplog.at_level(logging.WARNING):
-        result = _validate_consent_link("https:///path", "item-3")
-    assert result == ""
-    assert "non-HTTPS" in caplog.text
-    assert "item-3" in caplog.text
-
-
-def test_validate_consent_link_rejects_non_url(caplog: pytest.LogCaptureFixture) -> None:
-    """A non-URL string is rejected."""
-    with caplog.at_level(logging.WARNING):
-        result = _validate_consent_link("not-a-url", "item-4")
-    assert result == ""
-
-
-# endregion
 
 # region try_parse_oauth_consent_event tests
 
@@ -69,7 +32,7 @@ def test_validate_consent_link_rejects_non_url(caplog: pytest.LogCaptureFixture)
 def _make_output_item_event(
     *,
     item_type: str = "oauth_consent_request",
-    consent_link: Any = "https://consent.example.com/auth",
+    consent_link: Any = "https://connector.consent.azure-apihub.net/auth",
     item_id: str = "oauth-item-1",
     server_label: str = "Foundry Toolbox",
 ) -> MagicMock:
@@ -91,7 +54,7 @@ def _make_output_item_event(
 
 def _make_top_level_event(
     *,
-    consent_link: Any = "https://consent.example.com/authorize",
+    consent_link: Any = "https://connector.consent.azure-apim.net/authorize",
     event_id: str = "consent-event-1",
     server_label: str = "Foundry Toolbox",
 ) -> MagicMock:
@@ -128,7 +91,7 @@ def test_parses_output_item_added_with_valid_link() -> None:
     assert update.raw_representation is event
     consent = [c for c in update.contents if c.type == "oauth_consent_request"]
     assert len(consent) == 1
-    assert consent[0].consent_link == "https://consent.example.com/auth"
+    assert consent[0].consent_link == "https://connector.consent.azure-apihub.net/auth"
     assert consent[0].additional_properties["openai"]["server_label"] == "Foundry Toolbox"
     assert consent[0].additional_properties["server_label"] == "Foundry Toolbox"
 
@@ -141,7 +104,7 @@ def test_parses_top_level_consent_requested_event() -> None:
     assert update is not None
     consent = [c for c in update.contents if c.type == "oauth_consent_request"]
     assert len(consent) == 1
-    assert consent[0].consent_link == "https://consent.example.com/authorize"
+    assert consent[0].consent_link == "https://connector.consent.azure-apim.net/authorize"
     assert consent[0].additional_properties["openai"]["server_label"] == "Foundry Toolbox"
 
 
@@ -153,7 +116,7 @@ def test_empty_contents_for_non_https_link(caplog: pytest.LogCaptureFixture) -> 
 
     assert update is not None
     assert len(update.contents) == 0
-    assert "non-HTTPS" in caplog.text
+    assert "without an allowed HTTPS consent link" in caplog.text
 
 
 def test_empty_contents_for_missing_consent_link(caplog: pytest.LogCaptureFixture) -> None:
@@ -164,7 +127,7 @@ def test_empty_contents_for_missing_consent_link(caplog: pytest.LogCaptureFixtur
 
     assert update is not None
     assert len(update.contents) == 0
-    assert "without valid consent_link" in caplog.text
+    assert "without an allowed HTTPS consent link" in caplog.text
 
 
 def test_empty_contents_for_empty_string_consent_link(caplog: pytest.LogCaptureFixture) -> None:
@@ -175,7 +138,7 @@ def test_empty_contents_for_empty_string_consent_link(caplog: pytest.LogCaptureF
 
     assert update is not None
     assert len(update.contents) == 0
-    assert "without valid consent_link" in caplog.text
+    assert "without an allowed HTTPS consent link" in caplog.text
 
 
 def test_empty_contents_for_https_empty_netloc(caplog: pytest.LogCaptureFixture) -> None:
@@ -186,7 +149,21 @@ def test_empty_contents_for_https_empty_netloc(caplog: pytest.LogCaptureFixture)
 
     assert update is not None
     assert len(update.contents) == 0
-    assert "non-HTTPS" in caplog.text
+    assert "without an allowed HTTPS consent link" in caplog.text
+
+
+@pytest.mark.parametrize("top_level", [False, True])
+def test_streaming_consent_requires_an_allowed_origin(top_level: bool) -> None:
+    link = "https://auth.example.com/authorize"
+    event = _make_top_level_event(consent_link=link) if top_level else _make_output_item_event(consent_link=link)
+
+    rejected = try_parse_oauth_consent_event(event, "model")
+    accepted = try_parse_oauth_consent_event(event, "model", frozenset({"https://auth.example.com"}))
+
+    assert rejected is not None
+    assert not rejected.contents
+    assert accepted is not None
+    assert [content.consent_link for content in accepted.contents] == [link]
 
 
 # endregion
@@ -195,7 +172,9 @@ def test_empty_contents_for_https_empty_netloc(caplog: pytest.LogCaptureFixture)
 # region consent request id
 
 
-def _make_output_item(*, item_id: Any = "oauth-item-1", consent_link: str = "https://consent.example.com/auth") -> Any:
+def _make_output_item(
+    *, item_id: Any = "oauth-item-1", consent_link: str = "https://connector.consent.azure-apihub.net/auth"
+) -> Any:
     """Create a mock non-streaming ``oauth_consent_request`` output item."""
     item = MagicMock()
     item.type = "oauth_consent_request"

@@ -724,6 +724,12 @@ def test_init_derives_name_and_defaults() -> None:
         "https://evilservices.ai.azure.com/toolboxes/sales/mcp",
         "https://user:secret@h.services.ai.azure.com/toolboxes/sales/mcp",
         "http://localhost:8080/toolboxes/sales/mcp",
+        "https://evil.example\\.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://evil.example%5c.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://evil.example%2f.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://h.services.ai.azure.com/toolboxes/sales%2f..%2fother/mcp",
+        "https://.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://h..services.ai.azure.com/toolboxes/sales/mcp",
     ],
 )
 @pytest.mark.parametrize("from_environment", [False, True])
@@ -739,6 +745,18 @@ def test_init_rejects_non_foundry_endpoint_unless_opted_out(
         FoundryToolbox(_FakeCredential(), url=url)  # type: ignore
 
     assert FoundryToolbox(_FakeCredential(), url=url, allow_non_foundry_endpoint=True).url == endpoint  # type: ignore
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://evil.example\xa0.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://h.services.ai.azure.com\t/toolboxes/sales/mcp",
+    ],
+)
+def test_init_rejects_endpoint_with_whitespace_in_url(endpoint: str) -> None:
+    with pytest.raises(ValueError, match="allow_non_foundry_endpoint"):
+        FoundryToolbox(_FakeCredential(), url=endpoint)  # type: ignore
 
 
 def test_init_accepts_cognitive_services_foundry_host() -> None:
@@ -3394,6 +3412,34 @@ async def test_toolbox_oauth_consent_origin_allowlist_is_enforced() -> None:
         response, _ = await post_consent_response(host, {"input": "Run the tools"})
         assert response["status"] == "failed", response
         assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
+
+
+@pytest.mark.parametrize("configure_toolbox", [False, True])
+async def test_toolbox_oauth_consent_custom_origin_requires_both_allowlists(configure_toolbox: bool) -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer()
+    origin = "https://auth.example.com"
+    link = f"{origin}/authorize"
+    mcp.error["message"] = json.dumps({
+        "errors": [{"name": "learn", "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": link}}]
+    })
+
+    async with (
+        toolbox_connection(mcp, allowed_oauth_consent_origins=[origin] if configure_toolbox else None) as toolbox,
+        consent_model_client(model) as chat_client,
+    ):
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            response_store=InMemoryResponseProvider(),
+            allowed_oauth_consent_origins=[origin],
+        )
+        response, _ = await post_consent_response(host, {"input": "Run the tools"})
+
+    assert [item["consent_link"] for item in response["output"] if item["type"] == "oauth_consent_request"] == (
+        [link] if configure_toolbox else []
+    )
+    if not configure_toolbox:
+        assert link not in json.dumps(response["output"])
 
 
 @pytest.mark.parametrize("stream", [False, True])

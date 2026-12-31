@@ -2178,7 +2178,7 @@ def test_parse_chunk_surfaces_oauth_consent_request() -> None:
     mock_event.type = "response.output_item.added"
     mock_item = MagicMock()
     mock_item.type = "oauth_consent_request"
-    mock_item.consent_link = "https://consent-host.example.com/login?data=abc123"
+    mock_item.consent_link = "https://connector.consent.azure-apihub.net/login?data=abc123"
     mock_item.id = "oauth-item-1"
     mock_event.item = mock_item
     mock_event.output_index = 0
@@ -2187,7 +2187,7 @@ def test_parse_chunk_surfaces_oauth_consent_request() -> None:
 
     consent_contents = [c for c in update.contents if c.type == "oauth_consent_request"]
     assert len(consent_contents) == 1
-    assert consent_contents[0].consent_link == "https://consent-host.example.com/login?data=abc123"
+    assert consent_contents[0].consent_link == "https://connector.consent.azure-apihub.net/login?data=abc123"
     assert update.role == "assistant"
     assert update.raw_representation is mock_event
     assert update.model == "test-model"
@@ -2312,19 +2312,20 @@ def test_parse_chunk_surfaces_oauth_consent_requested_event() -> None:
 
     mock_event = MagicMock()
     mock_event.type = "response.oauth_consent_requested"
-    mock_event.consent_link = "https://consent-host.example.com/authorize?code=xyz"
+    mock_event.consent_link = "https://connector.consent.azure-apim.net/authorize?code=xyz"
     mock_event.id = "consent-event-1"
 
     update = client._parse_chunk_from_openai(mock_event, {}, {})
 
     consent_contents = [c for c in update.contents if c.type == "oauth_consent_request"]
     assert len(consent_contents) == 1
-    assert consent_contents[0].consent_link == "https://consent-host.example.com/authorize?code=xyz"
+    assert consent_contents[0].consent_link == "https://connector.consent.azure-apim.net/authorize?code=xyz"
     assert update.role == "assistant"
     assert update.raw_representation is mock_event
 
 
-async def test_get_response_non_streaming_surfaces_oauth_consent_request() -> None:
+@pytest.mark.parametrize("allowed_origins", [None, [], ["https://consent-host.example.com"]])
+async def test_get_response_non_streaming_surfaces_oauth_consent_request(allowed_origins: list[str] | None) -> None:
     """A non-streaming response carrying an oauth_consent_request output item surfaces the consent link."""
 
     def handle_request(request: Any) -> Any:
@@ -2354,12 +2355,15 @@ async def test_get_response_non_streaming_surfaces_oauth_consent_request() -> No
     ) as async_client:
         project_client = MagicMock()
         project_client.get_openai_client.return_value = async_client
-        client = FoundryChatClient(project_client=project_client, model="test-model")
+        client = FoundryChatClient(
+            project_client=project_client, model="test-model", allowed_oauth_consent_origins=allowed_origins
+        )
         response = await client.get_response([Message(role="user", contents=["List my repos"])])
 
     consent_contents = [c for m in response.messages for c in m.contents if c.type == "oauth_consent_request"]
-    assert len(consent_contents) == 1
-    assert consent_contents[0].consent_link == "https://consent-host.example.com/login?data=abc123"
+    assert [content.consent_link for content in consent_contents] == (
+        ["https://consent-host.example.com/login?data=abc123"] if allowed_origins else []
+    )
 
 
 def test_agent_accepts_foundry_chat_clients() -> None:

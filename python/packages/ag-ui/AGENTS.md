@@ -29,6 +29,8 @@ AG-UI protocol integration for building agent UIs with the AG-UI standard.
 - Outbound custom events are emitted as AG-UI `CUSTOM`. Content-free `AgentResponseUpdate` metadata does not
   produce a workflow-output event.
 - Usage metadata from `Content(type="usage")` is surfaced as `CUSTOM` events with `name="usage"`.
+- OAuth consent custom events relay only well-formed HTTPS links. An invalid link fails the run without
+  sending a consent action to the frontend. Applications still control which origins they trust.
 - Text annotations are surfaced as `CUSTOM` events with `name="annotations"` and
   `value={"messageId": ..., "annotations": [...]}`. Annotation-only updates announce a text message if needed
   without emitting empty text deltas. Provider `raw_representation` is omitted; `AGUIChatClient` restores the

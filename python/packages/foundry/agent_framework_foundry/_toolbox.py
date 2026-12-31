@@ -31,6 +31,7 @@ from agent_framework import (
 )
 from agent_framework._feature_stage import ReleaseCandidateFeature, release_candidate
 from agent_framework._mcp import _MCP_IS_TOOL_KEY, _MCP_REMOTE_NAME_KEY  # pyright: ignore[reportPrivateUsage]
+from agent_framework._oauth_consent import is_strict_https_url, normalize_allowed_oauth_consent_origins
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import (
     _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT,  # pyright: ignore[reportPrivateUsage]
@@ -101,18 +102,10 @@ def _validate_toolbox_endpoint(endpoint: str, *, allow_non_foundry_endpoint: boo
     """Keep the Toolbox bearer token and platform headers on Foundry hosts unless explicitly opted out."""
     if allow_non_foundry_endpoint:
         return
-    try:
-        parsed = urlsplit(endpoint)
-        host = (parsed.hostname or "").rstrip(".").lower()
-    except ValueError:
-        host, parsed = "", None
-    if (
-        parsed is None
-        or parsed.scheme.lower() != "https"
-        or parsed.username is not None
-        or parsed.password is not None
-        or not any(host.endswith(f".{suffix}") for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES)
-    ):
+    # Toolbox endpoints never need percent-encoding, so reject it anywhere before parsing.
+    strict = "%" not in endpoint and is_strict_https_url(endpoint)
+    host = (urlsplit(endpoint).hostname or "").rstrip(".").lower() if strict else ""
+    if not any(host.endswith(f".{suffix}") for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES):
         raise ValueError(
             "The Foundry toolbox endpoint must be an HTTPS URL on a Foundry host "
             f"({', '.join(f'*.{suffix}' for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES)}) because it receives "
@@ -412,6 +405,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         additional_tool_argument_names: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
         allow_non_foundry_endpoint: bool = False,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize a Foundry toolbox tool.
@@ -422,6 +416,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 cached by the credential.
 
         Keyword Args:
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission uses
+                the Foundry gateway defaults; an explicit sequence replaces them.
             url: The toolbox MCP endpoint URL. When ``None``, it is resolved from
                 ``TOOLBOX_ENDPOINT`` or from ``FOUNDRY_PROJECT_ENDPOINT`` plus
                 ``TOOLBOX_NAME``.
@@ -464,6 +460,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         """
         endpoint = url or _resolve_toolbox_endpoint()
         _validate_toolbox_endpoint(endpoint, allow_non_foundry_endpoint=allow_non_foundry_endpoint)
+        self._allowed_oauth_consent_origins = normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         tool_name = name or os.environ.get("TOOLBOX_NAME") or _toolbox_name_from_endpoint(endpoint)
 
         self._credential = credential
@@ -746,7 +743,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             try:
                 return await super()._invoke_tool(tool_name, kwargs, trace_context)
             except MCPError as exc:
-                requirements = consent_requirements_from_error(exc)
+                requirements = consent_requirements_from_error(exc, self._allowed_oauth_consent_origins)
                 if not requirements:
                     raise
                 raise UserInputRequiredException(

@@ -852,6 +852,9 @@ but not `partner.example` itself. A consent link outside the allowlist fails the
 instead of being relayed to the client. If your Foundry connections issue consent links from another origin, for example in a
 sovereign cloud, add that origin.
 
+When a `FoundryToolbox`, `FoundryChatClient`, or `FoundryAgent` produces links for a host, configure the same
+custom allowlist on that producer. The host cannot relay a link that the producer rejected.
+
 Consent links can carry per-user state. The host logs only their origin unless Agent Framework sensitive-data
 logging is enabled.
 
