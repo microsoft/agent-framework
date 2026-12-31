@@ -34,6 +34,8 @@ from agent_framework import (
     AgentSession,
     BaseAgent,
     Content,
+    ContextProvider,
+    ContextProvidersMixin,
     ContinuationToken,
     HistoryProvider,
     Message,
@@ -285,7 +287,7 @@ def _to_struct_safe_json(values: Mapping[str, Any]) -> dict[str, Any]:
     return round_tripped
 
 
-class A2AAgent(AgentTelemetryLayer, BaseAgent):
+class A2AAgent(AgentTelemetryLayer, ContextProvidersMixin, BaseAgent):
     """Agent2Agent (A2A) protocol implementation.
 
     Wraps an A2A Client to connect the Agent Framework with external A2A-compliant agents
@@ -312,6 +314,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         timeout: float | httpx.Timeout | None = None,
         supported_protocol_bindings: list[Literal["JSONRPC", "GRPC", "HTTP+JSON"] | str] | None = None,
         forwarded_kwargs: Sequence[str] | None = None,
+        context_providers: Sequence[ContextProvider] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the A2AAgent.
@@ -341,8 +344,14 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
                 +/-2**53 (protobuf ``Struct`` stores numbers as doubles), otherwise
                 ``AgentInvalidRequestException`` is raised. The receiving ``A2AExecutor`` decides
                 which keys it accepts.
+            context_providers: Context providers to run around each agent invocation.
             kwargs: any additional properties, passed to BaseAgent.
+
+        Raises:
+            TypeError: If ``middleware`` is passed. A2AAgent does not run agent middleware.
         """
+        if kwargs.pop("middleware", None):
+            raise TypeError("A2AAgent does not run agent middleware. Remove the middleware argument.")
         # Default name/description from agent_card when not explicitly provided
         if agent_card is not None:
             if name is None:
@@ -350,7 +359,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             if description is None:
                 description = agent_card.description
 
-        super().__init__(id=id, name=name, description=description, **kwargs)
+        super().__init__(id=id, name=name, description=description, context_providers=context_providers, **kwargs)
         self._forwarded_kwargs: frozenset[str] = frozenset(forwarded_kwargs or ())
         self._http_client: httpx.AsyncClient | None = http_client
         # Only HTTP clients created by this agent are closed on exit.
@@ -573,7 +582,7 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
             client_kwargs: Keyword arguments for the chat client. Only the keys named in
                 ``forwarded_kwargs`` are sent to the server, nothing otherwise.
             kwargs: Additional compatibility keyword arguments.
-                A2AAgent does not use these values directly.
+                A2AAgent does not use these values directly. ``middleware`` is not supported.
             continuation_token: Optional token to resume a long-running task
                 instead of starting a new one.
             background: When True, in-progress task updates surface continuation
@@ -583,7 +592,12 @@ class A2AAgent(AgentTelemetryLayer, BaseAgent):
         Returns:
             When stream=False: An Awaitable[AgentResponse].
             When stream=True: A ResponseStream of AgentResponseUpdate items.
+
+        Raises:
+            TypeError: If ``middleware`` is passed. A2AAgent does not run agent middleware.
         """
+        if kwargs.get("middleware"):
+            raise TypeError("A2AAgent does not run agent middleware. Remove the middleware argument.")
         normalized_messages = normalize_messages(messages)
 
         # Use non-streaming transport for non-streaming calls when available.

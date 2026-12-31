@@ -1,6 +1,5 @@
 # Copyright (c) Microsoft. All rights reserved.
 
-# ruff:file-ignore[unnecessary-assign-before-yield]
 from __future__ import annotations
 
 import functools
@@ -1599,15 +1598,15 @@ class Workflow(DictConvertible):
                 contributed instructions, tools, and chat or function middleware are not
                 propagated to executors; configure them on the agents or clients within the
                 workflow instead.
-            **kwargs: Additional keyword arguments passed to BaseAgent. Middleware stored by
-                BaseAgent is not executed by WorkflowAgent; configure middleware on the agents
-                or clients within the workflow instead.
+            **kwargs: Additional keyword arguments passed to BaseAgent. ``middleware`` is not
+                supported; configure middleware on the agents or clients within the workflow instead.
 
         Returns:
             A WorkflowAgent instance that wraps this workflow.
 
         Raises:
             ValueError: If the workflow's start executor cannot handle list[Message] input.
+            TypeError: If ``middleware`` is passed.
         """
         # Import here to avoid circular imports
         from ._agent import WorkflowAgent

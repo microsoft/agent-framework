@@ -75,6 +75,21 @@ class TestClaudeAgentInit:
         assert agent.name is None
         assert agent.description is None
 
+    async def test_rejects_unused_context_providers_and_middleware(self) -> None:
+        """ClaudeAgent does not run context providers or middleware, so non-empty values raise."""
+
+        async def middleware(context: Any, call_next: Any) -> None:
+            await call_next()
+
+        with pytest.raises(TypeError, match="does not run context providers"):
+            ClaudeAgent(context_providers=[MagicMock()])
+        with pytest.raises(TypeError, match="does not run agent middleware"):
+            ClaudeAgent(middleware=[middleware])
+        with pytest.raises(TypeError, match="does not run agent middleware"):
+            await ClaudeAgent().run("hello", middleware=[middleware])
+
+        ClaudeAgent(context_providers=[], middleware=None)
+
     def test_with_name_and_description(self) -> None:
         """Test agent with name and description."""
         agent = ClaudeAgent(name="test-agent", description="A test agent")

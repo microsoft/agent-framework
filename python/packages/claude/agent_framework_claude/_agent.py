@@ -350,21 +350,28 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
             id: Unique identifier for the agent.
             name: Name of the agent.
             description: Description of the agent.
-            context_providers: Context providers for the agent.
-            middleware: List of middleware.
+            context_providers: Not supported. ClaudeAgent does not run context providers;
+                passing a non-empty value raises ``TypeError``.
+            middleware: Not supported. ClaudeAgent does not run agent middleware;
+                passing a non-empty value raises ``TypeError``.
             tools: Tools for the agent. Can be:
                 - Strings for built-in tools (e.g., "Read", "Write", "Bash", "Glob")
                 - Functions for custom tools
             default_options: Default ClaudeAgentOptions including system_prompt, model, etc.
             env_file_path: Path to .env file.
             env_file_encoding: Encoding of .env file.
+
+        Raises:
+            TypeError: If ``context_providers`` or ``middleware`` is passed.
         """
+        if context_providers:
+            raise TypeError("ClaudeAgent does not run context providers. Remove the context_providers argument.")
+        if middleware:
+            raise TypeError("ClaudeAgent does not run agent middleware. Remove the middleware argument.")
         super().__init__(
             id=id,
             name=name,
             description=description,
-            context_providers=context_providers,
-            middleware=middleware,
         )
 
         self._client = client
@@ -865,11 +872,17 @@ class RawClaudeAgent(BaseAgent, Generic[OptionsT]):
             options: Runtime options. Model and permission_mode can be changed per request.
             kwargs: Additional keyword arguments for compatibility with the shared agent
                 interface (e.g. compaction_strategy, tokenizer). Not used by ClaudeAgent.
+                ``middleware`` is not supported.
 
         Returns:
             When stream=True: An ResponseStream for streaming updates.
             When stream=False: An Awaitable[AgentResponse] with the complete response.
+
+        Raises:
+            TypeError: If ``middleware`` is passed. ClaudeAgent does not run agent middleware.
         """
+        if kwargs.get("middleware"):
+            raise TypeError("ClaudeAgent does not run agent middleware. Remove the middleware argument.")
         # Structured output is scoped to this run so concurrent runs on a shared
         # agent instance cannot overwrite each other's value before the finalizer
         # reads it.

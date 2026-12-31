@@ -99,8 +99,10 @@ class CopilotStudioAgent(BaseAgent):
             id: id of the CopilotAgent
             name: Name of the CopilotAgent
             description: Description of the CopilotAgent
-            context_providers: Context Providers, to be used by the copilot agent.
-            middleware: Agent middleware used by the agent, should be a list of AgentMiddlewareTypes.
+            context_providers: Not supported. CopilotStudioAgent does not run context providers;
+                passing a non-empty value raises ``TypeError``.
+            middleware: Not supported. CopilotStudioAgent does not run agent middleware;
+                passing a non-empty value raises ``TypeError``.
             environment_id: Environment ID of the Power Platform environment containing
                 the Copilot Studio app. Can also be set via COPILOTSTUDIOAGENT__ENVIRONMENTID
                 environment variable.
@@ -134,13 +136,16 @@ class CopilotStudioAgent(BaseAgent):
 
         Raises:
             ValueError: If required configuration is missing or invalid.
+            TypeError: If ``context_providers`` or ``middleware`` is passed.
         """
+        if context_providers:
+            raise TypeError("CopilotStudioAgent does not run context providers. Remove the context_providers argument.")
+        if middleware:
+            raise TypeError("CopilotStudioAgent does not run agent middleware. Remove the middleware argument.")
         super().__init__(
             id=id,
             name=name,
             description=description,
-            context_providers=context_providers,
-            middleware=middleware,
         )
         if not client:
             copilot_studio_settings = load_settings(

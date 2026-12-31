@@ -202,4 +202,4 @@ def test_agent_as_mcp_server_requires_mcp(client, monkeypatch: pytest.MonkeyPatc
     agent = Agent(client=client)  # type: ignore[arg-type]
 
     with pytest.raises(ModuleNotFoundError, match=r"Please install `mcp`\.$"):
-        agent.as_mcp_server()
+        agent.as_mcp_server()  # ty: ignore[deprecated]

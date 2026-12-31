@@ -88,7 +88,7 @@ def test_agent_that_gains_a_workflow_agent_tool_after_registration_ends_the_run(
 @pytest.mark.parametrize("scope_mode", SCOPE_MODES)
 def test_endpoint_still_serves_an_agent_that_exposes_an_ordinary_agent_as_a_tool(scope_mode: Any) -> None:
     inner_client = RecordingChatClient()
-    sub_agent_tool = build_agent(inner_client).as_tool(name="sub_agent_tool")
+    sub_agent_tool = build_agent(inner_client).as_tool(name="sub_agent_tool")  # ty: ignore[deprecated]
     outer = build_agent_with_tools(sub_agent_tool, tool_name="sub_agent_tool")
 
     with TestClient(build_app(outer, scope_mode)) as http:

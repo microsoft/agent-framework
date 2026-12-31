@@ -181,7 +181,7 @@ def build_workflow_agent(client: RecordingChatClient) -> WorkflowAgent:
 
 def build_workflow_tool(client: RecordingChatClient | None = None) -> Any:
     """Build the tool that ``WorkflowAgent.as_tool()`` returns for a new workflow."""
-    return build_workflow_agent(client or RecordingChatClient()).as_tool(name=WORKFLOW_TOOL_NAME)
+    return build_workflow_agent(client or RecordingChatClient()).as_tool(name=WORKFLOW_TOOL_NAME)  # ty: ignore[deprecated]
 
 
 def build_agent_with_tools(*tools: Any, name: str = "outer", tool_name: str = WORKFLOW_TOOL_NAME) -> Agent[Any]:
@@ -215,7 +215,7 @@ def build_runner_with_a_workflow_tool(form: str) -> Any:
     if form == "wrapped_agent":
         return AgentFrameworkAgent(agent=outer)
     if form == "sub_agent":
-        return build_agent_with_tools(outer.as_tool(name="outer_tool"), name="coordinator")
+        return build_agent_with_tools(outer.as_tool(name="outer_tool"), name="coordinator")  # ty: ignore[deprecated]
     holder = build_workflow_whose_agent_has_tools(tool_wrapping_a_workflow)
     if form == "executor_agent":
         return holder

@@ -2016,6 +2016,20 @@ async def test_run_without_context_providers(mock_a2a_client: MockA2AClient) -> 
     assert response.text == "Hello"
 
 
+async def test_rejects_unused_middleware(mock_a2a_client: MockA2AClient) -> None:
+    """A2AAgent does not run agent middleware, so non-empty values raise."""
+
+    async def middleware(context: Any, call_next: Any) -> None:
+        await call_next()
+
+    with raises(TypeError, match="does not run agent middleware"):
+        A2AAgent(name="Test Agent", client=cast(Any, mock_a2a_client), middleware=[middleware])
+
+    agent = A2AAgent(name="Test Agent", client=cast(Any, mock_a2a_client), middleware=[])
+    with raises(TypeError, match="does not run agent middleware"):
+        await agent.run("Hello", middleware=[middleware])
+
+
 async def test_run_creates_session_for_providers_when_none_provided(mock_a2a_client: MockA2AClient) -> None:
     """Test that a session is auto-created when context providers are configured but no session is passed."""
     provider = TrackingContextProvider()

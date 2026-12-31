@@ -5052,14 +5052,19 @@ class TestAsAgentSignatureParity:
         agent = wf.as_agent(name="a", description="agent level")
         assert agent.description == "agent level"
 
-    async def test_as_agent_accepts_context_providers_kwarg(self):
+    async def test_as_agent_rejects_unused_context_providers_and_middleware(self):
         @built_workflow
         async def wf(x: str) -> str:
             return x
 
-        providers = [object()]  # opaque placeholder; must be stored without error
-        agent = wf.as_agent(context_providers=providers)
-        assert list(agent.context_providers or []) == providers
+        with pytest.raises(TypeError, match="does not run context providers"):
+            wf.as_agent(context_providers=[object()])
+        with pytest.raises(TypeError, match="does not run agent middleware"):
+            wf.as_agent(middleware=[object()])
+
+        # Empty values are still accepted for signature parity with Workflow.as_agent.
+        agent = wf.as_agent(context_providers=[], middleware=None)
+        assert agent.context_providers == []
 
     async def test_as_agent_description_defaults_to_workflow_description(self):
         @built_workflow(description="from workflow")

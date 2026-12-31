@@ -51,7 +51,7 @@ class TestAsToolKwargsPropagation:
         )
 
         # Create tool from sub-agent
-        tool = sub_agent.as_tool(name="delegate", arg_name="task")
+        tool = sub_agent.as_tool(name="delegate", arg_name="task")  # ty: ignore[deprecated]
 
         # Directly invoke the tool with explicit runtime context (simulating agent execution).
         _ = await tool.invoke(
@@ -91,7 +91,7 @@ class TestAsToolKwargsPropagation:
             middleware=[capture_middleware],
         )
 
-        tool = sub_agent.as_tool(arg_name="custom_task")
+        tool = sub_agent.as_tool(arg_name="custom_task")  # ty: ignore[deprecated]
 
         # Invoke tool with both the arg_name field and additional kwargs
         await tool.invoke(
@@ -148,12 +148,12 @@ class TestAsToolKwargsPropagation:
         agent_b = Agent(
             client=client,  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
             name="agent_b",
-            tools=[agent_c.as_tool(name="call_c")],
+            tools=[agent_c.as_tool(name="call_c")],  # ty: ignore[deprecated]
             middleware=[capture_middleware],
         )
 
         # Create tool from B for direct invocation
-        tool_b = agent_b.as_tool(name="call_b")
+        tool_b = agent_b.as_tool(name="call_b")  # ty: ignore[deprecated]
 
         # Invoke tool B with kwargs - should propagate to both B and C
         await tool_b.invoke(
@@ -200,7 +200,7 @@ class TestAsToolKwargsPropagation:
         async def stream_callback(update: Any) -> None:
             captured_updates.append(update)
 
-        tool = sub_agent.as_tool(stream_callback=stream_callback)
+        tool = sub_agent.as_tool(stream_callback=stream_callback)  # ty: ignore[deprecated]
 
         # Invoke tool with kwargs while streaming callback is active
         await tool.invoke(
@@ -227,7 +227,7 @@ class TestAsToolKwargsPropagation:
             name="sub_agent",
         )
 
-        tool = sub_agent.as_tool()
+        tool = sub_agent.as_tool()  # ty: ignore[deprecated]
 
         # Invoke without any extra kwargs - should work without errors
         result = await tool.invoke(arguments={"task": "Simple task"})
@@ -257,7 +257,7 @@ class TestAsToolKwargsPropagation:
             middleware=[capture_middleware],
         )
 
-        tool = sub_agent.as_tool()
+        tool = sub_agent.as_tool()  # ty: ignore[deprecated]
 
         # Invoke with various kwargs
         await tool.invoke(
@@ -305,7 +305,7 @@ class TestAsToolKwargsPropagation:
             middleware=[capture_middleware],
         )
 
-        tool = sub_agent.as_tool()
+        tool = sub_agent.as_tool()  # ty: ignore[deprecated]
 
         # First call with specific kwargs
         await tool.invoke(
@@ -351,7 +351,7 @@ class TestAsToolKwargsPropagation:
             middleware=[capture_middleware],
         )
 
-        tool = sub_agent.as_tool(name="delegate", arg_name="task")
+        tool = sub_agent.as_tool(name="delegate", arg_name="task")  # ty: ignore[deprecated]
 
         # Invoke tool with conversation_id in kwargs (simulating parent's conversation state)
         await tool.invoke(

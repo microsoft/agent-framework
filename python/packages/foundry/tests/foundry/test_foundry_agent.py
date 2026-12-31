@@ -1581,7 +1581,7 @@ async def test_foundry_agent_tools_isolate_service_state_between_children(
 
     with patch.object(RawFoundryAgentChatClient, "_inner_get_response", side_effect=respond):
         for child in (children[0], children[1], children[0]):
-            delegated_tool = child.as_tool(propagate_session=True, stream_callback=updates.append)
+            delegated_tool = child.as_tool(propagate_session=True, stream_callback=updates.append)  # ty: ignore[deprecated]
             result = await delegated_tool.invoke(
                 context=FunctionInvocationContext(
                     function=delegated_tool,
