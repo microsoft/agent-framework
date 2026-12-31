@@ -2,6 +2,7 @@
 
 using System;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Microsoft.Agents.AI.Abstractions.UnitTests.Models;
 
@@ -852,6 +853,83 @@ public sealed class AgentSessionStateBagTests
         // Assert
         Assert.Contains(typeof(string).FullName!, exception.Message);
         Assert.Contains(typeof(Animal).FullName!, exception.Message);
+    }
+
+    [Fact]
+    public void GetValue_AsObjectOnRestoredJson_DoesNotBreakSubsequentTypedReads()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"identity":"alice","animal":{"id":4,"fullName":"Polly","species":"Bear"}}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+        var options = TestJsonSerializerContext.Default.Options;
+
+        // Act
+        object? rawIdentity = stateBag.GetValue<object>("identity");
+        object? rawAnimal = stateBag.GetValue<object>("animal");
+        bool foundIdentity = stateBag.TryGetValue("identity", out string? identity);
+        bool foundAnimal = stateBag.TryGetValue("animal", out Animal? animal, options);
+
+        // Assert
+        Assert.NotNull(rawIdentity);
+        Assert.NotNull(rawAnimal);
+        Assert.True(foundIdentity);
+        Assert.Equal("alice", identity);
+        Assert.Equal("alice", stateBag.GetValue<string>("identity"));
+        Assert.True(foundAnimal);
+        Assert.NotNull(animal);
+        Assert.Equal(4, animal.Id);
+        Assert.Equal("Polly", animal.FullName);
+        Assert.Equal(Species.Bear, animal.Species);
+        Assert.Same(animal, stateBag.GetValue<Animal>("animal", options));
+    }
+
+    [Fact]
+    public void TryGetValue_AsObjectOnRestoredJson_DoesNotBreakSubsequentTypedReads()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"sessionId":"sess-1"}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+
+        // Act
+        bool foundRaw = stateBag.TryGetValue("sessionId", out object? rawValue);
+        bool foundTyped = stateBag.TryGetValue("sessionId", out string? sessionId);
+        bool foundMismatched = stateBag.TryGetValue("sessionId", out Animal? mismatched, TestJsonSerializerContext.Default.Options);
+
+        // Assert
+        Assert.True(foundRaw);
+        Assert.NotNull(rawValue);
+        Assert.True(foundTyped);
+        Assert.Equal("sess-1", sessionId);
+        Assert.Equal("sess-1", stateBag.GetValue<string>("sessionId"));
+        Assert.False(foundMismatched);
+        Assert.Null(mismatched);
+    }
+
+    [Fact]
+    public void GetValue_AndTryGetValue_AsObjectWithJsonNodeUnknownTypeHandling_CachesMutableNodeEdits()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"node1":{"count":1},"node2":{"count":1}}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+        var options = new JsonSerializerOptions(AgentAbstractionsJsonUtilities.DefaultOptions)
+        {
+            UnknownTypeHandling = JsonUnknownTypeHandling.JsonNode,
+        };
+
+        // Act
+        var node1 = Assert.IsType<JsonObject>(stateBag.GetValue<object>("node1", options));
+        node1["count"] = 42;
+        bool foundNode2 = stateBag.TryGetValue("node2", out object? rawNode2, options);
+        var node2 = Assert.IsType<JsonObject>(rawNode2);
+        node2["count"] = 99;
+        JsonElement serialized = stateBag.Serialize();
+
+        // Assert
+        Assert.True(foundNode2);
+        Assert.Same(node1, stateBag.GetValue<object>("node1", options));
+        Assert.Same(node2, stateBag.GetValue<object>("node2", options));
+        Assert.Equal(42, serialized.GetProperty("node1").GetProperty("count").GetInt32());
+        Assert.Equal(99, serialized.GetProperty("node2").GetProperty("count").GetInt32());
     }
 
     #endregion

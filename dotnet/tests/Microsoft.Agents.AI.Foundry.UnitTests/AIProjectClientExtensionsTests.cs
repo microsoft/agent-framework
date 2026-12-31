@@ -1638,9 +1638,120 @@ public sealed class AIProjectClientExtensionsTests
         Assert.Null(chatOptions!.Tools);
     }
 
+    [Fact]
+    public async Task AsAIAgent_NonForwardingClientFactory_RegistersAndAppliesAllRequestPoliciesAsync()
+    {
+        // Arrange
+        var capturedHeaders = new List<Dictionary<string, string>>();
+        using var handler = new HttpHandlerAssert(request =>
+        {
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var h in request.Headers)
+            {
+                headers[h.Key] = string.Join(",", h.Value);
+            }
+
+            capturedHeaders.Add(headers);
+
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(TestDataUtil.GetOpenAIDefaultResponseJson(), Encoding.UTF8, "application/json"),
+                RequestMessage = request,
+            };
+            response.Headers.TryAddWithoutValidation(HostedSessionIdCapturePolicy.SessionIdHeader, "sess-ext");
+            return response;
+        });
+#pragma warning disable CA5399
+        using var http = new HttpClient(handler, disposeHandler: false);
+#pragma warning restore CA5399
+        var projectClient = new AIProjectClient(
+            new Uri("https://test.services.ai.azure.com/api/projects/test-project"),
+            new FakeAuthenticationTokenProvider(),
+            new AIProjectClientOptions { Transport = new HttpClientPipelineTransport(http) });
+
+        IChatClient? capturedEndpointInner = null;
+        IChatClient? capturedRecordInner = null;
+        IChatClient? capturedVersionInner = null;
+        FoundryAgent endpointAgent = projectClient.AsAIAgent(
+            new Uri(TestAgentEndpointUrl),
+            clientFactory: inner =>
+            {
+                capturedEndpointInner = inner;
+                return new NonForwardingChatClient(inner);
+            });
+        FoundryAgent recordAgent = projectClient.AsAIAgent(
+            this.CreateTestAgentRecord(),
+            clientFactory: inner =>
+            {
+                capturedRecordInner = inner;
+                return new NonForwardingChatClient(inner);
+            });
+        FoundryAgent versionAgent = projectClient.AsAIAgent(
+            this.CreateTestAgentVersion(),
+            clientFactory: inner =>
+            {
+                capturedVersionInner = inner;
+                return new NonForwardingChatClient(inner);
+            });
+        FoundryAgent referenceAgent = projectClient.AsAIAgent(
+            new AgentReference("test-agent", "1"),
+            clientFactory: inner => new NonForwardingChatClient(inner));
+
+        ChatClientAgentSession referenceSession = await referenceAgent.CreateFoundryHostedAgentSessionAsync(userIdentity: "bob");
+        var runOptions = new ChatClientAgentRunOptions(
+            new ChatOptions().WithClientHeader("x-client-tenant", "tenant-1"));
+
+        // Act
+        await referenceAgent.RunAsync("hi", referenceSession, runOptions);
+
+        // Assert: each AsAIAgent overload registered all Foundry request policies on the inner
+        // FoundryChatClient even though NonForwardingChatClient hides OpenAIRequestPolicies.
+        AssertAllFoundryPoliciesRegistered(endpointAgent, capturedEndpointInner);
+        AssertAllFoundryPoliciesRegistered(recordAgent, capturedRecordInner);
+        AssertAllFoundryPoliciesRegistered(versionAgent, capturedVersionInner);
+
+        // Assert: AsAIAgent(AgentReference) delivers all three policies end-to-end on the wire.
+        Dictionary<string, string> headers = Assert.Single(capturedHeaders);
+        Assert.Equal("bob", headers[FoundryChatOptionsExtensions.FoundryHostedAgentUserIdentityHeaderName]);
+        Assert.Equal("tenant-1", headers["x-client-tenant"]);
+        Assert.Equal("sess-ext", referenceSession.FoundryHostedAgentSessionId);
+
+        static void AssertAllFoundryPoliciesRegistered(FoundryAgent agent, IChatClient? innerClient)
+        {
+            Assert.NotNull(innerClient);
+#pragma warning disable MEAI001
+            Assert.Null(agent.GetService<OpenAIRequestPolicies>());
+            OpenAIRequestPolicies policies = Assert.IsType<OpenAIRequestPolicies>(
+                innerClient!.GetService<OpenAIRequestPolicies>());
+#pragma warning restore MEAI001
+            Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(policies, ClientHeadersPolicy.Instance));
+            Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(policies, UserIdentityPolicy.Instance));
+            Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(policies, HostedSessionIdCapturePolicy.Instance));
+        }
+    }
+
     #endregion
 
     #region Helper Methods
+
+    private sealed class NonForwardingChatClient(IChatClient inner) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default) =>
+            inner.GetResponseAsync(messages, options, cancellationToken);
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default) =>
+            inner.GetStreamingResponseAsync(messages, options, cancellationToken);
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose() => inner.Dispose();
+    }
 
     /// <summary>
     /// Creates a test AIProjectClient with fake behavior.

@@ -300,6 +300,9 @@ public sealed class FoundryAgent : DelegatingAIAgent
         Throw.IfNullOrWhitespace(agentOptions.ChatOptions.ModelId);
 
         IChatClient chatClient = new FoundryChatClient(aiProjectClient, agentOptions.ChatOptions.ModelId);
+        // Register policies on the underlying FoundryChatClient before caller clientFactory wraps it
+        // so a forwarding decorator that omits OpenAIRequestPolicies from GetService cannot skip them.
+        RegisterFoundryRequestPolicies(chatClient);
 
         if (clientFactory is not null)
         {
@@ -307,6 +310,33 @@ public sealed class FoundryAgent : DelegatingAIAgent
         }
 
         return WireFoundryRequestContext(new ChatClientAgent(chatClient, agentOptions, loggerFactory, services));
+    }
+
+    /// <summary>
+    /// Registers Foundry request context pipeline policies on the supplied <paramref name="chatClient"/>
+    /// when it exposes <see cref="OpenAIRequestPolicies"/>. Idempotent per policies instance.
+    /// </summary>
+    internal static void RegisterFoundryRequestPolicies(IChatClient chatClient)
+    {
+#pragma warning disable MEAI001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
+        if (chatClient.GetService<OpenAIRequestPolicies>() is { } policies)
+        {
+            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
+                policies,
+                ClientHeadersPolicy.Instance,
+                PipelinePosition.PerCall);
+            // Register at BeforeTransport so client-level PerCall, PerTry, and BeforeTransport
+            // policies cannot overwrite a bound user identity or inject one on an un-delegated run.
+            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
+                policies,
+                UserIdentityPolicy.Instance,
+                PipelinePosition.BeforeTransport);
+            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
+                policies,
+                HostedSessionIdCapturePolicy.Instance,
+                PipelinePosition.PerCall);
+        }
+#pragma warning restore MEAI001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
     }
 
     /// <summary>
@@ -322,23 +352,9 @@ public sealed class FoundryAgent : DelegatingAIAgent
     {
         AIAgent agent = innerAgent;
 
-#pragma warning disable MEAI001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
-        if (innerAgent.ChatClient.GetService<OpenAIRequestPolicies>() is { } policies)
-        {
-            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
-                policies,
-                ClientHeadersPolicy.Instance,
-                PipelinePosition.PerCall);
-            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
-                policies,
-                UserIdentityPolicy.Instance,
-                PipelinePosition.PerCall);
-            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
-                policies,
-                HostedSessionIdCapturePolicy.Instance,
-                PipelinePosition.PerCall);
-        }
-#pragma warning restore MEAI001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
+        // Also register on the post-clientFactory chat client in case clientFactory substituted
+        // a different OpenAI-backed client; duplicate registration on the same client is a no-op.
+        RegisterFoundryRequestPolicies(innerAgent.ChatClient);
 
         if (agent.GetService<ClientHeadersAgent>() is null)
         {
@@ -372,6 +388,7 @@ public sealed class FoundryAgent : DelegatingAIAgent
 
         IChatClient chatClient = new FoundryChatClient(agentEndpoint, credential, clientOptions);
         var agentName = ((FoundryChatClient)chatClient).AgentName!;
+        RegisterFoundryRequestPolicies(chatClient);
 
         if (clientFactory is not null)
         {
@@ -405,6 +422,7 @@ public sealed class FoundryAgent : DelegatingAIAgent
 
         IChatClient chatClient = new FoundryChatClient(aiProjectClient, agentEndpoint, clientOptions: null);
         var agentName = ((FoundryChatClient)chatClient).AgentName!;
+        RegisterFoundryRequestPolicies(chatClient);
 
         if (clientFactory is not null)
         {
