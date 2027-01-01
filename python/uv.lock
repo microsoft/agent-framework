@@ -1353,7 +1353,7 @@ dependencies = [
 requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
     { name = "httpx2", specifier = ">=2.0.0,<3" },
-    { name = "typesafe-sdk", specifier = ">=0.7.1,<0.8.0" },
+    { name = "typesafe-sdk", specifier = ">=0.7.5,<0.8.0" },
 ]
 
 [[package]]
