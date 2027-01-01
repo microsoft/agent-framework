@@ -1,0 +1,83 @@
+# Copyright (c) Microsoft. All rights reserved.
+
+# Agent Framework .NET conventions from dotnet/AGENTS.md that existing analyzers do not enforce.
+# Run against dotnet/ so both src/ and tests/ are visible.
+
+import code
+import csharp
+
+let cb = codebase(csharp.parse())
+
+predicate notIgnored(Statement) => isUnsuppressed(Statement)
+
+# String comparisons: use string.Equals with an explicit StringComparison rather than ==.
+# CA1307/CA1309 are disabled, so nothing else reports this. A string literal operand proves a
+# string comparison without semantic binding.
+predicate isStringLiteral(CodeExpression) => CodeExpression.Kind == stringLiteral
+predicate isStringLiteralEquality(CodeExpression) =>
+    CodeExpression.Kind == binary &&
+    CodeExpression.Name:in(['EqualsExpression', 'NotEqualsExpression']) &&
+    CodeExpression.Children:any(isStringLiteral)
+predicate containsStringLiteralEquality(CodeExpression) =>
+    isStringLiteralEquality ||
+    CodeExpression.Children:any(containsStringLiteralEquality)
+predicate hasStringLiteralEquality(Statement) =>
+    (Statement.ConditionExpression != nic && Statement.ConditionExpression:containsStringLiteralEquality) ||
+    (Statement.ValueExpression != nic && Statement.ValueExpression:containsStringLiteralEquality) ||
+    Statement.ArgumentExpressions:any(containsStringLiteralEquality)
+
+## Compare strings with string.Equals and an explicit StringComparison, not == or !=
+export let maf-string-equality = checkRule('maf/string-equality',
+    cb.Statements:hasStringLiteralEquality:notIgnored
+        :toWarning('Use string.Equals(..., StringComparison.Ordinal) instead of ==/!= with a string literal',
+            nameof(maf-string-equality)))
+
+# Config: environment variables use UPPER_SNAKE_CASE names.
+predicate isNonUpperSnakeLiteral(CodeExpression) =>
+    CodeExpression.Kind == stringLiteral &&
+    !CodeExpression.StringValue:matches(@'^[A-Z][A-Z0-9_]*$')
+predicate hasNonUpperSnakeLiteralName(Statement) =>
+    Statement.ArgumentExpressions.Count > 0 &&
+    Statement.ArgumentExpressions.First:isNonUpperSnakeLiteral
+
+## Environment variable names must be UPPER_SNAKE_CASE
+export let maf-env-var-name = checkRule('maf/env-var-name',
+    cb.Statements:isEnvironmentVariableAccess:hasNonUpperSnakeLiteralName:notIgnored
+        :toWarning('Environment variable \'{item.ArgumentExpressions.First.StringValue}\' should be UPPER_SNAKE_CASE',
+            nameof(maf-env-var-name)))
+
+# Tests: use Moq for mocking.
+predicate isOtherMockingImport(Import) =>
+    Import.Module:matches(@'^(NSubstitute|FakeItEasy|Rhino\.Mocks|Telerik\.JustMock|NMock)(\.|$)')
+predicate importsOtherMockingLibrary(Line) =>
+    Line.Number == 1 && Line.File.Imports:any(isOtherMockingImport)
+
+## Tests use Moq for mocking
+export let maf-moq-only = checkRule('maf/moq-only',
+    cb.Lines:importsOtherMockingLibrary
+        :toWarning('Use Moq for mocking; this file imports another mocking library', nameof(maf-moq-only)))
+
+# Tests: add Arrange/Act/Assert comments. Arrange is optional for tests with no setup;
+# combined markers such as "// Act & Assert" satisfy both Act and Assert.
+predicate isXunitTest(Method) =>
+    Method.Decorators:contains('Fact') || Method.Decorators:contains('Theory')
+predicate isActComment(Comment) => Comment.Content:matches(@'^\s*(Arrange\s*(&|and|/|,)\s*)?Act\b')
+predicate isAssertComment(Comment) => Comment.Content:matches(@'^\s*((Arrange\s*(&|and|/|,)\s*)?Act\s*(&|and|/|,)\s*)?Assert\b')
+predicate hasComment(Line) => Line.Comments.Count > 0
+let comments-by-file = cb.Lines:hasComment.GroupBy(item.File.Path)
+function bodyComments(m: Method) =>
+    comments-by-file.Where(item.Key == m.File.Path).First.Items
+        .Where(item.Number > m.Line && item.Number < m.EndLine).Comments
+function hasAaaComments(m: Method) =>
+    bodyComments(m):any(isActComment) && bodyComments(m):any(isAssertComment)
+predicate isMissingAaaComments(Method) =>
+    Method:isXunitTest && !hasAaaComments(Method)
+
+## Test methods must mark their Act and Assert phases with comments
+export let maf-test-aaa-comments = checkRule('maf/test-aaa-comments',
+    cb.Methods:isMissingAaaComments
+        :toWarning('Test {item.Name} should have // Act and // Assert comments', nameof(maf-test-aaa-comments)))
+
+let maf-csharp-rules = maf-string-equality + maf-env-var-name + maf-moq-only + maf-test-aaa-comments
+
+command MAIN = CHECK(maf-csharp-rules)
