@@ -15,7 +15,10 @@ dotnet add package Microsoft.Agents.AI.Hosting.OpenAI
 
 ## Usage
 
-Add DevUI services and map the endpoint in your ASP.NET Core application:
+For single-user local development, register your configured `IChatClient` with
+`builder.Services.AddChatClient(chatClient)` as in the
+[basic usage sample](../../samples/02-agents/DevUI/DevUI_Step01_BasicUsage/Program.cs).
+Then register the agent and map the DevUI endpoints.
 
 ```csharp
 using Microsoft.Agents.AI.DevUI;
@@ -24,8 +27,14 @@ using Microsoft.Agents.AI.Hosting.OpenAI;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Register your agents
-builder.AddChatClientAgent("assistant", "You are a helpful assistant.");
+// Register your configured IChatClient here.
+
+// Allow sessions without a caller key only for single-user local development.
+#pragma warning disable MAAI001 // Session storage is experimental.
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.")
+    .WithInMemorySessionStore(configureIsolation: options =>
+        options.AllowMissingIsolationKey = builder.Environment.IsDevelopment());
+#pragma warning restore MAAI001
 
 // Register DevUI services
 if (builder.Environment.IsDevelopment())
@@ -52,6 +61,26 @@ if (builder.Environment.IsDevelopment())
 app.Run();
 ```
 
+## Sessions across conversation turns
+
+DevUI sends each turn as a separate HTTP request. To keep `AgentSession.StateBag`
+across turns, configure an `AgentSessionStore` on the `IAgentHostBuilder` returned
+by `AddChatClientAgent(...)` or by `AddAIAgent(...)` for a custom agent factory.
+The Responses endpoint uses the conversation ID to restore the session for the
+next turn. Start a new conversation in DevUI to get separate session state.
+
+`AddOpenAIConversations()` stores the protocol's conversation data. A custom
+`ChatHistoryProvider` manages messages for the session it receives. Neither
+persists the agent's state bag, so without a session store a
+`ProviderSessionState<T>` initializer can run again on every request.
+
+By default, the session store requires a caller key. The example allows requests without
+a key in development because it assumes a single local user. For multiple users,
+keep the default, register an `IsolationKeyProvider` and authorize the endpoints
+as described in the [shared hosting guide](../../samples/04-hosting/README.md#choose-the-isolation-boundary).
+Use `WithSessionStore(...)` with persistent storage if sessions must survive
+restarts or be shared across instances.
+
 ## Function approvals
 
 Function approval requires an agent session store. The approval request and the user's
@@ -63,8 +92,12 @@ Configure a session store on every agent that exposes an
 `ApprovalRequiredAIFunction` or a `HostedMcpServerTool` that requires approval:
 
 ```csharp
+// Single-user local development only.
+#pragma warning disable MAAI001 // Session storage is experimental.
 builder.AddChatClientAgent("assistant", "You are a helpful assistant.")
-    .WithInMemorySessionStore();
+    .WithInMemorySessionStore(configureIsolation: options =>
+        options.AllowMissingIsolationKey = builder.Environment.IsDevelopment());
+#pragma warning restore MAAI001
 ```
 
 `WithInMemorySessionStore()` preserves approvals between requests but loses them
