@@ -16,7 +16,7 @@ namespace Microsoft.Agents.AI;
 
 #pragma warning disable IDE0001 // Simplify Names - Microsoft.Extensions.Logging.LogLevel.Trace doesn't get found in net472 when removing the namespace.
 /// <summary>
-/// A context provider that stores all chat history in a vector store and is able to
+/// A context provider that stores chat history in a vector store and is able to
 /// retrieve related chat history later to augment the current conversation.
 /// </summary>
 /// <remarks>
@@ -28,6 +28,7 @@ namespace Microsoft.Agents.AI;
 /// <para>
 /// Messages are stored during the <see cref="StoreAIContextAsync"/> method and retrieved during the
 /// <see cref="ProvideAIContextAsync"/> method using semantic similarity search.
+/// Messages with no text or only whitespace are skipped when storing chat history.
 /// </para>
 /// <para>
 /// Behavior is configurable through <see cref="ChatHistoryMemoryProviderOptions"/>. When
@@ -271,6 +272,7 @@ public sealed class ChatHistoryMemoryProvider : MessageAIContextProvider, IDispo
 
             List<Dictionary<string, object?>> itemsToStore = context.RequestMessages
                 .Concat(context.ResponseMessages ?? [])
+                .Where(message => !string.IsNullOrWhiteSpace(message.Text))
                 .Select(message => new Dictionary<string, object?>
                 {
                     [KeyField] = Guid.NewGuid(),
