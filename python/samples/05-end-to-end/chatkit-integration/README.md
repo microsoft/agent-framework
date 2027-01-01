@@ -88,7 +88,7 @@ The sample implements a ChatKit server using the `ChatKitServer` base class from
 - **`WeatherChatKitServer`**: Custom ChatKit server implementation that:
 
   - Extends `ChatKitServer[dict[str, Any]]`
-  - Uses Agent Framework's `Agent` with Azure OpenAI
+  - Uses Agent Framework's `Agent` with `FoundryChatClient`
   - Converts ChatKit messages to Agent Framework format using `ThreadItemConverter`
   - Streams responses back to ChatKit using `stream_agent_response`
   - Creates and streams interactive widgets after agent responses
