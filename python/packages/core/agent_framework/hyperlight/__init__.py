@@ -5,6 +5,10 @@
 This module lazily re-exports objects from ``agent-framework-hyperlight``.
 """
 
+from __future__ import annotations
+
+# pyright: reportUnsupportedDunderAll=false
+# ruff:file-ignore[undefined-export]
 import importlib
 from typing import Any
 
@@ -16,6 +20,15 @@ _IMPORTS: dict[str, tuple[str, str]] = {
     "HyperlightCodeActProvider": ("agent_framework_hyperlight", "agent-framework-hyperlight"),
     "HyperlightExecuteCodeTool": ("agent_framework_hyperlight", "agent-framework-hyperlight"),
 }
+
+__all__ = [
+    "AllowedDomain",
+    "AllowedDomainInput",
+    "FileMount",
+    "FileMountInput",
+    "HyperlightCodeActProvider",
+    "HyperlightExecuteCodeTool",
+]
 
 
 def __getattr__(name: str) -> Any:
