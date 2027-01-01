@@ -5,6 +5,7 @@ import contextlib
 import gc
 import logging
 import tempfile
+import threading
 from collections.abc import AsyncIterable, Awaitable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, overload
@@ -24,6 +25,7 @@ from agent_framework import (
     Default,
     Executor,
     FileCheckpointStorage,
+    FunctionExecutor,
     InMemoryCheckpointStorage,
     InProcRunnerContext,
     Message,
@@ -41,6 +43,7 @@ from agent_framework import (
     handler,
     response_handler,
 )
+from agent_framework._workflows._const import EXECUTOR_STATE_KEY, WORKFLOW_RUN_KWARGS_KEY
 
 
 @dataclass
@@ -1522,6 +1525,476 @@ async def test_workflow_partial_stream_does_not_clobber_successor_active_run() -
     del ref_b
     gc.collect()
     await asyncio.sleep(0)
+
+
+async def test_workflow_partial_stream_does_not_discard_successor_state_writes() -> None:
+    """A stale runner finalizer must not discard a successor run's pending state writes.
+
+    Same GC-finalizer race as
+    ``test_workflow_partial_stream_does_not_clobber_successor_active_run`` but inside a
+    superstep: stream A is dropped while its executor has staged a write, stream B stages
+    its own write, then A's deferred ``finally`` runs. It must only discard A's superstep,
+    so B's write is committed when B completes.
+    """
+    a_staged = asyncio.Event()
+    b_staged = asyncio.Event()
+    release_b = asyncio.Event()
+
+    class _Writer(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            if message == "A":
+                ctx.set_state("a_key", "from-run-A")
+                a_staged.set()
+                await asyncio.Event().wait()
+            else:
+                ctx.set_state("b_key", "from-run-B")
+                b_staged.set()
+                await release_b.wait()
+                await ctx.yield_output("b-done")
+
+    workflow = WorkflowBuilder(start_executor=_Writer(id="writer")).build()
+
+    # Drive stream A until its executor has staged a write and is blocked, then drop it.
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (await aiter_a.__anext__()).type != "executor_invoked":
+        pass
+    await a_staged.wait()
+    del stream_a
+    del aiter_a
+    gc.collect()
+
+    async def consume_b() -> WorkflowRunResult:
+        return await workflow.run("B", stream=True).get_final_response()
+
+    task_b = asyncio.create_task(consume_b())
+    await asyncio.wait_for(b_staged.wait(), 5)
+
+    # Let stream A's scheduled aclose run its finally while B's write is pending.
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    release_b.set()
+    result_b = await asyncio.wait_for(task_b, 5)
+
+    assert result_b.get_outputs() == ["b-done"]
+    assert result_b.get_final_state() == WorkflowRunState.IDLE
+    assert workflow._runner.state.get("b_key") == "from-run-B"  # pyright: ignore[reportPrivateUsage]
+    assert workflow._runner.state.get("a_key") is None  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_workflow_partial_stream_does_not_discard_successor_entry_checkpoint_snapshots() -> None:
+    """A stale runner finalizer must not discard snapshots staged by a successor's entry checkpoint.
+
+    Stream A is dropped mid-superstep. Stream B's entry checkpoint stages the writer's snapshot,
+    then suspends in the next executor's ``on_checkpoint_save`` while A's deferred ``finally``
+    runs. B's entry checkpoint must still hold B's writer snapshot.
+    """
+    a_staged = asyncio.Event()
+    hook_suspended = asyncio.Event()
+    release_hook = asyncio.Event()
+    gate_armed = False
+
+    class _Writer(Executor):
+        def __init__(self, id: str) -> None:
+            super().__init__(id=id)
+            self.saves = 0
+
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            if message == "A":
+                a_staged.set()
+                await asyncio.Event().wait()
+            else:
+                await ctx.yield_output("b-done")
+
+        async def on_checkpoint_save(self) -> dict[str, Any]:
+            self.saves += 1
+            return {"saves": self.saves}
+
+    class _SuspendingSave(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext) -> None:
+            pass
+
+        async def on_checkpoint_save(self) -> dict[str, Any]:
+            if gate_armed:
+                hook_suspended.set()
+                await release_hook.wait()
+            return {}
+
+    storage = InMemoryCheckpointStorage()
+    writer = _Writer(id="writer")
+    workflow = (
+        WorkflowBuilder(start_executor=writer, checkpoint_storage=storage)
+        .add_edge(writer, _SuspendingSave(id="gate"))
+        .build()
+    )
+
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (await aiter_a.__anext__()).type != "executor_invoked":
+        pass
+    await a_staged.wait()
+    a_checkpoint_ids = set(await storage.list_checkpoint_ids(workflow_name=workflow.name))
+    del stream_a
+    del aiter_a
+    gc.collect()
+
+    gate_armed = True
+    task_b = asyncio.create_task(workflow.run("B", stream=True).get_final_response())
+    await asyncio.wait_for(hook_suspended.wait(), 5)
+
+    # Let stream A's scheduled aclose run its finally while B's writer snapshot is pending.
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    release_hook.set()
+    result_b = await asyncio.wait_for(task_b, 5)
+    assert result_b.get_outputs() == ["b-done"]
+
+    checkpoints = await storage.list_checkpoints(workflow_name=workflow.name)
+    [b_entry] = [c for c in checkpoints if c.checkpoint_id not in a_checkpoint_ids and c.iteration_count == 0]
+    assert b_entry.state[EXECUTOR_STATE_KEY]["writer"] == {"saves": 2}
+
+
+async def test_workflow_partial_stream_cancellation_write_not_committed_by_successor() -> None:
+    """A dropped run's cancellation cleanup must not write into a successor run's state.
+
+    Stream A is dropped while its executor is blocked. Stream B passes its run start and stages its
+    own write, then A is finalized: its executor's ``finally`` writes state during cancellation.
+    B's superstep commit must keep B's write and must not persist A's cleanup write.
+    """
+    a_blocked = asyncio.Event()
+    b_staged = asyncio.Event()
+    release_b = asyncio.Event()
+
+    class _Router(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str]) -> None:
+            await ctx.send_message(message, target_id=f"worker_{message.lower()}")
+
+    class _WorkerA(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext) -> None:
+            try:
+                a_blocked.set()
+                await asyncio.Event().wait()
+            finally:
+                ctx.set_state("a_cleanup", "from-run-A")
+
+    class _WorkerB(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            ctx.set_state("b_key", "from-run-B")
+            b_staged.set()
+            await release_b.wait()
+            await ctx.yield_output("b-done")
+
+    # Separate workers so B's superstep is not serialized behind A's blocked handler.
+    router = _Router(id="router")
+    workflow = (
+        WorkflowBuilder(start_executor=router)
+        .add_edge(router, _WorkerA(id="worker_a"))
+        .add_edge(router, _WorkerB(id="worker_b"))
+        .build()
+    )
+
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (event := await aiter_a.__anext__()).type != "executor_invoked" or event.executor_id != "worker_a":
+        pass
+    await a_blocked.wait()
+    # Keep A's generator so its finalization can be ordered after B's run start.
+    generator_a = cast(Any, stream_a)._iterator
+    del stream_a
+    del aiter_a
+    gc.collect()
+
+    task_b = asyncio.create_task(workflow.run("B", stream=True).get_final_response())
+    await asyncio.wait_for(b_staged.wait(), 5)
+
+    # Finalize A the way the event loop does for a dropped stream.
+    await generator_a.aclose()
+    release_b.set()
+    result_b = await asyncio.wait_for(task_b, 5)
+
+    assert result_b.get_outputs() == ["b-done"]
+    committed = workflow._runner.state.export_state()  # pyright: ignore[reportPrivateUsage]
+    assert committed["b_key"] == "from-run-B"
+    assert "a_cleanup" not in committed
+
+
+@pytest.mark.parametrize("operation", ["discard", "commit", "import_state", "begin_epoch"])
+async def test_workflow_partial_stream_cancellation_state_operation_ignored_for_successor(operation: str) -> None:
+    """A dropped run's cancellation cleanup must not discard, commit, import into or take over a successor's state.
+
+    Stream A is dropped while its executor is blocked. Stream B stages its own write, then A is
+    finalized and its executor's ``finally`` calls the operation on ``ctx.state``. B's writes, staged
+    before and after that call, must stay pending until B's superstep boundary and then be committed,
+    and A's import must not land.
+    """
+    a_blocked = asyncio.Event()
+    b_staged = asyncio.Event()
+    release_b = asyncio.Event()
+
+    class _Router(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str]) -> None:
+            await ctx.send_message(message, target_id=f"worker_{message.lower()}")
+
+    class _WorkerA(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext) -> None:
+            try:
+                a_blocked.set()
+                await asyncio.Event().wait()
+            finally:
+                if operation == "import_state":
+                    ctx.state.import_state({"a_import": "from-run-A"})
+                else:
+                    getattr(ctx.state, operation)()
+
+    class _WorkerB(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            ctx.set_state("b_key", "from-run-B")
+            b_staged.set()
+            await release_b.wait()
+            ctx.set_state("b_late", "from-run-B")
+            await ctx.yield_output("b-done")
+
+    router = _Router(id="router")
+    workflow = (
+        WorkflowBuilder(start_executor=router)
+        .add_edge(router, _WorkerA(id="worker_a"))
+        .add_edge(router, _WorkerB(id="worker_b"))
+        .build()
+    )
+
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (event := await aiter_a.__anext__()).type != "executor_invoked" or event.executor_id != "worker_a":
+        pass
+    await a_blocked.wait()
+    generator_a = cast(Any, stream_a)._iterator
+    del stream_a
+    del aiter_a
+    gc.collect()
+
+    task_b = asyncio.create_task(workflow.run("B", stream=True).get_final_response())
+    await asyncio.wait_for(b_staged.wait(), 5)
+
+    await generator_a.aclose()
+    state = workflow._runner.state  # pyright: ignore[reportPrivateUsage]
+    before_boundary = state.export_state()
+    assert "b_key" not in before_boundary
+    assert "a_import" not in before_boundary
+    assert state.get("b_key") == "from-run-B"
+
+    release_b.set()
+    result_b = await asyncio.wait_for(task_b, 5)
+
+    assert result_b.get_outputs() == ["b-done"]
+    committed = state.export_state()
+    assert committed["b_key"] == "from-run-B"
+    assert committed["b_late"] == "from-run-B"
+    assert "a_import" not in committed
+
+
+async def test_workflow_partial_stream_sync_handler_late_write_does_not_overwrite_successor() -> None:
+    """A dropped run's sync handler must not overwrite a successor's pending write after its deep copy.
+
+    Cancelling the ``asyncio.to_thread`` await does not stop the worker thread. Stream A's sync
+    handler passes the ownership check and is held inside the deep copy of its value while A is
+    dropped and stream B stages the same key. When A's copy finishes, B's pending value must stay.
+    """
+    copy_started = threading.Event()
+    release_copy = threading.Event()
+    a_returned = threading.Event()
+    b_staged = asyncio.Event()
+    release_b = asyncio.Event()
+
+    class _HeldCopy:
+        def __deepcopy__(self, memo: dict[int, Any]) -> str:
+            copy_started.set()
+            release_copy.wait(5)
+            return "from-run-A"
+
+    class _Router(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str]) -> None:
+            await ctx.send_message(message, target_id=f"worker_{message.lower()}")
+
+    def worker_a(message: str, ctx: WorkflowContext) -> None:
+        try:
+            ctx.set_state("key", _HeldCopy())
+        finally:
+            a_returned.set()
+
+    class _WorkerB(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            ctx.set_state("key", "from-run-B")
+            b_staged.set()
+            await release_b.wait()
+            await ctx.yield_output("b-done")
+
+    router = _Router(id="router")
+    workflow = (
+        WorkflowBuilder(start_executor=router)
+        .add_edge(router, FunctionExecutor(worker_a, id="worker_a"))
+        .add_edge(router, _WorkerB(id="worker_b"))
+        .build()
+    )
+
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (event := await aiter_a.__anext__()).type != "executor_invoked" or event.executor_id != "worker_a":
+        pass
+    assert await asyncio.to_thread(copy_started.wait, 5)
+    generator_a = cast(Any, stream_a)._iterator
+    del stream_a
+    del aiter_a
+    gc.collect()
+    # Finalize A while its worker thread is still inside the deep copy.
+    await generator_a.aclose()
+
+    task_b = asyncio.create_task(workflow.run("B", stream=True).get_final_response())
+    await asyncio.wait_for(b_staged.wait(), 5)
+
+    release_copy.set()
+    assert await asyncio.to_thread(a_returned.wait, 5)
+    state = workflow._runner.state  # pyright: ignore[reportPrivateUsage]
+    assert state.get("key") == "from-run-B"
+
+    release_b.set()
+    result_b = await asyncio.wait_for(task_b, 5)
+
+    assert result_b.get_outputs() == ["b-done"]
+    assert state.export_state()["key"] == "from-run-B"
+
+
+async def test_workflow_sequential_run_started_from_executor_task_commits_state() -> None:
+    """A run started by a task that an executor created must commit its own state writes.
+
+    The task inherits the first run's superstep context. It waits for the first run to finish and then
+    starts a valid sequential run on the same workflow; that run's setup and superstep commits belong to it.
+    """
+    first_done = asyncio.Event()
+    second_runs: list[asyncio.Task[WorkflowRunResult]] = []
+
+    async def run_second() -> WorkflowRunResult:
+        await first_done.wait()
+        return await workflow.run("second", function_invocation_kwargs={"marker": "second"})
+
+    class _Writer(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            if message == "first":
+                second_runs.append(asyncio.create_task(run_second()))
+            else:
+                ctx.set_state("second_key", "from-second-run")
+            await ctx.yield_output(f"{message}-done")
+
+    workflow = WorkflowBuilder(start_executor=_Writer(id="writer")).build()
+
+    first = await workflow.run("first")
+    assert first.get_outputs() == ["first-done"]
+    first_done.set()
+    second = await asyncio.wait_for(second_runs[0], 5)
+
+    assert second.get_outputs() == ["second-done"]
+    committed = workflow._runner.state.export_state()  # pyright: ignore[reportPrivateUsage]
+    assert committed["second_key"] == "from-second-run"
+    assert committed[WORKFLOW_RUN_KWARGS_KEY]["function_invocation_kwargs"] == {"__global__": {"marker": "second"}}
+
+
+async def test_workflow_executor_task_stays_stale_after_running_the_workflow_again() -> None:
+    """A task created by an executor stays bound to that executor's epoch after it runs the workflow again.
+
+    The task waits for run A, runs the workflow again (run C), and then, while a later run D is active,
+    writes state through A's old context. Run D must not commit that write.
+    """
+    a_done = asyncio.Event()
+    c_done = asyncio.Event()
+    d_running = asyncio.Event()
+    leaked = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    async def rerun_then_write(old_ctx: WorkflowContext[str, str]) -> None:
+        await a_done.wait()
+        await workflow.run("C")
+        c_done.set()
+        await d_running.wait()
+        old_ctx.set_state("leak", "from-task")
+        leaked.set()
+
+    class _Writer(Executor):
+        @handler
+        async def handle(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            if message == "A":
+                tasks.append(asyncio.create_task(rerun_then_write(ctx)))
+            elif message == "D":
+                d_running.set()
+                await leaked.wait()
+            await ctx.yield_output(f"{message}-done")
+
+    workflow = WorkflowBuilder(start_executor=_Writer(id="writer")).build()
+
+    await workflow.run("A")
+    a_done.set()
+    await asyncio.wait_for(c_done.wait(), 5)
+    result_d = await asyncio.wait_for(workflow.run("D"), 5)
+    await asyncio.wait_for(tasks[0], 5)
+
+    assert result_d.get_outputs() == ["D-done"]
+    assert "leak" not in workflow._runner.state.export_state()  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_workflow_build_checkpoint_does_not_commit_dropped_run_thread_write() -> None:
+    """A dropped run's sync handler write that lands after the run's finalizer must not reach a checkpoint.
+
+    Stream A's sync handler is held inside the deep copy of its value while A is dropped and finalized, then
+    released, so its write lands between runs. Building a checkpoint of the idle workflow must neither commit
+    that write nor include it.
+    """
+    copy_started = threading.Event()
+    release_copy = threading.Event()
+    a_returned = threading.Event()
+
+    class _HeldCopy:
+        def __deepcopy__(self, memo: dict[int, Any]) -> str:
+            copy_started.set()
+            release_copy.wait(5)
+            return "from-run-A"
+
+    def writer(message: str, ctx: WorkflowContext) -> None:
+        try:
+            ctx.set_state("key", _HeldCopy())
+        finally:
+            a_returned.set()
+
+    workflow = WorkflowBuilder(start_executor=FunctionExecutor(writer, id="writer")).build()
+
+    stream_a = workflow.run("A", stream=True)
+    aiter_a = stream_a.__aiter__()
+    while (await aiter_a.__anext__()).type != "executor_invoked":
+        pass
+    assert await asyncio.to_thread(copy_started.wait, 5)
+    generator_a = cast(Any, stream_a)._iterator
+    del stream_a
+    del aiter_a
+    gc.collect()
+    await generator_a.aclose()
+
+    release_copy.set()
+    assert await asyncio.to_thread(a_returned.wait, 5)
+
+    runner = workflow._runner  # pyright: ignore[reportPrivateUsage]
+    checkpoint = await runner.build_checkpoint()
+
+    assert "key" not in runner.state.export_state()
+    assert "key" not in checkpoint.state
 
 
 async def test_workflow_stale_runtime_checkpoint_storage_not_inherited() -> None:
