@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import asyncio
+import errno
 import json
 import logging
 import math
@@ -1390,6 +1391,60 @@ class TestFileSessionStore:
         stored = await store.get("session-1")
         assert stored is not None
         assert stored.session_id == "first"
+
+    async def test_set_long_session_id_atomic_write_does_not_overflow_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify atomic set succeeds for maximum-length session IDs under a simulated MAX_PATH limit.
+
+        Fixes issue #9682 where the temp filename included the full snapshot name plus 38 chars,
+        causing FileNotFoundError on Windows when the final path fit within MAX_PATH but the temp
+        path overflowed. Enforcing the limit at the write boundary ensures reverting the fix fails
+        even on Linux or Windows hosts with long paths enabled.
+        """
+        session_id = "s" * FileSessionStore.MAX_SESSION_ID_LENGTH
+        base_len = len(str(tmp_path))
+        # Aim for a final snapshot path around 245 chars (within the 260-char Windows MAX_PATH).
+        # Snapshot filename is 128 ('s' * 128) + 5 ('.json') = 133 chars.
+        target_dir = tmp_path
+        needed_sub_len = 245 - base_len - 134
+        if needed_sub_len > 0:
+            target_dir = tmp_path / ("d" * needed_sub_len)
+            target_dir.mkdir(parents=True, exist_ok=True)
+
+        store = FileSessionStore(target_dir)
+        final_path = store._session_file_path(session_id)
+        # Keep the simulated limit >= final_path length so the snapshot itself fits,
+        # while the old temp filename (+38 chars) always exceeds the limit.
+        max_path = max(259, len(str(final_path)))
+        real_write_bytes = Path.write_bytes
+        written_temp_paths: list[Path] = []
+
+        def bounded_write_bytes(self: Path, data: Any) -> int:
+            if self.parent == target_dir:
+                written_temp_paths.append(self)
+                if len(str(self)) > max_path:
+                    raise FileNotFoundError(errno.ENOENT, "Simulated Windows MAX_PATH exceeded", str(self))
+            return real_write_bytes(self, data)
+
+        monkeypatch.setattr(Path, "write_bytes", bounded_write_bytes)
+
+        session = AgentSession(session_id=session_id)
+        session.state["key"] = "value"
+
+        await store.set(session_id, session)
+
+        assert written_temp_paths
+        assert all(len(str(path)) <= max_path for path in written_temp_paths)
+        assert all(len(path.name) < len(final_path.name) for path in written_temp_paths)
+
+        stored = await store.get(session_id)
+        assert stored is not None
+        assert stored.session_id == session_id
+        assert stored.state.get("key") == "value"
+
+        temp_files = await asyncio.to_thread(lambda: [*target_dir.glob("*.tmp"), *target_dir.glob(".*.tmp")])
+        assert not temp_files
 
     async def test_corrupt_session_file_is_quarantined_and_retry_returns_none(self, tmp_path: Path) -> None:
         store = FileSessionStore(tmp_path)
