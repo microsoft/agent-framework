@@ -196,17 +196,35 @@ export function AgentDetailsModal({
             )}
 
             {/* Context Provider */}
-            {agent.context_provider && (
-              <DetailCard
-                title="Context Provider"
-                icon={<Database className="h-4 w-4 text-muted-foreground" />}
-                className={!agent.middleware || agent.middleware.length === 0 ? "md:col-start-2" : ""}
-              >
-                <div className="font-mono text-xs text-foreground">
-                  {agent.context_provider}
-                </div>
-              </DetailCard>
-            )}
+            {(() => {
+              const contextProviders = Array.isArray(agent.context_provider)
+                ? agent.context_provider
+                : agent.context_provider
+                  ? [agent.context_provider]
+                  : [];
+              if (contextProviders.length === 0) {
+                return null;
+              }
+              return (
+                <DetailCard
+                  title={
+                    contextProviders.length > 1
+                      ? `Context Providers (${contextProviders.length})`
+                      : "Context Provider"
+                  }
+                  icon={<Database className="h-4 w-4 text-muted-foreground" />}
+                  className={!agent.middleware || agent.middleware.length === 0 ? "md:col-start-2" : ""}
+                >
+                  <ul className="space-y-1">
+                    {contextProviders.map((provider, index) => (
+                      <li key={index} className="font-mono text-xs text-foreground">
+                        • {provider}
+                      </li>
+                    ))}
+                  </ul>
+                </DetailCard>
+              );
+            })()}
           </div>
         </div>
       </DialogContent>
