@@ -7,9 +7,9 @@ The plain [`SimpleAgent/`](../SimpleAgent/) REPL is enough for the key-based, ag
 
 ## What it does
 
-When a toolbox tool source needs the user's delegated token, the hosted agent surfaces an `oauth_consent_request` output item that carries a **consent link** and marks the response `incomplete`. This client:
+When a toolbox tool source needs the user's delegated token, the hosted agent surfaces an `oauth_consent_request` output item that carries a **consent link** and marks the response `incomplete`. `FoundryChatClient` surfaces that item as a typed `FoundryOAuthConsentRequestContent`. This client:
 
-1. Detects the `oauth_consent_request` and extracts the consent link.
+1. Reads `FoundryOAuthConsentRequestContent` items directly from the response contents (`ConsentLink`, `ServerLabel`, `RequestId`, and `ResponseId`).
 2. **Prints the consent link** so you can open it in any browser and complete the OAuth flow out of band. It never auto-opens a browser, so it works in headless, SSH, and container shells.
 3. Waits for you to press Enter, then **re-sends the original prompt on the same session**. The toolbox proxy now holds your delegated token, so the retried tool call succeeds.
 
