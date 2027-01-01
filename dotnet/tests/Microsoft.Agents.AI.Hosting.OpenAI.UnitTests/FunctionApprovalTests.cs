@@ -37,7 +37,8 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         from approved in s_booleanValues
         from stream in s_booleanValues
         from useWorkflow in s_booleanValues
-        select new object[] { resolveAgent, useConversation, approved, stream, useWorkflow };
+        from multipleApprovals in s_booleanValues
+        select new object[] { resolveAgent, useConversation, approved, stream, useWorkflow, multipleApprovals };
 
     public static IEnumerable<object[]> McpApprovalContinuationScenarios =>
         from resolveAgent in s_booleanValues
@@ -510,11 +511,13 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         bool useConversation,
         bool approved,
         bool stream,
-        bool useWorkflow)
+        bool useWorkflow,
+        bool multipleApprovals)
     {
         // Arrange
         const string AgentName = "approval-workflow-agent";
         const string FunctionName = "get_weather";
+        int requestCount = multipleApprovals ? 2 : 1;
         int functionInvocations = 0;
         AIFunction function = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(
             (string location) =>
@@ -539,10 +542,20 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
                     secondModelMessages = messages.ToList();
                 }
 
-                AIContent content = call == 1
-                    ? new FunctionCallContent("call-1", FunctionName, new Dictionary<string, object?> { ["location"] = "Seattle" })
-                    : new TextContent("Decision processed");
-                return new ChatResponse([new ChatMessage(ChatRole.Assistant, [content])])
+                List<AIContent> contents = [];
+                if (call == 1)
+                {
+                    for (int index = 1; index <= requestCount; index++)
+                    {
+                        contents.Add(new FunctionCallContent($"call-{index}", FunctionName, new Dictionary<string, object?> { ["location"] = "Seattle" }));
+                    }
+                }
+                else
+                {
+                    contents.Add(new TextContent("Decision processed"));
+                }
+
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, contents)])
                     .ToChatResponseUpdates()
                     .ToAsyncEnumerable();
             });
@@ -598,12 +611,21 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         using HttpResponseMessage initialResponse = await client.PostAsync(responsesUri, initialContent);
         initialResponse.EnsureSuccessStatusCode();
         List<JsonElement> initialEvents = ParseSseEvents(await initialResponse.Content.ReadAsStringAsync());
-        JsonElement approvalEvent = Assert.Single(initialEvents,
-            item => item.GetProperty("type").GetString() == "response.function_approval.requested");
+        List<JsonElement> approvalEvents = initialEvents
+            .Where(item => item.GetProperty("type").GetString() == "response.function_approval.requested").ToList();
+        Assert.Equal(requestCount, approvalEvents.Count);
         string responseId = initialEvents.Last().GetProperty("response").GetProperty("id").GetString()!;
         string continuationProperty = conversationId is null
             ? $"\"previous_response_id\":{JsonSerializer.Serialize(responseId)}"
             : $"\"conversation\":{JsonSerializer.Serialize(conversationId)}";
+        string approvalResponses = string.Join(",", Enumerable.Reverse(approvalEvents).Select(approvalEvent => $$"""
+            {
+              "type": "function_approval_response",
+              "request_id": {{approvalEvent.GetProperty("request_id").GetRawText()}},
+              "approved": {{(approved ? "true" : "false")}},
+              "function_call": {{approvalEvent.GetProperty("function_call").GetRawText()}}
+            }
+            """));
         string approvalJson = $$"""
             {
               "agent": { "name": "{{AgentName}}" },
@@ -612,12 +634,7 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
               "input": [{
                 "type": "message",
                 "role": "user",
-                "content": [{
-                  "type": "function_approval_response",
-                  "request_id": {{approvalEvent.GetProperty("request_id").GetRawText()}},
-                  "approved": {{(approved ? "true" : "false")}},
-                  "function_call": {{approvalEvent.GetProperty("function_call").GetRawText()}}
-                }]
+                "content": [{{approvalResponses}}]
               }]
             }
             """;
@@ -629,11 +646,12 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
 
         // Assert
         Assert.True(response.IsSuccessStatusCode, responseBody);
-        Assert.Equal(approved ? 1 : 0, functionInvocations);
+        Assert.Equal(approved ? requestCount : 0, functionInvocations);
         Assert.Equal(2, modelCalls);
+        Assert.NotNull(secondModelMessages);
         Assert.Equal(
             1,
-            secondModelMessages!.Count(message =>
+            secondModelMessages.Count(message =>
                 message.Text?.Contains("What is the weather in Seattle?", StringComparison.Ordinal) == true));
         Assert.Contains("Decision processed", responseBody, StringComparison.Ordinal);
     }

@@ -200,6 +200,8 @@ public class Workflow
     {
         public ValueTask PostAsync(ExternalRequest request) => default;
 
+        public bool TryCancelRequest(string requestId) => false;
+
         IExternalRequestSink IExternalRequestContext.RegisterPort(RequestPort port)
         {
             return this;

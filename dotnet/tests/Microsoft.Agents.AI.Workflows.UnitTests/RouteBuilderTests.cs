@@ -57,6 +57,9 @@ public sealed class RouteBuilderTests
             this.PostedRequests.Add(request);
             return default;
         }
+
+        public bool TryCancelRequest(string requestId)
+            => this.PostedRequests.RemoveAll(request => string.Equals(request.RequestId, requestId, StringComparison.Ordinal)) > 0;
     }
 
     [Theory]

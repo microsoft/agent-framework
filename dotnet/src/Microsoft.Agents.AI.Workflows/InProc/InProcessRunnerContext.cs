@@ -329,6 +329,8 @@ internal sealed class InProcessRunnerContext : IRunnerContext
         return this._externalRequests.TryRemove(requestId, out _);
     }
 
+    public bool TryCancelRequest(string requestId) => this.CompleteRequest(requestId);
+
     internal bool TryGetResponsePortExecutorId(string portId, [NotNullWhen(true)] out string? executorId)
         => this._edgeMap.TryGetResponsePortExecutorId(portId, out executorId);
 

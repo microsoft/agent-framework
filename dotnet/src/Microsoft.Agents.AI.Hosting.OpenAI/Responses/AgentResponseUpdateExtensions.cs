@@ -68,6 +68,7 @@ internal static class AgentResponseUpdateExtensions
 
         AgentResponseUpdate? previousUpdate = null;
         StreamingEventGenerator? generator = null;
+        bool isWorkflowStream = false;
         while (await updateEnumerator.MoveNextAsync().ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -202,6 +203,8 @@ internal static class AgentResponseUpdateExtensions
             // Special-case for agent framework workflow events.
             if (update.RawRepresentation is WorkflowEvent workflowEvent)
             {
+                isWorkflowStream = true;
+
                 // Convert executor events to standard OpenAI output_item events
                 if (workflowEvent is ExecutorInvokedEvent invokedEvent)
                 {
@@ -288,8 +291,10 @@ internal static class AgentResponseUpdateExtensions
                     // For other workflow events (not executor-specific), keep the old format as fallback
                     yield return CreateWorkflowEventResponse(workflowEvent, update, seq.Increment(), outputIndex);
                 }
-
-                yield break;
+                if (workflowEvent is not RequestInfoEvent || !update.Contents.Any(content => content is ToolApprovalRequestContent))
+                {
+                    yield break;
+                }
             }
 
             if (previousUpdate is null)
@@ -321,6 +326,13 @@ internal static class AgentResponseUpdateExtensions
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var content = update.Contents[contentIndex];
+
+                // Workflow approvals must use the scoped request ID from RequestInfoEvent,
+                // not the inner agent's earlier approval update.
+                if (isWorkflowStream && content is ToolApprovalRequestContent && update.RawRepresentation is not RequestInfoEvent)
+                {
+                    continue;
+                }
 
                 // Usage content is handled separately.
                 if (content is UsageContent usageContent && usageContent.Details != null)

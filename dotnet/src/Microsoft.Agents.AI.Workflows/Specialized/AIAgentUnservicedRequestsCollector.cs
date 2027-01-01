@@ -12,20 +12,26 @@ namespace Microsoft.Agents.AI.Workflows.Specialized;
 internal sealed class AIAgentUnservicedRequestsCollector(AIContentExternalHandler<ToolApprovalRequestContent, ToolApprovalResponseContent>? userInputHandler,
                                                          AIContentExternalHandler<FunctionCallContent, FunctionResultContent>? functionCallHandler)
 {
-    private readonly Dictionary<string, ToolApprovalRequestContent> _userInputRequests = [];
-    private readonly Dictionary<string, FunctionCallContent> _functionCalls = [];
+    private readonly AIAgentPendingRequests _requests = new();
 
-    public Task SubmitAsync(IWorkflowContext context, CancellationToken cancellationToken)
+    public Task SubmitAsync(AIAgentPendingRequests pendingRequests, IWorkflowContext context, CancellationToken cancellationToken)
     {
-        Task userInputTask = userInputHandler != null && this._userInputRequests.Count > 0
-                           ? userInputHandler.ProcessRequestContentsAsync(this._userInputRequests, context, cancellationToken)
-                           : Task.CompletedTask;
+        List<Task> tasks = [];
+        foreach (var request in this._requests.ToArray())
+        {
+            if (request.Request is ToolApprovalRequestContent approval && userInputHandler is not null &&
+                pendingRequests.TryAdd(approval))
+            {
+                tasks.Add(userInputHandler.ProcessRequestContentAsync(approval.RequestId, approval, context, cancellationToken).AsTask());
+            }
+            else if (request.Request is FunctionCallContent call && functionCallHandler is not null &&
+                pendingRequests.TryAdd(call))
+            {
+                tasks.Add(functionCallHandler.ProcessRequestContentAsync(call.CallId, call, context, cancellationToken).AsTask());
+            }
+        }
 
-        Task functionCallTask = functionCallHandler != null && this._functionCalls.Count > 0
-                              ? functionCallHandler.ProcessRequestContentsAsync(this._functionCalls, context, cancellationToken)
-                              : Task.CompletedTask;
-
-        return Task.WhenAll(userInputTask, functionCallTask);
+        return Task.WhenAll(tasks);
     }
 
     public void ProcessAgentResponseUpdate(AgentResponseUpdate update, Func<FunctionCallContent, bool>? functionCallFilter = null)
@@ -40,18 +46,15 @@ internal sealed class AIAgentUnservicedRequestsCollector(AIContentExternalHandle
         {
             if (content is ToolApprovalRequestContent userInputRequest)
             {
-                if (this._userInputRequests.ContainsKey(userInputRequest.RequestId))
+                if (!this._requests.TryAdd(userInputRequest))
                 {
                     throw new InvalidOperationException($"ToolApprovalRequestContent with duplicate RequestId: {userInputRequest.RequestId}");
                 }
-
-                // It is an error to simultaneously have multiple outstanding user input requests with the same ID.
-                this._userInputRequests.Add(userInputRequest.RequestId, userInputRequest);
             }
             else if (content is ToolApprovalResponseContent userInputResponse)
             {
                 // If the set of messages somehow already has a corresponding user input response, remove it.
-                _ = this._userInputRequests.Remove(userInputResponse.RequestId);
+                _ = this._requests.TryRemove(userInputResponse);
             }
             else if (content is FunctionCallContent functionCall)
             {
@@ -61,17 +64,15 @@ internal sealed class AIAgentUnservicedRequestsCollector(AIContentExternalHandle
                 // possibility 2: this will not be handled inline by the agent abstraction
                 if (functionCallFilter == null || functionCallFilter(functionCall))
                 {
-                    if (this._functionCalls.ContainsKey(functionCall.CallId))
+                    if (!this._requests.TryAdd(functionCall))
                     {
                         throw new InvalidOperationException($"FunctionCallContent with duplicate CallId: {functionCall.CallId}");
                     }
-
-                    this._functionCalls.Add(functionCall.CallId, functionCall);
                 }
             }
             else if (content is FunctionResultContent functionResult)
             {
-                _ = this._functionCalls.Remove(functionResult.CallId);
+                _ = this._requests.TryRemove(functionResult);
             }
         }
     }
