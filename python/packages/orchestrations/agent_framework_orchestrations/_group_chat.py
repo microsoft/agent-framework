@@ -144,23 +144,34 @@ class GroupChatOrchestrator(BaseGroupChatOrchestrator):
         will continue indefinitely. It is recommended to always set one of these to ensure proper termination.
 
         Example:
+            Install ``agent-framework-openai`` and set ``OPENAI_API_KEY`` and ``OPENAI_MODEL``
+            before running this example.
+
         .. code-block:: python
 
-            from agent_framework_orchestrations import GroupChatOrchestrator
+            from agent_framework import Agent
+            from agent_framework.openai import OpenAIChatClient
+            from agent_framework_orchestrations import GroupChatBuilder, GroupChatState
 
 
-            async def round_robin_selector(state: GroupChatState) -> str:
+            def round_robin_selector(state: GroupChatState) -> str:
                 # Simple round-robin selection among participants
-                return state.participants[state.current_round % len(state.participants)]
+                names = list(state.participants)
+                return names[state.current_round % len(names)]
 
 
-            orchestrator = GroupChatOrchestrator(
-                id="group_chat_orchestrator_1",
+            client = OpenAIChatClient()
+
+            # GroupChatBuilder creates a GroupChatOrchestrator when given a selection_func.
+            workflow = GroupChatBuilder(
+                participants=[
+                    Agent(client=client, name="researcher"),
+                    Agent(client=client, name="writer"),
+                ],
                 selection_func=round_robin_selector,
-                participants=["researcher", "writer"],
-                name="Coordinator",
+                orchestrator_name="Coordinator",
                 max_rounds=10,
-            )
+            ).build()
         """
         super().__init__(
             id,
@@ -891,17 +902,19 @@ class GroupChatBuilder:
             Self for fluent chaining
 
         Example:
+            Supply two agents, ``agent1`` and ``agent2``, and a speaker selector, ``my_selection_function``.
 
         .. code-block:: python
 
-            from agent_framework import MemoryCheckpointStorage
+            from agent_framework import InMemoryCheckpointStorage
             from agent_framework_orchestrations import GroupChatBuilder
 
-            storage = MemoryCheckpointStorage()
+            storage = InMemoryCheckpointStorage()
             workflow = (
                 GroupChatBuilder(
                     participants=[agent1, agent2],
                     selection_func=my_selection_function,
+                    max_rounds=10,
                 )
                 .with_checkpointing(storage)
                 .build()
