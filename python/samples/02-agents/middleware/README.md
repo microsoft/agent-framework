@@ -78,3 +78,49 @@ agent's latest response to a second, external judge chat client on every iterati
 or malicious judge endpoint could exfiltrate that data, or return a manipulated verdict/gap
 analysis that gets fed back into the loop as feedback — a form of indirect prompt injection. Only
 configure a judge client that points at a service you trust as much as the primary model.
+
+### Per-tool execution deadlines
+
+The `per_tool_execution_deadlines.py` sample demonstrates independent
+asynchronous deadlines using the existing `FunctionMiddleware` extension
+point and `asyncio.timeout`. The SDK requires Python 3.11 or later, which
+is also the minimum version that provides this timeout scope.
+
+Run from the `python` directory:
+
+```bash
+python samples/02-agents/middleware/per_tool_execution_deadlines.py
+python -m pytest samples/02-agents/middleware/test_per_tool_execution_deadlines.py -v
+python -m pytest packages/core/tests/core/test_per_tool_execution_deadlines.py -v
+```
+
+Each configured tool has an independent deadline. Unconfigured tools
+execute normally.
+
+- **Read-only tools:** Deadline expiry produces a recoverable result.
+- **Side-effecting tools:** Deadline expiry raises `MiddlewareFailure`
+  because side effects may already have occurred. Any staged, unvalidated
+  result is discarded before the failure is raised.
+- **Tool-generated timeouts:** A tool's own `TimeoutError` propagates
+  separately from an enforced deadline.
+- **Caller cancellation:** Cancellation propagates rather than being
+  converted into a normal timeout result.
+- **Concurrency:** Different tools can have independent budgets.
+
+The sample introduces no new framework API and does not implement
+automatic retries or distributed deadline enforcement.
+
+**Cancellation and cleanup limitations:** Async cancellation is
+cooperative. Cleanup can take longer than the configured deadline.
+Synchronous worker threads or remote operations may continue running.
+Deadline expiry does not guarantee rollback, exactly-once execution,
+or absence of side effects.
+
+The timeout scope runs the next middleware and tool on the same invocation
+task, preserving task-local framework state. Cancellation unwinds downstream
+asynchronous cleanup before the invocation completes; repeated external
+cancellation can interrupt cleanup. Unvalidated results are discarded on
+cancellation or deadline expiry.
+
+This sample does not provide hard termination, rollback, exactly-once
+execution, or automatic retries.
