@@ -1,0 +1,8 @@
+kind: Workflow
+trigger:
+  kind: OnConversationStart
+  id: send_authored_text
+  actions:
+    - kind: SendActivity
+      id: send_text
+      activity: __AUTHORED_TEXT__

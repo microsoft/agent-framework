@@ -1,0 +1,69 @@
+name: Agent Framework differential tests
+
+on:
+  schedule:
+    - cron: "31 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    name: Differential tests (${{ matrix.pair }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pair: agent-abstractions
+            test_file: test_agent_response.py
+            extra_python_package: ""
+          - pair: declarative-workflows
+            test_file: test_declarative_workflow.py
+            extra_python_package: ../../python/packages/declarative
+    defaults:
+      run:
+        working-directory: tests/differential
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: dotnet/global.json
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version-file: python/pyproject.toml
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/differential/.hypothesis/examples
+          key: differential-${{ matrix.pair }}-${{ hashFiles('tests/differential/uv.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: differential-${{ matrix.pair }}-${{ hashFiles('tests/differential/uv.lock') }}-
+      - name: Run differential tests
+        id: tests
+        env:
+          TEST_FILE: ${{ matrix.test_file }}
+          EXTRA_PYTHON_PACKAGE: ${{ matrix.extra_python_package }}
+        # Hypothesis's default CI profile disables its example database.
+        run: |
+          packages=(--with-editable ../../python/packages/core)
+          if [[ -n "$EXTRA_PYTHON_PACKAGE" ]]; then
+            packages+=(--with-editable "$EXTRA_PYTHON_PACKAGE")
+          fi
+          uv run --locked "${packages[@]}" \
+            python -X utf8 -m pytest -q -rx --hypothesis-profile=differential --hypothesis-show-statistics \
+            "$TEST_FILE" 2>&1 | tee "$RUNNER_TEMP/differential.log"
+      - name: Summarize results
+        if: always() && steps.tests.outcome != 'skipped'
+        env:
+          PAIR: ${{ matrix.pair }}
+        run: |
+          echo "### Agent Framework differential tests: $PAIR" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' "$RUNNER_TEMP/differential.log" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: failure() && steps.tests.outcome == 'failure' && hashFiles('tests/differential/.hypothesis/examples/**') != ''
+        with:
+          path: tests/differential/.hypothesis/examples
+          key: differential-${{ matrix.pair }}-${{ hashFiles('tests/differential/uv.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
