@@ -6,8 +6,8 @@
 #     "autogen-ext[openai]",
 # ]
 # ///
-# Run with any PEP 723 compatible runner, e.g.:
-#   uv run samples/autogen-migration/single_agent/03_assistant_agent_thread_and_stream.py
+# From the repository root, run with a PEP 723 compatible runner, e.g.:
+#   uv run python/samples/autogen-migration/single_agent/03_agent_thread_and_stream.py
 
 # Copyright (c) Microsoft. All rights reserved.
 

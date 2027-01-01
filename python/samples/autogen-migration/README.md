@@ -24,9 +24,9 @@ Each script is fully async and the `main()` routine runs both implementations ba
 
 - Python 3.11–3.15, subject to AutoGen's dependency requirements.
 - Access to the necessary model endpoints (Azure OpenAI, OpenAI, etc.).
-- Installed SDKs: Install AutoGen and the Microsoft Agent Framework with:
+- Installed SDKs: Install AutoGen and the Agent Framework distributions these samples use (the OpenAI provider and orchestrations) with:
   ```bash
-  pip install "autogen-agentchat autogen-ext[openai] agent-framework"
+  pip install autogen-agentchat "autogen-ext[openai]" agent-framework-openai agent-framework-orchestrations
   ```
 - Service credentials exposed through environment variables (e.g., `OPENAI_API_KEY`).
 
@@ -35,18 +35,19 @@ Each script is fully async and the `main()` routine runs both implementations ba
 From the repository root:
 
 ```bash
-python samples/autogen-migration/single_agent/01_basic_agent.py
+python python/samples/autogen-migration/single_agent/01_basic_agent.py
+python python/samples/autogen-migration/single_agent/03_agent_thread_and_stream.py
 ```
 
 Every script accepts no CLI arguments and will first call the AutoGen implementation, followed by the AF version. Adjust the prompt or credentials inside the file as necessary before running.
 
 ## Running Orchestration Samples
 
-Advanced comparisons are in `autogen-migration/orchestrations` (RoundRobin, Selector, Swarm, Magentic). You can run them directly:
+Run the orchestration samples from the repository root as well:
 
 ```bash
-python samples/autogen-migration/orchestrations/01_round_robin_group_chat.py
-python samples/autogen-migration/orchestrations/04_magentic_one.py
+python python/samples/autogen-migration/orchestrations/01_round_robin_group_chat.py
+python python/samples/autogen-migration/orchestrations/04_magentic_one.py
 ```
 
 ## Tips for Migration

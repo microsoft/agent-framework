@@ -7,8 +7,8 @@
 #     "uvicorn",
 # ]
 # ///
-# Run with any PEP 723 compatible runner, e.g.:
-#   uv run samples/demos/chatkit-integration/app.py
+# From the repository root, run in the sample directory to keep the database and uploads together:
+#   uv run --directory python/samples/05-end-to-end/chatkit-integration app.py
 
 # Copyright (c) Microsoft. All rights reserved.
 
