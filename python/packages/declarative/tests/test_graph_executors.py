@@ -2212,15 +2212,7 @@ class TestExecutorKwargsForwarding:
 
         from agent_framework_declarative._workflows._executors_external_input import ExternalInputResponse
 
-        storage = FileCheckpointStorage(
-            tmp_path,
-            allowed_checkpoint_types=[
-                "agent_framework_declarative._workflows._declarative_base:ActionComplete",
-                "agent_framework_declarative._workflows._declarative_base:ActionTrigger",
-                "agent_framework_declarative._workflows._executors_external_input:ExternalInputRequest",
-                "agent_framework_declarative._workflows._executors_external_input:ExternalInputResponse",
-            ],
-        )
+        storage = FileCheckpointStorage(tmp_path)
         executor_id = "sibling" if legacy_checkpoint else "__global__"
 
         def build_workflow() -> tuple[Any, Any]:

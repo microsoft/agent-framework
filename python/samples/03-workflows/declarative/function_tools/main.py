@@ -13,7 +13,7 @@ from typing import Annotated, Any
 
 from agent_framework import Agent, FileCheckpointStorage, tool
 from agent_framework.foundry import FoundryChatClient
-from agent_framework_declarative import ExternalInputRequest, ExternalInputResponse, WorkflowFactory
+from agent_framework_declarative import AgentExternalInputRequest, AgentExternalInputResponse, WorkflowFactory
 from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
 from pydantic import Field
@@ -101,7 +101,7 @@ async def main():
 
     while True:
         if pending_request_id:
-            response = ExternalInputResponse(user_input=user_input)
+            response = AgentExternalInputResponse(user_input=user_input)
             stream = workflow.run(stream=True, responses={pending_request_id: response})
         else:
             stream = workflow.run({"userInput": user_input}, stream=True)
@@ -115,7 +115,7 @@ async def main():
                     print("MenuAgent: ", end="")
                     first_response = False
                 print(event.data, end="", flush=True)
-            elif event.type == "request_info" and isinstance(event.data, ExternalInputRequest):
+            elif event.type == "request_info" and isinstance(event.data, AgentExternalInputRequest):
                 pending_request_id = event.request_id
 
         print()
