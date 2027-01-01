@@ -17,7 +17,7 @@ from agent_framework import (
 )
 from agent_framework._vector_filters import filter_values_equal
 from agent_framework.exceptions import IntegrationInvalidResponseException
-from qdrant_client import models
+from qdrant_client import AsyncQdrantClient, models
 
 from agent_framework_qdrant import QdrantCollection
 
@@ -117,6 +117,130 @@ async def test_server_native_portable_semantics(payload_collection: QdrantCollec
         limit=100,
     )
     assert [point.id for point in points] == expected
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        (Filter("text", "exists"), [1, 2, 3]),
+        (Filter("text", "is_not_null"), [2, 3]),
+        (Filter("text", "ne", "a"), [1, 3]),
+        (Filter("number", "exists"), [1, 2, 3]),
+        (Filter("number", "ne", 1.0), [1, 3]),
+        (Filter("integer", "not_in", [1]), [3]),
+        (Filter("flag", "is_not_null"), [2, 3]),
+        (Filter("tags", "is_null"), [1]),
+        (Filter("tags", "contains_all", ["a"]), [2]),
+    ],
+)
+async def test_server_presence_ignores_missing_keys_and_null_array_elements(
+    server_collection: QdrantCollection, expression, expected
+):
+    # Qdrant 1.19.0 counts a missing key as zero values and 1.19.1 matches is_null on arrays containing null.
+    await server_collection.async_client.upsert(
+        server_collection.collection_name,
+        points=[
+            models.PointStruct(id=index, vector={}, payload=payload)
+            for index, payload in enumerate([
+                {},
+                {"body": None, "price": None, "integer": None, "flag": None, "tags": None},
+                {"body": "a", "price": 1.0, "integer": 1, "flag": True, "tags": ["a", None]},
+                {"body": "b", "price": 2.0, "integer": 2, "flag": False, "tags": [None]},
+            ])
+        ],
+        wait=True,
+    )
+    points, _ = await server_collection.async_client.scroll(
+        server_collection.collection_name,
+        scroll_filter=server_collection._prepare_filter(expression),
+        limit=100,
+    )
+    assert [point.id for point in points] == expected
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        (Filter("meta", "exists"), [1, 2, 3]),
+        (Filter("meta", "is_null"), [1]),
+        (Filter("meta", "is_not_null"), [2, 3]),
+    ],
+)
+async def test_server_dict_presence_ignores_missing_keys(expression, expected):
+    # Qdrant 1.19.0 counts a missing key as zero values, so values_count(gte=0) would also match point 0.
+    definition = VectorStoreCollectionDefinition([
+        VectorStoreField("key", name="id", type_="int"),
+        VectorStoreField("data", name="meta", type_="dict", storage_name="attributes"),
+    ])
+    async with QdrantCollection(
+        dict,
+        definition=definition,
+        collection_name=f"af_qdrant_test_{uuid4().hex}",
+        async_client=AsyncQdrantClient(url=os.environ["QDRANT_TEST_URL"], check_compatibility=False),
+        managed_client=True,
+    ) as collection:
+        await collection.ensure_collection_exists()
+        try:
+            await collection.async_client.upsert(
+                collection.collection_name,
+                points=[
+                    models.PointStruct(id=index, vector={}, payload=payload)
+                    for index, payload in enumerate([
+                        {},
+                        {"attributes": None},
+                        {"attributes": {}},
+                        {"attributes": {"a": 1}},
+                    ])
+                ],
+                wait=True,
+            )
+            points, _ = await collection.async_client.scroll(
+                collection.collection_name,
+                scroll_filter=collection._prepare_filter(expression),
+                limit=100,
+            )
+            assert [point.id for point in points] == expected
+        finally:
+            await collection.ensure_collection_deleted()
+
+
+async def test_server_version_drives_presence_translation(server_collection: QdrantCollection):
+    # values_count stops detecting a missing key in Qdrant 1.19.0; older servers keep the compact translation.
+    version = (await server_collection.async_client.info()).version
+    legacy = tuple(int(part) for part in version.split("-")[0].split(".")[:3]) < (1, 19, 0)
+    await server_collection.async_client.upsert(
+        server_collection.collection_name,
+        points=[
+            models.PointStruct(id=index, vector={}, payload=payload)
+            for index, payload in enumerate([{}, {"body": None}, {"body": "a"}])
+        ],
+        wait=True,
+    )
+    native = await server_collection._prepare_native_filter(Filter("text", "exists"))
+    assert server_collection._legacy_presence is legacy
+    points, _ = await server_collection.async_client.scroll(
+        server_collection.collection_name, scroll_filter=native, limit=100
+    )
+    assert [point.id for point in points] == [1, 2]
+
+
+async def test_server_rejects_untyped_presence_on_1_19_and_later():
+    definition = VectorStoreCollectionDefinition([
+        VectorStoreField("key", name="id", type_="int"),
+        VectorStoreField("data", name="extra"),
+    ])
+    async with QdrantCollection(
+        dict,
+        definition=definition,
+        collection_name=f"af_qdrant_test_{uuid4().hex}",
+        async_client=AsyncQdrantClient(url=os.environ["QDRANT_TEST_URL"], check_compatibility=False),
+        managed_client=True,
+    ) as collection:
+        version = (await collection.async_client.info()).version
+        if tuple(int(part) for part in version.split("-")[0].split(".")[:3]) < (1, 19, 0):
+            pytest.skip("values_count still detects missing keys before Qdrant 1.19.0.")
+        with pytest.raises(NotImplementedError, match="untyped field 'extra'"):
+            await collection._prepare_native_filter(Filter("extra", "exists"))
 
 
 async def test_filtered_get_search_and_tool_params(server_collection, record):
