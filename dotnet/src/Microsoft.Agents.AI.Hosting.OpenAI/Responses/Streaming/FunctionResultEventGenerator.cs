@@ -15,7 +15,10 @@ internal sealed class FunctionResultEventGenerator(
         SequenceNumber seq,
         int outputIndex) : StreamingEventGenerator
 {
-    public override bool IsSupported(AIContent content) => content is FunctionResultContent;
+    private bool _hasEmitted;
+
+    public override bool IsSupported(AIContent content) =>
+        !this._hasEmitted && content is FunctionResultContent;
 
     public override IEnumerable<StreamingResponseEvent> ProcessContent(AIContent content)
     {
@@ -24,6 +27,7 @@ internal sealed class FunctionResultEventGenerator(
             throw new InvalidOperationException("FunctionResultEventGenerator only supports FunctionResultContent.");
         }
 
+        this._hasEmitted = true;
         var item = functionResultContent.ToFunctionToolCallOutputItemResource(idGenerator.GenerateFunctionOutputId());
         yield return new StreamingOutputItemAdded
         {

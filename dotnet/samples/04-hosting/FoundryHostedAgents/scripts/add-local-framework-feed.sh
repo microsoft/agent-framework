@@ -154,6 +154,21 @@ sed -i.bak 's|PackageReference Include="Microsoft\.Agents\.AI\.Foundry\.Hosting"
 rm -f "$project_file.bak"
 sed -E -i.bak "s|(PackageReference Include=\"Microsoft\\.Agents\\.AI[^\"]*\" Version=\")[^\"]*(\" />)|\\1$version\\2|g" "$project_file"
 rm -f "$project_file.bak"
+# Samples that guard unreleased API changes behind USE_LOCAL_AGENT_FRAMEWORK_SOURCE (for example
+# AddFoundryToolboxService vs AddFoundryToolboxes) need that symbol defined in the uploaded copy
+# without setting UseLocalAgentFramework=true (which would re-enable repository ProjectReferences).
+if ! grep -Fq '<DefineConstants>$(DefineConstants);USE_LOCAL_AGENT_FRAMEWORK_SOURCE</DefineConstants>' "$project_file"; then
+    awk '
+        /<AgentFrameworkVersion>[^<]*<\/AgentFrameworkVersion>/ {
+            print
+            match($0, /^[[:space:]]*/)
+            indent = substr($0, RSTART, RLENGTH)
+            print indent "<DefineConstants>$(DefineConstants);USE_LOCAL_AGENT_FRAMEWORK_SOURCE</DefineConstants>"
+            next
+        }
+        { print }
+    ' "$project_file" > "$project_file.tmp" && mv "$project_file.tmp" "$project_file"
+fi
 
 echo
 echo "Done. Continue with the standard flow:"

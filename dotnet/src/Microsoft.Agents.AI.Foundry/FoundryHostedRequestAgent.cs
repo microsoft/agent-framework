@@ -20,6 +20,12 @@ namespace Microsoft.Agents.AI.Foundry;
 /// Responses body, stamps the session's <c>x-ms-user-identity</c>, and writes the
 /// platform-returned session id back onto the <see cref="AgentSession"/>.
 /// </summary>
+/// <remarks>
+/// Streaming applies the run's snapshotted <see cref="HostedSessionIdCaptureScope"/> and
+/// <see cref="UserIdentityScope"/> before cloning run options, before each iterator advancement,
+/// and before inner disposal. An async iterator resumes in the consumer's execution context, so
+/// both scopes must be assigned again after each yield and during disposal.
+/// </remarks>
 internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
 {
     public FoundryHostedRequestAgent(AIAgent innerAgent)
@@ -34,15 +40,19 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         AgentRunOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var prepared = Prepare(session, options);
+        var scope = ResolveRunScope(session, options);
+        // Apply both scopes before option cloning so extensible ChatOptions.Clone() runs under
+        // this run's scope rather than inheriting an outer run's identity or capture box.
+        ApplyScopes(scope);
         try
         {
-            return await this.InnerAgent.RunAsync(messages, session, prepared.Options, cancellationToken).ConfigureAwait(false);
+            var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
+            return await this.InnerAgent.RunAsync(messages, session, effectiveOptions, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            // Persist any platform-captured hosted session id even when later agent processing fails.
-            ApplySessionSticky(session, prepared.SessionIdBox);
+            // Persist any platform-captured hosted session id even when option cloning or later agent processing fails.
+            ApplySessionSticky(session, scope.SessionIdBox);
         }
     }
 
@@ -53,22 +63,53 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         AgentRunOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var prepared = Prepare(session, options);
+        var scope = ResolveRunScope(session, options);
+        // Apply both scopes before option cloning and enumerator creation so extensible
+        // ChatOptions.Clone() executes under this run's scope rather than an outer run's scope.
+        ApplyScopes(scope);
+        IAsyncEnumerator<AgentResponseUpdate>? enumerator = null;
         try
         {
-            await foreach (var update in this.InnerAgent.RunStreamingAsync(messages, session, prepared.Options, cancellationToken).ConfigureAwait(false))
+            var effectiveOptions = PrepareOptions(options, scope.SessionIdBox);
+            enumerator = this.InnerAgent
+                .RunStreamingAsync(messages, session, effectiveOptions, cancellationToken)
+                .GetAsyncEnumerator(cancellationToken);
+
+            while (true)
             {
-                yield return update;
+                // Async iterators resume in the consumer's ExecutionContext after each yield return,
+                // so re-apply both run scopes before every inner iterator advancement.
+                ApplyScopes(scope);
+                if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                {
+                    yield break;
+                }
+
+                yield return enumerator.Current;
             }
         }
         finally
         {
-            // finally also runs when the consumer disposes the enumerator early.
-            ApplySessionSticky(session, prepared.SessionIdBox);
+            try
+            {
+                if (enumerator is not null)
+                {
+                    // Re-apply both run scopes before inner disposal so cleanup (including early
+                    // consumer break) uses this run's scope rather than the consumer's.
+                    ApplyScopes(scope);
+                    await enumerator.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // Persist any platform-captured hosted session id even when option cloning, later
+                // agent processing, or inner disposal fails, and when the consumer disposes early.
+                ApplySessionSticky(session, scope.SessionIdBox);
+            }
         }
     }
 
-    private static PreparedRun Prepare(AgentSession? session, AgentRunOptions? options)
+    private static RunScope ResolveRunScope(AgentSession? session, AgentRunOptions? options)
     {
         ChatOptions? chatOptions = options is ChatClientAgentRunOptions cro ? cro.ChatOptions : null;
 
@@ -88,18 +129,29 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
 
         string? resolvedHostedId = !string.IsNullOrWhiteSpace(optionsHostedId) ? optionsHostedId : sessionHostedId;
         var sessionIdBox = new StrongBox<string?>(resolvedHostedId);
-        HostedSessionIdCaptureScope.Current = sessionIdBox;
 
+        // Snapshot user identity once per run so concurrent session mutations cannot alter an
+        // in-flight streaming or multi-round turn.
+        string? userIdentity = session?.FoundryHostedAgentUserIdentity;
+
+        return new RunScope(sessionIdBox, userIdentity);
+    }
+
+    private static ChatClientAgentRunOptions PrepareOptions(AgentRunOptions? options, StrongBox<string?> sessionIdBox)
+    {
         // Always ensure ChatOptions + factory so (a) an existing id is sent on every service call
         // and (b) a platform-created id captured mid-run is sent on later function-loop calls.
-        var effectiveOptions = EnsureChatOptions(options, out chatOptions);
+        var effectiveOptions = EnsureChatOptions(options, out ChatOptions chatOptions);
         AttachHostedSessionIdFactory(chatOptions, sessionIdBox);
+        return effectiveOptions;
+    }
 
-        // Always assign (including null) so a nested Foundry run without a session identity does
-        // not inherit a parent AsyncLocal value and stamp the wrong header.
-        UserIdentityScope.Current = session?.FoundryHostedAgentUserIdentity;
-
-        return new PreparedRun(effectiveOptions, sessionIdBox);
+    private static void ApplyScopes(RunScope scope)
+    {
+        // Always assign both scopes (including null UserIdentity) so a nested Foundry run does
+        // not inherit a parent AsyncLocal value or mutate a parent run's session capture box.
+        HostedSessionIdCaptureScope.Current = scope.SessionIdBox;
+        UserIdentityScope.Current = scope.UserIdentity;
     }
 
     private static ChatClientAgentRunOptions EnsureChatOptions(AgentRunOptions? options, out ChatOptions chatOptions)
@@ -161,15 +213,15 @@ internal sealed class FoundryHostedRequestAgent : DelegatingAIAgent
         session.FoundryHostedAgentSessionId = sessionIdBox.Value!;
     }
 
-    private sealed class PreparedRun
+    private sealed class RunScope
     {
-        public PreparedRun(ChatClientAgentRunOptions options, StrongBox<string?> sessionIdBox)
+        public RunScope(StrongBox<string?> sessionIdBox, string? userIdentity)
         {
-            this.Options = options;
             this.SessionIdBox = sessionIdBox;
+            this.UserIdentity = userIdentity;
         }
 
-        public ChatClientAgentRunOptions Options { get; }
         public StrongBox<string?> SessionIdBox { get; }
+        public string? UserIdentity { get; }
     }
 }

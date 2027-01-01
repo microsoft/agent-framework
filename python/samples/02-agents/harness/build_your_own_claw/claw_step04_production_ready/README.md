@@ -107,7 +107,7 @@ conversation or MAF session ID. File memory is **sandbox-specific**, unlike the
 intentional user-wide sharing in the
 [Foundry Memory sample](../../../../04-hosting/foundry-hosted-agents/responses/foundry_memory/).
 
-`ResponsesHostServer(agent=create_agent, history_source="agent_server")` builds
+`ResponsesHostServer(agent=create_agent, history_source="host_managed")` builds
 new clients, Toolbox/skills providers, CodeAct and harness providers for each
 request. The sample injects its own context-managed client into
 `build_claw_agent`, leaving ownership of supplied/shared clients elsewhere
@@ -138,17 +138,17 @@ credential-gated behaviors or deployments is proven by an offline smoke check.
 ### Deploy to Foundry
 
 ```bash
-cd python/samples/02-agents/harness/build_your_own_claw/claw_step04_production_ready
-azd ai agent init -m agent.manifest.yaml --entry-point hosted.py
+mkdir claw-hosted-agent && cd claw-hosted-agent
+azd ai agent init -t https://github.com/microsoft/agent-framework/blob/main/python/samples/02-agents/harness/build_your_own_claw/claw_step04_production_ready/azure.yaml --src . --model-deployment "<existing-model-deployment>"
 azd deploy
 ```
 
-Foundry deploys this agent with **code (ZIP) deployment** — the default for Python hosted agents.
-It uploads this folder, installs `requirements.txt`, and runs a Python entry point. Which file runs
-is set by `codeConfiguration.entryPoint` in the generated `azure.yaml` and defaults to `main.py`, so
-you must point it at `hosted.py`. We therefore pass `--entry-point hosted.py` to
-`azd ai agent init`. The deploy packages this folder only, so `skills/` and
+Select the existing Foundry project containing that model. Foundry deploys this agent with **code (ZIP)
+deployment**: [`azure.yaml`](azure.yaml) sets `codeConfiguration.entryPoint` and `startupCommand` to
+`hosted.py`. It uploads this folder and installs `requirements.txt`. The deploy packages this folder only, so `skills/` and
 `subprocess_script_runner.py` are copied in here, making the folder a self-contained package.
+The Toolbox and Purview integrations are optional. Set `TOOLBOX_MCP_SERVER_URL` and
+`PURVIEW_CLIENT_APP_ID` with `azd env set` only when using them.
 
 ## Run evals
 

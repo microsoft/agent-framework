@@ -59,8 +59,10 @@ Defenses (in priority order):
   `run()` do not request approval, regardless of the configured approval mode.
 - **Process-tree termination on timeout** via `psutil`, so child
   processes (`make`, watchers, network tools) cannot survive the timeout. On
-  Windows, a timed-out persistent session is closed even if the interrupted
-  command emits its completion marker. The next command starts a fresh shell;
+  Windows, persistent PowerShell timeouts and output-limit overflows terminate
+  the process tree directly instead of sending `CTRL+BREAK`, which enters the
+  PowerShell debugger. Output captured before termination is retained. The
+  persistent session is closed, and the next command starts a fresh shell;
   shell-local variables and working-directory changes from that session are lost.
 - **Bounded output capture** with independent `max_stdout_bytes` and
   `max_stderr_bytes` settings, each defaulting to 64 KiB and requiring a positive
@@ -71,6 +73,8 @@ Defenses (in priority order):
   memory limit. Container memory limits do not cover the agent's host-side
   output buffers; enforce host resource limits separately.
 - **Audit hook** (`on_command=…`) for SIEM / append-only logs.
+- **Structured logging** through the standard `agent_framework.tools.shell`
+  logger. See [Structured logging](#structured-logging).
 - **Optional command-pattern filter** via `ShellPolicy(denylist=[...],
   allowlist=[...])`. **Empty by default.** This is a UX pre-filter, not a
   security boundary — operators are expected to supply patterns that
@@ -130,6 +134,41 @@ Persistent sessions keep the existing normal-output interruption threshold of
 four times `max_stdout_bytes`. Changing `max_stderr_bytes` does not change that
 threshold or introduce an error-output interruption rule. Stateless commands
 are not stopped solely because either output allowance is exceeded.
+
+### Structured logging
+
+`LocalShellTool.run()` emits records at `INFO` level through the standard
+`agent_framework.tools.shell` logger. The fields are set with `extra`, so they
+are attributes on each `logging.LogRecord`:
+
+- `shell.policy` — every command: `policy_decision` (`"allow"` or `"deny"`)
+  and `denial_reason` (`"policy_denied"` or `None`).
+- `shell.execution` — every allowed command: `outcome` (`"success"`,
+  `"failure"`, `"timeout"`, `"exception"`, or `"cancelled"`), `exit_code`,
+  `timed_out`, `duration_ms`, `error_type`, and `workdir`.
+
+`workdir` is the directory where the command started. For persistent shells,
+the tool checks the shell's current directory or verifies the per-call reset
+target before running the command, and only when the logger is enabled for
+`INFO`. If the directory cannot be verified, `workdir` is `None`.
+
+These records do not include command text, output, or detailed policy reasons.
+Exceptions and cancellation are logged and then re-raised unchanged.
+
+```python
+import logging
+
+
+class ShellRecordHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage() == "shell.execution":
+            print(record.outcome, record.exit_code, record.workdir)
+
+
+shell_logger = logging.getLogger("agent_framework.tools.shell")
+shell_logger.setLevel(logging.INFO)
+shell_logger.addHandler(ShellRecordHandler())
+```
 
 ### Cross-OS
 

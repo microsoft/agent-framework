@@ -3,9 +3,9 @@
 [`workflow.yaml`](workflow.yaml) defines a multi-turn customer-support flow
 using `InvokeAzureAgent`, `ConditionGroup`, `SendActivity`, and Power Fx
 expressions. [`main.py`](main.py) hosts the built declarative `Workflow`
-directly through `ResponsesHostServer(workflow=..., parse_response=...)`.
+directly through `ResponsesWorkflowHostServer(workflow=..., parse_input=...)`.
 
-The parser uses the explicit `response_input_messages()` migration helper for
+The parser uses `request.get_input_messages(allowed_roles={"user"})` for
 the declarative workflow's `list[Message]` start contract. The host restores the
 exact scoped MAF checkpoint first; it does not silently unwrap a
 `WorkflowAgent`, rebuild outer Responses history as workflow state, or reuse a

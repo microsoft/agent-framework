@@ -5,6 +5,7 @@ import contextlib
 import inspect
 import json
 import logging
+import ntpath
 import os
 import sys
 import warnings
@@ -64,6 +65,7 @@ from agent_framework._mcp import (
     _MCPToolRuntimeContext,
     _normalize_additional_tool_argument_names,
     _normalize_mcp_name,
+    _SessionMCPConnection,
     _should_propagate_cancelled_error,
     logger,
 )
@@ -870,7 +872,7 @@ async def test_failed_connect_restores_refreshed_tool_metadata() -> None:
     assert tool.functions[0] is function
     assert function.description == "Old"
     assert function.parameters()["properties"] == {"query": {"type": "string"}, "local": {"type": "string"}}
-    assert tool._tool_definitions_by_name["search"] == ("Old", old_schema)
+    assert tool._tool_definitions_by_name["search"][:2] == ("Old", old_schema)
 
 
 async def test_failed_tool_refresh_preserves_previous_annotation_snapshot() -> None:
@@ -1058,6 +1060,9 @@ async def test_overlapping_names_accept_unambiguous_policy(
             ]
         )
     )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
     await tool.load_tools()
 
     assert [function.name for function in tool.functions] == expected_names
@@ -1066,6 +1071,9 @@ async def test_overlapping_names_accept_unambiguous_policy(
     tool.allowed_tools = ["docs_search"]
     with pytest.raises(ToolExecutionException, match="configuration name 'docs_search' is ambiguous"):
         _ = tool.functions
+    with pytest.raises(ToolExecutionException, match="configuration name 'docs_search' is ambiguous"):
+        await tool.call_tool("search")
+    mock_session.call_tool.assert_not_awaited()
 
 
 @pytest.mark.parametrize("load_order", ["prompts", "tools_then_prompts", "prompts_then_tools"])
@@ -1663,6 +1671,171 @@ def test_parse_tool_result_content_modes_for_complementary_and_duplicate_payload
 
     empty = types.CallToolResult(content=[], structured_content=None)
     assert content_only._parse_tool_result_from_mcp(empty)[0].text == "null"
+
+
+def test_structured_first_keeps_cited_content_and_attaches_url_citations():
+    """Default MCP parsing keeps search text when url_citation metadata is present (for example, Foundry Toolbox)."""
+    block_citation = {
+        "type": "url_citation",
+        "url": "https://example.test/block",
+        "title": "Block",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    aggregate_citation = {"type": "url_citation", "url": "https://example.test/aggregate"}
+    structured = {"annotations": [block_citation, aggregate_citation, {"type": "other"}]}
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="Mars is red.", _meta={"annotations": [block_citation]})],
+        structured_content=structured,
+        _meta={"source": "server"},
+    )
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert [item.text for item in result] == ["Mars is red.", json.dumps(structured)]
+    assert result[0].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/block",
+            "title": "Block",
+            "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
+        }
+    ]
+    assert result[1].annotations == [{"type": "citation", "url": "https://example.test/aggregate"}]
+    assert all(item.additional_properties["_meta"] == {"source": "server"} for item in result)
+
+
+def test_cited_text_converts_multiple_utf16_spans_and_deduplicates():
+    text = "A\U0001f30eB\U0001f680C"
+    citations = [
+        {"type": "url_citation", "url": "https://example.test/earth", "start_index": 1, "end_index": 3},
+        {"type": "url_citation", "url": "https://example.test/rocket", "start_index": 4, "end_index": 6},
+        {"type": "url_citation", "url": "https://example.test/invalid", "start_index": 2, "end_index": 6},
+    ]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text=text, _meta={"annotations": [*citations, *citations]})]
+    )
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert result[0].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/earth",
+            "annotated_regions": [{"type": "text_span", "start_index": 1, "end_index": 2}],
+        },
+        {
+            "type": "citation",
+            "url": "https://example.test/rocket",
+            "annotated_regions": [{"type": "text_span", "start_index": 3, "end_index": 4}],
+        },
+        {"type": "citation", "url": "https://example.test/invalid"},
+    ]
+
+
+def test_structured_first_does_not_attach_url_citations_to_error_results():
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="Search failed")],
+        structured_content={"annotations": [{"type": "url_citation", "url": "https://example.test"}]},
+        is_error=True,
+    )
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].annotations is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [types.TextContent(type="text", text="")],
+    ],
+)
+def test_structured_first_attaches_unspanned_citations_without_search_text(content):
+    citation = {"type": "url_citation", "url": "https://example.test/source", "title": "Source"}
+    structured = {"annotations": [citation]}
+    mcp_result = types.CallToolResult(content=content, structured_content=structured)
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == json.dumps(structured)
+    assert result[0].annotations == [{"type": "citation", "url": "https://example.test/source", "title": "Source"}]
+
+
+def test_structured_only_retains_unspanned_citations_from_result_metadata():
+    shared = {
+        "type": "url_citation",
+        "url": "https://example.test/shared",
+        "title": "Shared",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    aggregate = {"type": "url_citation", "url": "https://example.test/aggregate"}
+    block = {"type": "url_citation", "url": "https://example.test/block", "start_index": 0, "end_index": 4}
+    resource = {"type": "url_citation", "url": "https://example.test/resource"}
+    structured = {"annotations": [shared, aggregate, {"type": "url_citation", "url": "  "}]}
+    mcp_result = types.CallToolResult(
+        content=[
+            types.TextContent(type="text", text="Hidden prose", _meta={"annotations": [shared, block]}),
+            types.EmbeddedResource(
+                type="resource",
+                resource=types.TextResourceContents(
+                    uri="file://search.txt",
+                    text="Hidden resource",
+                    _meta={"annotations": [resource]},
+                ),
+            ),
+        ],
+        structured_content=structured,
+        _meta={"source": "server"},
+    )
+    tool = MCPStreamableHTTPTool(
+        name="helper",
+        url="https://example.test/mcp",
+        tool_result_content="structured_only",
+    )
+
+    result = tool._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == json.dumps(structured)
+    assert result[0].additional_properties["_meta"] == {"source": "server"}
+    assert result[0].annotations == [
+        {"type": "citation", "url": "https://example.test/shared", "title": "Shared"},
+        {"type": "citation", "url": "https://example.test/aggregate"},
+        {"type": "citation", "url": "https://example.test/block"},
+        {"type": "citation", "url": "https://example.test/resource"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("structured", "is_error"),
+    [
+        (None, False),
+        ({"annotations": [{"type": "url_citation", "url": "https://example.test/source"}]}, True),
+    ],
+)
+def test_structured_only_does_not_publish_citations_without_a_successful_structured_result(structured, is_error):
+    citation = {"type": "url_citation", "url": "https://example.test/source"}
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="Hidden prose", _meta={"annotations": [citation]})],
+        structured_content=structured,
+        is_error=is_error,
+    )
+    tool = MCPStreamableHTTPTool(
+        name="helper",
+        url="https://example.test/mcp",
+        tool_result_content="structured_only",
+    )
+
+    result = tool._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == (json.dumps(structured) if structured is not None else "null")
+    assert result[0].annotations is None
 
 
 async def test_generated_mcp_tool_preserves_complete_host_payload_once() -> None:
@@ -5333,6 +5506,250 @@ async def test_mcp_tool_allowed_tools(allowed_tools, expected_count, expected_na
         assert sorted(actual_names) == sorted(expected_names)
 
 
+@pytest.mark.parametrize(
+    "allowed_tools,tool_name,tool_name_prefix,should_call",
+    [
+        (["tool_one"], "tool_two", None, False),
+        ([], "tool_one", None, False),
+        (["tool_one"], "tool_one", None, True),
+        (None, "tool_two", None, True),
+        (["test_server_tool_one"], "tool_one", "test_server", True),
+    ],
+)
+async def test_mcp_tool_call_tool_enforces_allowed_tools(
+    allowed_tools: list[str] | None, tool_name: str, tool_name_prefix: str | None, should_call: bool
+) -> None:
+    """Direct tool calls must enforce the same allowlist as the exposed functions."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="test_server",
+        allowed_tools=allowed_tools,
+        tool_name_prefix=tool_name_prefix,
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[
+                types.Tool(name="tool_one", input_schema={"type": "object", "properties": {}}),
+                types.Tool(name="tool_two", input_schema={"type": "object", "properties": {}}),
+            ]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+    await tool.load_tools()
+
+    if should_call:
+        try:
+            await tool.call_tool(tool_name)
+        except ToolExecutionException as error:
+            pytest.fail(f"Expected allowed MCP tool {tool_name!r} to dispatch; got {error!r}.")
+        mock_session.call_tool.assert_awaited_once()
+    else:
+        with pytest.raises(ToolExecutionException, match="not in allowed_tools"):
+            await tool.call_tool(tool_name)
+        mock_session.call_tool.assert_not_awaited()
+
+
+async def test_mcp_tool_call_tool_matches_only_tool_functions_for_prefixed_names() -> None:
+    """A same-named prompt must not shadow a tool's prefixed allowlist match."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="test_server",
+        allowed_tools=["test_server_tool_one"],
+        tool_name_prefix="old_prefix",
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_prompts = AsyncMock(
+        return_value=types.ListPromptsResult(prompts=[types.Prompt(name="tool_one")])
+    )
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="tool_one", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+
+    await tool.load_prompts()
+    tool.tool_name_prefix = "test_server"
+    await tool.load_tools()
+    assert [function.name for function in tool._functions] == ["old_prefix_tool_one", "test_server_tool_one"]
+
+    try:
+        await tool.call_tool("tool_one")
+    except ToolExecutionException as error:
+        pytest.fail(f"Expected the prefixed tool allowlist to dispatch; got {error!r}.")
+
+    mock_session.call_tool.assert_awaited_once()
+
+
+async def test_mcp_tool_call_tool_rejects_raw_name_after_ambiguous_refresh() -> None:
+    """A failed refresh must not let a new raw name use a retained alias's permission."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        allowed_tools=["docs_search"],
+        tool_name_prefix="docs",
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+    await tool.load_tools()
+
+    mock_session.list_tools.return_value = types.ListToolsResult(
+        tools=[
+            types.Tool(name="search", input_schema={"type": "object", "properties": {}}),
+            types.Tool(name="docs_search", input_schema={"type": "object", "properties": {}}),
+        ]
+    )
+    with pytest.raises(ToolExecutionException, match="ambiguous"):
+        await tool.load_tools()
+
+    with pytest.raises(ToolExecutionException, match="not in allowed_tools"):
+        await tool.call_tool("docs_search")
+    mock_session.call_tool.assert_not_awaited()
+
+
+async def test_mcp_tool_call_tool_rechecks_allowlist_after_connection_recovery() -> None:
+    """A restriction tightened during recovery is enforced on the retry attempt."""
+    from anyio import ClosedResourceError
+
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="test_server",
+        allowed_tools=["tool_one"],
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="tool_one", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        side_effect=[
+            ClosedResourceError(),
+            types.CallToolResult(content=[types.TextContent(type="text", text="unexpected retry")]),
+        ]
+    )
+    await tool.load_tools()
+
+    async def tighten_allowlist(**_: Any) -> None:
+        tool.allowed_tools = []
+
+    with (
+        patch.object(tool, "_recover_connection_after_loss", AsyncMock(side_effect=tighten_allowlist)),
+        pytest.raises(ToolExecutionException, match="not in allowed_tools"),
+    ):
+        await tool.call_tool("tool_one")
+    mock_session.call_tool.assert_awaited_once()
+
+
+async def test_mcp_http_tool_checks_allowlist_after_identity_admission() -> None:
+    """A tool exposed only by the admitted HTTP identity can be allowed and dispatched."""
+    admitted_clients: list[Any] = []
+
+    class IdentitySwitchTool(MCPStreamableHTTPTool):
+        async def connect(self, *, reset: bool = False) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
+            sdk_client = AsyncMock()
+            sdk_client.session = Mock(spec=ClientSession)
+            discovered_name = "summary" if reset else "read"
+            sdk_client.list_tools = AsyncMock(
+                return_value=types.ListToolsResult(
+                    tools=[
+                        types.Tool(name=discovered_name, input_schema={"type": "object", "properties": {}})
+                    ]
+                )
+            )
+            if reset:
+                sdk_client.call_tool = AsyncMock(
+                    return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+                )
+                admitted_clients.append(sdk_client)
+            self._connection = _ClientMCPConnection(sdk_client, is_framework_owned=True)
+            self.is_connected = True
+
+        async def _reconnect_for_identity_change(self) -> None:
+            await self.connect(reset=True)
+            await self.load_tools()
+
+        def get_mcp_client(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
+            return None
+
+    tool = IdentitySwitchTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        url="https://example.com/mcp",
+        allowed_tools=["docs_summary"],
+        tool_name_prefix="docs",
+        header_provider=lambda kwargs: {"Authorization": f"Bearer {kwargs['auth_token']}"},
+    )
+    await tool.connect()
+    tool._bind_session_headers({"Authorization": "Bearer token-a"})
+    await tool.load_tools()
+
+    await tool.call_tool("summary", auth_token="token-b")
+    assert len(admitted_clients) == 1
+    admitted_clients[0].call_tool.assert_awaited_once()
+
+
+async def test_mcp_prompt_identity_does_not_authorize_direct_tool_call() -> None:
+    """An allowed prompt name alone cannot authorize a tool call."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        allowed_tools=["summary"],
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_prompts = AsyncMock(
+        return_value=types.ListPromptsResult(prompts=[types.Prompt(name="summary")])
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="unexpected")])
+    )
+    await tool.load_prompts()
+
+    with pytest.raises(ToolExecutionException, match="not in allowed_tools"):
+        await tool.call_tool("summary")
+    mock_session.call_tool.assert_not_awaited()
+
+
+async def test_mcp_tool_call_tool_allows_prompt_first_suppressed_tool_wrapper() -> None:
+    """A discovered tool remains matchable when a same-named prompt owns its wrapper."""
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs",
+        allowed_tools=["docs_summary"],
+        tool_name_prefix="docs",
+    )
+    mock_session = AsyncMock(spec=ClientSession)
+    tool._connection = _SessionMCPConnection(mock_session)  # type: ignore[assignment]  # pyrefly: ignore[bad-assignment]  # ty: ignore[invalid-assignment]
+    mock_session.list_prompts = AsyncMock(
+        return_value=types.ListPromptsResult(prompts=[types.Prompt(name="summary")])
+    )
+    mock_session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="summary", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    mock_session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+    await tool.load_prompts()
+    await tool.load_tools()
+
+    assert len(tool._functions) == 1
+    assert not (tool._functions[0].additional_properties or {}).get("_mcp_is_tool")
+    await tool.call_tool("summary")
+    mock_session.call_tool.assert_awaited_once()
+
+
 def test_mcp_transport_subclasses_accept_progressive_disclosure_options() -> None:
     _reset_progressive_mcp_warning_state()
     with pytest.warns(ExperimentalWarning, match="PROGRESSIVE_TOOLS"):
@@ -6190,7 +6607,7 @@ async def test_mcp_tool_refreshes_catalogs_from_modern_subscription() -> None:
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(return_value=listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = load_tools  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
     tool.load_prompts = load_prompts  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
@@ -6246,7 +6663,7 @@ async def test_mcp_tool_reuses_and_closes_modern_catalog_subscription() -> None:
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = AsyncMock()  # type: ignore[method-assign]
     tool.load_prompts = AsyncMock()  # type: ignore[method-assign]
 
@@ -6306,7 +6723,7 @@ async def test_mcp_tool_reopens_catalog_subscription_after_stream_termination(
     capabilities = types.ServerCapabilities(tools=types.ToolsCapability(list_changed=True))
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused", load_prompts=False)
+    tool = MCPStdioTool(name="test_tool", command="./unused", load_prompts=False)
     tool.load_tools = AsyncMock()  # type: ignore[method-assign]
 
     with patch("mcp.Client", return_value=sdk_client):
@@ -6347,7 +6764,7 @@ async def test_mcp_tool_close_cancels_subscription_recovery_backoff(
     capabilities = types.ServerCapabilities(tools=types.ToolsCapability(list_changed=True))
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused", load_prompts=False)
+    tool = MCPStdioTool(name="test_tool", command="./unused", load_prompts=False)
     tool.load_tools = load_tools  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
     with patch("mcp.Client", return_value=sdk_client):
@@ -6392,7 +6809,7 @@ async def test_mcp_tool_replaces_modern_catalog_subscription_on_reset() -> None:
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(side_effect=lambda **_: listen_context())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = AsyncMock()  # type: ignore[method-assign]
     tool.load_prompts = AsyncMock()  # type: ignore[method-assign]
 
@@ -6449,7 +6866,7 @@ async def test_mcp_tool_uses_legacy_catalog_notifications_when_subscription_is_u
     )
     sdk_client = _mock_sdk_client(capabilities=capabilities)
     sdk_client.listen = Mock(return_value=unsupported_listen())
-    tool = MCPStdioTool(name="test_tool", command="unused")
+    tool = MCPStdioTool(name="test_tool", command="./unused")
     tool.load_tools = load_tools  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
     tool.load_prompts = load_prompts  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
@@ -6503,7 +6920,7 @@ async def test_mcp_tool_cleans_up_when_catalog_subscription_setup_fails() -> Non
     capabilities = types.ServerCapabilities(tools=types.ToolsCapability(list_changed=True))
     sdk_client = _mock_sdk_client(capabilities=capabilities, protocol_version="2026-07-28")
     sdk_client.listen = Mock(return_value=rejected_listen())
-    tool = MCPStdioTool(name="test_tool", command="unused", load_prompts=False)
+    tool = MCPStdioTool(name="test_tool", command="./unused", load_prompts=False)
 
     with (
         patch("mcp.Client", return_value=sdk_client),
@@ -7458,7 +7875,7 @@ async def test_mcp_tool_sampling_callback_always_passes_max_tokens():
 
 async def test_connect_sampling_capabilities_with_client():
     """Test connect() uses the SDK's auto mode and advertises sampling when a chat client is configured."""
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False, load_prompts=False)
     tool.client = Mock()
 
     with patch("mcp.Client") as mock_client_class:
@@ -7477,7 +7894,7 @@ async def test_connect_sampling_capabilities_with_client():
 
 async def test_connect_no_sampling_capabilities_without_client():
     """Test connect() uses the SDK's auto mode and omits sampling capabilities without a chat client."""
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False, load_prompts=False)
 
     with patch("mcp.Client") as mock_client_class:
         sdk_client = _mock_sdk_client(protocol_version="2026-07-28")
@@ -7495,7 +7912,7 @@ async def test_connect_no_sampling_capabilities_without_client():
 async def test_connect_preserves_request_timeout_over_24_hours() -> None:
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command="./test-command",
         load_tools=False,
         load_prompts=False,
         request_timeout=90_000,
@@ -7513,7 +7930,7 @@ async def test_connect_uses_default_read_timeout_when_request_timeout_is_omitted
 
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command="./test-command",
         load_tools=False,
         load_prompts=False,
     )
@@ -7528,7 +7945,7 @@ async def test_connect_uses_default_read_timeout_when_request_timeout_is_omitted
 async def test_connect_allows_disabling_request_timeout() -> None:
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command="./test-command",
         load_tools=False,
         load_prompts=False,
         request_timeout=None,
@@ -7562,7 +7979,7 @@ async def test_connect_revalidates_request_timeout_cleared_after_construction() 
 
 async def test_connect_retains_and_close_clears_sdk_client() -> None:
     """Test a framework-owned Client and its session share one lifecycle."""
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False, load_prompts=False)
     sdk_client = _mock_sdk_client(protocol_version="2026-07-28")
 
     with patch("mcp.Client", return_value=sdk_client):
@@ -7608,7 +8025,7 @@ async def test_call_tool_uses_sdk_client_for_framework_owned_connection() -> Non
             is_error=False,
         )
     )
-    tool = MCPStdioTool(name="test", command="test-command", load_prompts=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_prompts=False)
 
     with patch("mcp.Client", return_value=sdk_client):
         async with tool:
@@ -7640,7 +8057,7 @@ async def test_get_prompt_uses_sdk_client_for_framework_owned_connection() -> No
             ]
         )
     )
-    tool = MCPStdioTool(name="test", command="test-command", load_tools=False)
+    tool = MCPStdioTool(name="test", command="./test-command", load_tools=False)
 
     with patch("mcp.Client", return_value=sdk_client):
         async with tool:
@@ -7685,7 +8102,7 @@ async def test_catalog_loading_uses_sdk_client_cache() -> None:
             types.ListPromptsResult(prompts=[types.Prompt(name="second_prompt", arguments=[])]),
         ]
     )
-    tool = MCPStdioTool(name="test", command="test-command")
+    tool = MCPStdioTool(name="test", command="./test-command")
 
     with patch("mcp.Client", return_value=sdk_client):
         async with tool:
@@ -7986,7 +8403,7 @@ async def test_authorization_identity_change_replaces_catalog_cache() -> None:
 
 async def test_connect_session_creation_failure():
     """Test connect() preserves the cause when SDK client construction fails."""
-    tool = MCPStdioTool(name="test", command="test-command")
+    tool = MCPStdioTool(name="test", command="./test-command")
 
     with patch("mcp.Client", side_effect=RuntimeError("Client creation failed")):
         with pytest.raises(ToolException) as exc_info:
@@ -8061,7 +8478,7 @@ async def test_connect_cleanup_on_transport_failure_http_uses_generic_message():
 
 async def test_connect_cleanup_on_initialization_failure():
     """Test that framework cleanup runs when SDK negotiation fails during entry."""
-    tool = MCPStdioTool(name="test", command="test-command")
+    tool = MCPStdioTool(name="test", command="./test-command")
 
     # Mock _exit_stack.aclose to verify it's called
     tool._exit_stack.aclose = AsyncMock()  # type: ignore[method-assign]
@@ -8142,14 +8559,14 @@ async def test_connect_cancelled_error_during_initialize_raises_tool_exception()
 
 async def test_connect_cancelled_error_during_initialize_stdio_raises_tool_exception():
     """SDK negotiation failures retain the full stdio command in the diagnostic."""
-    tool = MCPStdioTool(name="test", command="my-server", args=["--port", "8080"])
+    tool = MCPStdioTool(name="test", command="./my-server", args=["--port", "8080"])
 
     sdk_client = _mock_sdk_client()
     sdk_client.__aenter__.side_effect = asyncio.CancelledError("Cancelled via cancel scope")
 
     with (
         patch("mcp.Client", return_value=sdk_client),
-        pytest.raises(ToolException, match="Failed to create MCP session for server 'my-server --port 8080'"),
+        pytest.raises(ToolException, match=r"Failed to create MCP session for server '\./my-server --port 8080'"),
     ):
         await tool.connect()
     await tool.close()
@@ -8379,30 +8796,114 @@ async def test_connect_cancelled_error_during_session_creation_log_respects_sens
     await tool.close()
 
 
-def test_mcp_stdio_tool_get_mcp_client_with_env_and_kwargs():
+@pytest.mark.parametrize(
+    ("platform", "command"),
+    [
+        ("linux", "test-command"),
+        ("win32", r"C:\Program Files\Tools\test-command.exe"),
+        ("win32", r"\\server\share\test-command.exe"),
+        ("win32", r".\tools\test-command.exe"),
+    ],
+)
+def test_mcp_stdio_tool_get_mcp_client_with_env_and_kwargs(platform: str, command: str) -> None:
     """Test MCPStdioTool.get_mcp_client() with environment variables and client kwargs."""
     env_vars = {"PATH": "/usr/bin", "DEBUG": "1"}
     tool = MCPStdioTool(
         name="test",
-        command="test-command",
+        command=command,
         encoding="utf-16",
         env=env_vars,
         custom_param="value1",
         another_param=42,
     )
 
-    with patch("mcp.client.stdio.stdio_client"), patch("mcp.client.stdio.StdioServerParameters") as mock_params:
+    with (
+        patch("agent_framework._mcp.sys", SimpleNamespace(platform=platform)),
+        patch("mcp.client.stdio.stdio_client"),
+        patch("mcp.client.stdio.StdioServerParameters") as mock_params,
+    ):
         tool.get_mcp_client()
 
         # Verify all parameters including custom kwargs were passed
         mock_params.assert_called_once_with(
-            command="test-command",
+            command=command,
             args=[],
             encoding="utf-16",
             env=env_vars,
             custom_param="value1",
             another_param=42,
         )
+
+
+@pytest.mark.parametrize(
+    ("command", "pathext", "expected"),
+    [
+        ("example", ".CMD;.EXE", r"C:\Program Files\First\example.CMD"),
+        ("example", ".EXE", r"C:\Program Files\First\example.EXE"),
+        ("example.cmd", ".CMD;.EXE", r"C:\Program Files\First\example.cmd"),
+        ("shim", ".CMD;.EXE", r"\\server\share\Second\shim.CMD"),
+        ("shim", ".EXE", r"\\server\share\Second\shim.cmd.EXE"),
+    ],
+)
+async def test_mcp_stdio_windows_resolves_bare_command_from_host_path(
+    monkeypatch: pytest.MonkeyPatch, command: str, pathext: str, expected: str
+) -> None:
+    """Resolve Windows names and shims in host PATH order without changing the child configuration."""
+    first = r"C:\Program Files\First"
+    second = r"\\server\share\Second"
+    monkeypatch.setenv("PATH", rf';.;tools;\tools;C:tools;"{first}";{second}')
+    monkeypatch.setenv("PATHEXT", pathext)
+    env = {"Path": r"C:\Child"}
+    cwd = r"C:\Server"
+    tool = MCPStdioTool(name="test", command=command, args=["--stdio"], env=env, cwd=cwd)
+    files = {ntpath.normcase(ntpath.join(first, name)) for name in ("example", "example.cmd", "example.exe")}
+    files.update(ntpath.normcase(ntpath.join(second, name)) for name in ("example.exe", "shim.cmd", "shim.cmd.exe"))
+
+    with (
+        patch("agent_framework._mcp.sys", SimpleNamespace(platform="win32", version_info=sys.version_info)),
+        patch(
+            "agent_framework._mcp.os.path.isfile", side_effect=lambda path: ntpath.normcase(path) in files
+        ) as is_file,
+        patch("mcp.client.stdio.stdio_client") as sdk_stdio,
+        patch("agent_framework._mcp.asyncio.to_thread", wraps=asyncio.to_thread) as to_thread,
+    ):
+        transport = tool.get_mcp_client()
+        is_file.assert_not_called()
+        sdk_stdio.assert_not_called()
+        async with transport as streams:
+            assert streams is sdk_stdio.return_value.__aenter__.return_value
+        to_thread.assert_awaited_once()
+
+    params = sdk_stdio.call_args.kwargs["server"]
+    assert params.command == expected
+    assert params.args == ["--stdio"]
+    assert params.env == env
+    assert str(params.cwd) == cwd
+    assert tool.command == command
+    assert all(call.args[0].startswith((first + "\\", second + "\\")) for call in is_file.call_args_list)
+
+
+@pytest.mark.parametrize("host_path", ["", r";.;tools;\tools;C:tools", r"C:\Tools"])
+async def test_mcp_stdio_windows_does_not_fall_back_to_bare_command(
+    monkeypatch: pytest.MonkeyPatch, host_path: str
+) -> None:
+    """Fail through the connection API without creating an SDK transport when a bare name has no match."""
+    monkeypatch.setenv("PATH", host_path)
+    tool = MCPStdioTool(name="test", command="example", env={"PATH": r"C:\Child"})
+
+    with (
+        patch("agent_framework._mcp.sys", Mock(wraps=sys, platform="win32", version_info=sys.version_info)),
+        patch("agent_framework._mcp.os.path.isfile", return_value=False) as is_file,
+        patch("mcp.client.stdio.stdio_client") as sdk_stdio,
+        pytest.raises(ToolException, match="not found in fully qualified directories on the host PATH") as exc_info,
+    ):
+        await tool.connect()
+
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+    sdk_stdio.assert_not_called()
+    assert is_file.called == (host_path == r"C:\Tools")
+    assert all(call.args[0].startswith("C:\\Tools\\") for call in is_file.call_args_list)
+    await tool.close()
 
 
 async def test_mcp_streamable_http_tool_get_mcp_client_all_params():
@@ -9951,7 +10452,7 @@ async def test_connect_sets_logging_level_when_logger_level_is_set():
 
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         args=["arg1"],
         load_tools=False,
         load_prompts=False,
@@ -9978,7 +10479,7 @@ async def test_connect_does_not_set_logging_level_when_logger_level_is_notset():
 
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         args=["arg1"],
         load_tools=False,
         load_prompts=False,
@@ -10036,7 +10537,7 @@ async def test_connect_handles_session_set_logging_level_exception(
 async def test_connect_does_not_use_legacy_logging_method_for_modern_server() -> None:
     tool = MCPStdioTool(
         name="test_server",
-        command="test_command",
+        command="./test_command",
         load_tools=False,
         load_prompts=False,
     )

@@ -50,6 +50,22 @@ internal static class AgentResponseUpdateExtensions
         // Track active item IDs by executor ID to pair invoked/completed/failed events
         Dictionary<string, string> executorItemIds = [];
 
+        // Track server-executed (InformationalOnly) function calls and pair them with their
+        // FunctionResultContent items in document order.
+        var suppressionTracker = new InformationalFunctionCallTracker();
+
+        // FunctionInvokingChatClient yields a FunctionCallContent before invoking the tool locally
+        // and flips InformationalOnly to true in place once executed, before yielding its result.
+        // It can also yield a server-handled FunctionResultContent before its matching call.
+        // Buffer updates while any buffered call is still non-informational or any buffered result
+        // is still unmatched, then flush as soon as all buffered items resolve (resuming live
+        // streaming) or when the stream ends (confirming client-executable calls / orphan results).
+        List<AgentResponseUpdate>? bufferedUpdates = null;
+
+        // Stash MCP tool calls by CallId so the result can emit a combined mcp_call item,
+        // matching the OpenAI Responses wire format where call and result share one item.
+        Dictionary<string, McpServerToolCallContent>? pendingMcpCalls = null;
+
         AgentResponseUpdate? previousUpdate = null;
         StreamingEventGenerator? generator = null;
         bool isWorkflowStream = false;
@@ -57,6 +73,132 @@ internal static class AgentResponseUpdateExtensions
         {
             cancellationToken.ThrowIfCancellationRequested();
             var update = updateEnumerator.Current;
+
+            if (bufferedUpdates is not null && suppressionTracker.CanFlush())
+            {
+                foreach (var evt in FlushBufferedUpdates(isEndOfStream: false))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    yield return evt;
+                }
+            }
+
+            if (bufferedUpdates is not null ||
+                (update.RawRepresentation is not WorkflowEvent && InformationalFunctionCallTracker.ContainsTrackedFunctionContent(update.Contents)))
+            {
+                (bufferedUpdates ??= []).Add(update);
+                suppressionTracker.OnUpdateBuffered(update);
+
+                // Immediately flush when this update resolves all buffered function calls/results
+                // (e.g., an already-informational call, a matched result, or a reversed pair).
+                if (suppressionTracker.CanFlush())
+                {
+                    foreach (var evt in FlushBufferedUpdates(isEndOfStream: false))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        yield return evt;
+                    }
+                }
+
+                continue;
+            }
+
+            foreach (var evt in ProcessUpdate(update, listIndex: -1, suppressedResults: null))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return evt;
+            }
+        }
+
+        if (bufferedUpdates is not null)
+        {
+            foreach (var evt in FlushBufferedUpdates(isEndOfStream: true))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return evt;
+            }
+        }
+
+        // Finalize the active generator.
+        cancellationToken.ThrowIfCancellationRequested();
+        foreach (var evt in generator?.Complete() ?? [])
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            OnEvent(evt);
+            yield return evt;
+        }
+
+        // Flush any MCP tool calls that reached stream completion without a matching result.
+        if (pendingMcpCalls is { Count: > 0 })
+        {
+            foreach (McpServerToolCallContent pendingCall in pendingMcpCalls.Values)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                outputIndex = items.Count;
+                MCPCallItemResource mcpItem = McpCallEventGenerator.CreateItemResource(
+                    pendingCall,
+                    result: null,
+                    context.JsonSerializerOptions);
+
+                StreamingOutputItemAdded added = new()
+                {
+                    SequenceNumber = seq.Increment(),
+                    OutputIndex = outputIndex,
+                    Item = mcpItem
+                };
+                OnEvent(added);
+                yield return added;
+
+                cancellationToken.ThrowIfCancellationRequested();
+                StreamingOutputItemDone done = new()
+                {
+                    SequenceNumber = seq.Increment(),
+                    OutputIndex = outputIndex,
+                    Item = mcpItem
+                };
+                OnEvent(done);
+                yield return done;
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        yield return new StreamingResponseCompleted { SequenceNumber = seq.Increment(), Response = CreateResponse(status: ResponseStatus.Completed, outputs: items) };
+
+        IEnumerable<StreamingResponseEvent> FlushBufferedUpdates(bool isEndOfStream)
+        {
+            List<AgentResponseUpdate> toFlush = bufferedUpdates!;
+            bufferedUpdates = null;
+
+            IList<AIContent>?[] contentLists = new IList<AIContent>?[toFlush.Count];
+            for (int i = 0; i < toFlush.Count; i++)
+            {
+                if (toFlush[i].RawRepresentation is not WorkflowEvent)
+                {
+                    contentLists[i] = toFlush[i].Contents;
+                }
+            }
+
+            HashSet<(int ListIndex, int ContentIndex)>? suppressedResults = suppressionTracker.EvaluateBatch(
+                contentLists,
+                isEndOfStream);
+
+            for (int i = 0; i < toFlush.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                foreach (StreamingResponseEvent evt in ProcessUpdate(toFlush[i], listIndex: i, suppressedResults))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    yield return evt;
+                }
+            }
+        }
+
+        IEnumerable<StreamingResponseEvent> ProcessUpdate(
+            AgentResponseUpdate update,
+            int listIndex,
+            HashSet<(int ListIndex, int ContentIndex)>? suppressedResults)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
 
             // Special-case for agent framework workflow events.
             if (update.RawRepresentation is WorkflowEvent workflowEvent)
@@ -151,7 +293,7 @@ internal static class AgentResponseUpdateExtensions
                 }
                 if (workflowEvent is not RequestInfoEvent || !update.Contents.Any(content => content is ToolApprovalRequestContent))
                 {
-                    continue;
+                    yield break;
                 }
             }
 
@@ -161,22 +303,29 @@ internal static class AgentResponseUpdateExtensions
             }
             else if (!IsSameMessage(update, previousUpdate))
             {
-                // Finalize the current generator when moving to a new message.
-                foreach (var evt in generator?.Complete() ?? [])
+                // Finalize the current generator and derive outputIndex from completed output items
+                // so updates that emit no output item (omitted informational-only tool messages,
+                // buffered MCP calls, local DevUI approval events, or usage-only updates)
+                // do not create gaps against response.output.
+                if (generator is not null)
                 {
-                    OnEvent(evt);
-                    yield return evt;
+                    foreach (var evt in generator.Complete())
+                    {
+                        OnEvent(evt);
+                        yield return evt;
+                    }
+
+                    generator = null;
+                    outputIndex = items.Count;
                 }
 
-                generator = null;
-                outputIndex++;
                 previousUpdate = update;
             }
 
-            using var contentEnumerator = update.Contents.GetEnumerator();
-            while (contentEnumerator.MoveNext())
+            for (int contentIndex = 0; contentIndex < update.Contents.Count; contentIndex++)
             {
-                var content = contentEnumerator.Current;
+                cancellationToken.ThrowIfCancellationRequested();
+                var content = update.Contents[contentIndex];
 
                 // Workflow approvals must use the scoped request ID from RequestInfoEvent,
                 // not the inner agent's earlier approval update.
@@ -190,6 +339,25 @@ internal static class AgentResponseUpdateExtensions
                 {
                     latestUsage += usageContent.Details.ToResponseUsage();
                     continue;
+                }
+
+                // Server-executed function calls (and already-informational approval requests) plus their
+                // paired results are internal notifications, not client-executable Responses items.
+                if (InformationalFunctionCallTracker.IsInformationalFunctionCall(content))
+                {
+                    continue;
+                }
+
+                if (content is FunctionResultContent && suppressedResults?.Contains((listIndex, contentIndex)) == true)
+                {
+                    continue;
+                }
+
+                // Register live function approval calls so a deferred InformationalOnly flip later in the
+                // stream still suppresses their paired FunctionResultContent without blocking live delivery.
+                if (content is ToolApprovalRequestContent { ToolCall: FunctionCallContent { InformationalOnly: false } liveApprovalCall })
+                {
+                    suppressionTracker.TrackLiveApprovalCall(liveApprovalCall);
                 }
 
                 // Preserve annotation-only updates on the active assistant message without closing it.
@@ -207,20 +375,36 @@ internal static class AgentResponseUpdateExtensions
                     continue;
                 }
 
+                // Stash MCP tool calls for later correlation with their results.
+                // The OpenAI mcp_call item combines call and result into a single output item.
+                if (content is McpServerToolCallContent mcpCall)
+                {
+                    (pendingMcpCalls ??= new(StringComparer.Ordinal))[mcpCall.CallId] = mcpCall;
+                    continue;
+                }
+
+                // Skip orphaned MCP results before closing any active generator or advancing outputIndex.
+                if (content is McpServerToolResultContent orphanMcpResult &&
+                    pendingMcpCalls?.ContainsKey(orphanMcpResult.CallId) != true)
+                {
+                    continue;
+                }
+
                 // Create a new generator if there is no existing one or the existing one does not support the content.
                 if (generator?.IsSupported(content) != true)
                 {
                     // Finalize the current generator, if there is one.
-                    foreach (var evt in generator?.Complete() ?? [])
-                    {
-                        OnEvent(evt);
-                        yield return evt;
-                    }
-
-                    // Increment output index when switching generators
                     if (generator is not null)
                     {
-                        outputIndex++;
+                        foreach (var evt in generator.Complete())
+                        {
+                            OnEvent(evt);
+                            yield return evt;
+                        }
+
+                        // Derive the next output index from completed output items so generators that emit
+                        // only custom DevUI events (such as local function approvals) do not leave gaps.
+                        outputIndex = items.Count;
                     }
 
                     // Create a new generator based on the content type.
@@ -230,7 +414,8 @@ internal static class AgentResponseUpdateExtensions
                         TextReasoningContent => new TextReasoningContentEventGenerator(context.IdGenerator, seq, outputIndex),
                         FunctionCallContent => new FunctionCallEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
                         FunctionResultContent => new FunctionResultEventGenerator(context.IdGenerator, seq, outputIndex),
-                        ToolApprovalRequestContent => new ToolApprovalRequestEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
+                        McpServerToolResultContent when pendingMcpCalls is not null => new McpCallEventGenerator(seq, outputIndex, context.JsonSerializerOptions, pendingMcpCalls),
+                        ToolApprovalRequestContent { ToolCall: FunctionCallContent or McpServerToolCallContent } => new ToolApprovalRequestEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
                         ToolApprovalResponseContent => new ToolApprovalResponseEventGenerator(context.IdGenerator, seq, outputIndex),
                         ErrorContent => new ErrorContentEventGenerator(context.IdGenerator, seq, outputIndex),
                         UriContent uriContent when uriContent.HasTopLevelMediaType("image") => new ImageContentEventGenerator(context.IdGenerator, seq, outputIndex),
@@ -250,20 +435,13 @@ internal static class AgentResponseUpdateExtensions
 
                 foreach (var evt in generator.ProcessContent(content))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     OnEvent(evt);
                     yield return evt;
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
             }
         }
-
-        // Finalize the active generator.
-        foreach (var evt in generator?.Complete() ?? [])
-        {
-            OnEvent(evt);
-            yield return evt;
-        }
-
-        yield return new StreamingResponseCompleted { SequenceNumber = seq.Increment(), Response = CreateResponse(status: ResponseStatus.Completed, outputs: items) };
 
         void OnEvent(StreamingResponseEvent evt)
         {

@@ -340,6 +340,27 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
         Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("tool_choice")));
     }
 
+    /// <summary>Unrecognized mode values can round-trip without selecting a behavior for the underlying agent.</summary>
+    [Theory]
+    [InlineData("\"future_mode\"")]
+    [InlineData("""{"type":"allowed_tools","allowed_tools":{"mode":"future_mode","tools":[{"type":"function","function":{"name":"lookup_weather"}}]}}""")]
+    public void ToolChoice_WithUnrecognizedMode_PreservesWireValueWithoutMapping(string toolChoiceJson)
+    {
+        // Arrange
+        string json = CreateRequestJson("tool_choice", toolChoiceJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+        using var expected = JsonDocument.Parse(toolChoiceJson);
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        Assert.Null(request.ToRequestInfo().ToolChoice);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("tool_choice")));
+    }
+
     /// <summary>Verifies unsupported or incomplete tool choices fail at the request boundary.</summary>
     [Theory]
     [InlineData("""{"function":{"name":"lookup_weather"}}""", "'type' property")]
@@ -361,6 +382,7 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
     [Theory]
     [InlineData("null", null)]
     [InlineData("\"END\"", new[] { "END" })]
+    [InlineData("[]", new[] { "" })]
     [InlineData("""["END","[DONE]","\n\n","---"]""", new[] { "END", "[DONE]", "\n\n", "---" })]
     public void StopSequences_Deserialize_PreservesOrder(string stopJson, string[]? expectedStops)
     {

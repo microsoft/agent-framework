@@ -29,6 +29,7 @@ from ._types import (
 )
 
 logger = logging.getLogger(__name__)
+_shell_logger = logging.getLogger("agent_framework.tools.shell")
 
 
 def _quote_posix(value: str) -> str:
@@ -172,6 +173,34 @@ class LocalShellTool:
             will execute any command the model emits.
         on_command: Optional audit hook called with the command string for
             every command that passes policy. Use for logging / telemetry.
+
+    Logging:
+        :meth:`run` emits structured records at ``INFO`` level through the
+        standard ``logging.getLogger("agent_framework.tools.shell")`` logger.
+        The fields are set through ``extra``, so they are attributes on each
+        :class:`logging.LogRecord`. Add a handler or filter to that logger to
+        collect or forward them.
+
+        * ``shell.policy`` — for every command, before it runs:
+          ``policy_decision`` (``"allow"`` or ``"deny"``) and
+          ``denial_reason`` (``"policy_denied"`` when denied, ``None`` when allowed).
+        * ``shell.execution`` — for every allowed command, after it finishes:
+          ``outcome`` (``"success"``, ``"failure"`` for a non-zero exit code,
+          ``"timeout"``, ``"exception"``, or ``"cancelled"``), ``exit_code``,
+          ``timed_out``, ``duration_ms``, ``error_type`` (exception class name,
+          or ``None``), and ``workdir``.
+
+        ``workdir`` is the directory where the command started. In stateless
+        mode it is the resolved ``workdir`` or the process working directory.
+        In persistent mode the tool checks the shell's current directory or
+        verifies the per-call reset target just before the command runs. This
+        adds one short probe per call and only happens when the logger is
+        enabled for ``INFO``. If the directory cannot be verified, ``workdir``
+        is ``None``.
+
+        The command text, output, and detailed policy reason are not included
+        in these records. Use ``on_command`` if you need the command text.
+        Exceptions and cancellation are logged and then re-raised unchanged.
     """
 
     def __init__(
@@ -292,6 +321,13 @@ class LocalShellTool:
         mark_feature_used(FeatureIndex.TOOLS_SHELL)
         request = ShellRequest(command=command, workdir=self._workdir)
         decision = self._policy.evaluate(request)
+        _shell_logger.info(
+            "shell.policy",
+            extra={
+                "policy_decision": decision.decision,
+                "denial_reason": "policy_denied" if decision.decision == "deny" else None,
+            },
+        )
         if decision.decision == "deny":
             raise ShellCommandError(f"Command rejected by policy: {decision.reason}")
         if self._on_command is not None:
@@ -301,24 +337,66 @@ class LocalShellTool:
                 logger.exception("on_command hook raised")
 
         effective_timeout = self._timeout if timeout is None else timeout
+        log_execution = _shell_logger.isEnabledFor(logging.INFO)
+        workdir: str | None = None
+        result: ShellResult | None = None
+        outcome = "exception"
+        error_type: str | None = None
 
-        if self._mode == "persistent":
-            if self._session is None:
-                await self.start()
-            if self._session is None:
-                raise RuntimeError("LocalShellTool session failed to start")
-            effective = self._maybe_reset_workdir(command)
-            return await self._session.run(effective, timeout=effective_timeout)
+        def record_workdir(path: str) -> None:
+            nonlocal workdir
+            workdir = path
 
-        return await run_stateless(
-            self._stateless_argv,
-            command,
-            workdir=self._workdir,
-            env=self._launch_env(),
-            timeout=effective_timeout,
-            max_stdout_bytes=self._max_stdout_bytes,
-            max_stderr_bytes=self._max_stderr_bytes,
-        )
+        try:
+            if self._mode == "persistent":
+                if self._session is None:
+                    await self.start()
+                if self._session is None:
+                    raise RuntimeError("LocalShellTool session failed to start")
+                effective = self._maybe_reset_workdir(command)
+                if log_execution:
+                    result = await self._session._run_with_workdir(  # pyright: ignore[reportPrivateUsage]
+                        effective,
+                        timeout=effective_timeout,
+                        on_workdir=record_workdir,
+                        workdir_probe=self._reset_workdir_probe(),
+                    )
+                else:
+                    result = await self._session.run(effective, timeout=effective_timeout)
+            else:
+                if log_execution:
+                    workdir = self._stateless_workdir()
+                result = await run_stateless(
+                    self._stateless_argv,
+                    command,
+                    workdir=self._workdir,
+                    env=self._launch_env(),
+                    timeout=effective_timeout,
+                    max_stdout_bytes=self._max_stdout_bytes,
+                    max_stderr_bytes=self._max_stderr_bytes,
+                )
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except BaseException as exc:
+            error_type = type(exc).__name__
+            raise
+        else:
+            outcome = "timeout" if result.timed_out else "success" if result.exit_code == 0 else "failure"
+            return result
+        finally:
+            if log_execution:
+                _shell_logger.info(
+                    "shell.execution",
+                    extra={
+                        "outcome": outcome,
+                        "exit_code": result.exit_code if result is not None else None,
+                        "timed_out": result.timed_out if result is not None else False,
+                        "duration_ms": result.duration_ms if result is not None else None,
+                        "error_type": error_type,
+                        "workdir": workdir,
+                    },
+                )
 
     # ------------------------------------------------------------------ AF wiring
 
@@ -327,6 +405,7 @@ class LocalShellTool:
         *,
         name: str = "run_shell",
         description: str | None = None,
+        kind: str | None = SHELL_TOOL_KIND_VALUE,
     ) -> FunctionTool:
         """Return an :class:`~agent_framework.FunctionTool` bound to this instance.
 
@@ -347,6 +426,11 @@ class LocalShellTool:
                     other registered tool uses.
             description: Optional description surfaced to the model. When
                 ``None`` a mode-appropriate default is used.
+            kind: Tool classification passed to providers. Defaults to ``"shell"``,
+                which lets providers that support it, such as OpenAI Responses and
+                Anthropic, expose their native shell tool. Set ``None`` to expose a
+                plain function tool instead, for example when history is replayed from
+                local storage such as ``FileHistoryProvider`` with ``store=False``.
         """
 
         async def _run_shell(command: str) -> str:
@@ -363,11 +447,36 @@ class LocalShellTool:
             name=name,
             description=effective_description,
             approval_mode=self._approval_mode,
-            kind=SHELL_TOOL_KIND_VALUE,
+            kind=kind,
             result_parser=_parse_shell_result,
         )
 
     # ------------------------------------------------------------------ helpers
+
+    def _stateless_workdir(self) -> str | None:
+        try:
+            if self._workdir is None:
+                return os.getcwd()
+            if self._workdir:
+                workdir = os.path.realpath(self._workdir, strict=True)
+                return workdir if os.path.isdir(workdir) else None
+        except (OSError, ValueError):
+            # Let the executor report invalid or inaccessible working directories.
+            return None
+        return None
+
+    def _reset_workdir_probe(self) -> str | None:
+        """Check the reset target without changing session state or consuming reset output."""
+        if not self._reset_workdir_each_call or self._workdir is None:
+            return None
+        if is_powershell(self._interactive_argv):
+            path = _quote_powershell(self._workdir)
+            return (
+                f"if (Microsoft.PowerShell.Management\\Test-Path -LiteralPath {path} -PathType Container) {{"
+                f" $__af_dir = Microsoft.PowerShell.Management\\Get-Item -LiteralPath {path} -Force;"
+                " if ($__af_dir -is [System.IO.DirectoryInfo]) { $__af_dir.FullName } }"
+            )
+        return f"(command cd -- {_quote_posix(self._workdir)} >/dev/null 2>&1 && command pwd -P)"
 
     def _maybe_reset_workdir(self, command: str) -> str:
         """Prefix ``cd`` unless the reset is disabled or workdir is not set."""

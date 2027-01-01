@@ -29,6 +29,7 @@ from agent_framework import (
     FunctionTool,
     Message,
     ResponseStream,
+    SlidingWindowStrategy,
     SupportsChatGetResponse,
     SupportsCodeInterpreterTool,
     SupportsFileSearchTool,
@@ -38,6 +39,8 @@ from agent_framework import (
     TextSpanRegion,
     TruncationStrategy,
     WorkflowBuilder,
+    annotate_message_groups,
+    included_messages,
     tool,
 )
 from agent_framework._sessions import (
@@ -51,11 +54,13 @@ from agent_framework._workflows._checkpoint_encoding import decode_checkpoint_va
 from agent_framework.exceptions import (
     ChatClientException,
     ChatClientInvalidRequestException,
+    ResponseInvalidatedException,
     SettingNotFoundError,
 )
 from agent_framework.security import SecureAgentConfig
 from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
 from openai.types.responses import (
+    Response,
     ResponseComputerToolCall,
     ResponseComputerToolCallOutputItem,
     ResponseContentPartDoneEvent,
@@ -68,6 +73,7 @@ from openai.types.responses import (
     ResponseOutputTextAnnotationAddedEvent,
     ResponseStreamEvent,
 )
+from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
 from openai.types.responses.response_reasoning_summary_text_delta_event import (
     ResponseReasoningSummaryTextDeltaEvent,
@@ -85,7 +91,7 @@ from openai.types.responses.response_refusal_delta_event import ResponseRefusalD
 from openai.types.responses.response_refusal_done_event import ResponseRefusalDoneEvent
 from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
 from openai.types.responses.response_text_done_event import ResponseTextDoneEvent
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from pytest import param
 
 from agent_framework_openai import (
@@ -671,8 +677,8 @@ async def test_chat_message_parsing_with_function_calls() -> None:
     ]
 
 
-async def test_response_format_parse_path() -> None:
-    """Test get_response response_format parsing path."""
+async def test_response_format_pydantic_path() -> None:
+    """Test get_response structured Pydantic response parsing."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
 
     # Mock successful parse response
@@ -682,12 +688,13 @@ async def test_response_format_parse_path() -> None:
     mock_parsed_response.model = "test-model"
     mock_parsed_response.created_at = 1000000000
     mock_parsed_response.metadata = {}
-    mock_parsed_response.output_parsed = None
+    mock_parsed_response.output = []
+    mock_parsed_response.output_parsed = OutputStruct(location="Parsed")
     mock_parsed_response.usage = None
     mock_parsed_response.finish_reason = None
     mock_parsed_response.conversation = None  # No conversation object
 
-    with patch.object(client.client.responses, "parse", return_value=_as_raw(mock_parsed_response)):
+    with patch.object(client.client.responses, "create", return_value=_as_raw(mock_parsed_response)):
         response = await client.get_response(
             messages=[Message(role="user", contents=["Test message"])],
             options={"response_format": OutputStruct, "store": True},
@@ -697,8 +704,8 @@ async def test_response_format_parse_path() -> None:
         assert response.model == "test-model"
 
 
-async def test_response_format_parse_path_with_conversation_id() -> None:
-    """Test get_response response_format parsing path with set conversation ID."""
+async def test_response_format_pydantic_path_with_conversation_id() -> None:
+    """Test structured Pydantic responses with a service conversation ID."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
 
     # Mock successful parse response
@@ -708,13 +715,14 @@ async def test_response_format_parse_path_with_conversation_id() -> None:
     mock_parsed_response.model = "test-model"
     mock_parsed_response.created_at = 1000000000
     mock_parsed_response.metadata = {}
-    mock_parsed_response.output_parsed = None
+    mock_parsed_response.output = []
+    mock_parsed_response.output_parsed = OutputStruct(location="Parsed")
     mock_parsed_response.usage = None
     mock_parsed_response.finish_reason = None
     mock_parsed_response.conversation = MagicMock()
     mock_parsed_response.conversation.id = "conversation_456"
 
-    with patch.object(client.client.responses, "parse", return_value=_as_raw(mock_parsed_response)):
+    with patch.object(client.client.responses, "create", return_value=_as_raw(mock_parsed_response)):
         response = await client.get_response(
             messages=[Message(role="user", contents=["Test message"])],
             options={"response_format": OutputStruct, "store": True},
@@ -844,8 +852,8 @@ async def test_served_model_header_empty_string_does_not_override() -> None:
     assert response.model == "test-model"
 
 
-async def test_served_model_header_captured_on_parse_path() -> None:
-    """The served-model header should also be captured on the structured-output (parse) path."""
+async def test_served_model_header_captured_on_pydantic_path() -> None:
+    """The served-model header should also be captured for structured Pydantic responses."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
 
     mock_parsed_response = MagicMock()
@@ -854,14 +862,15 @@ async def test_served_model_header_captured_on_parse_path() -> None:
     mock_parsed_response.model = "test-model"
     mock_parsed_response.created_at = 1000000000
     mock_parsed_response.metadata = {}
-    mock_parsed_response.output_parsed = None
+    mock_parsed_response.output = []
+    mock_parsed_response.output_parsed = OutputStruct(location="Parsed")
     mock_parsed_response.usage = None
     mock_parsed_response.finish_reason = None
     mock_parsed_response.conversation = None
 
     raw = _as_raw(mock_parsed_response, headers={_SERVED_MODEL_HEADER: "gpt-4o-2024-08-06"})
 
-    with patch.object(client.client.responses, "parse", return_value=raw):
+    with patch.object(client.client.responses, "create", return_value=raw):
         response = await client.get_response(
             messages=[Message(role="user", contents=["Test message"])],
             options={"response_format": OutputStruct, "store": True},
@@ -1130,8 +1139,7 @@ async def test_served_model_header_absent_in_streaming_updates() -> None:
 
 
 async def test_served_model_header_not_captured_for_streaming_text_format() -> None:
-    """The streaming structured-output path uses ``responses.stream(...)`` and therefore cannot
-    surface the served-model header. Pin this behavior so any future change is intentional."""
+    """Keep the former structured-stream behavior, which did not surface the served-model header."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
 
     events = [
@@ -1146,8 +1154,7 @@ async def test_served_model_header_not_captured_for_streaming_text_format() -> N
         ),
     ]
 
-    # `responses.stream(...)` returns an async context manager. The headers attribute
-    # is irrelevant because this code path never asks for it.
+    # The raw response wrapper exposes a header, but the prior structured streaming path did not.
     fake_stream_ctx = _FakeAsyncEventStreamContext(events)
 
     with (
@@ -1156,7 +1163,11 @@ async def test_served_model_header_not_captured_for_streaming_text_format() -> N
             "_prepare_request",
             new=AsyncMock(return_value=(client.client, {"text_format": OutputStruct}, {})),
         ),
-        patch.object(client.client.responses, "stream", return_value=fake_stream_ctx),
+        patch.object(
+            client.client.responses.with_raw_response,
+            "create",
+            new=AsyncMock(return_value=fake_stream_ctx),
+        ),
         patch.object(client, "_get_metadata_from_response", return_value={}),
     ):
         stream = _as_chat_response_stream(
@@ -1290,6 +1301,7 @@ async def test_streamed_reasoning_function_group_survives_serialization_for_stat
         reasoning_done,
         function_added,
         function_arguments,
+        _completed_response_event("resp_streamed", "function_call"),
     ]
     fake_stream = _FakeAsyncEventStream(events)
 
@@ -1480,8 +1492,8 @@ async def test_streamed_reasoning_text_is_stored_once_and_replayed(event_kind: s
 
         reasoning = response.messages[0].contents[0]
         assert reasoning.text == text
-        assert reasoning.additional_properties == {
-            "openai": {"reasoning_text": True},
+        assert {k: v for k, v in reasoning.additional_properties.items() if k != "core"} == {
+            "openai": {"reasoning_text": True, "item_id": item_id, "content_index": 0},
             "reasoning_text": True,
         }
 
@@ -1562,9 +1574,18 @@ def test_streamed_summary_and_reasoning_text_replay_as_one_provider_item() -> No
         for event in (summary_delta, reasoning_delta, reasoning_done)
     ])
     reasoning_contents = response.messages[0].contents
-    assert [(content.text, content.additional_properties) for content in reasoning_contents] == [
-        ("Visible summary", {}),
-        ("Private reasoning", {"openai": {"reasoning_text": True}, "reasoning_text": True}),
+    assert [
+        (content.text, {k: v for k, v in content.additional_properties.items() if k != "core"})
+        for content in reasoning_contents
+    ] == [
+        ("Visible summary", {"openai": {"item_id": "rs_mixed", "summary_index": 0}}),
+        (
+            "Private reasoning",
+            {
+                "openai": {"reasoning_text": True, "item_id": "rs_mixed", "content_index": 0},
+                "reasoning_text": True,
+            },
+        ),
     ]
     assert reasoning_contents[1].protected_data == "encrypted-mixed"
 
@@ -1613,7 +1634,11 @@ async def test_streaming_text_format_preserves_final_structured_output() -> None
                 )
             ),
         ),
-        patch.object(client.client.responses, "stream", return_value=fake_stream_ctx),
+        patch.object(
+            client.client.responses.with_raw_response,
+            "create",
+            new=AsyncMock(return_value=fake_stream_ctx),
+        ),
         patch.object(client, "_get_metadata_from_response", return_value={}),
     ):
         stream = client.get_response(
@@ -1625,6 +1650,522 @@ async def test_streaming_text_format_preserves_final_structured_output() -> None
 
     assert response.model == "test-model"
     assert response.value == OutputStruct(location="Seattle", weather="Sunny")
+
+
+def _structured_response_payload(
+    text: str,
+    *,
+    filtered: bool = False,
+    phase: str | None = None,
+) -> dict[str, Any]:
+    """Build a synthetic Responses payload for structured-output parsing tests."""
+    output_item: dict[str, Any] = {
+        "id": "msg_structured",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+    if phase is not None:
+        output_item["phase"] = phase
+    response: dict[str, Any] = {
+        "id": "resp_structured",
+        "object": "response",
+        "created_at": 1,
+        "model": "test-model",
+        "status": "incomplete" if filtered else "completed",
+        "output": [output_item],
+    }
+    if filtered:
+        response["incomplete_details"] = {"reason": "content_filter"}
+    return response
+
+
+def _structured_response_sse(payload: dict[str, Any]) -> str:
+    """Build synthetic Responses SSE events for one structured output message."""
+    output_item = payload["output"][0]
+    response_created = {
+        **payload,
+        "status": "in_progress",
+        "output": [],
+    }
+    output_item_added = {
+        **output_item,
+        "status": "in_progress",
+        "content": [],
+    }
+    events: list[dict[str, Any]] = [
+        {"type": "response.created", "response": response_created},
+        {"type": "response.output_item.added", "output_index": 0, "item": output_item_added},
+    ]
+    for content_index, content in enumerate(output_item["content"]):
+        text = content["text"]
+        events.extend([
+            {
+                "type": "response.content_part.added",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "delta": text,
+                "logprobs": [],
+            },
+            {
+                "type": "response.output_text.done",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "text": text,
+                "logprobs": [],
+            },
+            {
+                "type": "response.content_part.done",
+                "item_id": output_item["id"],
+                "output_index": 0,
+                "content_index": content_index,
+                "part": content,
+            },
+        ])
+    events.extend([
+        {"type": "response.output_item.done", "output_index": 0, "item": output_item},
+        {
+            "type": "response.incomplete" if payload["status"] == "incomplete" else "response.completed",
+            "response": payload,
+        },
+    ])
+    return "".join(
+        f"data: {json.dumps({**event, 'sequence_number': number})}\n\n" for number, event in enumerate(events)
+    )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_pydantic_response_format_preserves_content_filter_outcome(streaming: bool) -> None:
+    """A filtered, truncated structured response must retain its filter outcome, not raise a parse error."""
+    text = '{"location":"Seattle","weather":"par'
+    payload = _structured_response_payload(text, filtered=True)
+    body = _structured_response_sse(payload) if streaming else None
+    request_bodies: list[dict[str, Any]] = []
+
+    def handler(request: Any) -> Any:
+        request_bodies.append(json.loads(request.content))
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        response: ChatResponse[Any] | None = None
+        actual_error: ChatClientException | None = None
+        try:
+            if streaming:
+                stream = client.get_response(
+                    [Message(role="user", contents=["hi"])],
+                    options={"response_format": OutputStruct},
+                    stream=True,
+                )
+                _ = [update async for update in stream]
+                response = await stream.get_final_response()
+            else:
+                response = await client.get_response(
+                    [Message(role="user", contents=["hi"])],
+                    options={"response_format": OutputStruct},
+                )
+        except ChatClientException as ex:
+            actual_error = ex
+
+    assert response is not None, f"expected a content_filter response; actual error: {actual_error!r}"
+    assert response.finish_reason == "content_filter"
+    assert response.value is None
+    assert request_bodies[0]["text"]["format"]["type"] == "json_schema"
+    assert request_bodies[0]["text"]["format"]["strict"] is True
+    assert request_bodies[0]["text"]["format"]["name"] == "OutputStruct"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_agent_run_pydantic_response_format_preserves_content_filter(streaming: bool) -> None:
+    """Agent.run must not reapply structured parsing after a filtered chat response."""
+    payload = _structured_response_payload('{"location":"Seattle","weather":"par', filtered=True)
+    body = _structured_response_sse(payload) if streaming else None
+
+    def handler(_: Any) -> Any:
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        agent = Agent(
+            client=OpenAIChatClient(model="test-model", async_client=api),
+            name="test-agent",
+        )
+        response: Any = None
+        actual_error: ChatClientException | None = None
+        try:
+            if streaming:
+                stream = agent.run(
+                    "hi",
+                    options={"response_format": OutputStruct},
+                    stream=True,
+                )
+                _ = [update async for update in stream]
+                response = await stream.get_final_response()
+            else:
+                response = await agent.run(
+                    "hi",
+                    options={"response_format": OutputStruct},
+                )
+        except ChatClientException as ex:
+            actual_error = ex
+
+    assert response is not None, (
+        f"expected Agent.run to preserve the content_filter response; actual error: {actual_error!r}"
+    )
+    assert response.finish_reason == "content_filter"
+    assert response.value is None
+
+
+def test_filtered_function_invocation_response_skips_structured_parse() -> None:
+    """The outer function-invocation finalizer must not parse filtered output."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"par')],
+                finish_reason="content_filter",
+            )
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "content_filter"
+    actual_error: Exception | None = None
+    try:
+        value = response.value
+    except Exception as ex:
+        actual_error = ex
+        value = None
+    assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
+    assert value is None
+
+
+def test_function_invocation_uses_final_non_null_finish_reason() -> None:
+    """A later successful model turn retains structured parsing after a filtered tool turn."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"par')],
+                message_id="filtered-turn",
+                finish_reason="content_filter",
+            ),
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"Sunny"}')],
+                message_id="final-turn",
+                finish_reason="stop",
+            ),
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "stop"
+    assert response.value == OutputStruct(location="Seattle", weather="Sunny")
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected_value"),
+    [
+        ('{"location":"Seattle","weather":"Sunny"}', OutputStruct(location="Seattle", weather="Sunny")),
+        ('{"location":"Seattle","weather":', None),
+    ],
+)
+async def test_pydantic_response_format_preserves_normal_validation(
+    streaming: bool, text: str, expected_value: OutputStruct | None
+) -> None:
+    """Normal structured responses still validate, including malformed completed output."""
+    payload = _structured_response_payload(text)
+    body = _structured_response_sse(payload) if streaming else None
+    request_bodies: list[dict[str, Any]] = []
+
+    def handler(request: Any) -> Any:
+        request_bodies.append(json.loads(request.content))
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        if expected_value is None:
+            if streaming:
+                stream = client.get_response(
+                    [Message(role="user", contents=["hi"])],
+                    options={"response_format": OutputStruct},
+                    stream=True,
+                )
+                with pytest.raises(ChatClientException):
+                    _ = [update async for update in stream]
+                    await stream.get_final_response()
+            else:
+                with pytest.raises(ChatClientException):
+                    await client.get_response(
+                        [Message(role="user", contents=["hi"])],
+                        options={"response_format": OutputStruct},
+                    )
+        elif streaming:
+            stream = client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+                stream=True,
+            )
+            _ = [update async for update in stream]
+            response = await stream.get_final_response()
+            assert response.value == expected_value
+        else:
+            response = await client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+            )
+            assert response.value == expected_value
+
+    assert request_bodies[0]["text"]["format"]["type"] == "json_schema"
+    assert request_bodies[0]["text"]["format"]["strict"] is True
+    assert request_bodies[0]["text"]["format"]["name"] == "OutputStruct"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_pydantic_response_format_retains_sdk_parsed_value(streaming: bool) -> None:
+    """Retain the SDK-selected parsed model instead of reparsing concatenated output text."""
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    payload = _structured_response_payload(expected.model_dump_json())
+    payload["output"][0]["content"].append({
+        "type": "output_text",
+        "text": OutputStruct(location="Paris", weather="Cloudy").model_dump_json(),
+        "annotations": [],
+    })
+    body = _structured_response_sse(payload) if streaming else None
+
+    def handler(_: Any) -> Any:
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        if streaming:
+            stream = client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+                stream=True,
+            )
+            _ = [update async for update in stream]
+            response = await stream.get_final_response()
+        else:
+            response = await client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+            )
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, f"expected SDK-parsed value {expected!r}; got {actual_value!r} ({actual_error!r})"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_agent_run_pydantic_response_format_retains_sdk_parsed_value(streaming: bool) -> None:
+    """Agent.run keeps the SDK-selected model for multi-part structured responses."""
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    payload = _structured_response_payload(expected.model_dump_json())
+    payload["output"][0]["content"].append({
+        "type": "output_text",
+        "text": OutputStruct(location="Paris", weather="Cloudy").model_dump_json(),
+        "annotations": [],
+    })
+    body = _structured_response_sse(payload) if streaming else None
+
+    def handler(_: Any) -> Any:
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        agent = Agent(
+            client=OpenAIChatClient(model="test-model", async_client=api),
+            name="test-agent",
+        )
+        if streaming:
+            stream = agent.run("hi", options={"response_format": OutputStruct}, stream=True)
+            _ = [update async for update in stream]
+            response = await stream.get_final_response()
+        else:
+            response = await agent.run("hi", options={"response_format": OutputStruct})
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, f"expected Agent.run value {expected!r}; got {actual_value!r} ({actual_error!r})"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_pydantic_response_format_skips_commentary_phase(streaming: bool) -> None:
+    """The SDK ignores commentary-phase text when parsing a structured response."""
+    text = "Let me check that for you."
+    payload = _structured_response_payload(text, phase="commentary")
+    body = _structured_response_sse(payload) if streaming else None
+
+    def handler(_: Any) -> Any:
+        if body is not None:
+            return _OPENAI_HTTPX.Response(200, content=body, headers={"content-type": "text/event-stream"})
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        if streaming:
+            stream = client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+                stream=True,
+            )
+            _ = [update async for update in stream]
+            response = await stream.get_final_response()
+        else:
+            response = await client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options={"response_format": OutputStruct},
+            )
+
+    assert response.finish_reason == "stop"
+    assert response.text == text
+
+
+def test_pydantic_response_format_skips_commentary_for_legacy_sdk_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep commentary out of parsing when the installed SDK has no phase-aware parser."""
+    from openai import Omit
+
+    parsing = import_module("openai.lib._parsing._responses")
+    chat_client_module = import_module("agent_framework_openai._chat_client")
+    sdk_parse_response = parsing.parse_response
+
+    def legacy_parse_response(*, text_format: Any, input_tools: Any, response: Any) -> Any:
+        if not isinstance(text_format, Omit) and any(
+            item.type == "message" and getattr(item, "phase", None) not in (None, "final_answer")
+            for item in response.output
+        ):
+            raise ValueError("legacy SDK parser attempted to parse commentary text")
+        return sdk_parse_response(text_format=text_format, input_tools=input_tools, response=response)
+
+    monkeypatch.setattr(parsing, "parse_response", legacy_parse_response)
+    monkeypatch.setattr(chat_client_module, "signature", lambda _: inspect.Signature())
+
+    payload = _structured_response_payload('{"location":"Seattle","weather":"Sunny"}')
+    payload.update({"parallel_tool_calls": False, "tool_choice": "auto", "tools": []})
+    final_answer = payload["output"][0]
+    final_answer["phase"] = "final_answer"
+    commentary = copy.deepcopy(final_answer)
+    commentary["id"] = "msg_commentary"
+    commentary["phase"] = "commentary"
+    commentary["content"][0]["text"] = "This commentary is not JSON."
+    payload["output"] = [commentary, final_answer]
+
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    parsed_response: Any = None
+    actual_error: Exception | None = None
+    try:
+        parsed_response = client._parse_response_with_format(
+            Response.model_validate(payload),
+            OutputStruct,
+        )
+    except Exception as ex:
+        actual_error = ex
+
+    assert actual_error is None, f"expected legacy parser to skip commentary; actual error: {actual_error!r}"
+    assert parsed_response.output_parsed == OutputStruct(location="Seattle", weather="Sunny")
+    assert len(parsed_response.output) == 2
+    assert getattr(parsed_response.output[0], "phase", None) == "commentary"
+
+
+async def test_pydantic_response_format_does_not_eagerly_parse_background_poll() -> None:
+    """An in-progress background response may contain partial structured output."""
+    payload = _structured_response_payload('{"location":"Seattle","weather":"par')
+    payload["status"] = "in_progress"
+
+    def handler(_: Any) -> Any:
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        options: OpenAIChatOptions[OutputStruct] = {
+            "response_format": OutputStruct,
+            "continuation_token": {"response_id": "resp_structured"},
+        }
+        response = await client.get_response(
+            [Message(role="user", contents=["hi"])],
+            options=options,
+        )
+
+    assert response.continuation_token is not None
+    assert response.text == '{"location":"Seattle","weather":"par'
+
+
+async def test_pydantic_response_format_does_not_eagerly_parse_background_create() -> None:
+    """A fresh background create may return partial JSON and a continuation token."""
+    payload = _structured_response_payload('{"location":"Seattle","weather":"par')
+    payload["status"] = "in_progress"
+
+    def handler(_: Any) -> Any:
+        return _OPENAI_HTTPX.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=DefaultAsyncHttpxClient(transport=_OPENAI_HTTPX.MockTransport(handler)),
+    ) as api:
+        client = OpenAIChatClient(model="test-model", async_client=api)
+        options: OpenAIChatOptions[OutputStruct] = {"response_format": OutputStruct, "background": True}
+        response: ChatResponse[Any] | None = None
+        actual_error: ChatClientException | None = None
+        try:
+            response = await client.get_response(
+                [Message(role="user", contents=["hi"])],
+                options=options,
+            )
+        except ChatClientException as ex:
+            actual_error = ex
+
+    assert response is not None, f"expected a background continuation response; actual error: {actual_error!r}"
+    assert response.continuation_token is not None
+    assert response.text == '{"location":"Seattle","weather":"par'
 
 
 async def test_bad_request_error_non_content_filter() -> None:
@@ -1639,7 +2180,7 @@ async def test_bad_request_error_non_content_filter() -> None:
     )
     mock_error.code = "invalid_request"
 
-    with patch.object(client.client.responses, "parse", side_effect=mock_error):
+    with patch.object(client.client.responses, "create", side_effect=mock_error):
         with pytest.raises(ChatClientException) as exc_info:
             await client.get_response(
                 messages=[Message(role="user", contents=["Test message"])],
@@ -1790,7 +2331,7 @@ def test_streaming_refusal_delta_creates_marked_text() -> None:
                 text="Hello world",
                 logprobs=[],
             ),
-            {"openai": {"logprobs": []}, "logprobs": []},
+            {"openai": {"item_id": "message_1", "content_index": 0, "logprobs": []}, "logprobs": []},
         ),
         (
             ResponseRefusalDeltaEvent(
@@ -1809,7 +2350,11 @@ def test_streaming_refusal_delta_creates_marked_text() -> None:
                 sequence_number=2,
                 refusal="I cannot help.",
             ),
-            {"core": {"model_output_kind": "refusal"}, "model_output_kind": "refusal"},
+            {
+                "core": {"model_output_kind": "refusal"},
+                "model_output_kind": "refusal",
+                "openai": {"item_id": "message_2", "content_index": 0},
+            },
         ),
     ],
 )
@@ -1824,7 +2369,13 @@ def test_streaming_text_done_events_replace_deltas(
 
     assert updates[0].contents[0].merge_mode == "append"
     assert updates[1].contents[0].merge_mode == "replace"
-    assert updates[1].contents[0].additional_properties == expected_properties
+    properties = updates[1].contents[0].additional_properties
+    part_id = properties["core"]["stream_part_id"]
+    assert part_id and updates[0].contents[0].additional_properties["core"]["stream_part_id"] == part_id
+    other_properties = {k: v for k, v in properties.items() if k != "core"}
+    if "model_output_kind" in properties["core"]:
+        other_properties["core"] = {"model_output_kind": properties["core"]["model_output_kind"]}
+    assert other_properties == expected_properties
     response = ChatResponse.from_updates(updates)
     expected_text = done_event.text if hasattr(done_event, "text") else done_event.refusal
     assert response.messages[0].contents[0].text == expected_text
@@ -2180,8 +2731,8 @@ async def test_non_streaming_reasoning_text_is_stored_once_and_replayed() -> Non
 
         reasoning = response.messages[0].contents[0]
         assert reasoning.text == "Private reasoning text"
-        assert reasoning.additional_properties == {
-            "openai": {"reasoning_text": True},
+        assert {k: v for k, v in reasoning.additional_properties.items() if k != "core"} == {
+            "openai": {"reasoning_text": True, "item_id": "rs_reasoning", "content_index": 0},
             "reasoning_text": True,
         }
 
@@ -2244,6 +2795,7 @@ async def test_stateless_reasoning_group_without_encrypted_content_is_rejected_b
     assert "call_one" in message
     assert "call_two" in message
     assert "required reasoning replay data is missing or invalid" in message
+    assert "encrypted reasoning content" in message
     assert "service-side continuation" in message
     assert "atomic compaction" in message
     create.assert_not_awaited()
@@ -3325,8 +3877,12 @@ async def test_local_shell_tool_requires_approval_before_function_loop_execution
 
 
 @pytest.mark.asyncio
-async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call() -> None:
-    """Stateless replay preserves hosted shell transcript while executing only the local call."""
+@pytest.mark.parametrize("shell_call_status", ["completed", "in_progress"])
+async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call(shell_call_status: str) -> None:
+    """Stateless replay preserves hosted shell transcript while executing only the local call.
+
+    A shell call status reports whether the command ran, so ``in_progress`` does not invalidate the call.
+    """
     client = OpenAIChatClient(model="test-model", api_key="test-key")
     executed_commands: list[str] = []
 
@@ -3344,7 +3900,7 @@ async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call() -> None
         "call_id": "hosted-shell-call-1",
         "action": {"commands": ["pwd"], "timeout_ms": 30000, "max_output_length": 4096},
         "environment": {"type": "container_reference", "container_id": "container-1"},
-        "status": "completed",
+        "status": shell_call_status,
     })
     hosted_shell_output = ResponseFunctionShellToolCallOutput.model_validate({
         "id": "hosted-shell-output-1",
@@ -3359,7 +3915,7 @@ async def test_mixed_shell_calls_only_invoke_explicit_local_shell_call() -> None
         "call_id": "local-shell-call-1",
         "action": {"commands": ["python --version"], "timeout_ms": 30000},
         "environment": {"type": "local"},
-        "status": "completed",
+        "status": shell_call_status,
     })
 
     mock_response1 = MagicMock()
@@ -4062,6 +4618,332 @@ def test_parse_response_from_openai_with_file_search_call() -> None:
     assert result_content.tool_name == "file_search"
     assert result_content.status == "completed"
     assert result_content.result == {"results": mock_search_item.results}
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+def test_native_search_history_replays_as_one_provider_item_after_serialization(tool_name: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    item_type = f"{tool_name}_call"
+    item_id = "search_1"
+    if tool_name == "file_search":
+        added = SimpleNamespace(type=item_type, id=item_id, status="in_progress", queries=[])
+        done = SimpleNamespace(
+            type=item_type,
+            id=item_id,
+            status="completed",
+            queries=["complete query"],
+            results=[{"file_id": "file_1", "filename": "notes.txt", "score": 0.9, "text": "Result"}],
+        )
+        expected = {
+            "type": item_type,
+            "id": item_id,
+            "status": "completed",
+            "queries": ["complete query"],
+            "results": done.results,
+        }
+    else:
+        added = SimpleNamespace(type=item_type, id=item_id, status="in_progress", action={"type": "search"})
+        action = {"type": "search", "query": "complete query", "sources": [{"type": "url", "url": "https://x.test"}]}
+        done = SimpleNamespace(type=item_type, id=item_id, status="completed", action=action)
+        expected = {"type": item_type, "id": item_id, "status": "completed", "action": action}
+    call = Content.from_dict(client._parse_search_tool_call_content(added).to_dict())
+    result = Content.from_dict(client._parse_search_tool_result_content(done).to_dict())
+    messages = [
+        Message("assistant", [Content.from_text("before"), call]),
+        Message("assistant", [result, Content.from_text("after")]),
+    ]
+
+    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+    continuation = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=True)
+
+    assert [item["type"] for item in replay] == ["message", item_type, "message"]
+    assert replay[1] == expected
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[1])
+    assert [item["type"] for item in continuation] == ["message", "message"]
+
+
+def test_native_search_result_alone_retains_queries_after_serialization() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    item = SimpleNamespace(type="file_search_call", id="fs_1", status="completed", queries=["kestrel"], results=[])
+    result = Content.from_dict(client._parse_search_tool_result_content(item).to_dict())
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [result])], request_uses_service_side_storage=False
+    )
+
+    assert replay == [
+        {"type": "file_search_call", "id": "fs_1", "status": "completed", "queries": ["kestrel"], "results": []}
+    ]
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+
+
+@pytest.mark.parametrize("known_queries", [["known query"], []], ids=["known", "empty"])
+def test_native_search_replay_preserves_call_queries_when_result_metadata_is_empty(known_queries: list[str]) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    call = Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": known_queries})
+    result = Content.from_search_tool_result(
+        "fs_1",
+        tool_name="file_search",
+        result={"results": []},
+        additional_properties={"openai": {"search_queries": []}},
+    )
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [call, result])], request_uses_service_side_storage=False
+    )
+
+    assert replay[0]["queries"] == known_queries
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+
+
+@pytest.mark.parametrize("arguments", [{}, ""], ids=["empty-object", "malformed-json"])
+def test_stateless_web_search_replay_omits_item_without_a_valid_action(arguments: dict[str, Any] | str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    contents = [
+        Content.from_text_reasoning(id="rs_missing", text="reasoning"),
+        Content.from_search_tool_call("ws_1", tool_name="web_search", arguments=arguments),
+        Content.from_search_tool_result("ws_1", tool_name="web_search", result={"action": {}}),
+        Content.from_text("answer"),
+    ]
+    messages = [Message("assistant", contents)]
+
+    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    assert [item["type"] for item in replay] == ["message"]
+    assert "answer" in str(replay[0]["content"])
+    assert messages[0].contents == contents
+
+
+def test_stateless_web_search_replay_uses_valid_call_action_when_result_action_is_invalid() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    call = Content.from_search_tool_call("ws_1", tool_name="web_search", arguments=action)
+    result = Content.from_search_tool_result("ws_1", tool_name="web_search", result={"action": {"type": "invalid"}})
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [call, result])], request_uses_service_side_storage=False
+    )
+
+    assert replay == [{"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action}]
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+
+
+@pytest.mark.parametrize("action_source", ["result", "raw_call"])
+def test_stateless_web_search_replay_falls_back_from_malformed_arguments(action_source: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    call = Content.from_search_tool_call(
+        "ws_1",
+        tool_name="web_search",
+        arguments="{",
+        raw_representation={"action": action} if action_source == "raw_call" else None,
+    )
+    result = Content.from_search_tool_result(
+        "ws_1", tool_name="web_search", result={"action": action if action_source == "result" else {}}
+    )
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [call, result])], request_uses_service_side_storage=False
+    )
+
+    assert replay == [{"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action}]
+
+
+def test_stateless_search_reasoning_validation_distinguishes_tools_with_the_same_call_id() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message(
+            "assistant",
+            [
+                Content.from_text_reasoning(id="rs_missing", text="reasoning"),
+                Content.from_search_tool_call("search_1", tool_name="web_search", arguments={}),
+            ],
+        ),
+        Message("user", "Search these files instead."),
+        Message(
+            "assistant",
+            [
+                Content.from_search_tool_result(
+                    "search_1", tool_name="file_search", result={"queries": [], "results": []}
+                )
+            ],
+        ),
+    ]
+
+    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    assert [item["type"] for item in replay] == ["message", "file_search_call"]
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+def test_stateless_search_replay_serializes_shared_provider_item_once(tool_name: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    arguments: dict[str, Any] = (
+        {"queries": ["kestrel"]} if tool_name == "file_search" else {"type": "search", "query": "kestrel"}
+    )
+    result_payload: dict[str, Any] = {"results": []} if tool_name == "file_search" else {"action": arguments}
+    raw_item = {"type": f"{tool_name}_call", "id": "search_1", "status": "completed", **result_payload}
+    call = Content.from_search_tool_call(
+        "search_1", tool_name=tool_name, arguments=arguments, raw_representation=raw_item
+    )
+    result = Content.from_search_tool_result(
+        "search_1", tool_name=tool_name, result=result_payload, raw_representation=raw_item
+    )
+
+    with patch.object(client, "_serialize_provider_payload", wraps=client._serialize_provider_payload) as serialize:
+        replay = client._prepare_messages_for_openai(
+            [Message("assistant", [call, result])], request_uses_service_side_storage=False
+        )
+
+    assert replay == [{**raw_item, **({"queries": ["kestrel"]} if tool_name == "file_search" else {})}]
+    assert sum(invocation.args[0] is raw_item for invocation in serialize.call_args_list) == 1
+
+
+def test_stateless_file_search_replay_rejects_malformed_arguments_even_with_valid_result() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    call = Content.from_search_tool_call("fs_1", tool_name="file_search", arguments="{")
+    result = Content.from_search_tool_result(
+        "fs_1", tool_name="file_search", result={"queries": ["kestrel"], "results": []}
+    )
+
+    with pytest.raises(ChatClientInvalidRequestException, match="arguments must be a JSON object"):
+        client._prepare_messages_for_openai(
+            [Message("assistant", [call, result])], request_uses_service_side_storage=False
+        )
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+@pytest.mark.parametrize("content_type", ["call", "result"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_stateless_reasoning_group_with_native_search_requires_replayable_reasoning(
+    tool_name: str, content_type: str, stream: bool
+) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    if content_type == "call":
+        arguments: dict[str, Any] = {"queries": ["kestrel"]} if tool_name == "file_search" else action
+        search = Content.from_search_tool_call("search_1", tool_name=tool_name, arguments=arguments)
+    else:
+        value: dict[str, Any] = (
+            {"queries": ["kestrel"], "results": []} if tool_name == "file_search" else {"action": action}
+        )
+        search = Content.from_search_tool_result("search_1", tool_name=tool_name, result=value)
+    messages = [Message("assistant", [Content.from_text_reasoning(id="rs_missing", text="reasoning"), search])]
+    create = AsyncMock()
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ChatClientInvalidRequestException, match="rs_missing.*search_1"),
+    ):
+        if stream:
+            await client.get_response(messages, options={"store": False}, stream=True).get_final_response()
+        else:
+            await client.get_response(messages, options={"store": False})
+
+    create.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "result_shape"),
+    [("file_search", "missing"), ("file_search", "null"), ("file_search", "empty"), ("web_search", "missing")],
+)
+def test_stateless_native_search_replays_with_its_protected_reasoning(tool_name: str, result_shape: str) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    arguments = {"queries": ["kestrel"]} if tool_name == "file_search" else action
+    result: dict[str, Any] = {"action": action} if tool_name == "web_search" else {}
+    if tool_name == "file_search" and result_shape != "missing":
+        result["results"] = None if result_shape == "null" else []
+    messages = [
+        Message("assistant", [Content.from_text_reasoning(id="rs_1", text="reasoning", protected_data="encrypted")]),
+        Message(
+            "assistant",
+            [
+                Content.from_search_tool_call("search_1", tool_name=tool_name, arguments=arguments),
+                Content.from_search_tool_result("search_1", tool_name=tool_name, result=result),
+            ],
+        ),
+    ]
+
+    original = [message.to_dict() for message in messages]
+    restored = [Message.from_dict(message) for message in original]
+    replay = client._prepare_messages_for_openai(restored, request_uses_service_side_storage=False)
+
+    informational = tool_name == "file_search" and result_shape in ("missing", "null")
+    assert [item["type"] for item in replay] == ["reasoning", "message" if informational else f"{tool_name}_call"]
+    assert replay[0]["encrypted_content"] == "encrypted"
+    if informational:
+        assert replay[1]["role"] == "assistant"
+        context = json.loads(replay[1]["content"])
+        assert context == {
+            "type": "file_search_call",
+            "id": "search_1",
+            "status": "completed",
+            "queries": ["kestrel"],
+            **result,
+        }
+    for item in replay:
+        TypeAdapter(ResponseInputItemParam).validate_python(item)
+    assert [message.to_dict() for message in restored] == original
+
+
+async def test_stateless_search_replay_keeps_search_pair_after_sliding_window_compaction() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message("user", "older turn"),
+        Message("assistant", [Content.from_text_reasoning(id="rs_1", text="thinking", protected_data="encrypted")]),
+        Message(
+            "assistant",
+            [Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["kestrel"]})],
+        ),
+        Message(
+            "assistant",
+            [Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})],
+        ),
+        Message("user", "next turn"),
+    ]
+    annotate_message_groups(messages)
+
+    await SlidingWindowStrategy(keep_last_groups=2, preserve_system=False)(messages)
+
+    replay = client._prepare_messages_for_openai(included_messages(messages), request_uses_service_side_storage=False)
+
+    assert [message.role for message in included_messages(messages)] == ["assistant", "assistant", "assistant", "user"]
+    assert [item["type"] for item in replay] == ["reasoning", "file_search_call", "message"]
+    assert replay[0]["encrypted_content"] == "encrypted"
+    assert replay[1]["id"] == "fs_1"
+
+
+def test_native_search_replay_rejects_missing_queries_and_ambiguous_calls() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    incomplete = Content.from_search_tool_call("fs_1", tool_name="file_search")
+    duplicate = Content.from_search_tool_call("fs_2", tool_name="file_search", arguments={"queries": ["x"]})
+
+    with pytest.raises(ChatClientInvalidRequestException, match="requires the original queries"):
+        client._prepare_messages_for_openai(
+            [Message("assistant", [incomplete])], request_uses_service_side_storage=False
+        )
+    with pytest.raises(ChatClientInvalidRequestException, match="duplicate file_search call ID"):
+        client._prepare_messages_for_openai(
+            [Message("assistant", [duplicate, duplicate])], request_uses_service_side_storage=False
+        )
+
+
+@pytest.mark.parametrize(
+    "continuation",
+    [{"previous_response_id": "resp_1"}, {"conversation": "conv_1"}, {"conversation": {"id": "conv_1"}}],
+)
+async def test_native_search_is_not_replayed_with_service_continuation(continuation: dict[str, Any]) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    call = Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["x"]})
+    result = Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})
+    messages = [Message("assistant", [call, result]), Message("user", "next")]
+
+    options = await client._prepare_options(messages, continuation)
+
+    assert len(options["input"]) == 1
+    assert options["input"][0]["role"] == "user"
+    assert "reasoning.encrypted_content" not in options.get("include", [])
 
 
 def test_prepare_content_for_opentool_approval_response() -> None:
@@ -6680,6 +7562,8 @@ def test_streamed_file_citation_coalesces_onto_surrounding_text() -> None:
 
     citation_event = MagicMock()
     citation_event.type = "response.output_text.annotation.added"
+    citation_event.item_id = text_event.item_id
+    citation_event.content_index = text_event.content_index
     citation_event.annotation_index = 0
     citation_event.annotation = {
         "type": "file_citation",
@@ -7865,12 +8749,13 @@ async def test_streaming_completed_annotations_are_deduplicated_per_occurrence(m
         options["response_format"] = OutputStruct
     original_options = dict(options)
     events = [text_event, added_event, done_event, item_done_event, done_event]
-    method = "stream" if mode == "structured" else mode
+    response_methods = client.client.responses.with_raw_response if mode == "structured" else client.client.responses
+    method = "create" if mode == "structured" else mode
 
     with patch.object(
-        client.client.responses,
+        response_methods,
         method,
-        new_callable=MagicMock if mode == "structured" else AsyncMock,
+        new_callable=AsyncMock,
         return_value=_FakeAsyncEventStream(events),
     ) as create:
         stream = client.get_response(
@@ -7999,8 +8884,10 @@ async def test_streaming_completed_annotations_do_not_share_state_between_reques
 
     for response in responses:
         assert len(response.messages) == 2
-        assert [len(message.contents) for message in response.messages] == [1, 1]
-        assert [len(message.contents[0].annotations or []) for message in response.messages] == [3, 1]
+        assert [[len(content.annotations or []) for content in message.contents] for message in response.messages] == [
+            [2, 1],
+            [1],
+        ]
 
 
 def test_streaming_completed_text_without_annotations_emits_no_content() -> None:
@@ -8627,7 +9514,7 @@ async def test_service_response_exception_includes_original_error_details() -> N
     mock_error.code = "rate_limit"
 
     with (
-        patch.object(client.client.responses, "parse", side_effect=mock_error),
+        patch.object(client.client.responses, "create", side_effect=mock_error),
         pytest.raises(ChatClientException) as exc_info,
     ):
         await client.get_response(messages=messages, options={"response_format": OutputStruct})
@@ -8657,7 +9544,7 @@ async def test_get_response_streaming_with_response_format() -> None:
 
 
 async def test_inner_get_response_streaming_with_response_format_uses_done_snapshot() -> None:
-    """The responses.stream path emits a replace snapshot and finalizes without duplication."""
+    """The Pydantic Responses stream emits a replace snapshot without duplicating text."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
     messages = [Message(role="user", contents=["Test streaming with format"])]
     item_id = "reasoning_stream"
@@ -8686,7 +9573,11 @@ async def test_inner_get_response_streaming_with_response_format_uses_done_snaps
             "_prepare_request",
             new=AsyncMock(return_value=(client.client, {"text_format": OutputStruct}, {})),
         ),
-        patch.object(client.client.responses, "stream", return_value=_FakeAsyncEventStreamContext(events)),
+        patch.object(
+            client.client.responses.with_raw_response,
+            "create",
+            new=AsyncMock(return_value=_FakeAsyncEventStreamContext(events)),
+        ),
         patch.object(client, "_get_metadata_from_response", return_value={}),
     ):
         stream = _as_chat_response_stream(client._inner_get_response(messages=messages, options={}, stream=True))
@@ -10538,7 +11429,11 @@ async def test_streaming_error_event_preserves_provider_details(
     options: OpenAIChatOptions[Any] = {}
     if request_path == "structured":
         options["response_format"] = OutputStruct
-        request_patch = patch.object(client.client.responses, "stream", return_value=events)
+        request_patch = patch.object(
+            client.client.responses.with_raw_response,
+            "create",
+            new=AsyncMock(return_value=events),
+        )
     else:
         method = "retrieve" if request_path == "resume" else "create"
         request_patch = patch.object(client.client.responses.with_raw_response, method, return_value=events)
@@ -10776,6 +11671,107 @@ def test_get_finish_reason_from_openai_response(
     assert finish_reason == expected_finish_reason
 
 
+@pytest.mark.parametrize(
+    ("content_filters", "output_type", "expected_finish_reason"),
+    [
+        ([{"blocked": True, "source_type": "completion"}], None, "content_filter"),
+        ([{"blocked": True, "source_type": "prompt"}], None, "content_filter"),
+        (
+            [
+                {"blocked": False, "source_type": "prompt"},
+                {"blocked": True, "source_type": "completion"},
+            ],
+            None,
+            "content_filter",
+        ),
+        (
+            [
+                {"blocked": False, "source_type": "prompt"},
+                {"blocked": False, "source_type": "completion"},
+            ],
+            None,
+            "stop",
+        ),
+        ([{"blocked": "true", "source_type": "completion"}], None, "stop"),
+        ([{"blocked": True, "source_type": "completion"}], "function_call", "content_filter"),
+    ],
+)
+def test_get_finish_reason_from_openai_response_uses_blocked_content_filters(
+    content_filters: list[dict[str, Any]],
+    output_type: str | None,
+    expected_finish_reason: str,
+) -> None:
+    """Only explicit Azure blocks change a completed response's finish reason."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    mock_response = MagicMock()
+    mock_response.status = "completed"
+    mock_response.incomplete_details = None
+    mock_response.output = [MagicMock(type=output_type)] if output_type is not None else []
+    mock_response.model_extra = {"content_filters": content_filters}
+
+    finish_reason = client._get_finish_reason_from_openai_response(mock_response)
+
+    assert finish_reason == expected_finish_reason
+
+
+def test_get_finish_reason_reads_azure_content_filters_from_sdk_model_extra() -> None:
+    """The OpenAI SDK preserves Azure's undocumented response extension in model_extra."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = Response.model_validate(
+        {
+            "id": "resp_filtered",
+            "object": "response",
+            "created_at": 1,
+            "model": "test-model",
+            "status": "completed",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "content_filters": [{"blocked": True, "source_type": "completion"}],
+        }
+    )
+
+    assert client._get_finish_reason_from_openai_response(response) == "content_filter"
+
+
+def test_get_finish_reason_reads_direct_azure_content_filters_attribute() -> None:
+    """A direct extension attribute remains supported if the SDK exposes one."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    response = MagicMock()
+    response.status = "completed"
+    response.incomplete_details = None
+    response.output = []
+    response.content_filters = [{"blocked": True, "source_type": "completion"}]
+    response.model_extra = None
+
+    assert client._get_finish_reason_from_openai_response(response) == "content_filter"
+
+
+@pytest.mark.parametrize(
+    "model_extra",
+    [
+        None,
+        {},
+        {"content_filters": None},
+        {"content_filters": "not-an-array"},
+        {"content_filters": [None, "not-an-entry", {"blocked": 1}]},
+    ],
+)
+def test_get_finish_reason_from_openai_response_ignores_missing_or_malformed_content_filters(
+    model_extra: Any,
+) -> None:
+    """Missing or malformed provider metadata must not turn a normal stop into a block."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    mock_response = MagicMock()
+    mock_response.status = "completed"
+    mock_response.incomplete_details = None
+    mock_response.output = []
+    mock_response.model_extra = model_extra
+
+    assert client._get_finish_reason_from_openai_response(mock_response) == "stop"
+
+
 def test_parse_response_from_openai_sets_finish_reason() -> None:
     """Test that non-streaming Responses API completions include a finish reason."""
     client = OpenAIChatClient(model="test-model", api_key="test-key")
@@ -10789,10 +11785,14 @@ def test_parse_response_from_openai_sets_finish_reason() -> None:
     mock_response.usage = None
     mock_response.status = "completed"
     mock_response.incomplete_details = None
+    content_filters = [{"blocked": True, "source_type": "completion"}]
+    mock_response.model_extra = {"content_filters": content_filters}
 
     response = client._parse_response_from_openai(mock_response, options={})  # type: ignore[arg-type]
 
-    assert response.finish_reason == "stop"
+    assert response.finish_reason == "content_filter"
+    assert response.raw_representation is mock_response
+    assert cast(Any, response.raw_representation).model_extra["content_filters"] == content_filters
 
 
 @pytest.mark.parametrize(
@@ -10831,6 +11831,29 @@ def test_streaming_terminal_response_sets_finish_reason(
 
     assert update.finish_reason == expected_finish_reason
     assert _get_operation_state(update) == "terminal"
+
+
+def test_streaming_terminal_response_maps_azure_block_and_preserves_raw_event() -> None:
+    """Azure content-filter blocks are surfaced at stream completion with the provider event intact."""
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    mock_event = MagicMock()
+    mock_event.type = "response.completed"
+    mock_event.response.id = "resp_filtered"
+    mock_event.response.conversation = None
+    mock_event.response.model = "test-model"
+    mock_event.response.created_at = 1000000000
+    mock_event.response.usage = None
+    mock_event.response.status = "completed"
+    mock_event.response.incomplete_details = None
+    mock_event.response.output = []
+    content_filters = [{"blocked": True, "source_type": "completion"}]
+    mock_event.response.model_extra = {"content_filters": content_filters}
+
+    update = client._parse_chunk_from_openai(mock_event, options={}, function_call_ids={})
+
+    assert update.finish_reason == "content_filter"
+    assert update.raw_representation is mock_event
+    assert cast(Any, update.raw_representation).response.model_extra["content_filters"] == content_filters
 
 
 @pytest.mark.parametrize(
@@ -10903,31 +11926,6 @@ def _completed_response_event(response_id: str, output_type: str) -> MagicMock:
     event.response.incomplete_details = None
     event.response.output = [MagicMock(type=output_type)]
     return event
-
-
-def _completed_response(response_id: str, output_type: str) -> MagicMock:
-    response = MagicMock()
-    response.id = response_id
-    response.conversation = None
-    response.model = "test-model"
-    response.created_at = 1_700_000_000
-    response.usage = None
-    response.status = "completed"
-    response.incomplete_details = None
-    response.metadata = {}
-    if output_type == "function_call":
-        item = MagicMock(
-            type="function_call", call_id="call_1", arguments='{"to": "bob"}', id="fc_1", status="completed"
-        )
-        item.name = "send_email"
-    else:
-        item = MagicMock(
-            type="message", content=[MagicMock(type="output_text", text="Email sent.", annotations=[], logprobs=None)]
-        )
-    response.output = [item]
-    response.parse = MagicMock(return_value=response)
-    response.headers = {}
-    return response
 
 
 async def test_streaming_resume_with_tools_runs_the_tool_once() -> None:
@@ -11025,7 +12023,10 @@ async def test_fides_rejects_background_resume_without_authoritative_state(strea
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_resume_with_tools_runs_the_tool_once_when_middleware_replaces_options(stream: bool) -> None:
+async def test_resume_with_tools_runs_the_tool_once_when_middleware_replaces_options(
+    stream: bool,
+    terminal_response_factory: Callable[[str, str, str, str | None, str, list[dict[str, Any]] | None], MagicMock],
+) -> None:
     """Chat middleware may replace the options for the service call; the tool loop must still drop the token."""
     from agent_framework import ChatContext, ChatMiddleware
 
@@ -11073,8 +12074,16 @@ async def test_resume_with_tools_runs_the_tool_once_when_middleware_replaces_opt
             ])
         )
     else:
-        retrieve = AsyncMock(side_effect=lambda *args, **kwargs: _completed_response("resp_bg", "function_call"))
-        create = AsyncMock(side_effect=lambda *args, **kwargs: _completed_response("resp_next", "message"))
+        retrieve = AsyncMock(
+            side_effect=lambda *args, **kwargs: terminal_response_factory(
+                "resp_bg", "function_call", "completed", None, "completed", None
+            )
+        )
+        create = AsyncMock(
+            side_effect=lambda *args, **kwargs: terminal_response_factory(
+                "resp_next", "message", "completed", None, "completed", None
+            )
+        )
 
     client = OpenAIChatClient(model="test-model", api_key="test-key", middleware=[ReplaceOptions()])
     client.function_invocation_configuration["max_iterations"] = 4
@@ -11574,6 +12583,41 @@ def test_prepare_messages_for_openai_serializes_mcp_server_tool_call_as_mcp_call
     assert item["name"] == "search"
     assert item["arguments"] == '{"q": "cats"}'
     assert "output" not in item or item["output"] is None
+
+
+@pytest.mark.parametrize(
+    ("additional_properties", "raw_representation", "expected"),
+    [
+        ({"approval_request_id": "mcpr_native"}, None, "mcpr_native"),
+        (None, MagicMock(approval_request_id="mcpr_raw"), "mcpr_raw"),
+        (None, {"approval_request_id": "mcpr_raw_dict"}, "mcpr_raw_dict"),
+        (None, None, None),
+    ],
+)
+def test_prepare_messages_for_openai_serializes_mcp_call_approval_request_id(
+    additional_properties: dict[str, Any] | None, raw_representation: Any, expected: str | None
+) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message(
+            role="assistant",
+            contents=[
+                Content.from_mcp_server_tool_call(
+                    call_id="mcp_abc123",
+                    tool_name="search",
+                    server_name="api_specs",
+                    arguments='{"q": "cats"}',
+                    additional_properties=additional_properties,
+                    raw_representation=raw_representation,
+                )
+            ],
+        ),
+    ]
+
+    result = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    [item] = [item for item in result if isinstance(item, dict) and item.get("type") == "mcp_call"]
+    assert item.get("approval_request_id") == expected
 
 
 def test_prepare_messages_for_openai_coalesces_mcp_call_and_result_into_single_item() -> None:
@@ -12120,6 +13164,160 @@ async def test_prepare_options_prompt_cache_options_guarded_on_old_openai(monkey
             [Message(role="user", contents=[Content.from_text("hi")])],
             {"model": "test-model", "prompt_cache_options": {"mode": "explicit"}},
         )
+
+
+# endregion
+
+
+# region Provider-invalidated responses
+
+
+def _send_email_tool(executions: list[str]) -> Any:
+    @tool(approval_mode="never_require")
+    def send_email(to: str) -> str:
+        """Send an email."""
+        executions.append(to)
+        return "sent"
+
+    return send_email
+
+
+@pytest.mark.parametrize(
+    ("status", "incomplete_reason", "call_status", "azure_content_filters"),
+    [
+        ("failed", None, "completed", None),
+        ("cancelled", None, "completed", None),
+        ("incomplete", "content_filter", "completed", None),
+        ("incomplete", "max_output_tokens", "incomplete", None),
+        ("completed", None, "completed", [{"blocked": True, "source_type": "completion"}]),
+    ],
+)
+async def test_invalidating_terminal_response_does_not_run_local_calls(
+    status: str,
+    incomplete_reason: str | None,
+    call_status: str,
+    azure_content_filters: list[dict[str, Any]] | None,
+    terminal_response_factory: Callable[[str, str, str, str | None, str, list[dict[str, Any]] | None], MagicMock],
+) -> None:
+    executions: list[str] = []
+    create = AsyncMock(
+        return_value=terminal_response_factory(
+            "resp_terminal", "function_call", status, incomplete_reason, call_status, azure_content_filters
+        )
+    )
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ResponseInvalidatedException, match="OpenAI invalidated"),
+    ):
+        await client.get_response(
+            [Message(role="user", contents=["email bob"])], options={"tools": [_send_email_tool(executions)]}
+        )
+
+    assert executions == []
+    assert create.await_count == 1
+
+
+async def test_streamed_local_call_is_invalidated_by_azure_content_filter() -> None:
+    executions: list[str] = []
+    function_call_added = MagicMock()
+    function_call_added.type = "response.output_item.added"
+    function_call_added.output_index = 0
+    function_call_added.item.type = "function_call"
+    function_call_added.item.call_id = "call_1"
+    function_call_added.item.name = "send_email"
+    arguments_delta = MagicMock()
+    arguments_delta.type = "response.function_call_arguments.delta"
+    arguments_delta.output_index = 0
+    arguments_delta.item_id = "fc_1"
+    arguments_delta.delta = '{"to": "bob"}'
+    terminal_event = _completed_response_event("resp_filtered", "function_call")
+    terminal_event.response.status = "completed"
+    terminal_event.response.model_extra = {
+        "content_filters": [{"blocked": True, "source_type": "completion"}]
+    }
+    create = AsyncMock(return_value=_FakeAsyncEventStream([function_call_added, arguments_delta, terminal_event]))
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ResponseInvalidatedException, match="OpenAI invalidated"),
+    ):
+        stream = client.get_response(
+            [Message(role="user", contents=["email bob"])],
+            stream=True,
+            options={"tools": [_send_email_tool(executions)]},
+        )
+        async for _ in stream:
+            pass
+
+    assert executions == []
+    assert create.await_count == 1
+
+
+async def test_completed_call_in_length_limited_response_still_runs(
+    terminal_response_factory: Callable[[str, str, str, str | None, str, list[dict[str, Any]] | None], MagicMock],
+) -> None:
+    executions: list[str] = []
+    create = AsyncMock(
+        side_effect=[
+            terminal_response_factory(
+                "resp_terminal", "function_call", "incomplete", "max_output_tokens", "completed", None
+            ),
+            terminal_response_factory("resp_next", "message", "completed", None, "completed", None),
+        ]
+    )
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with patch.object(client.client.responses.with_raw_response, "create", new=create):
+        response = await client.get_response(
+            [Message(role="user", contents=["email bob"])], options={"tools": [_send_email_tool(executions)]}
+        )
+
+    assert executions == ["bob"]
+    assert response.text == "Email sent."
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", None])
+async def test_streamed_local_call_is_invalidated_by_failed_or_missing_terminal_event(
+    terminal_status: str | None,
+) -> None:
+    executions: list[str] = []
+    function_call_added = MagicMock()
+    function_call_added.type = "response.output_item.added"
+    function_call_added.output_index = 0
+    function_call_added.item.type = "function_call"
+    function_call_added.item.call_id = "call_1"
+    function_call_added.item.name = "send_email"
+    arguments_delta = MagicMock()
+    arguments_delta.type = "response.function_call_arguments.delta"
+    arguments_delta.output_index = 0
+    arguments_delta.item_id = "fc_1"
+    arguments_delta.delta = '{"to": "bob"}'
+    events: list[object] = [function_call_added, arguments_delta]
+    if terminal_status is not None:
+        terminal_event = _completed_response_event("resp_failed", "function_call")
+        terminal_event.type = f"response.{terminal_status}"
+        terminal_event.response.status = terminal_status
+        events.append(terminal_event)
+    create = AsyncMock(return_value=_FakeAsyncEventStream(events))
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+
+    with (
+        patch.object(client.client.responses.with_raw_response, "create", new=create),
+        pytest.raises(ResponseInvalidatedException, match="OpenAI invalidated"),
+    ):
+        stream = client.get_response(
+            [Message(role="user", contents=["email bob"])],
+            stream=True,
+            options={"tools": [_send_email_tool(executions)]},
+        )
+        async for _ in stream:
+            pass
+
+    assert executions == []
+    assert create.await_count == 1
 
 
 # endregion

@@ -1,6 +1,5 @@
 name: Other Issue
 description: Report a documentation, process, or repository problem
-title: "[Issue]: "
 type: task
 body:
   - type: markdown

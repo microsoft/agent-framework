@@ -112,7 +112,7 @@ public class FoundryAgentTests
             agent.GetService<FoundryChatClient>());
         OpenAIRequestPolicies policies = Assert.IsType<OpenAIRequestPolicies>(
             chatClient.GetService<OpenAIRequestPolicies>());
-        Assert.True(OpenAIRequestPoliciesReflection.ContainsPolicy(
+        Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(
             policies,
             FoundryUserAgentPolicies.Registration.FeatureUsagePolicy));
     }
@@ -140,7 +140,7 @@ public class FoundryAgentTests
             agent.GetService<FoundryChatClient>());
         OpenAIRequestPolicies policies = Assert.IsType<OpenAIRequestPolicies>(
             chatClient.GetService<OpenAIRequestPolicies>());
-        Assert.True(OpenAIRequestPoliciesReflection.ContainsPolicy(
+        Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(
             policies,
             FoundryUserAgentPolicies.Registration.FeatureUsagePolicy));
     }

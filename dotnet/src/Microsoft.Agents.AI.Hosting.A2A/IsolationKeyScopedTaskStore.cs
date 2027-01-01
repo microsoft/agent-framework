@@ -133,6 +133,9 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
                     ? await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false)
                     : null;
 
+        // Match session storage: blank keys count as missing.
+        key = string.IsNullOrWhiteSpace(key) ? null : key;
+
         if (this._strict && key == null)
         {
             throw new InvalidOperationException("Agent isolation key is required but was not provided by the configured IsolationKeyProvider.");

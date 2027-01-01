@@ -320,6 +320,12 @@ internal sealed class ItemContentFunctionApprovalResponse : ItemContent
                 throw new JsonException("The 'function_call.arguments' property must be a JSON object.");
             }
 
+            if (value.ServerLabel is not null &&
+                (string.IsNullOrWhiteSpace(value.Id) || string.IsNullOrWhiteSpace(value.Name)))
+            {
+                throw new JsonException("MCP approval responses require non-empty 'function_call.id' and 'function_call.name' properties.");
+            }
+
             field = value;
         }
     }

@@ -10,6 +10,18 @@
     <NoWarn>$(NoWarn);MAAI001</NoWarn>
   </PropertyGroup>
 
+  <!-- File-based app samples (.NET 11) are single-targeted, non-AOT console apps.
+       Suppress CA2266 (require shebang on multi-file entry points) because repository
+       C# files begin with the Microsoft copyright header and UTF-8 BOM. -->
+  <PropertyGroup Condition="'$(FileBasedProgram)' == 'true'">
+    <TargetFramework>net11.0</TargetFramework>
+    <TargetFrameworks></TargetFrameworks>
+    <PublishAot>false</PublishAot>
+    <PackAsTool>false</PackAsTool>
+    <NoWarn>$(NoWarn);CA2266</NoWarn>
+    <_FileBasedSampleDir Condition="'$(EntryPointFilePath)' != ''">$([System.IO.Path]::GetDirectoryName('$(EntryPointFilePath)'))</_FileBasedSampleDir>
+  </PropertyGroup>
+
   <ItemGroup>
     <Using Include="SampleHelpers.AzureOpenAIEndpoint" Alias="AzureOpenAIEndpoint" />
     <Using Include="SampleHelpers.SampleEnvironment" Alias="Environment" />

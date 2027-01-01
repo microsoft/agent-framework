@@ -47,7 +47,7 @@ input, so the countdown starts at 20 and the E2E interrupts it when it receives 
 1. Build the hosted server and start the idempotent service and hosted server on separate loopback ports.
 2. Start a streaming background response. Read its first update and save the continuation token.
 3. Dispose that initial stream enumerator. This closes the client stream, not the accepted background operation.
-4. Open a second stream with the token and interrupt the hosted process at the selected count.
+4. Open a second stream with the token, close it once the selected count arrives, and then interrupt the hosted process.
 5. Start a replacement hosted process with the same workflow state, service endpoint, and operation scope.
 6. Open a third stream using the original token, then query the service for the completed operation count.
 

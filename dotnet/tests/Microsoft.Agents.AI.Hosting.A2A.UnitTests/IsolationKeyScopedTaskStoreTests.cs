@@ -229,29 +229,36 @@ public sealed class IsolationKeyScopedTaskStoreTests
     }
 
     /// <summary>
-    /// Verifies that strict mode throws when the isolation key provider returns null.
+    /// Verifies that strict mode rejects a missing key before accessing the task store.
     /// </summary>
-    [Fact]
-    public async Task GetTaskAsync_StrictMode_NullKey_ThrowsAsync()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t")]
+    public async Task GetTaskAsync_StrictMode_MissingKey_ThrowsAsync(string? key)
     {
         // Arrange
         var innerStore = new Mock<ITaskStore>();
-        var keyProvider = CreateKeyProvider(null);
+        var keyProvider = CreateKeyProvider(key);
         var store = new IsolationKeyScopedTaskStore(innerStore.Object, keyProvider, strict: true);
 
         // Act & Assert
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetTaskAsync(TaskId));
+        innerStore.VerifyNoOtherCalls();
     }
 
     /// <summary>
-    /// Verifies that non-strict mode passes through the bare task ID when the key is null.
+    /// Verifies that non-strict mode passes through the bare task ID when the key is missing.
     /// </summary>
-    [Fact]
-    public async Task GetTaskAsync_NonStrictMode_NullKey_PassesThroughAsync()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t")]
+    public async Task GetTaskAsync_NonStrictMode_MissingKey_PassesThroughAsync(string? key)
     {
         // Arrange
         var innerStore = new Mock<ITaskStore>();
-        var keyProvider = CreateKeyProvider(null);
+        var keyProvider = CreateKeyProvider(key);
         var store = new IsolationKeyScopedTaskStore(innerStore.Object, keyProvider, strict: false);
 
         // Act

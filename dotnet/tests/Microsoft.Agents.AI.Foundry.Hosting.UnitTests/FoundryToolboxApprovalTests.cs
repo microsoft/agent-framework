@@ -310,6 +310,210 @@ public sealed class FoundryToolboxApprovalTests
         Assert.Null(LocalMcpInvocationMap.Consume(session.StateBag, "call_cancelled"));
     }
 
+    [Fact]
+    public async Task LocalMcpInvocationTracker_RecordsArgumentsAndRoundTripsStateBagWithoutReflectionAsync()
+    {
+        // Arrange
+        using var extraDoc = System.Text.Json.JsonDocument.Parse("""{"unit":"metric"}""");
+        AIFunction toolWithArgs = AIFunctionFactory.Create(
+            (string city, int count) => $"{city}:{count}",
+            name: "local_weather")
+            .AsLocalMcpTool(serverLabel: "local-mcp");
+        AIFunction toolWithoutArgs = AIFunctionFactory.Create(
+            () => "ok",
+            name: "local_ping")
+            .AsLocalMcpTool(serverLabel: "local-mcp");
+
+        var turn = 0;
+        var client = new Mock<IChatClient>();
+        client.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                turn++;
+                return turn == 1
+                    ? new ChatResponse(new ChatMessage(
+                        ChatRole.Assistant,
+                        [
+                            new FunctionCallContent(
+                                "call_rich",
+                                toolWithArgs.Name,
+                                new Dictionary<string, object?>
+                                {
+                                    ["city"] = "Ереван <tag>",
+                                    ["count"] = 2,
+                                    ["nested"] = new Dictionary<string, object?> { ["active"] = true },
+                                    ["extra"] = extraDoc.RootElement.Clone(),
+                                }),
+                            new FunctionCallContent("call_empty", toolWithoutArgs.Name),
+                        ]))
+                    : new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
+            });
+
+        AIAgent agent = new ChatClientAgent(client.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new ChatOptions { Tools = [toolWithArgs, toolWithoutArgs] },
+        });
+        AgentSession session = await agent.CreateSessionAsync();
+
+        // Act
+        _ = await agent.RunAsync([new ChatMessage(ChatRole.User, "Run local MCP tools")], session);
+        AgentSessionStateBag restored = AgentSessionStateBag.Deserialize(session.StateBag.Serialize());
+        LocalMcpInvocationMap.CallEntry? richEntry = LocalMcpInvocationMap.Consume(restored, "call_rich");
+        LocalMcpInvocationMap.CallEntry? emptyEntry = LocalMcpInvocationMap.Consume(restored, "call_empty");
+
+        // Assert
+        Assert.NotNull(richEntry);
+        Assert.Equal("local-mcp", richEntry.ServerLabel);
+        Assert.Equal("local_weather", richEntry.ToolName);
+        Assert.Contains("Ереван", richEntry.Arguments, StringComparison.Ordinal);
+        Assert.DoesNotContain("<tag>", richEntry.Arguments, StringComparison.Ordinal);
+        using var parsedArgs = System.Text.Json.JsonDocument.Parse(richEntry.Arguments);
+        Assert.Equal("Ереван <tag>", parsedArgs.RootElement.GetProperty("city").GetString());
+        Assert.Equal(2, parsedArgs.RootElement.GetProperty("count").GetInt32());
+        Assert.True(parsedArgs.RootElement.GetProperty("nested").GetProperty("active").GetBoolean());
+        Assert.Equal("metric", parsedArgs.RootElement.GetProperty("extra").GetProperty("unit").GetString());
+
+        Assert.NotNull(emptyEntry);
+        Assert.Equal("{}", emptyEntry.Arguments);
+    }
+
+    [Fact]
+    public async Task LocalMcpInvocationTracker_NestedBclDictionariesAndCommonTypes_SerializesWithoutAmbiguityAsync()
+    {
+        // Arrange
+        AIFunction tool = AIFunctionFactory.Create(() => "ok", name: "local_complex")
+            .AsLocalMcpTool(serverLabel: "local-mcp");
+        var complexArgs = new Dictionary<string, object?>
+        {
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
+            ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
+            ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2 },
+            ["str_map"] = new Dictionary<string, string> { ["s"] = "v" },
+            ["items"] = new List<object?> { "x", 3 },
+            ["tags"] = new[] { "t1", "t2" },
+        };
+
+        var turn = 0;
+        var client = new Mock<IChatClient>();
+        client.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                turn++;
+                return turn == 1
+                    ? new ChatResponse(new ChatMessage(
+                        ChatRole.Assistant,
+                        [new FunctionCallContent("call_complex", tool.Name, complexArgs)]))
+                    : new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
+            });
+
+        AIAgent agent = new ChatClientAgent(client.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new ChatOptions { Tools = [tool] },
+        });
+        AgentSession session = await agent.CreateSessionAsync();
+
+        // Act
+        _ = await agent.RunAsync([new ChatMessage(ChatRole.User, "Run")], session);
+        LocalMcpInvocationMap.CallEntry? entry = LocalMcpInvocationMap.Consume(session.StateBag, "call_complex");
+
+        // Assert
+        Assert.NotNull(entry);
+        using var parsed = System.Text.Json.JsonDocument.Parse(entry.Arguments);
+        Assert.Equal(1, parsed.RootElement.GetProperty("ro").GetProperty("a").GetInt32());
+        Assert.True(parsed.RootElement.GetProperty("concurrent").GetProperty("b").GetBoolean());
+        Assert.Equal("ok", parsed.RootElement.GetProperty("immutable").GetProperty("c").GetString());
+        Assert.Equal(2, parsed.RootElement.GetProperty("sorted").GetProperty("d").GetInt32());
+        Assert.Equal("v", parsed.RootElement.GetProperty("str_map").GetProperty("s").GetString());
+        Assert.Equal(2, parsed.RootElement.GetProperty("items").GetArrayLength());
+        Assert.Equal(2, parsed.RootElement.GetProperty("tags").GetArrayLength());
+    }
+
+    [Fact]
+    public void FoundryHostingJsonUtilities_WithoutReflectionFallback_SerializesAllContracts()
+    {
+        // Arrange: strip DefaultJsonTypeInfoResolver so this test enforces source-generated
+        // metadata even while the host process keeps reflection enabled for AgentServer.Core tests.
+        System.Text.Json.JsonSerializerOptions strictArgs = StripReflectionResolver(FoundryHostingJsonUtilities.ArgumentsOptions);
+        System.Text.Json.JsonSerializerOptions strictStateBag = StripReflectionResolver(FoundryHostingJsonUtilities.StateBagOptions);
+        var probe = new UnregisteredAotProbe("probe");
+        Assert.False(strictArgs.TryGetTypeInfo(probe.GetType(), out _));
+        Assert.False(strictStateBag.TryGetTypeInfo(probe.GetType(), out _));
+
+        IDictionary<string, object?> args = new Dictionary<string, object?>
+        {
+            ["city"] = "Ереван <tag>",
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
+            ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
+            ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2 },
+            ["str_map"] = new Dictionary<string, string> { ["s"] = "v" },
+            ["items"] = new List<object?> { "x", 3 },
+            ["tags"] = new[] { "t1", "t2" },
+        };
+        var map = new Dictionary<string, LocalMcpInvocationMap.CallEntry>
+        {
+            ["call_1"] = new() { FunctionName = "fn", ToolName = "tool", ServerLabel = "srv", Arguments = "{}" },
+        };
+
+        // Act
+        string argsJson = System.Text.Json.JsonSerializer.Serialize(args, strictArgs.GetTypeInfo(typeof(IDictionary<string, object?>)));
+        string mapJson = System.Text.Json.JsonSerializer.Serialize(map, strictStateBag.GetTypeInfo(typeof(Dictionary<string, LocalMcpInvocationMap.CallEntry>)));
+        var restoredMap = (Dictionary<string, LocalMcpInvocationMap.CallEntry>?)System.Text.Json.JsonSerializer.Deserialize(
+            mapJson,
+            strictStateBag.GetTypeInfo(typeof(Dictionary<string, LocalMcpInvocationMap.CallEntry>)));
+
+        // Assert
+        Assert.Contains("Ереван", argsJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("<tag>", argsJson, StringComparison.Ordinal);
+        Assert.NotNull(restoredMap);
+        Assert.Equal("srv", restoredMap["call_1"].ServerLabel);
+    }
+
+    private sealed record UnregisteredAotProbe(string Value);
+
+    private static System.Text.Json.JsonSerializerOptions StripReflectionResolver(System.Text.Json.JsonSerializerOptions source)
+    {
+        var copy = new System.Text.Json.JsonSerializerOptions(source);
+        copy.TypeInfoResolverChain.Clear();
+        foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver resolver in source.TypeInfoResolverChain)
+        {
+            if (ReferenceEquals(resolver, AgentAbstractionsJsonUtilities.DefaultOptions.TypeInfoResolver))
+            {
+                foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver inner in AgentAbstractionsJsonUtilities.DefaultOptions.TypeInfoResolverChain)
+                {
+                    if (ReferenceEquals(inner, AIJsonUtilities.DefaultOptions.TypeInfoResolver))
+                    {
+                        foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver aiResolver in AIJsonUtilities.DefaultOptions.TypeInfoResolverChain)
+                        {
+                            if (aiResolver is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+                            {
+                                copy.TypeInfoResolverChain.Add(aiResolver);
+                            }
+                        }
+                    }
+                    else if (inner is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+                    {
+                        copy.TypeInfoResolverChain.Add(inner);
+                    }
+                }
+            }
+            else if (resolver is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+            {
+                copy.TypeInfoResolverChain.Add(resolver);
+            }
+        }
+
+        copy.MakeReadOnly();
+        return copy;
+    }
+
     private static async Task<AgentResponse> RunAsync(
         AIAgent agent, AgentSession session, IEnumerable<ChatMessage> messages, bool streaming)
     {

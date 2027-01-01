@@ -39,10 +39,13 @@ def test_dependencies_use_sample_local_pyproject() -> None:
 
 
 def test_sensitive_telemetry_is_configurable_for_hosted_agent() -> None:
-    azure_yaml = (SAMPLE_ROOT / "azure.yaml").read_text()
+    azure_yaml = yaml.safe_load((SAMPLE_ROOT / "azure.yaml").read_text())
     deploy_script = (SAMPLE_ROOT / "deploy.sh").read_text()
 
-    assert "ENABLE_SENSITIVE_DATA" in azure_yaml
+    environment = azure_yaml["services"]["telegram-agent"]["env"]
+    assert environment["ENABLE_SENSITIVE_DATA"] == "${ENABLE_SENSITIVE_DATA}"
+    assert environment["AZURE_COSMOS_ENDPOINT"] == "${AZURE_COSMOS_ENDPOINT}"
+    assert environment["KEY_VAULT_URL"] == "${KEY_VAULT_URL}"
     assert 'ENABLE_SENSITIVE_DATA="${ENABLE_SENSITIVE_DATA:-true}"' in deploy_script
     assert 'azd_command env set ENABLE_SENSITIVE_DATA "$ENABLE_SENSITIVE_DATA"' in deploy_script
 

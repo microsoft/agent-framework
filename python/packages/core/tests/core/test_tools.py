@@ -6,7 +6,7 @@ import logging
 import threading
 from contextvars import ContextVar
 from datetime import date, datetime
-from typing import Annotated, Any, Literal, get_args, get_origin
+from typing import Annotated, Any, Literal, cast, get_args, get_origin
 from unittest.mock import Mock
 
 import pytest
@@ -920,6 +920,253 @@ def test_tool_with_literal_type_in_class_method():
     }
     # Verify invocation works
     assert search_tool("Security", "test issue") == "Security: test issue"
+
+
+def test_method_tool_invocation_limit_is_shared_across_fresh_lookups():
+    from agent_framework.exceptions import ToolException
+
+    class Service:
+        @tool(max_invocations=2)
+        def ping(self, value: int) -> int:
+            return value
+
+    service = Service()
+    first_binding = service.ping
+    second_binding = service.ping
+
+    assert first_binding is not second_binding
+    assert service.ping(1) == 1
+    assert second_binding.invocation_count == 1
+    assert service.ping(2) == 2
+    with pytest.raises(ToolException, match="maximum invocation limit"):
+        service.ping(3)
+
+    assert service.ping.invocation_count == 2
+    assert Service.ping.invocation_count == 0
+    first_binding.invocation_count = 0
+    assert service.ping.invocation_count == 0
+    assert service.ping(4) == 4
+
+
+def test_method_tool_counters_are_isolated_by_owner_and_method():
+    from agent_framework.exceptions import ToolException
+
+    class EqualOwners:
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, EqualOwners)
+
+        def __hash__(self) -> int:
+            return 1
+
+        @tool(max_invocations=1)
+        def once(self) -> str:
+            return "once"
+
+        @tool(max_invocations=2)
+        def twice(self) -> str:
+            return "twice"
+
+    first_owner = EqualOwners()
+    second_owner = EqualOwners()
+
+    assert first_owner.once() == "once"
+    assert second_owner.once() == "once"
+    with pytest.raises(ToolException, match="maximum invocation limit"):
+        first_owner.once()
+
+    assert first_owner.twice() == "twice"
+    assert first_owner.twice() == "twice"
+    with pytest.raises(ToolException, match="maximum invocation limit"):
+        first_owner.twice()
+
+
+def test_method_tool_state_registration_is_safe_for_concurrent_lookups(monkeypatch: pytest.MonkeyPatch):
+    from agent_framework.exceptions import ToolException
+
+    class Service:
+        @tool(max_invocations=1)
+        def ping(self) -> str:
+            return "pong"
+
+    service = Service()
+    barrier = threading.Barrier(2)
+    calls = 0
+    calls_lock = threading.Lock()
+
+    class DeadReference:
+        def __call__(self) -> None:
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+                should_wait = calls <= 2
+            if should_wait:
+                barrier.wait(timeout=5)
+
+    class CountingLock:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.acquisitions = 0
+
+        def __enter__(self) -> None:
+            self.lock.acquire()
+            self.acquisitions += 1
+
+        def __exit__(self, *_: Any) -> None:
+            self.lock.release()
+
+    registry_lock = CountingLock()
+    monkeypatch.setattr(tools_module, "_FUNCTION_TOOL_COUNTER_STATE_LOCK", registry_lock)
+    descriptor = Service.ping
+    descriptor._bound_counter_states = cast(
+        Any,
+        [
+            (
+                DeadReference(),
+                tools_module._FunctionToolCounterState(invocation_count=0, invocation_exception_count=0),
+            )
+        ],
+    )
+    bindings: list[FunctionTool] = []
+    workers = [threading.Thread(target=lambda: bindings.append(service.ping)) for _ in range(2)]
+
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert registry_lock.acquisitions == 2
+    assert len(bindings) == 2
+    assert bindings[0] is not bindings[1]
+    assert bindings[0]() == "pong"
+    with pytest.raises(ToolException, match="maximum invocation limit"):
+        bindings[1]()
+
+
+def test_method_tool_registration_releases_scanned_owners_after_unlocking(monkeypatch: pytest.MonkeyPatch):
+    class Service:
+        @tool
+        def ping(self) -> str:
+            return "pong"
+
+    registry_lock = threading.Lock()
+    monkeypatch.setattr(tools_module, "_FUNCTION_TOOL_COUNTER_STATE_LOCK", registry_lock)
+    finalized_under_lock: list[bool] = []
+
+    class Owner:
+        def __del__(self) -> None:
+            finalized_under_lock.append(registry_lock.locked())
+
+    owners = [Owner()]
+
+    def release_during_locked_scan() -> Owner | None:
+        # Model the last external reference disappearing during the locked scan.
+        return owners.pop() if registry_lock.locked() else None
+
+    state = tools_module._FunctionToolCounterState(invocation_count=0, invocation_exception_count=0)
+    Service.ping._bound_counter_states = cast(Any, [(release_during_locked_scan, state), (lambda: None, state)])
+
+    assert Service().ping() == "pong"
+    assert finalized_under_lock == [False]
+
+
+def test_method_tool_exception_limit_is_shared_across_fresh_lookups():
+    from agent_framework.exceptions import ToolException
+
+    class Service:
+        @tool(max_invocation_exceptions=1)
+        def fail(self) -> None:
+            raise ValueError("expected failure")
+
+    service = Service()
+    with pytest.raises(ValueError, match="expected failure"):
+        service.fail()
+
+    with pytest.raises(ToolException, match="maximum exception limit"):
+        service.fail()
+    assert service.fail.invocation_exception_count == 1
+
+
+def test_method_tool_without_weak_reference_support_keeps_current_binding_behavior():
+    class SlottedService:
+        __slots__ = ()
+
+        @tool(max_invocations=1)
+        def ping(self) -> str:
+            return "pong"
+
+    service = SlottedService()
+    first_binding = service.ping
+    second_binding = service.ping
+
+    assert first_binding is not second_binding
+    assert first_binding() == "pong"
+    assert second_binding() == "pong"
+    assert SlottedService.ping.invocation_count == 0
+
+
+def test_copied_method_tool_counters_remain_independent_and_serializable():
+    class Service:
+        @tool
+        def ping(self) -> str:
+            return "pong"
+
+    service = Service()
+    bound_tool = service.ping
+    assert bound_tool() == "pong"
+
+    deep_copied_tool = copy.deepcopy(bound_tool)
+    assert deep_copied_tool.invocation_count == 1
+    assert deep_copied_tool.to_dict(exclude={"input_model"})["invocation_count"] == 1
+
+    copied_tool = copy.copy(bound_tool)
+    assert copied_tool.invocation_count == 1
+    assert copied_tool.to_dict()["invocation_count"] == 1
+
+    assert copied_tool() == "pong"
+    assert copied_tool.invocation_count == 2
+    assert bound_tool.invocation_count == 1
+    assert deep_copied_tool.invocation_count == 1
+
+
+def test_deep_copied_method_tool_preserves_noncopyable_histogram(monkeypatch: pytest.MonkeyPatch):
+    class Service:
+        @tool
+        def ping(self) -> str:
+            return "pong"
+
+    bound_tool = Service().ping
+    histogram = threading.Lock()
+    monkeypatch.setattr(bound_tool, "_invocation_duration_histogram", histogram)
+
+    deep_copied_tool = copy.deepcopy(bound_tool)
+
+    assert deep_copied_tool._invocation_duration_histogram is histogram
+
+
+def test_method_tool_counter_pickle_state_accepts_legacy_public_fields():
+    restored_tool = FunctionTool.__new__(FunctionTool)
+    restored_tool.__setstate__({"invocation_count": 3, "invocation_exception_count": 1})
+
+    assert restored_tool.invocation_count == 3
+    assert restored_tool.invocation_exception_count == 1
+
+
+def test_method_tool_pickle_state_preserves_legacy_public_counter_fields():
+    class Service:
+        @tool
+        def ping(self) -> str:
+            return "pong"
+
+    bound_tool = Service().ping
+    assert bound_tool() == "pong"
+
+    state = bound_tool.__getstate__()
+
+    assert state["invocation_count"] == 1
+    assert state["invocation_exception_count"] == 0
+    assert type(state["_counter_state"]) is dict
+    assert "_bound_counter_states" not in state
 
 
 def test_tool_with_literal_int_type():

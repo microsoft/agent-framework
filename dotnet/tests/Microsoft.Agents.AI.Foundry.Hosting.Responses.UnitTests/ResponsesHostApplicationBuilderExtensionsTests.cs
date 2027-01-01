@@ -60,7 +60,7 @@ public sealed class ResponsesHostApplicationBuilderExtensionsTests
 
         // Act and assert
         var exception = Assert.Throws<InvalidOperationException>(
-            () => builder.AddFoundryResponses(_ => Mock.Of<AIAgent>(), ServiceLifetime.Scoped));
+            () => builder.AddFoundryResponses(_ => Mock.Of<AIAgent>(), lifetime: ServiceLifetime.Scoped));
         Assert.Contains("exactly one agent", exception.Message, StringComparison.Ordinal);
     }
 }

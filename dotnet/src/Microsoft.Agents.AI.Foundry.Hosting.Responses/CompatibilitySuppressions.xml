@@ -1,0 +1,37 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- https://learn.microsoft.com/dotnet/fundamentals/package-validation/diagnostic-ids -->
+<!--
+  Intentional preview parameter reordering in https://github.com/microsoft/agent-framework/pull/10664:
+  AddFoundryResponses factory overloads standardized optional parameter ordering to (options, lifetime).
+  Remove these baseline-only suppressions when PackageValidationBaselineVersion is updated to an RC or GA release.
+-->
+<Suppressions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:Microsoft.Agents.AI.Foundry.Hosting.ResponsesHostApplicationBuilderExtensions.AddFoundryResponses(Microsoft.Extensions.Hosting.IHostApplicationBuilder,System.Func{System.IServiceProvider,Microsoft.Agents.AI.AIAgent},Microsoft.Extensions.DependencyInjection.ServiceLifetime,Microsoft.Agents.AI.Foundry.Hosting.FoundryResponsesServerOptions)</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:Microsoft.Agents.AI.Foundry.Hosting.ResponsesServiceCollectionExtensions.AddFoundryResponses(Microsoft.Extensions.DependencyInjection.IServiceCollection,System.Func{System.IServiceProvider,Microsoft.Agents.AI.AIAgent},Microsoft.Extensions.DependencyInjection.ServiceLifetime,Microsoft.Agents.AI.Foundry.Hosting.FoundryResponsesServerOptions)</Target>
+    <Left>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Left>
+    <Right>lib/net10.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:Microsoft.Agents.AI.Foundry.Hosting.ResponsesHostApplicationBuilderExtensions.AddFoundryResponses(Microsoft.Extensions.Hosting.IHostApplicationBuilder,System.Func{System.IServiceProvider,Microsoft.Agents.AI.AIAgent},Microsoft.Extensions.DependencyInjection.ServiceLifetime,Microsoft.Agents.AI.Foundry.Hosting.FoundryResponsesServerOptions)</Target>
+    <Left>lib/net11.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Left>
+    <Right>lib/net11.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:Microsoft.Agents.AI.Foundry.Hosting.ResponsesServiceCollectionExtensions.AddFoundryResponses(Microsoft.Extensions.DependencyInjection.IServiceCollection,System.Func{System.IServiceProvider,Microsoft.Agents.AI.AIAgent},Microsoft.Extensions.DependencyInjection.ServiceLifetime,Microsoft.Agents.AI.Foundry.Hosting.FoundryResponsesServerOptions)</Target>
+    <Left>lib/net11.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Left>
+    <Right>lib/net11.0/Microsoft.Agents.AI.Foundry.Hosting.Responses.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+</Suppressions>

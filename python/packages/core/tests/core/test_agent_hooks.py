@@ -64,6 +64,7 @@ except ImportError:  # pragma: no cover - exercised on envs with an older SDK
     DECLARATION_AVAILABLE = False
 
 from .conftest import MockBaseChatClient
+from .function_invocation_helpers import call, script_turns, settlement_record_results
 
 requires_sdk = pytest.mark.skipif(not AGENT_HOOKS_AVAILABLE, reason="agent-hooks-sdk is not installed")
 requires_declaration_sdk = pytest.mark.skipif(
@@ -1647,6 +1648,22 @@ async def test_function_seam_foreign_termination_is_bracketed(chat_client_base: 
 
 
 @requires_sdk
+async def test_post_tool_call_checks_termination_exception_payload(chat_client_base: MockBaseChatClient) -> None:
+    @tool(approval_mode="never_require")
+    def stop() -> str:
+        raise MiddlewareTermination(result=Content.from_text("unchecked"))
+
+    guard = AllowGuard()
+    script_turns(chat_client_base, [call("c1", "stop")], stream=False)
+    agent = Agent(client=chat_client_base, tools=[stop], middleware=[create_agent_hooks_middleware([guard])])
+
+    response = await agent.run("stop")
+
+    assert guard.contexts_for("post_tool_call")[0]["tool_result"]["value"] == "unchecked"
+    assert response.messages[-1].contents[0].result == "unchecked"
+
+
+@requires_sdk
 async def test_function_seam_foreign_termination_result_can_be_denied(chat_client_base: MockBaseChatClient) -> None:
     guard = PointGuard("post_tool_call", Verdict.deny(reason="result_blocked"))
     chat_client_base.run_responses = [tool_call_response(), final_response()]
@@ -1737,6 +1754,7 @@ async def test_enforcement_failure_at_function_seam_halts_run(chat_client_base: 
         middleware=[create_agent_hooks_middleware([AllowGuard()], record_sink=records.append)],
     )
 
+    session = agent.create_session()
     # An unexpected failure inside the enforcement layer itself (here: a projection
     # bug simulated by patching the tool-result codec) must halt the run, not degrade
     # into a tool error that lets the run continue unaudited.
@@ -1744,9 +1762,16 @@ async def test_enforcement_failure_at_function_seam_halts_run(chat_client_base: 
         patch.object(_ToolResultCodec, "to_wire", side_effect=RuntimeError("projection bug")),
         pytest.raises(MiddlewareException, match="post_tool_call enforcement failed"),
     ):
-        await agent.run("get the weather")
+        await agent.run("get the weather", session=session)
 
     assert weather_tool_calls == ["Seattle"]  # the tool ran; the enforcement layer failed after
+    assert settlement_record_results(session) == [
+        (
+            "call_1",
+            "Error: Tool execution was aborted by middleware before a result was produced.",
+            "FunctionInvocationError",
+        )
+    ]
     assert points(records)[-1] == "agent_shutdown"  # the record trail is closed
 
 

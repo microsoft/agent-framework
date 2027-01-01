@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import json
 import sys
 import uuid
 from dataclasses import dataclass, field, replace
@@ -323,12 +322,24 @@ def build_parent_workflow(storage: FileCheckpointStorage) -> Workflow:
     )
 
 
+def _checkpoint_type_name(checkpoint_type: type[Any]) -> str:
+    """Return the module-qualified name used by checkpoint storage's allowlist."""
+    return f"{checkpoint_type.__module__}:{checkpoint_type.__qualname__}"
+
+
 async def main() -> None:
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
     for file in CHECKPOINT_DIR.glob("*.json"):
         file.unlink()
 
-    storage = FileCheckpointStorage(CHECKPOINT_DIR)
+    # These sample-defined message types are persisted as part of workflow checkpoints.
+    storage = FileCheckpointStorage(
+        CHECKPOINT_DIR,
+        allowed_checkpoint_types=[
+            _checkpoint_type_name(checkpoint_type)
+            for checkpoint_type in (DraftTask, DraftPackage, FinalDraft, ReviewRequest, ReviewDecision)
+        ],
+    )
 
     workflow = build_parent_workflow(storage)
 
@@ -348,15 +359,12 @@ async def main() -> None:
     resume_checkpoint = await storage.get_latest(workflow_name=workflow.name)
     if not resume_checkpoint:
         raise RuntimeError("No checkpoints found.")
+    if request_id not in resume_checkpoint.pending_request_info_events:
+        raise RuntimeError("Selected checkpoint does not contain the review request captured in Stage 1.")
 
-    # Print the checkpoint to show pending requests
-    # We didn't handle the request above so the request is still pending the last checkpoint
+    # Show that the selected checkpoint still contains the request captured in Stage 1.
     print(f"Using checkpoint {resume_checkpoint.checkpoint_id} at iteration {resume_checkpoint.iteration_count}")
-
-    checkpoint_path = storage.storage_path / f"{resume_checkpoint.checkpoint_id}.json"
-    if checkpoint_path.exists():
-        checkpoint_content_dict = json.loads(checkpoint_path.read_text())
-        print(f"Pending review requests: {checkpoint_content_dict.get('pending_request_info_events', {})}")
+    print(f"Pending review request IDs: {list(resume_checkpoint.pending_request_info_events)}")
 
     print("\n=== Stage 2: resume from checkpoint ===")
 
@@ -370,6 +378,11 @@ async def main() -> None:
 
     if request_info_event is None:
         raise RuntimeError("No request_info_event captured.")
+    if request_info_event.request_id != request_id:
+        raise RuntimeError(
+            f"Stage 2 restored request {request_info_event.request_id}, expected the Stage 1 request {request_id}."
+        )
+    print(f"Stage 2 restored review request id: {request_info_event.request_id}")
 
     print("\n=== Stage 3: approve draft ==")
 
@@ -390,24 +403,23 @@ async def main() -> None:
     Sample Output:
 
     === Stage 1: run until sub-workflow requests human review ===
-    Captured review request id: 032c9f3a-ad1b-4a52-89be-a168d6663011
-    Using checkpoint 54f376c2-f849-44e4-9d8d-e627fd27ab96 at iteration 2
-    Pending review requests (sub executor snapshot): []
-    Pending review requests (parent executor snapshot): ['032c9f3a-ad1b-4a52-89be-a168d6663011']
+    Captured review request id: <request-id>
+    Using checkpoint <checkpoint-id> at iteration 3
+    Pending review request IDs: ['<request-id>']
 
-    === Stage 2: resume from checkpoint and approve draft ===
+    === Stage 2: resume from checkpoint ===
+    Stage 2 restored review request id: <request-id>
 
+    === Stage 3: approve draft ==
     >>> Parent workflow received approved draft:
     - Topic: Contoso Gadget Launch
     - Iterations: 1
-    - Approved at: 2025-09-25T14:29:34.479164
+    - Approved at: <timestamp>
     - Content: Approved launch narrative for Contoso Gadget Launch (iteration 1).
-
 
     === Final Draft (from resumed run) ===
     FinalDraft(topic='Contoso Gadget Launch', content='Approved launch narrative for Contoso
-    Gadget Launch (iteration 1).', iterations=1, approved_at=datetime.datetime(2025, 9, 25, 14, 29, 34, 479164))
-    Coordinator stored final draft successfully.
+    Gadget Launch (iteration 1).', iterations=1, approved_at=datetime.datetime(...))
     """
 
 

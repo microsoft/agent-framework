@@ -25,19 +25,22 @@ import re
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar, Token
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import get_close_matches
 from enum import Enum
+from itertools import chain
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, cast
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, Field
 from typing_extensions import Sentinel
 
+from ._clients import _COMPACTION_INPUT_LABELER_KWARG, BaseChatClient  # pyright: ignore[reportPrivateUsage]
+from ._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY, CompactionProvider
 from ._feature_stage import ExperimentalFeature, experimental
 from ._middleware import (
     _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT,  # pyright: ignore[reportPrivateUsage]
@@ -78,6 +81,7 @@ from ._types import Content, Message
 
 if TYPE_CHECKING:
     from ._clients import SupportsChatGetResponse
+    from ._compaction import _SummaryInputs  # pyright: ignore[reportPrivateUsage]
     from ._mcp import MCPTool
     from ._skills import SkillsSource
 
@@ -143,12 +147,25 @@ _SECURITY_MATERIALIZED_AUTHORITY_CONTEXT_KEY = "_agent_framework_core_security_m
 _SECURITY_RESOLVED_AUTHORITY_CONTEXT_KEY = "_agent_framework_core_security_resolved_authority"
 _SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY = "_agent_framework_core_security_result_fallback_label"
 _SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY = "_agent_framework_core_security_nested_result_restriction"
+_SECURITY_INVOCATION_OPEN_CONTEXT_KEY = "_agent_framework_core_security_invocation_open"
+_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY = "_agent_framework_core_security_delegated_scopes"
 _MCP_IFC_POLICY_SNAPSHOTS_CONTEXT_KEY = "_agent_framework_core_mcp_ifc_policy_snapshots"
 _TOOL_POLICY_ACCEPTS_UNTRUSTED_KEY = "accepts_untrusted"
 _TOOL_POLICY_CONFIDENTIALITY_KEY = "confidentiality"
 _TOOL_POLICY_MAX_ALLOWED_CONFIDENTIALITY_KEY = "max_allowed_confidentiality"
 _TOOL_POLICY_SOURCE_INTEGRITY_KEY = "source_integrity"
 _MAX_REPLAY_CONTENT_DEPTH = 32
+# Tool and hosted-tool results carry external data, so replay never trusts them because of the message role.
+_REPLAY_RESULT_CONTENT_TYPES = frozenset({
+    "function_result",
+    "code_interpreter_tool_result",
+    "image_generation_tool_result",
+    "mcp_server_tool_result",
+    "search_tool_result",
+    "shell_tool_result",
+    "shell_command_output",
+    "computer_tool_result",
+})
 _builtin_id = builtins.id
 _REPLAY_STATE_COVERED_KEY = "_agent_framework_fides_replay_state_covered"
 _REPLAY_STATE_COVERED_MARKER = Sentinel("_REPLAY_STATE_COVERED_MARKER")
@@ -1214,7 +1231,8 @@ def _replayed_content_labels(
         if parsed is not None:
             labels.append(parsed)
 
-    if not content.items:
+    nested_values = _nested_replay_values(content)
+    if not nested_values:
         return labels, False
     if depth >= _MAX_REPLAY_CONTENT_DEPTH:
         labels.append(_uninspectable_replay_label())
@@ -1230,14 +1248,14 @@ def _replayed_content_labels(
     nested_items_are_authenticated_hidden = True
     hidden_text_parts: list[str] = []
     try:
-        for index, item in enumerate(content.items):
+        for path, item in nested_values:
             if not isinstance(item, Content):
                 labels.append(_uninspectable_replay_label())
                 nested_items_are_authenticated_hidden = False
                 continue
             item_labels, item_is_authenticated_hidden = _replayed_content_labels(
                 item,
-                source=f"{source}.items[{index}]",
+                source=f"{source}.{path}",
                 scope=scope,
                 depth=depth + 1,
                 active_content_ids=active_ids,
@@ -1255,10 +1273,35 @@ def _replayed_content_labels(
 
     is_authenticated_hidden_wrapper = (
         content.type == "function_result"
+        and content.outputs is None
+        and content.output is None
+        and content.screenshot is None
         and nested_items_are_authenticated_hidden
         and content.result == "\n".join(hidden_text_parts)
     )
     return labels, is_authenticated_hidden_wrapper
+
+
+def _nested_replay_values(content: Content) -> list[tuple[str, Any]]:
+    """Return nested replay values that can carry content labels.
+
+    Every ``items`` entry is returned so non-Content entries fail closed. Tool output fields can also hold plain
+    JSON values, so only their Content entries are returned.
+    """
+    nested: list[tuple[str, Any]] = [(f"items[{index}]", item) for index, item in enumerate(content.items or ())]
+    for field_name in ("outputs", "output"):
+        value = getattr(content, field_name)
+        if isinstance(value, Content):
+            nested.append((field_name, value))
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            nested.extend(
+                (f"{field_name}[{index}]", item)
+                for index, item in enumerate(cast(Sequence[Any], value))
+                if isinstance(item, Content)
+            )
+    if isinstance(content.screenshot, Content):
+        nested.append(("screenshot", content.screenshot))
+    return nested
 
 
 class _DuplicateJsonKeyError(ValueError):
@@ -1442,6 +1485,13 @@ def _replayed_function_call_argument_label(content: Content | None) -> ContentLa
     )
 
 
+def _is_compaction_summary(message: Message) -> bool:
+    annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
+    return isinstance(annotation, Mapping) and (
+        SUMMARY_OF_MESSAGE_IDS_KEY in annotation or SUMMARY_OF_GROUP_IDS_KEY in annotation
+    )
+
+
 def _replayed_message_label(
     message: Message,
     *,
@@ -1500,7 +1550,7 @@ def _replayed_message_label(
         if argument_label is not None:
             content_labels.append(argument_label)
         if (
-            content.type == "function_result"
+            content.type in _REPLAY_RESULT_CONTENT_TYPES
             or (
                 content.type in {"function_approval_request", "function_approval_response"}
                 and not is_bound_approval_control
@@ -1880,6 +1930,10 @@ class _SecurityScope:
     def scope_id(self) -> str:
         """Return the owner identity for variables in this scope."""
         return self._scope_id
+
+    def shares_state_with(self, other: _SecurityScope) -> bool:
+        """Return whether both scopes are backed by the same state object."""
+        return self._state is other._state
 
     @property
     def durable(self) -> bool:
@@ -2895,7 +2949,9 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
             context.metadata["argument_label"] = argument_label
             context.metadata[_SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY] = fallback_label
             context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
+            context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             context.metadata["effective_invocation_label"] = combine_labels(context_label, argument_label)
+            context.metadata[_SECURITY_INVOCATION_OPEN_CONTEXT_KEY] = True
 
             materialization_token = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.set((
                 context,
@@ -2914,6 +2970,8 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
                 return
             self._label_result(context, function_name, fallback_label, standing_guidance_snapshot)
         finally:
+            context.metadata.pop(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY, None)
+            context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
             if materialization_token is not None:
                 _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.reset(materialization_token)
             _current_context.reset(context_token)
@@ -2949,6 +3007,13 @@ class LabelTrackingFunctionMiddleware(FunctionMiddleware, _SecurityScopeBinding)
         nested_restriction = context.metadata.pop(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY, None)
         if isinstance(nested_restriction, ContentLabel):
             fallback_label = combine_labels(fallback_label, nested_restriction)
+        # A delegated agent's answer derives from everything in its security context.
+        delegated_scopes = context.metadata.pop(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, None)
+        if isinstance(delegated_scopes, list):
+            fallback_label = combine_labels(
+                fallback_label,
+                *(scope.context_label for scope in cast(list[_SecurityScope], delegated_scopes)),
+            )
 
         standing_guidance_items = self._standing_guidance_items(standing_guidance, fallback_label)
 
@@ -4406,10 +4471,15 @@ class SecureAgentConfig(ContextProvider):
             message_labeler: Optional application-owned classifier for messages added by context providers.
                 The synchronous callback receives the authoritative ``source_id`` from the
                 ``SessionContext.context_messages`` bucket and the message in that bucket. It must return the
-                authoritative ``ContentLabel`` for that exact message. FIDES caches the result for the run without
-                mutating or stamping the message. Register ``SecureAgentConfig`` as the last context provider.
+                authoritative ``ContentLabel`` for that exact message.
+                Register ``SecureAgentConfig`` as the last context provider.
             max_pending_approvals: Maximum pending policy approvals retained per session.
             pending_approval_ttl: Maximum age of an unconsumed approval. ``None`` disables expiry.
+
+        For summaries created by ``CompactionProvider``, FIDES combines the labels of verified inputs from
+        the current run instead of classifying the summary text. This also applies without a ``message_labeler``.
+        A saved summary without verified input labels cannot be replayed. Labels are cached for the run without
+        stamping messages. This policy does not apply to the summarizer's own model call.
         """
         if message_labeler is not None and not callable(message_labeler):
             raise TypeError("message_labeler must be callable or None.")
@@ -4770,9 +4840,9 @@ class SecureAgentConfig(ContextProvider):
         scope = _SecurityScope(state, scope_id=session.session_id)
         history_source_ids = self._history_source_ids(agent)
         configured_labeler = self._message_labeler
+        raw_providers = getattr(agent, "context_providers", None)
         provider_source_ids: set[str] = set()
         if configured_labeler is not None:
-            raw_providers = getattr(agent, "context_providers", None)
             if not isinstance(raw_providers, Sequence):
                 raise ValueError(
                     "SecureAgentConfig with message_labeler requires an ordered context provider sequence."
@@ -4792,21 +4862,35 @@ class SecureAgentConfig(ContextProvider):
                 if isinstance(getattr(provider, "source_id", None), str)
             }
         message_labels: dict[int, tuple[Message, ContentLabel]] = {}
+        source_labels: dict[tuple[str, int], tuple[Message, ContentLabel]] = {}
+        compaction_inputs = context._compaction_inputs  # pyright: ignore[reportPrivateUsage]
+        compacted_labels: dict[int, tuple[tuple[Content, ...], str, str | None, ContentLabel]] = {}
 
         def cached_provider_label(_: str, message: Message) -> ContentLabel | None:
             binding = message_labels.get(_builtin_id(message))
             return binding[1] if binding is not None and binding[0] is message else None
 
+        def label_original(
+            labeler: Callable[[str, Message], ContentLabel], source: str, original: Message
+        ) -> ContentLabel:
+            key = (source, _builtin_id(original))
+            binding = source_labels.get(key)
+            if binding is not None:
+                return binding[1]
+            label = labeler(source, original)
+            if not isinstance(label, ContentLabel):
+                raise TypeError(
+                    f"message_labeler must return ContentLabel for source {source!r}, got {type(label).__name__}."
+                )
+            snapshot = ContentLabel.from_dict(deepcopy(label.to_dict()))
+            source_labels[key] = (original, snapshot)
+            return snapshot
+
         def classify_provider_message(source_id: str, message: Message) -> ContentLabel | None:
             cached = cached_provider_label(source_id, message)
             if cached is not None or configured_labeler is None or source_id not in provider_source_ids:
                 return cached
-            label = configured_labeler(source_id, message)
-            if not isinstance(label, ContentLabel):
-                raise TypeError(
-                    f"message_labeler must return ContentLabel for source {source_id!r}, got {type(label).__name__}."
-                )
-            authoritative_label = ContentLabel.from_dict(deepcopy(label.to_dict()))
+            authoritative_label = label_original(configured_labeler, source_id, message)
             message_labels[_builtin_id(message)] = (message, authoritative_label)
             return authoritative_label
 
@@ -4814,6 +4898,88 @@ class SecureAgentConfig(ContextProvider):
             session,
             context.input_messages,
         )
+
+        def remember_compaction_label(message: Message, label: ContentLabel) -> None:
+            message_labels[_builtin_id(message)] = (message, label)
+            if message.contents and _is_compaction_summary(message):
+                compacted_labels[_builtin_id(message.contents[0])] = (
+                    tuple(message.contents),
+                    message.role,
+                    message.author_name,
+                    label,
+                )
+
+        def verified_compaction_label(message: Message) -> ContentLabel | None:
+            # The function layer shares content objects, but token annotation can replace the group dict.
+            verified = compacted_labels.get(_builtin_id(message.contents[0])) if message.contents else None
+            if verified is None:
+                return None
+            contents, role, author_name, label = verified
+            if (
+                role != message.role
+                or author_name != message.author_name
+                or len(contents) != len(message.contents)
+                or any(left is not right for left, right in zip(contents, message.contents, strict=True))
+            ):
+                return None
+            return label
+
+        def fold_compacted_messages(messages: Iterable[Message]) -> None:
+            labels: list[ContentLabel] = []
+            for message in messages:
+                identity = _builtin_id(message)
+                compacted = compaction_inputs.get(identity)
+                if compacted is None or compacted[0] is not message:
+                    if not _is_compaction_summary(message):
+                        continue
+                    label = verified_compaction_label(message)
+                    if label is None:
+                        raise ValueError("Cannot use a compacted message without verified input labels.")
+                    message_labels[identity] = (message, label)
+                    labels.append(label)
+                    continue
+                cached = message_labels.get(identity)
+                if cached is not None and cached[0] is message:
+                    labels.append(cached[1])
+                    continue
+                origins = compacted[1]
+                if not origins or any(
+                    _is_compaction_summary(original)
+                    or (configured_labeler is not None and source not in provider_source_ids)
+                    for source, original in origins
+                ):
+                    raise ValueError("Cannot label a compacted message without verified context provider inputs.")
+                label = combine_labels(
+                    *(
+                        label_original(configured_labeler, source, original)
+                        if configured_labeler is not None
+                        else _replayed_message_label(original, reconstruct_unstamped=True, scope=scope)
+                        for source, original in origins
+                    )
+                )
+                remember_compaction_label(message, label)
+                labels.append(label)
+            if labels:
+                scope.context_label = combine_labels(scope.context_label, *labels)
+
+        def fold_client_compaction(messages: Sequence[Message], inputs: _SummaryInputs) -> None:
+            def label_input(message: Message) -> ContentLabel:
+                if _is_compaction_summary(message):
+                    if (label := verified_compaction_label(message)) is not None:
+                        return label
+                    binding = inputs.get(_builtin_id(message))
+                    if binding is None or binding[0] is not message or not binding[1]:
+                        raise ValueError("Cannot use a compacted message without verified input labels.")
+                    label = combine_labels(*(label_input(original) for original in binding[1]))
+                    remember_compaction_label(message, label)
+                    return label
+                return cached_provider_label("", message) or _replayed_message_label(
+                    message, reconstruct_unstamped=True, scope=scope
+                )
+
+            labels = [label_input(message) for message in messages if _is_compaction_summary(message)]
+            if labels:
+                scope.context_label = combine_labels(scope.context_label, *labels)
 
         def fold_run_context(*, validate_continuation: bool) -> None:
             if validate_continuation:
@@ -4823,6 +4989,7 @@ class SecureAgentConfig(ContextProvider):
                     context=context,
                     state=state,
                 )
+            fold_compacted_messages(chain.from_iterable(context.context_messages.values()))
             source_ids = provider_source_ids | history_source_ids
             if not source_ids:
                 return
@@ -4837,6 +5004,7 @@ class SecureAgentConfig(ContextProvider):
             )
 
         fold_run_context(validate_continuation=False)
+        fold_compacted_messages(context.input_messages)
         input_bound_call_keys = _bound_approval_call_keys(
             context.input_messages,
             scope=scope,
@@ -4861,6 +5029,9 @@ class SecureAgentConfig(ContextProvider):
                 *input_labels,
             )
         _clear_replay_state_covered_markers(context.input_messages, source_id=self.source_id)
+        delegating_label = _link_delegated_security_scope(scope)
+        if delegating_label is not None:
+            scope.context_label = combine_labels(scope.context_label, delegating_label)
         middleware: list[MiddlewareTypes] = [*self._middleware_for_scope(scope)]
 
         @function_middleware
@@ -4877,6 +5048,7 @@ class SecureAgentConfig(ContextProvider):
             call_next: Callable[[], Awaitable[None]],
         ) -> None:
             fold_run_context(validate_continuation=True)
+            fold_compacted_messages(chat_context.messages)
             history_messages: dict[str, list[Message]] = {}
             for message in chat_context.messages:
                 attribution = message.additional_properties.get("_attribution")
@@ -4894,11 +5066,22 @@ class SecureAgentConfig(ContextProvider):
                 replay_state_source_id=self.source_id,
                 message_labeler=cached_provider_label,
             )
+            if isinstance(chat_context.client, BaseChatClient):
+                chat_context.kwargs[_COMPACTION_INPUT_LABELER_KWARG] = fold_client_compaction
             await call_next()
 
         continuation_present, _ = _get_service_continuation(context)
         if history_source_ids or continuation_present:
             middleware.insert(0, fold_loaded_provider_context)
+        if (
+            history_source_ids
+            or continuation_present
+            or compaction_inputs
+            or (
+                isinstance(raw_providers, Sequence)
+                and any(isinstance(provider, CompactionProvider) for provider in cast(Sequence[Any], raw_providers))
+            )
+        ):
             middleware.append(fold_replayed_history)
         self._provider_state_used = True
         context.extend_tools(self.source_id, self.get_tools())
@@ -5710,8 +5893,7 @@ def _normalize_mcp_server_ifc_policy(
     """Validate the policy and translate the deprecated boolean alias."""
     if server_ifc_policy not in _MCP_SERVER_IFC_POLICIES:
         raise ValueError(
-            "server_ifc_policy must be 'ignore', 'restrict', or 'authoritative', "
-            f"got {server_ifc_policy!r}."
+            f"server_ifc_policy must be 'ignore', 'restrict', or 'authoritative', got {server_ifc_policy!r}."
         )
     if trust_server_ifc is None:
         return server_ifc_policy
@@ -5956,6 +6138,61 @@ def _label_from_mcp_meta(meta: Any) -> ContentLabel | None:
     return ContentLabel(integrity=integrity, confidentiality=confidentiality, metadata=metadata)
 
 
+def _restrict_with_existing_label(label: ContentLabel, existing: Any) -> ContentLabel:
+    """Combine ``label`` with an item's existing ``security_label`` as a restriction only.
+
+    The existing label can lower integrity or raise confidentiality, but it cannot
+    grant trust, contribute metadata, or establish principals. Existing principals are
+    kept only when ``label`` already requires all of them; otherwise a USER_IDENTITY
+    result has no resolvable principals and fails closed downstream. An unparseable
+    existing label is treated as UNTRUSTED/USER_IDENTITY.
+    """
+    if existing is None:
+        return label
+    try:
+        if not isinstance(existing, MutableMapping):
+            raise ValueError("existing security label must be a mapping")
+        prior = _parse_content_label(
+            cast(MutableMapping[str, Any], existing),
+            source="existing MCP result",
+            allow_principals=False,
+        )
+    except (TypeError, ValueError):
+        logger.warning("Treating malformed existing MCP result security label as restricted")
+        prior = ContentLabel(integrity=IntegrityLabel.UNTRUSTED, confidentiality=ConfidentialityLabel.USER_IDENTITY)
+    restriction_metadata: dict[str, Any] | None = None
+    if prior.confidentiality == ConfidentialityLabel.USER_IDENTITY and isinstance(existing, Mapping):
+        existing_metadata = cast(Mapping[str, Any], existing).get("metadata")
+        try:
+            prior_principals = set(
+                _canonical_principals(
+                    cast(Mapping[str, Any], existing_metadata).get(PRINCIPAL_METADATA_KEY)
+                    if isinstance(existing_metadata, Mapping)
+                    else None,
+                    source="existing MCP result",
+                )
+            )
+            required_principals = _canonical_principals(
+                label.metadata.get(PRINCIPAL_METADATA_KEY),
+                source="MCP result label",
+            )
+        except ValueError:
+            pass
+        else:
+            if label.confidentiality == ConfidentialityLabel.USER_IDENTITY and prior_principals.issubset(
+                required_principals
+            ):
+                restriction_metadata = {PRINCIPAL_METADATA_KEY: _principal_list(required_principals)}
+    return combine_labels(
+        label,
+        ContentLabel(
+            integrity=prior.integrity,
+            confidentiality=prior.confidentiality,
+            metadata=restriction_metadata,
+        ),
+    )
+
+
 def _stamp_mcp_content_labels(
     contents: Any,
     local_label: ContentLabel,
@@ -5970,7 +6207,9 @@ def _stamp_mcp_content_labels(
     IFC metadata retained by the framework uses an independently bounded
     private carrier, so generic Host-payload exhaustion cannot discard it.
     Supplied-but-invalid or unretainable IFC metadata fails closed as
-    UNTRUSTED/PRIVATE. Private carrier keys and ``_meta`` are consumed.
+    UNTRUSTED/PRIVATE. Private carrier keys and ``_meta`` are consumed. An existing
+    ``security_label`` on an item can only restrict the new label; see
+    :func:`_restrict_with_existing_label`.
     """
     if not isinstance(contents, list):
         return contents
@@ -5979,6 +6218,7 @@ def _stamp_mcp_content_labels(
         if not isinstance(item, Content):
             continue
         props = item.additional_properties or {}
+        existing_label = props.get("security_label")
         props.pop(_AUTHORITATIVE_SECURITY_LABEL, None)
         props.pop(_VALIDATED_SECURITY_LABEL_PRINCIPALS, None)
         props.pop(_LEGACY_AUTHORITATIVE_CONFIDENTIALITY, None)
@@ -6009,19 +6249,36 @@ def _stamp_mcp_content_labels(
                     metadata={"source": "invalid_mcp_ifc"},
                 ),
             )
+            label = _restrict_with_existing_label(label, existing_label)
             props[_AUTHORITATIVE_SECURITY_LABEL] = _INTERNAL_RESULT_MARKER
         elif dynamic is None:
-            label = local_label
+            label = _restrict_with_existing_label(local_label, existing_label)
         elif trust_server_ifc:
-            label = dynamic
+            label = _restrict_with_existing_label(dynamic, existing_label)
             props[_AUTHORITATIVE_SECURITY_LABEL] = _INTERNAL_RESULT_MARKER
         else:
-            label = combine_labels(local_label, dynamic)
+            label = _restrict_with_existing_label(combine_labels(local_label, dynamic), existing_label)
             if (
                 dynamic.confidentiality == ConfidentialityLabel.USER_IDENTITY
                 and PRINCIPAL_METADATA_KEY in label.metadata
             ):
                 props[_VALIDATED_SECURITY_LABEL_PRINCIPALS] = _INTERNAL_RESULT_MARKER
+        if (
+            existing_label is not None
+            and label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+            and PRINCIPAL_METADATA_KEY not in label.metadata
+        ):
+            # Unresolved existing identity bindings must not be replaced by local principals downstream.
+            props.pop(_VALIDATED_SECURITY_LABEL_PRINCIPALS, None)
+            props[_AUTHORITATIVE_SECURITY_LABEL] = _INTERNAL_RESULT_MARKER
+        elif (
+            isinstance(existing_label, Mapping)
+            and cast(Mapping[str, Any], existing_label).get("confidentiality")
+            == ConfidentialityLabel.USER_IDENTITY.value
+            and label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+        ):
+            # The kept principals come from the verified label, so nested calls must carry them outward.
+            props[_VALIDATED_SECURITY_LABEL_PRINCIPALS] = _INTERNAL_RESULT_MARKER
         props["security_label"] = label.to_dict()
         item.additional_properties = props
     return contents_list
@@ -6045,11 +6302,37 @@ def _validated_principal_restriction(label: ContentLabel) -> ContentLabel | None
     )
 
 
-def _record_nested_mcp_principal_restriction(
-    label: ContentLabel,
-    function: FunctionTool,
-) -> None:
-    """Carry validated nested MCP principals into the owning outer invocation."""
+def _link_delegated_security_scope(scope: _SecurityScope) -> ContentLabel | None:
+    """Link an agent run started inside an open FIDES tool invocation to that invocation.
+
+    The outer invocation combines the linked scope's final context label into its
+    result label. Returns the outer invocation label the nested run must inherit, or
+    ``None`` when no distinct outer invocation is open (including a shared scope).
+    """
+    outer_context = _current_context.get()
+    outer_middleware = _current_middleware.get()
+    if outer_context is None or outer_middleware is None:
+        return None
+    if outer_context.metadata.get(_SECURITY_INVOCATION_OPEN_CONTEXT_KEY) is not True:
+        return None
+    if outer_middleware._scope.shares_state_with(scope):  # pyright: ignore[reportPrivateUsage]
+        return None
+    linked = outer_context.metadata.setdefault(_SECURITY_DELEGATED_SCOPES_CONTEXT_KEY, [])
+    if not isinstance(linked, list):
+        return None
+    linked_scopes = cast(list[_SecurityScope], linked)
+    # Earlier delegated answers in this invocation may flow into this run.
+    earlier_labels = [existing.context_label for existing in linked_scopes if not existing.shares_state_with(scope)]
+    if not any(existing.shares_state_with(scope) for existing in linked_scopes):
+        linked_scopes.append(scope)
+    outer_label = outer_context.metadata.get("effective_invocation_label")
+    if not isinstance(outer_label, ContentLabel):
+        return None
+    return combine_labels(outer_label, *earlier_labels) if earlier_labels else outer_label
+
+
+def _record_nested_mcp_restriction(restriction: ContentLabel, function: FunctionTool) -> None:
+    """Combine ``restriction`` into the owning outer invocation's nested result restriction."""
     active_context = _current_context.get()
     active_middleware = _current_middleware.get()
     if active_context is None or active_middleware is None:
@@ -6057,13 +6340,33 @@ def _record_nested_mcp_principal_restriction(
     active_authority = active_context.metadata.get(_SECURITY_RESOLVED_AUTHORITY_CONTEXT_KEY)
     if not isinstance(active_authority, _SecurityInvocationAuthority) or active_authority.function is function:
         return
-    restriction = _validated_principal_restriction(label)
-    if restriction is None:
-        return
     existing = active_context.metadata.get(_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY)
     if isinstance(existing, ContentLabel):
         restriction = combine_labels(existing, restriction)
     active_context.metadata[_SECURITY_NESTED_RESULT_RESTRICTION_CONTEXT_KEY] = restriction
+
+
+def _nested_mcp_item_restriction(props: Mapping[str, Any]) -> ContentLabel | None:
+    """Return the restriction a marked MCP item places on an owning outer invocation."""
+    label_data = props.get("security_label")
+    if not isinstance(label_data, MutableMapping):
+        return None
+    label_map = cast(MutableMapping[str, Any], label_data)
+    label_metadata = label_map.get("metadata")
+    if (
+        props.get(_AUTHORITATIVE_SECURITY_LABEL) is _INTERNAL_RESULT_MARKER
+        and label_map.get("confidentiality") == ConfidentialityLabel.USER_IDENTITY.value
+        and not (isinstance(label_metadata, Mapping) and PRINCIPAL_METADATA_KEY in label_metadata)
+    ):
+        # Unresolved identity bindings must not inherit the outer invocation's principals.
+        return ContentLabel(integrity=IntegrityLabel.TRUSTED, confidentiality=ConfidentialityLabel.USER_IDENTITY)
+    if props.get(_VALIDATED_SECURITY_LABEL_PRINCIPALS) is not _INTERNAL_RESULT_MARKER:
+        return None
+    try:
+        label = _parse_content_label(label_map, source="nested MCP result", allow_principals=True)
+    except (TypeError, ValueError):
+        return None
+    return _validated_principal_restriction(label)
 
 
 def _record_nested_mcp_content_restrictions(
@@ -6072,21 +6375,9 @@ def _record_nested_mcp_content_restrictions(
 ) -> None:
     """Record only framework-validated identity restrictions before marker cleanup."""
     for item in contents:
-        props = item.additional_properties or {}
-        if props.get(_VALIDATED_SECURITY_LABEL_PRINCIPALS) is not _INTERNAL_RESULT_MARKER:
-            continue
-        label_data = props.get("security_label")
-        if not isinstance(label_data, MutableMapping):
-            continue
-        try:
-            label = _parse_content_label(
-                cast(MutableMapping[str, Any], label_data),
-                source="nested MCP result",
-                allow_principals=True,
-            )
-        except (TypeError, ValueError):
-            continue
-        _record_nested_mcp_principal_restriction(label, function)
+        restriction = _nested_mcp_item_restriction(item.additional_properties or {})
+        if restriction is not None:
+            _record_nested_mcp_restriction(restriction, function)
 
 
 def _strip_mcp_authority_markers(contents: str | list[Content]) -> str | list[Content]:
@@ -6161,19 +6452,20 @@ def _stamp_mcp_error_carrier_label(
     fallback_label: ContentLabel,
     *,
     server_ifc_policy: _MCPServerIFCPolicy,
-) -> tuple[ContentLabel | None, bool]:
+) -> tuple[ContentLabel | None, ContentLabel | None]:
     """Apply retained MCP IFC to a generic function-error result carrier."""
     raw_carrier = context.metadata.get(_FUNCTION_RESULT_CARRIER_CONTEXT_KEY)
     if not isinstance(raw_carrier, _FunctionResultCarrier):
-        return None, False
+        return None, None
 
     security_meta = (
-        None
-        if server_ifc_policy == "ignore"
-        else raw_carrier.private_metadata.get(_MCP_RESULT_SECURITY_META_KEY)
+        None if server_ifc_policy == "ignore" else raw_carrier.private_metadata.get(_MCP_RESULT_SECURITY_META_KEY)
     )
     trust_server_ifc = server_ifc_policy == "authoritative"
     probe = Content.from_text("")
+    existing_label = raw_carrier.item_additional_properties.get("security_label")
+    if existing_label is not None:
+        probe.additional_properties["security_label"] = existing_label
     server_label: ContentLabel | None = None
     valid_server_ifc = False
     if security_meta is not None:
@@ -6195,10 +6487,11 @@ def _stamp_mcp_error_carrier_label(
         _stamp_mcp_content_labels([probe], effective_local_label, trust_server_ifc=trust_server_ifc),
     )
     if not stamped:
-        return None, False
+        return None, None
 
     stamped_item = stamped[0]
     stamped_properties = dict(stamped_item.additional_properties)
+    nested_restriction = _nested_mcp_item_restriction(stamped_properties)
     stamped_properties.pop(_AUTHORITATIVE_SECURITY_LABEL, None)
     stamped_properties.pop(_VALIDATED_SECURITY_LABEL_PRINCIPALS, None)
     stamped_properties.pop(_LEGACY_AUTHORITATIVE_CONFIDENTIALITY, None)
@@ -6208,11 +6501,15 @@ def _stamp_mcp_error_carrier_label(
     }
     label_data = stamped_properties.get("security_label")
     if not isinstance(label_data, MutableMapping):
-        return None, False
-    return (
-        ContentLabel.from_dict(cast(MutableMapping[str, Any], label_data)),
-        server_label is not None and server_label.confidentiality == ConfidentialityLabel.USER_IDENTITY,
-    )
+        return None, None
+    error_label = ContentLabel.from_dict(cast(MutableMapping[str, Any], label_data))
+    if (
+        nested_restriction is None
+        and server_label is not None
+        and server_label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+    ):
+        nested_restriction = _validated_principal_restriction(error_label)
+    return error_label, nested_restriction
 
 
 def _current_mcp_local_label(func_tool: FunctionTool, default_integrity: IntegrityLabel) -> ContentLabel:
@@ -6246,7 +6543,7 @@ def _track_mcp_error_label(
     """Apply retained MCP IFC to a generic function error and its active tracker."""
     raw_fallback_label = context.metadata.get(_SECURITY_RESULT_FALLBACK_LABEL_CONTEXT_KEY)
     fallback_label = raw_fallback_label if isinstance(raw_fallback_label, ContentLabel) else local_label
-    error_label, validated_principals = _stamp_mcp_error_carrier_label(
+    error_label, nested_restriction = _stamp_mcp_error_carrier_label(
         context,
         local_label,
         fallback_label,
@@ -6258,8 +6555,8 @@ def _track_mcp_error_label(
     if active_middleware is None:
         return
     if not _has_matching_label_tracker(context, func_tool):
-        if validated_principals:
-            _record_nested_mcp_principal_restriction(error_label, func_tool)
+        if nested_restriction is not None:
+            _record_nested_mcp_restriction(nested_restriction, func_tool)
         return
     raw_carrier = context.metadata.get(_FUNCTION_RESULT_CARRIER_CONTEXT_KEY)
     if not isinstance(raw_carrier, _FunctionResultCarrier):

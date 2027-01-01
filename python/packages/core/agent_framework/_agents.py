@@ -47,10 +47,12 @@ from ._sessions import (
     ServiceSessionId,
     SessionContext,
     _adopt_run_persistence_gate_claim,  # pyright: ignore[reportPrivateUsage]
+    _capture_file_history_states,  # pyright: ignore[reportPrivateUsage]
     _defer_run_persistence,  # pyright: ignore[reportPrivateUsage]
     _normalize_service_continuation,  # pyright: ignore[reportPrivateUsage]
     _run_identity_scope,  # pyright: ignore[reportPrivateUsage]
     _set_service_continuation,  # pyright: ignore[reportPrivateUsage]
+    filter_new_messages,
     is_local_history_conversation_id,
 )
 from ._telemetry import FeatureIndex, mark_feature_used
@@ -612,6 +614,7 @@ class BaseAgent(SerializationMixin):
         session: AgentSession | None,
         context: SessionContext,
         only_per_turn: bool = False,
+        file_history_states: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Run after_run on all context providers in reverse order.
 
@@ -628,9 +631,20 @@ class BaseAgent(SerializationMixin):
                 once-per-turn semantics (``after_run_once_per_turn``); used by
                 AgentLoopMiddleware when a loop ends. When False, those
                 providers are skipped while a loop iteration is in progress.
+            file_history_states: File history visibility states captured before deferral.
         """
-        if _defer_run_persistence(partial(self._run_after_providers, session=session, context=context)):
-            return
+        if file_history_states is None:
+            file_history_states = _capture_file_history_states(session, self.context_providers)
+            if _defer_run_persistence(
+                partial(
+                    self._run_after_providers,
+                    session=session,
+                    context=context,
+                    only_per_turn=only_per_turn,
+                    file_history_states=file_history_states,
+                )
+            ):
+                return
         provider_session = session
         if provider_session is None and self.context_providers:
             provider_session = AgentSession()
@@ -658,8 +672,27 @@ class BaseAgent(SerializationMixin):
                 agent=self,  # type: ignore[arg-type]
                 session=provider_session,
                 context=context,
-                state=provider_session.state.setdefault(provider.source_id, {}),
+                state=(
+                    file_history_states[provider.source_id]
+                    if provider.source_id in file_history_states
+                    else provider_session.state.setdefault(provider.source_id, {})
+                ),
             )
+            if isinstance(provider, HistoryProvider) and provider.store_inputs:
+                from ._tools import (
+                    _clear_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    provider_session,
+                    context.get_messages(include_input=True, include_response=True),
+                ):
+                    _clear_pending_function_settlement(provider_session)
+        if provider_session is not None and not only_per_turn:
+            from ._tools import _drop_committed_function_settlement  # pyright: ignore[reportPrivateUsage]
+
+            _drop_committed_function_settlement(provider_session)
 
     def as_tool(
         self,
@@ -798,6 +831,14 @@ class BaseAgent(SerializationMixin):
             parent_state: MutableMapping[str, Any] | None = None
             initial_child_state: dict[str, Any] | None = None
             excluded_state_keys: frozenset[str] = frozenset()
+            from ._tools import (
+                _FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+                _FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            child_function_invocation_kwargs = dict(ctx.kwargs)
+            child_function_invocation_kwargs.pop(_FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY, None)
+            child_function_invocation_kwargs.pop(_FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY, None)
 
             # Propagate application state through a child-owned copy. Framework
             # approval continuation state stays isolated so an unresolved child
@@ -806,6 +847,7 @@ class BaseAgent(SerializationMixin):
                 from ._tools import (
                     _FUNCTION_INVOCATION_BUDGET_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                     _FUNCTION_RESULT_PAYLOAD_BUDGET_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
+                    _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                     _TOOL_APPROVAL_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                 )
 
@@ -813,6 +855,7 @@ class BaseAgent(SerializationMixin):
                     _TOOL_APPROVAL_STATE_KEY,
                     _FUNCTION_INVOCATION_BUDGET_STATE_KEY,
                     _FUNCTION_RESULT_PAYLOAD_BUDGET_STATE_KEY,
+                    _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,
                     # Service handles belong to one agent's remote resources, not shared application state.
                     # Exclude them in both directions so later children cannot inherit an earlier child's handles.
                     *_provider_service_session_state_keys(self),
@@ -831,7 +874,7 @@ class BaseAgent(SerializationMixin):
                     str(kwargs.get(arg_name, "")),
                     stream=True,
                     session=session,
-                    function_invocation_kwargs=dict(ctx.kwargs),
+                    function_invocation_kwargs=child_function_invocation_kwargs,
                 )
                 if stream_callback is not None:
                     # The callback is a host-facing observer: feed it the *released*
@@ -1530,25 +1573,31 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         stream = stream.with_transform_hook(_propagate_conversation_id).with_result_hook(_post_hook)
 
         async def _with_evaluation_metadata() -> AsyncIterable[AgentResponseUpdate]:
-            async with stream:
-                async for update in stream:
-                    yield update
-                response = await stream.get_final_response()
-                metadata_update = AgentResponseUpdate(
-                    continuation_token=response.continuation_token,
-                    additional_properties={
-                        _EVALUATION_TOOLS_METADATA_KEY: deepcopy(
-                            response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY]
-                        )
-                    },
-                )
-                _copy_operation_state(response, metadata_update)
-                yield metadata_update
+            async for update in stream:
+                yield update
+            response = await stream.get_final_response()
+            metadata_update = AgentResponseUpdate(
+                continuation_token=response.continuation_token,
+                additional_properties={
+                    _EVALUATION_TOOLS_METADATA_KEY: deepcopy(
+                        response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY]
+                    )
+                },
+            )
+            _copy_operation_state(response, metadata_update)
+            yield metadata_update
 
         async def _finalize_with_metadata(updates: Sequence[AgentResponseUpdate]) -> AgentResponse[Any]:
             return await stream.get_final_response()
 
-        return ResponseStream(_with_evaluation_metadata(), finalizer=_finalize_with_metadata)
+        async def _close_with_error() -> None:
+            # A generator's aclose() only conveys GeneratorExit, not the stream failure.
+            await stream.close(wrapped._stream_error)  # pyright: ignore[reportPrivateUsage]
+
+        wrapped = ResponseStream(
+            _with_evaluation_metadata(), finalizer=_finalize_with_metadata, cleanup_hooks=[_close_with_error]
+        )
+        return wrapped
 
     def _finalize_response_updates(
         self,
@@ -1557,6 +1606,12 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         response_format: Any | None = None,
     ) -> AgentResponse[Any]:
         """Finalize response updates into a single AgentResponse."""
+        final_finish_reason = next(
+            (update.finish_reason for update in reversed(updates) if update.finish_reason is not None),
+            None,
+        )
+        if final_finish_reason == "content_filter":
+            response_format = None
         if isinstance(self.client, BaseChatClient):
             return self.client._finalize_agent_response_updates(  # pyright: ignore[reportPrivateUsage]
                 updates, response_format=response_format
@@ -1678,6 +1733,22 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         if active_session is None and self.context_providers:
             active_session = AgentSession()
             framework_created_session = True
+        from ._tools import (
+            _filter_pending_settlement_replays,  # pyright: ignore[reportPrivateUsage]
+            _load_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+            _repeatable_input_keys,  # pyright: ignore[reportPrivateUsage]
+            _ReplacedRunInput,  # pyright: ignore[reportPrivateUsage]
+            _restore_pending_function_settlement_messages,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        pending_settlement_messages: list[Message] = []
+        pending_settlement = _load_pending_function_settlement(active_session)
+        if pending_settlement is not None:
+            pending_settlement_messages = _restore_pending_function_settlement_messages(pending_settlement)
+            pending_settlement["run_inputs_added"] = False
+            # Retain the whole request for the next retry, including the part the filter drops.
+            pending_settlement["next_request_keys"] = _repeatable_input_keys(input_messages)
+            input_messages = _filter_pending_settlement_replays(input_messages, pending_settlement)
 
         per_service_call_history_providers = self._resolve_per_service_call_history_providers(
             service_continuation_present=service_continuation[0],
@@ -1712,6 +1783,18 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             service_stores_history=bool(service_stores_history),
             service_continuation=service_continuation,
         )
+        recovery_input_messages = session_context.input_messages
+        if pending_settlement is None and recovery_input_messages is not input_messages:
+            recovery_input_messages = _ReplacedRunInput(recovery_input_messages, _repeatable_input_keys(input_messages))
+        if pending_settlement_messages:
+            loaded_history = session_context.get_messages(
+                sources={provider.source_id for provider in self._get_history_providers() if provider.load_messages}
+            )
+            pending_settlement_messages = filter_new_messages(loaded_history, pending_settlement_messages)
+            session_context.input_messages = [*pending_settlement_messages, *session_context.input_messages]
+            prepared_history_context = session_context.metadata.get(_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY)
+            if isinstance(prepared_history_context, SessionContext):
+                prepared_history_context.input_messages = session_context.input_messages.copy()
         if continuation_token_present:
             for option_name in continuation_option_names:
                 if option_name != "continuation_token":
@@ -1783,6 +1866,14 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                 mcp_server.functions,
                 duplicate_error_message=mcp_duplicate_message,
             )
+
+        from ._tools import (
+            _FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+            _FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        additional_function_arguments[_FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY] = recovery_input_messages
+        additional_function_arguments[_FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY] = not service_stores_history
 
         # Claims only add isolated keys; they never remove keys declared by this agent's own middleware.
         additional_function_arguments[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = (
@@ -1996,6 +2087,9 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                 tools=session_context.tools.copy(),
                 options=session_context.options.copy(),
                 metadata=session_context.metadata,
+            )
+            prepared_context._compacted_message_order = (  # pyright: ignore[reportPrivateUsage]
+                session_context._compacted_message_order  # pyright: ignore[reportPrivateUsage]
             )
             session_context.metadata[_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY] = prepared_context
 

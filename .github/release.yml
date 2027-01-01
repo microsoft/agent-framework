@@ -1,0 +1,19 @@
+# Categories for GitHub's generated release notes. PR labels come from the PR title
+# (see CONTRIBUTING.md#pull-request-titles); a PR is listed under the first matching category.
+changelog:
+  categories:
+    - title: Breaking changes
+      labels:
+        - breaking change
+    - title: Features
+      labels:
+        - "type: feat"
+    - title: Fixes
+      labels:
+        - "type: fix"
+    - title: Performance
+      labels:
+        - "type: perf"
+    - title: Other changes
+      labels:
+        - "*"

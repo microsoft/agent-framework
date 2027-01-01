@@ -123,6 +123,43 @@ async def test_workflow_executor_lifecycle_events() -> None:
     assert executor_activities, "Expected executor-type activity snapshots"
 
 
+async def test_workflow_activity_events_do_not_repeat_executor_payloads() -> None:
+    """Executor activity events report id and status; results arrive through output events."""
+
+    @executor(id="first")
+    async def first(message: Any, ctx: WorkflowContext[str, str]) -> None:
+        await ctx.send_message("message for second")
+        await ctx.yield_output("first result")
+
+    @executor(id="second")
+    async def second(message: str, ctx: WorkflowContext[Any, str]) -> None:
+        await ctx.yield_output("final text")
+
+    workflow = WorkflowBuilder(start_executor=first, output_from=[second]).add_edge(first, second).build()
+    wrapper = AgentFrameworkWorkflow(workflow=workflow)
+    stream = await _run(wrapper, _payload())
+
+    stream.assert_no_run_error()
+
+    executor_activities = [
+        a for a in stream.get("ACTIVITY_SNAPSHOT") if getattr(a, "activity_type", None) == "executor"
+    ]
+    assert executor_activities
+    for activity in executor_activities:
+        assert set(activity.content) == {"executor_id", "status"}
+
+    deltas = [e.delta for e in stream.get("TEXT_MESSAGE_CONTENT")]
+    assert deltas.count("final text") == 1
+
+    for name in ("first", "second"):
+        assert [e for e in stream.get("STEP_STARTED") if getattr(e, "step_name", "") == name]
+        assert [e for e in stream.get("STEP_FINISHED") if getattr(e, "step_name", "") == name]
+
+    wire = "\n".join(e.model_dump_json(by_alias=True, exclude_none=True) for e in stream.events)
+    assert "message for second" not in wire
+    assert "first result" not in wire
+
+
 async def test_workflow_executor_step_ordering() -> None:
     """STEP_STARTED comes before content, STEP_FINISHED comes after."""
 

@@ -40,6 +40,13 @@ developing with Microsoft Agent Framework.
 
 See the [consumer skill maintenance contract](../skills/README.md#repository-maintenance-contract) for scope examples.
 
+## Pull Request and Commit Titles
+
+PR titles, and so squash commits on `main`, follow Conventional Commits:
+`<type>(<language>:<target>)[!]: <description>`, for example `feat(python:core-mcp): add tool filtering`.
+Use `!` for every breaking change. Do not add `Python:`, `.NET:`, or `[BREAKING]` prefixes. Issue titles are plain
+descriptions. See [CONTRIBUTING.md](../CONTRIBUTING.md#pull-request-titles).
+
 ## Architectural Decision Records (ADRs)
 
 ADRs in `docs/decisions/` capture significant design decisions and their rationale. They document considered alternatives, trade-offs, and the reasoning behind choices.

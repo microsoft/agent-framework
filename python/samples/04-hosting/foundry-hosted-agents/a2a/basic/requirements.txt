@@ -1,0 +1,4 @@
+agent-framework-foundry
+agent-framework-foundry-hosting-a2a
+azure-identity
+python-dotenv

@@ -19,6 +19,9 @@ direct LLM tools. All of this can be run as a container, however not under all c
 > below). We are working with the platform team to enable a hypervisor-capable
 > hosting target.
 
+The sample's `azure.yaml` uses the current azd project format, but it does not
+remove this hypervisor requirement.
+
 ## How It Works
 
 ### Model integration
@@ -62,11 +65,27 @@ nested virtualization and `/dev/kvm` device passthrough — for example an Azure
 VM, AKS nodes with KVM enabled, or Azure Container Instances configured for
 nested virt.
 
+Build and run the self-contained container on a supported Linux host:
+
+```bash
+docker build -t hyperlight-codeact .
+docker run --device=/dev/kvm --env-file .env -p 8088:8088 hyperlight-codeact
+```
+
+The container also needs Azure identity credentials for its Foundry model.
+
 ## Running the Agent Host
 
-Follow the instructions in the
-[Running the Agent Host Locally](../../foundry-hosted-agents//README.md#running-the-agent-host-locally)
-section of the README in the Foundry Hosted Agent directory.
+To initialize a standalone project for local `azd` use:
+
+```bash
+mkdir hyperlight-codeact && cd hyperlight-codeact
+azd ai agent init -t https://github.com/microsoft/agent-framework/blob/main/python/samples/04-hosting/container/hyperlight_codeact/azure.yaml --src .
+```
+
+Then follow the
+[local host instructions](../../foundry-hosted-agents/README.md#running-the-agent-host-locally),
+using a host with a supported hypervisor.
 
 ## Interacting with the agent
 

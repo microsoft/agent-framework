@@ -243,6 +243,54 @@ def test_explicit_new_package_release_is_generated_and_validated(workspace: Path
     main()
 
 
+def test_first_release_can_include_an_unbumped_package_already_on_main(workspace: Path, monkeypatch) -> None:
+    _project(workspace / "packages/redis", "agent-framework-redis", "1.0.0rc1")
+    _project(workspace / "packages/unselected", "agent-framework-unselected", "1.0.0rc1")
+    _commit_archive(workspace)
+    _bump(workspace / "packages/foundry", "1.15.0", "1.16.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prepare_release",
+            "--base-ref",
+            "HEAD",
+            "--tag",
+            "python-1.24.0",
+            "--first-release",
+            "agent-framework-redis",
+        ],
+    )
+    main()
+    manifest = workspace / ".github/release-python-1.24.0.json"
+    assert json.loads(manifest.read_text())["packages"] == {
+        "agent-framework-foundry": "1.16.0",
+        "agent-framework-redis": "1.0.0rc1",
+    }
+    _git(workspace, "add", ".")
+    monkeypatch.setattr(sys, "argv", ["prepare_release", "--check", "--ci", "--base-ref", "HEAD"])
+    main()
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_first_release_rejects_previously_selected_distributions(
+    workspace: Path, monkeypatch, capsys, check: bool
+) -> None:
+    _commit_archive(workspace)
+    args = ["prepare_release", "--base-ref", "HEAD"]
+    if check:
+        (workspace / ".github/release-python-1.24.0.json").write_text(json.dumps(_payload()))
+        _git(workspace, "add", ".github/release-python-1.24.0.json")
+        args += ["--check", "--ci"]
+    else:
+        args += ["--tag", "python-1.24.0", "--first-release", "agent-framework"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert "already in an earlier batch: agent-framework" in capsys.readouterr().err
+
+
 def test_new_package_manifest_is_not_ignored_in_ci(workspace: Path, monkeypatch, capsys) -> None:
     _project(workspace / "packages/redis", "agent-framework-redis", "1.0.0rc1")
     manifest = workspace / ".github/release-python-1.24.0.json"
@@ -252,7 +300,7 @@ def test_new_package_manifest_is_not_ignored_in_ci(workspace: Path, monkeypatch,
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 1
-    assert "must exactly match" in capsys.readouterr().err
+    assert "must include all version changes" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("annotated", [False, True])

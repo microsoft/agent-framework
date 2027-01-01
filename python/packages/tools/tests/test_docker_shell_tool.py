@@ -25,6 +25,7 @@ from agent_framework_tools._feature_usage import FeatureIndex
 from agent_framework_tools.shell import (
     DockerNotAvailableError,
     DockerShellTool,
+    LocalShellTool,
     ShellCommandError,
     ShellExecutor,
     ShellResult,
@@ -285,6 +286,21 @@ def test_as_function_carries_shell_kind():
     )
 
 
+@pytest.mark.parametrize(
+    "shell",
+    [
+        DockerShellTool(docker_binary=_DOCKER),
+        LocalShellTool(mode="stateless", approval_mode="never_require", acknowledge_unsafe=True),
+    ],
+    ids=["docker", "local"],
+)
+def test_as_function_kind_none_exposes_plain_function(shell: DockerShellTool | LocalShellTool) -> None:
+    fn = shell.as_function(name="bash", kind=None)
+
+    assert fn.name == "bash"
+    assert fn.kind is None
+
+
 async def test_as_function_preserves_structured_shell_result() -> None:
     shell_result = ShellResult(
         stdout="container output",
@@ -301,6 +317,7 @@ async def test_as_function_preserves_structured_shell_result() -> None:
 
     assert len(result) == 1
     assert result[0].type == "text"
+    assert type(result[0].text) is str
     assert result[0].text == shell_result.format_for_model()
     assert result[0].additional_properties == {
         "stdout": "container output",

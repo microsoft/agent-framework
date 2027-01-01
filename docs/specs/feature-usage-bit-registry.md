@@ -152,9 +152,9 @@ only to approved first-party endpoints.
 | 50 | `foundry.memory` | Foundry memory provider | `agent_framework_foundry.FoundryMemoryProvider` |
 | 51 | `foundry.embedding` | Foundry embedding client | `agent_framework_foundry.RawFoundryEmbeddingClient` |
 | 52 | `foundry.evals` | Foundry evaluations | `agent_framework_foundry.FoundryEvals` |
-| 53 | `foundry.toolbox` | Foundry Toolbox MCP tool | `agent_framework_foundry_hosting.FoundryToolbox` |
+| 53 | `foundry.toolbox` | Foundry Toolbox MCP tool | `agent_framework_foundry.FoundryToolbox` |
 | 54 | `foundry_local` | Foundry Local client | `agent_framework_foundry_local.FoundryLocalClient` |
-| 55 | `foundry_hosting` | Foundry hosting layer | `agent_framework_foundry_hosting.ResponsesHostServer` / `InvocationsHostServer` |
+| 55 | `foundry_hosting` | Foundry hosting layer | `agent_framework_foundry_hosting_responses.ResponsesHostServer` / `agent_framework_foundry_hosting_invocations.InvocationsHostServer` |
 | 56 | `openai` | OpenAI clients | `agent_framework_openai` |
 | 57 | `anthropic` | Anthropic clients | `agent_framework_anthropic` |
 | 58 | `bedrock` | AWS Bedrock clients | `agent_framework_bedrock` |
@@ -190,7 +190,8 @@ only to approved first-party endpoints.
 | 88 | `lab` | Experimental Agent Framework Lab features | `agent_framework.lab` feature entry points |
 | 89 | `nvidia` | NVIDIA NIM embedding client | `agent_framework_nvidia.NvidiaEmbeddingClient` |
 | 90 | `cohere` | Cohere embedding clients | `agent_framework_cohere.CohereEmbeddingClient` / `CohereFoundryEmbeddingClient` |
-| 91–127 | _reserved_ | future packages | — |
+| 91 | `foundry_hosting.a2a` | Experimental Foundry A2A hosting | `agent_framework_foundry_hosting_a2a.A2AHostServer` / `A2AWorkflowHostServer` |
+| 92–127 | _reserved_ | future packages | — |
 
 ## Index table — .NET (`agent-framework-dotnet`, version 1)
 

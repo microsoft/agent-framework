@@ -1,4 +1,4 @@
 agent-framework-foundry
-agent-framework-foundry-hosting
+agent-framework-foundry-hosting-responses
 azure-identity
 python-dotenv

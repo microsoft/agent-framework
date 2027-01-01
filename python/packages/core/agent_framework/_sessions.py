@@ -28,7 +28,7 @@ import uuid
 import warnings
 import weakref
 from abc import abstractmethod
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -57,12 +57,14 @@ from ._types import (
     ResponseStream,
     _append_instructions,  # pyright: ignore[reportPrivateUsage]
     _build_agent_response_from_chat_response,  # pyright: ignore[reportPrivateUsage]
+    _copy_additional_properties,  # pyright: ignore[reportPrivateUsage]
     normalize_messages,
 )
 from .exceptions import ChatClientInvalidRequestException, ChatClientInvalidResponseException
 
 if TYPE_CHECKING:
     from ._agents import SupportsAgentRun
+    from ._compaction import CompactionStrategy, TokenizerProtocol
     from ._middleware import MiddlewareTypes
 
 
@@ -76,6 +78,7 @@ _INITIAL_SERVICE_CONTINUATION_CONTEXT_KEY = "_agent_framework_initial_service_co
 _LOADED_HISTORY_MESSAGES_CONTEXT_KEY = "_agent_framework_loaded_history_messages"
 _SERVICE_HISTORY_VERIFIED_SOURCES_CONTEXT_KEY = "_agent_framework_service_history_verified_sources"
 _SERVICE_HISTORY_COVERAGE_STATE_KEY = "_agent_framework_service_history_coverage"
+_APPROVAL_CONTROL_TYPES = frozenset({"function_approval_request", "function_approval_response"})
 
 JsonDumps: TypeAlias = Callable[[Any], str | bytes]
 JsonLoads: TypeAlias = Callable[[str | bytes], Any]
@@ -189,19 +192,24 @@ def filter_new_messages(existing: Sequence[Message], incoming: Sequence[Message]
     Handles both 'append-only' and 'full transcript replay' scenarios.
     Prevents superlinear growth and preserves legitimate duplicate turns.
     """
-    if not existing:
+    existing_count = len(existing)
+    max_overlap = min(existing_count, len(incoming))
+    if not max_overlap:
         return list(incoming)
 
-    existing_hashes = [_get_message_hash(m) for m in existing]
+    # An incoming batch of m messages can overlap at most the last m stored messages.
+    # Bound the scan before computing identities: each message without an ID requires serialization.
+    existing_hashes = [_get_message_hash(existing[i]) for i in range(existing_count - max_overlap, existing_count)]
     incoming_hashes = [_get_message_hash(m) for m in incoming]
 
-    for i in range(len(incoming_hashes) - len(existing_hashes) + 1):
-        if incoming_hashes[i : i + len(existing_hashes)] == existing_hashes:
-            if i == 0 and len(existing) == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
+    # Use the original history length here. A full replay must fit, but it can follow a prefix of new context.
+    for i in range(len(incoming_hashes) - existing_count + 1):
+        if incoming_hashes[i : i + existing_count] == existing_hashes:
+            if i == 0 and existing_count == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
                 break  # A repeated input without an ID is more important to retain than a possible replay.
-            return list(incoming[i + len(existing_hashes) :])
+            return list(incoming[i + existing_count :])
 
-    for overlap in range(min(len(existing_hashes), len(incoming_hashes)), 0, -1):
+    for overlap in range(max_overlap, 0, -1):
         if existing_hashes[-overlap:] != incoming_hashes[:overlap]:
             continue
         if overlap == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
@@ -582,6 +590,8 @@ class SessionContext:
         self._response: AgentResponse | None = None
         self.options: dict[str, Any] = options or {}
         self.metadata: dict[str, Any] = metadata or {}
+        self._compaction_inputs: dict[int, tuple[Message, tuple[tuple[str, Message], ...] | None]] = {}
+        self._compacted_message_order: tuple[tuple[str, Message], ...] = ()
 
     @property
     def response(self) -> AgentResponse | None:
@@ -638,11 +648,14 @@ class SessionContext:
         for message in messages:
             msg_copy = copy.copy(message)
             msg_copy.additional_properties = dict(message.additional_properties)
-            message_attribution = dict(attribution)
+            # Give each copy its own marker and list of supplied origins so edits cannot affect sibling messages.
+            # Only messages with prior attribution need a merge to preserve the original source.
+            message_attribution = attribution.copy()
             if "origin_session_ids" in message_attribution:
                 message_attribution["origin_session_ids"] = list(message_attribution["origin_session_ids"])
-            existing_attribution = msg_copy.additional_properties.get("_attribution")
-            if isinstance(existing_attribution, Mapping):
+            if "_attribution" not in msg_copy.additional_properties:
+                msg_copy.additional_properties["_attribution"] = message_attribution
+            elif isinstance(existing_attribution := msg_copy.additional_properties["_attribution"], Mapping):
                 merged_attribution = dict(cast(Mapping[str, Any], existing_attribution))
                 for key, value in message_attribution.items():
                     if key == "origin_session_ids":
@@ -657,8 +670,6 @@ class SessionContext:
                     else:
                         merged_attribution.setdefault(key, value)
                 msg_copy.additional_properties["_attribution"] = merged_attribution
-            else:
-                msg_copy.additional_properties.setdefault("_attribution", message_attribution)
             copied.append(msg_copy)
         if source_id not in self.context_messages:
             self.context_messages[source_id] = []
@@ -731,8 +742,9 @@ class SessionContext:
     ) -> list[Message]:
         """Get context messages, optionally filtered and including input/response.
 
-        Returns messages in provider execution order (dict insertion order),
-        with input and response appended if requested.
+        Returns messages in provider execution order unless compaction defines
+        an interleaved order. Later additions follow the compacted messages.
+        Input and response are appended if requested.
 
         Args:
             sources: If provided, only include context messages from these sources.
@@ -743,13 +755,26 @@ class SessionContext:
         Returns:
             Flattened list of messages in conversation order.
         """
-        result: list[Message] = []
-        for source_id, messages in self.context_messages.items():
-            if sources is not None and source_id not in sources:
-                continue
-            if exclude_sources is not None and source_id in exclude_sources:
-                continue
-            result.extend(messages)
+        selected = {
+            source_id: messages
+            for source_id, messages in self.context_messages.items()
+            if (sources is None or source_id in sources)
+            and (exclude_sources is None or source_id not in exclude_sources)
+        }
+        if self._compacted_message_order:
+            positions: dict[tuple[str, int], deque[int]] = defaultdict(deque)
+            for index, (source_id, message) in enumerate(self._compacted_message_order):
+                positions[source_id, id(message)].append(index)
+            tail = len(self._compacted_message_order)
+            ranked: list[tuple[int, Message]] = []
+            for source_id, messages in selected.items():
+                for message in messages:
+                    ranks = positions.get((source_id, id(message)))
+                    ranked.append((ranks.popleft() if ranks else tail, message))
+            ranked.sort(key=lambda entry: entry[0])
+            result = [message for _, message in ranked]
+        else:
+            result = [message for messages in selected.values() for message in messages]
         if include_input and self.input_messages:
             result.extend(self.input_messages)
         if include_response and self.response and self.response.messages:
@@ -893,10 +918,7 @@ def _approval_controls_to_keep(messages: Sequence[Message]) -> set[int]:
             if content.call_id is None:
                 continue
             is_terminal_result = content.type == "function_result"
-            is_follow_up_request = content.user_input_request and content.type not in {
-                "function_approval_request",
-                "function_approval_response",
-            }
+            is_follow_up_request = content.user_input_request and content.type not in _APPROVAL_CONTROL_TYPES
             if not (is_terminal_result or is_follow_up_request):
                 continue
             resolved_response = False
@@ -926,14 +948,28 @@ def _approval_controls_to_keep(messages: Sequence[Message]) -> set[int]:
 
 def _filter_approval_control_messages(messages: Sequence[Message]) -> list[Message]:
     """Remove resolved approval controls while preserving pending occurrences."""
-    controls_to_keep = _approval_controls_to_keep(messages)
+    controls_to_keep: set[int] | None = None
     filtered_messages: list[Message] = []
     for message in messages:
+        if not message.contents:
+            continue
+        # Look for controls while building the output. Ordinary messages need neither
+        # a separate detection pass over the history nor a new contents list.
+        for content in message.contents:
+            if content.type in _APPROVAL_CONTROL_TYPES:
+                break
+        else:
+            filtered_messages.append(message)
+            continue
+
+        # A later result can settle an earlier request, so resolve the full history on the first control.
+        # An empty set means no controls survive; only None means we have not scanned yet.
+        if controls_to_keep is None:
+            controls_to_keep = _approval_controls_to_keep(messages)
         filtered_contents = [
             content
             for content in message.contents
-            if content.type not in {"function_approval_request", "function_approval_response"}
-            or id(content) in controls_to_keep
+            if content.type not in _APPROVAL_CONTROL_TYPES or id(content) in controls_to_keep
         ]
         if not filtered_contents:
             continue
@@ -1234,6 +1270,23 @@ def _adopt_run_persistence_gate_claim(agent: object, identity: object) -> None: 
     _PENDING_GATE_CLAIM.set(None)
     if gate is not None:
         gate.bind_owner(identity)
+
+
+def _capture_file_history_states(
+    session: AgentSession | None, providers: Sequence[ContextProvider]
+) -> dict[str, dict[str, Any]]:
+    """Bind deferred file writes to the visibility branch that queued them."""
+    if session is None:
+        return {}
+    states: dict[str, dict[str, Any]] = {}
+    for provider in providers:
+        if isinstance(provider, FileHistoryProvider):
+            state = session.state.get(provider.source_id)
+            if isinstance(state, dict):
+                typed_state = cast(dict[str, Any], state)
+                if provider._has_visible_history_ranges(typed_state):  # pyright: ignore[reportPrivateUsage]
+                    states[provider.source_id] = typed_state
+    return states
 
 
 def _defer_run_persistence(persist: Callable[[], Awaitable[None]]) -> bool:
@@ -1771,6 +1824,70 @@ class MessageInjectionMiddleware(ChatMiddleware):
         )
 
 
+class _PerCallCompactionView:
+    """Keep a compacted copy of an unchanged, ordered prefix for this run."""
+
+    def __init__(self, history_sources: set[str]) -> None:
+        self._history_sources = history_sources
+        self._keys: list[tuple[str | None, str | None, bool]] = []
+        self._messages: list[Message] = []
+        self._strategy: CompactionStrategy | None = None
+        self._tokenizer: TokenizerProtocol | None = None
+
+    def __call__(
+        self, messages: Sequence[Message], strategy: CompactionStrategy, tokenizer: TokenizerProtocol | None
+    ) -> list[Message]:
+        keys: list[tuple[str | None, str | None, bool]] = []
+        for message in messages:
+            detached = copy.copy(message)
+            detached.additional_properties = dict(message.additional_properties)
+            attribution = detached.additional_properties.pop("_attribution", None)
+            payload = _history_messages_fingerprint([detached])
+            full = _history_messages_fingerprint([message]) if attribution is not None else payload
+            history_attribution = False
+            if isinstance(attribution, dict):
+                metadata = cast(dict[str, Any], attribution)
+                source = metadata.get("source_id")
+                history_attribution = (
+                    isinstance(source, str)
+                    and source in self._history_sources
+                    and metadata.keys() <= {"source_id", "source_type"}
+                )
+            keys.append((full, payload, attribution is None or history_attribution))
+
+        prior_count = len(self._keys)
+        reuse = (
+            strategy is self._strategy
+            and tokenizer is self._tokenizer
+            and prior_count <= len(keys)
+            and all(
+                old_full is not None
+                and full is not None
+                and (
+                    old_full == full
+                    # An original input can reappear as provider-attributed history.
+                    or (old_full == old_payload and old_payload == payload and simple_attribution)
+                )
+                for (old_full, old_payload, _), (full, payload, simple_attribution) in zip(self._keys, keys)
+            )
+        )
+        working = list(self._messages) if reuse else []
+        for message in messages[prior_count if reuse else 0 :]:
+            detached = copy.copy(message)
+            detached.additional_properties = _copy_additional_properties(message.additional_properties)
+            detached.contents = [copy.copy(content) for content in message.contents]
+            for content in detached.contents:
+                content.additional_properties = _copy_additional_properties(content.additional_properties)
+            if detached.message_id is None:
+                detached.message_id = uuid.uuid4().hex
+            working.append(detached)
+        self._keys = keys
+        self._messages = working
+        self._strategy = strategy
+        self._tokenizer = tokenizer
+        return working
+
+
 class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
     """Persist local chat history after each service call when history is framework-managed.
 
@@ -1815,6 +1932,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         self._service_stores_history = service_stores_history
         self._prepared_context = prepared_context
         self._service_continuation_option_names = tuple(service_continuation_option_names)
+        self._compaction_view = _PerCallCompactionView({provider.source_id for provider in providers})
         self._merged_provider_tool_names: set[str] = set()
         self._merged_provider_instructions: set[str] = set()
         if prepared_context is not None:
@@ -1867,14 +1985,27 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         input_messages, context_messages = _split_service_call_messages(messages)
         service_call_context.input_messages = input_messages
         service_call_context.context_messages = context_messages
+        service_call_context._compacted_message_order = ()  # pyright: ignore[reportPrivateUsage]
 
     async def _persist_service_call_response(
         self,
         *,
         service_call_context: SessionContext,
         response: ChatResponse,
+        file_history_states: dict[str, dict[str, Any]],
     ) -> None:
         """Persist a single model-call response through the configured history providers."""
+        if not self._service_stores_history:
+            from ._tools import (
+                _ensure_function_call_identity,  # pyright: ignore[reportPrivateUsage]
+                _is_actionable_function_call,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            # A serializing provider cannot see IDs assigned later by the function loop.
+            for message in response.messages:
+                for content in message.contents:
+                    if _is_actionable_function_call(content):
+                        _ensure_function_call_identity(content)
         service_call_context._response = _build_agent_response_from_chat_response(  # type: ignore[assignment]
             response,
             suppress_response_id=True,
@@ -1884,8 +2015,23 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 agent=self._agent,
                 session=self._session,
                 context=service_call_context,
-                state=self._session.state.setdefault(provider.source_id, {}),
+                state=(
+                    file_history_states[provider.source_id]
+                    if provider.source_id in file_history_states
+                    else self._session.state.setdefault(provider.source_id, {})
+                ),
             )
+            if provider.store_inputs:
+                from ._tools import (
+                    _commit_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    self._session,
+                    service_call_context.get_messages(include_input=True, include_response=True),
+                ):
+                    _commit_pending_function_settlement(self._session)
 
     def _strip_local_conversation_id(self, context: ChatContext) -> None:
         """Remove the local sentinel before the leaf chat client is invoked."""
@@ -1998,6 +2144,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
             self._persist_service_call_response,
             service_call_context=service_call_context,
             response=response,
+            file_history_states=_capture_file_history_states(self._session, self._providers),
         )
         if not _defer_run_persistence(persist):
             await persist()
@@ -2030,6 +2177,10 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 context.messages = service_call_context.get_messages(include_input=True)
                 self._merge_provider_context(context, service_call_context)
             self._strip_local_conversation_id(context)
+            from ._clients import BaseChatClient
+
+            if isinstance(context.client, BaseChatClient):
+                context.kwargs["_per_call_compaction_view"] = self._compaction_view
 
         await call_next()
 
@@ -2465,8 +2616,15 @@ class FileSessionStore(SessionStore):
             return None
         if current_serialized != serialized:
             return None
-        quarantine_path = file_path.with_name(f".{file_path.name}.{uuid.uuid4().hex}.corrupt")
+        quarantine_path = file_path.with_name(f".{uuid.uuid4().hex}.corrupt")
         os.replace(file_path, quarantine_path)
+        # The bounded name no longer carries the session id, so log the snapshot path here: the
+        # quarantine file is otherwise unattributable to the session it came from.
+        logger.warning(
+            "Session snapshot %s was corrupt; moved it aside to %s so the session can be created again.",
+            file_path,
+            quarantine_path,
+        )
         return quarantine_path
 
     @classmethod
@@ -2583,6 +2741,12 @@ class FileHistoryProvider(HistoryProvider):
     The custom ``dumps`` and ``loads`` constructor arguments remain available
     for JSON Lines compatibility but are deprecated.
 
+    Fresh-context loops keep intermediate iteration records in the append-only
+    file but use ranges in the provider's ``AgentSession.state`` to select the
+    pre-loop transcript and final iteration. Persist the session state alongside
+    the file when resuming a session; reading the file without that state exposes
+    every physical record, including intermediate iterations.
+
     Security posture:
         Persisted history is stored as plaintext JSONL or binary MessagePack on
         the local filesystem.
@@ -2600,6 +2764,7 @@ class FileHistoryProvider(HistoryProvider):
     _ENCODED_SESSION_PREFIX: ClassVar[str] = "~session-"
     _MSGPACK_RECORD_HEADER_BYTES: ClassVar[int] = 4
     _MAX_MSGPACK_RECORD_BYTES: ClassVar[int] = 64 * 1024 * 1024
+    _VISIBLE_HISTORY_RANGES_STATE_KEY: ClassVar[str] = "_agent_framework.file_history.visible_ranges"
     _FILE_WRITE_LOCKS: ClassVar[tuple[threading.Lock, ...]] = tuple(
         threading.Lock() for _ in range(_FILE_LOCK_STRIPE_COUNT)
     )
@@ -2688,7 +2853,31 @@ class FileHistoryProvider(HistoryProvider):
     ) -> list[Message]:
         """Retrieve messages from the session's history file."""
         mark_feature_used(FeatureIndex.CORE_FILE_HISTORY_PROVIDER)
-        del state, kwargs
+        del kwargs
+        messages = await self._read_all_messages(session_id)
+        if state is not None:
+            ranges = self._message_ranges_for_state(state, len(messages))
+            if ranges is not None:
+                messages = self._select_message_ranges(messages, ranges)
+        if self.skip_excluded:
+            messages = [m for m in messages if not m.additional_properties.get("_excluded", False)]
+        return messages
+
+    async def _initial_visible_history_ranges(
+        self, session_id: str | None, state: dict[str, Any]
+    ) -> list[list[int]] | None:
+        """Pin implicit visibility to the current file length, if not already pinned."""
+        if self._has_visible_history_ranges(state):
+            return None
+        messages = await self._read_all_messages(session_id)
+        return [[0, len(messages)]] if messages else []
+
+    def _has_visible_history_ranges(self, state: dict[str, Any]) -> bool:
+        """Return whether the session holds an explicit file-history view."""
+        return self._VISIBLE_HISTORY_RANGES_STATE_KEY in state
+
+    async def _read_all_messages(self, session_id: str | None) -> list[Message]:
+        """Read every physical history record, without applying state or provider filters."""
         file_path = self._session_file_path(session_id)
         async_lock = self._session_async_write_lock(file_path)
         thread_lock = self._session_write_lock(file_path)
@@ -2697,16 +2886,78 @@ class FileHistoryProvider(HistoryProvider):
             with thread_lock:
                 if not file_path.exists():
                     return []
-
                 if self.serialization_format == "json":
                     return self._read_json_messages(file_path)
                 return self._read_msgpack_messages(file_path)
 
         async with async_lock:
-            messages = await asyncio.to_thread(_read_messages)
-        if self.skip_excluded:
-            messages = [m for m in messages if not m.additional_properties.get("_excluded", False)]
-        return messages
+            return await asyncio.to_thread(_read_messages)
+
+    @classmethod
+    def _normalize_message_ranges(cls, ranges: Any, message_count: int) -> list[list[int]]:
+        """Validate and clamp the persisted half-open ranges used for visible history."""
+        if not isinstance(ranges, list):
+            return [[0, message_count]]
+        normalized: list[list[int]] = []
+        for raw_item in cast(list[Any], ranges):
+            if not isinstance(raw_item, list):
+                return [[0, message_count]]
+            item = cast(list[Any], raw_item)
+            if len(item) != 2:
+                return [[0, message_count]]
+            start = item[0]
+            end = item[1]
+            if (
+                not isinstance(start, int)
+                or isinstance(start, bool)
+                or not isinstance(end, int)
+                or isinstance(end, bool)
+            ):
+                return [[0, message_count]]
+            start = max(start, 0)
+            end = min(max(end, start), message_count)
+            if start < end:
+                normalized.append([start, end])
+        return normalized
+
+    @classmethod
+    def _select_message_ranges(cls, messages: list[Message], ranges: Any) -> list[Message]:
+        """Select visible records from an append-only transcript."""
+        return [
+            message
+            for start, end in cls._normalize_message_ranges(ranges, len(messages))
+            for message in messages[start:end]
+        ]
+
+    def _visible_messages_for_state(
+        self,
+        messages: list[Message],
+        state: dict[str, Any] | None,
+    ) -> list[Message]:
+        """Return the transcript view used for append de-duplication."""
+        if state is None:
+            return messages
+        ranges = self._message_ranges_for_state(state, len(messages))
+        return messages if ranges is None else self._select_message_ranges(messages, ranges)
+
+    def _message_ranges_for_state(self, state: dict[str, Any], message_count: int) -> list[list[int]] | None:
+        """Return explicit transcript visibility, if configured."""
+        ranges = state.get(self._VISIBLE_HISTORY_RANGES_STATE_KEY)
+        return None if ranges is None else self._normalize_message_ranges(ranges, message_count)
+
+    def _record_visible_append(
+        self,
+        state: dict[str, Any] | None,
+        previous_count: int,
+        appended_count: int,
+    ) -> None:
+        """Extend an explicit visible transcript window after a successful append."""
+        if state is None or appended_count == 0:
+            return
+        ranges = self._message_ranges_for_state(state, previous_count)
+        if ranges is not None:
+            ranges.append([previous_count, previous_count + appended_count])
+            state[self._VISIBLE_HISTORY_RANGES_STATE_KEY] = ranges
 
     async def save_messages(
         self,
@@ -2718,7 +2969,7 @@ class FileHistoryProvider(HistoryProvider):
     ) -> None:
         """Append messages to the session's history file."""
         mark_feature_used(FeatureIndex.CORE_FILE_HISTORY_PROVIDER)
-        del state, kwargs
+        del kwargs
         if not messages:
             return
 
@@ -2730,14 +2981,21 @@ class FileHistoryProvider(HistoryProvider):
             with file_lock:
                 if self.serialization_format == "json":
                     existing_messages = self._read_json_messages(file_path) if file_path.exists() else []
-                    new_messages = filter_new_messages(existing_messages, messages)
+                    new_messages = filter_new_messages(
+                        self._visible_messages_for_state(existing_messages, state),
+                        messages,
+                    )
                     if new_messages:
                         with file_path.open("a", encoding="utf-8") as file_handle:
                             for message in new_messages:
                                 file_handle.write(f"{self._serialize_json_message(message)}\n")
+                        self._record_visible_append(state, len(existing_messages), len(new_messages))
                     return
                 existing_messages = self._read_msgpack_messages(file_path) if file_path.exists() else []
-                new_messages = filter_new_messages(existing_messages, messages)
+                new_messages = filter_new_messages(
+                    self._visible_messages_for_state(existing_messages, state),
+                    messages,
+                )
                 if not new_messages:
                     return
                 # Check the whole batch first so a record the reader would reject never reaches
@@ -2760,6 +3018,7 @@ class FileHistoryProvider(HistoryProvider):
                         # Drop any records this call already appended so the history stays loadable.
                         file_handle.truncate(append_offset)
                         raise
+                self._record_visible_append(state, len(existing_messages), len(new_messages))
 
         async with async_lock:
             await asyncio.to_thread(_append_messages)

@@ -11,12 +11,12 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeAlias, TypeVar, cast
 
 from ..exceptions import WorkflowCheckpointException
 
@@ -190,6 +190,9 @@ class CheckpointStorage(Protocol):
         Returns:
             A copy of the latest WorkflowCheckpoint object for the specified workflow name,
             or None if no checkpoints exist.
+
+        Raises:
+            WorkflowCheckpointException: If the latest matching checkpoint cannot be loaded.
         """
         ...
 
@@ -205,6 +208,31 @@ class CheckpointStorage(Protocol):
         ...
 
 
+class _CheckpointOrdering(Protocol):
+    """Fields required to order checkpoints without validating their payloads."""
+
+    @property
+    def checkpoint_id(self) -> CheckpointID: ...
+
+    @property
+    def previous_checkpoint_id(self) -> CheckpointID | None: ...
+
+    @property
+    def timestamp(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointMetadata:
+    """Ordering metadata read from a checkpoint's plain JSON envelope."""
+
+    checkpoint_id: CheckpointID
+    timestamp: str
+    previous_checkpoint_id: CheckpointID | None
+
+
+_CheckpointOrderingT = TypeVar("_CheckpointOrderingT", bound=_CheckpointOrdering)
+
+
 def _parse_checkpoint_timestamp(timestamp: str) -> datetime:
     """Parse an ISO 8601 timestamp string into a timezone-aware UTC datetime for comparison."""
     dt = datetime.fromisoformat(timestamp)
@@ -213,7 +241,7 @@ def _parse_checkpoint_timestamp(timestamp: str) -> datetime:
     return dt
 
 
-def _select_latest_checkpoint(checkpoints: list[WorkflowCheckpoint]) -> WorkflowCheckpoint:
+def _select_latest_checkpoint(checkpoints: Sequence[_CheckpointOrderingT]) -> _CheckpointOrderingT:
     """Return the latest checkpoint, resolving timestamp ties through the lineage chain.
 
     Checkpoints taken at the same superstep boundary can share a timestamp. Among the
@@ -908,11 +936,78 @@ class FileCheckpointStorage:
 
         Returns:
             The latest WorkflowCheckpoint object for the specified workflow name, or None if no checkpoints exist.
+
+        Raises:
+            WorkflowCheckpointException: If the newest matching checkpoint cannot be read or decoded.
         """
-        checkpoints = await self.list_checkpoints(workflow_name=workflow_name)
-        if not checkpoints:
+
+        def _get_latest() -> WorkflowCheckpoint | None:
+            # Keep each encoded snapshot alongside its metadata. This lets us select
+            # before unpickling and then decode the exact bytes that were inspected,
+            # without a second read that could race with replacement or deletion.
+            candidates: list[tuple[_CheckpointMetadata, dict[str, Any]]] = []
+            storage_root = self.storage_path.resolve()
+            for file_path in self.storage_path.glob("*.json"):
+                try:
+                    # Checkpoints are discovered only in this storage directory.
+                    # A directory ending in ".json" can be another store and is not
+                    # a checkpoint file.
+                    if not file_path.is_file() or not file_path.resolve().is_relative_to(storage_root):
+                        continue
+                    with file_path.open(encoding="utf-8") as file:
+                        encoded_checkpoint = json.load(file)
+                except FileNotFoundError:
+                    # A concurrent delete between globbing and opening is an ordinary
+                    # scan race; the file no longer belongs to the available set.
+                    continue
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as ex:
+                    # Without readable root metadata, ownership cannot be attributed
+                    # to this workflow. Do not let an unrelated file poison recovery.
+                    logger.warning(f"Failed to read checkpoint metadata from {file_path}: {ex}")
+                    continue
+
+                if not isinstance(encoded_checkpoint, dict):
+                    continue
+                encoded_checkpoint = cast(dict[str, Any], encoded_checkpoint)
+                if encoded_checkpoint.get("workflow_name") != workflow_name:
+                    continue
+                checkpoint_id = encoded_checkpoint.get("checkpoint_id")
+                timestamp = encoded_checkpoint.get("timestamp")
+                previous_checkpoint_id = encoded_checkpoint.get("previous_checkpoint_id")
+                if (
+                    not isinstance(checkpoint_id, str)
+                    or not isinstance(timestamp, str)
+                    or (previous_checkpoint_id is not None and not isinstance(previous_checkpoint_id, str))
+                ):
+                    raise WorkflowCheckpointException(
+                        f"Failed to read ordering metadata for workflow {workflow_name} from {file_path}."
+                    )
+                checkpoint_metadata = _CheckpointMetadata(
+                    checkpoint_id=checkpoint_id,
+                    timestamp=timestamp,
+                    previous_checkpoint_id=previous_checkpoint_id,
+                )
+                candidates.append((checkpoint_metadata, encoded_checkpoint))
+
+            if not candidates:
+                return None
+
+            try:
+                latest_checkpoint = _select_latest_checkpoint([metadata for metadata, _ in candidates])
+            except (TypeError, ValueError) as ex:
+                raise WorkflowCheckpointException(
+                    f"Failed to select the latest checkpoint for workflow {workflow_name}: {ex}"
+                ) from ex
+
+            encoded_latest = next(encoded for metadata, encoded in candidates if metadata is latest_checkpoint)
+            from ._checkpoint_encoding import decode_checkpoint_value
+
+            decoded_checkpoint = decode_checkpoint_value(encoded_latest, allowed_types=self._allowed_types)
+            return WorkflowCheckpoint.from_dict(decoded_checkpoint)
+
+        latest_checkpoint = await asyncio.to_thread(_get_latest)
+        if latest_checkpoint is None:
             return None
-        latest_checkpoint = _select_latest_checkpoint(checkpoints)
         logger.debug(f"Latest checkpoint for workflow {workflow_name} is {latest_checkpoint.checkpoint_id}")
         return latest_checkpoint
 

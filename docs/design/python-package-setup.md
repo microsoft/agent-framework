@@ -268,6 +268,9 @@ We will also add headers with user-agent strings where applicable, these will in
 We should consider auto-instrumentation and provide an implementation of it to the OTel community.
 
 ### Build and release
-The build step will be done in GHA, adding the package to the release and then we call into Azure DevOps to use the ESRP pipeline to publish to pypi. This is how SK already works, we will just have to adapt it to the new package structure.
+For the current release process, follow the
+[Python release checklist](../../python/.github/skills/agent-framework-py-release/SKILL.md).
+A maintainer publishes the GitHub release and tag at the approved merged commit; PyPI publication is handled
+separately from that tag.
 
 For now we will stick to semantic versioning, and all preview release will be tagged as such.

@@ -455,7 +455,16 @@ public sealed class AgentEvaluationResults
     {
         foreach (var metric in result.Metrics.Values)
         {
-            // Trust the evaluator's own pass/fail determination first.
+            // Error diagnostics signal that evaluation failed (for example, CompositeEvaluator
+            // catching an evaluator exception or a built-in MEAI evaluator returning early on
+            // invalid input). Treat them as non-passing even when Interpretation is absent or
+            // non-failing, while allowing Informational and Warning diagnostics to pass.
+            if (metric.ContainsDiagnostics(static d => d.Severity == EvaluationDiagnosticSeverity.Error))
+            {
+                return false;
+            }
+
+            // Trust the evaluator's own pass/fail determination.
             if (metric.Interpretation?.Failed == true)
             {
                 return false;

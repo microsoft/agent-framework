@@ -46,6 +46,7 @@ from agent_framework._types import (
 from agent_framework.exceptions import (
     ChatClientException,
     ChatClientInvalidRequestException,
+    ResponseInvalidatedException,
 )
 from agent_framework.observability import ChatTelemetryLayer
 from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
@@ -99,6 +100,12 @@ if TYPE_CHECKING:
     AzureCredentialTypes = TokenCredential | AsyncTokenCredential
 
 logger = logging.getLogger("agent_framework.openai")
+
+# OpenAI defines ``content_filter`` as omitted content, so no call in that choice is known to be complete.
+_CONTENT_FILTER_INVALIDATION_MESSAGE = (
+    "OpenAI invalidated partial response output because a content filter stopped the choice; "
+    "local function calls must not execute."
+)
 
 _MODEL_OUTPUT_KIND_KEY = "model_output_kind"
 _MODEL_OUTPUT_REFUSAL = "refusal"
@@ -492,11 +499,14 @@ class RawOpenAIChatCompletionClient(
         self.model: str = settings.get("model") or ""
 
         # Store configuration for serialization
-        self.org_id = settings.get("org_id")
-        self.base_url = settings.get("base_url")
-        self.azure_endpoint = settings.get("endpoint")
-        self.api_version = settings.get("api_version")
-        if default_headers:
+        self.org_id = settings.get("org_id") if async_client is None else None
+        self.base_url = settings.get("base_url") if async_client is None else None
+        self._azure_endpoint_for_error_guidance = settings.get("endpoint")
+        self.azure_endpoint = settings.get("endpoint") if async_client is None else None
+        self.api_version = settings.get("api_version") if async_client is None else None
+        if async_client is not None:
+            self.default_headers = None
+        elif default_headers:
             self.default_headers: dict[str, Any] | None = {
                 k: v for k, v in default_headers.items() if k != USER_AGENT_KEY
             }
@@ -526,7 +536,7 @@ class RawOpenAIChatCompletionClient(
 
         Note: For the Chat Completions API, web search is passed via the `web_search_options`
         parameter rather than in the `tools` array. This method returns a dict that can be
-        passed as a tool to ChatAgent, which will handle it appropriately.
+        passed as a tool to an Agent, which will handle it appropriately.
 
         Keyword Args:
             web_search_options: The full WebSearchOptions configuration. This TypedDict includes:
@@ -535,11 +545,18 @@ class RawOpenAIChatCompletionClient(
                 - search_context_size: One of "low", "medium", "high".
 
         Returns:
-            A dict configuration that enables web search when passed to ChatAgent.
+            A dict configuration that enables web search when passed to an Agent.
 
         Examples:
+            This example requires the OpenAI API. Set ``OPENAI_API_KEY`` and set
+            ``OPENAI_CHAT_COMPLETION_MODEL`` to a model that supports web search.
+            For Azure OpenAI, use the Responses API with ``OpenAIChatClient.get_web_search_tool()``.
+
             .. code-block:: python
 
+                import os
+
+                from agent_framework import Agent
                 from agent_framework.openai import OpenAIChatCompletionClient
 
                 # Basic web search
@@ -556,7 +573,12 @@ class RawOpenAIChatCompletionClient(
                     }
                 )
 
-                agent = ChatAgent(client, tools=[tool])
+                client = OpenAIChatCompletionClient(
+                    api_key=os.environ["OPENAI_API_KEY"],
+                    model=os.environ["OPENAI_CHAT_COMPLETION_MODEL"],
+                    base_url="https://api.openai.com/v1",
+                )
+                agent = Agent(client=client, tools=[tool])
         """
         tool: dict[str, Any] = {"type": "web_search"}
 
@@ -651,6 +673,7 @@ class RawOpenAIChatCompletionClient(
             async def _stream() -> AsyncIterable[ChatResponseUpdate]:
                 client = self.client
                 tool_call_identities: dict[tuple[int, int], tuple[str, str]] = {}
+                local_call_choices: set[int | None] = set()
                 if self._FEATURE_USAGE_INDEX is not None:
                     mark_feature_used(self._FEATURE_USAGE_INDEX)
                 request_options = dict(options_dict)
@@ -674,6 +697,8 @@ class RawOpenAIChatCompletionClient(
                                     continue
                                 choice_index = content.additional_properties.get("tool_call_choice_index")
                                 tool_index = content.additional_properties.get("tool_call_index")
+                                if not content.informational_only and not content.hosted:
+                                    local_call_choices.add(choice_index if isinstance(choice_index, int) else None)
                                 if not isinstance(choice_index, int) or not isinstance(tool_index, int):
                                     continue
                                 index_key = (choice_index, tool_index)
@@ -686,7 +711,14 @@ class RawOpenAIChatCompletionClient(
                                 tool_call_identities[index_key] = (occurrence_id, provider_call_id)
                                 content.id = occurrence_id
                                 content.call_id = provider_call_id
+                            for choice in chunk.choices:
+                                if choice.finish_reason == "content_filter" and (
+                                    choice.index in local_call_choices or None in local_call_choices
+                                ):
+                                    raise ResponseInvalidatedException(_CONTENT_FILTER_INVALIDATION_MESSAGE)
                             yield update
+                except ResponseInvalidatedException:
+                    raise
                 except BadRequestError as ex:
                     if ex.code == "content_filter":
                         raise OpenAIContentFilterException(
@@ -696,7 +728,7 @@ class RawOpenAIChatCompletionClient(
                     raise ChatClientException(
                         maybe_append_azure_endpoint_guidance(
                             f"{type(self)} service failed to complete the prompt: {ex}",
-                            azure_endpoint=self.azure_endpoint,
+                            azure_endpoint=self._azure_endpoint_for_error_guidance,
                         ),
                         inner_exception=ex,
                     ) from ex
@@ -704,7 +736,7 @@ class RawOpenAIChatCompletionClient(
                     raise ChatClientException(
                         maybe_append_azure_endpoint_guidance(
                             f"{type(self)} service failed to complete the prompt: {ex}",
-                            azure_endpoint=self.azure_endpoint,
+                            azure_endpoint=self._azure_endpoint_for_error_guidance,
                         ),
                         inner_exception=ex,
                     ) from ex
@@ -723,6 +755,8 @@ class RawOpenAIChatCompletionClient(
                 return self._parse_response_from_openai(
                     await client.chat.completions.create(stream=False, **request_options), options
                 )
+            except ResponseInvalidatedException:
+                raise
             except BadRequestError as ex:
                 if ex.code == "content_filter":
                     raise OpenAIContentFilterException(
@@ -732,7 +766,7 @@ class RawOpenAIChatCompletionClient(
                 raise ChatClientException(
                     maybe_append_azure_endpoint_guidance(
                         f"{type(self)} service failed to complete the prompt: {ex}",
-                        azure_endpoint=self.azure_endpoint,
+                        azure_endpoint=self._azure_endpoint_for_error_guidance,
                     ),
                     inner_exception=ex,
                 ) from ex
@@ -740,7 +774,7 @@ class RawOpenAIChatCompletionClient(
                 raise ChatClientException(
                     maybe_append_azure_endpoint_guidance(
                         f"{type(self)} service failed to complete the prompt: {ex}",
-                        azure_endpoint=self.azure_endpoint,
+                        azure_endpoint=self._azure_endpoint_for_error_guidance,
                     ),
                     inner_exception=ex,
                 ) from ex
@@ -915,6 +949,11 @@ class RawOpenAIChatCompletionClient(
                 contents.append(Content.from_text_reasoning(protected_data=json.dumps(reasoning_details)))
             if self.response_parser is not None:
                 contents = list(self.response_parser(choice.message, contents))
+            if choice.finish_reason == "content_filter" and any(
+                content.type == "function_call" and not content.informational_only and not content.hosted
+                for content in contents
+            ):
+                raise ResponseInvalidatedException(_CONTENT_FILTER_INVALIDATION_MESSAGE)
             messages.append(Message(role="assistant", contents=contents))
         return ChatResponse(
             response_id=response.id,
@@ -1159,6 +1198,35 @@ class RawOpenAIChatCompletionClient(
                     sys_args["name"] = author_name
                 return [sys_args]
             return []
+
+        if message.role == "user":
+            user_contents = [
+                content
+                for content in message.contents
+                if content.type not in ("function_approval_request", "function_approval_response")
+            ]
+
+            def is_supported_image(content: Content) -> bool:
+                return content.type in ("data", "uri") and content.has_top_level_media_type("image")
+
+            # Keep the existing per-content behavior unless this is a multimodal
+            # text/image user message. That preserves text-only serialization and
+            # leaves other content types on the general path below.
+            if any(is_supported_image(content) for content in user_contents) and all(
+                content.type == "text" or is_supported_image(content) for content in user_contents
+            ):
+                parts = [part for content in user_contents if (part := self._prepare_content_for_openai(content))]
+                if parts:
+                    user_args: dict[str, Any] = {"role": message.role, "content": parts}
+                    if author_name := _sanitize_author_name(message.author_name):
+                        user_args["name"] = author_name
+                    if details := _get_openai_metadata(
+                        message.additional_properties,
+                        "reasoning_details",
+                        "reasoning_details",
+                    ):
+                        user_args["reasoning_details"] = details
+                    return [user_args]
 
         all_messages: list[dict[str, Any]] = []
         pending_reasoning: Any = None

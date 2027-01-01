@@ -58,7 +58,9 @@ than branching in core, the client exposes two optional callables so callers ada
   every role including `system`/`developer`). Use it to echo provider-specific fields (e.g. vLLM
   `reasoning`) back on later turns for multi-turn continuity. To correlate a surfaced-reasoning `Content`
   with the dict the default serializer emitted for it, tag the `Content` via `additional_properties` in
-  the parser and match against `message.contents` rather than raw request-string matching.
+  the parser and match against `message.contents` rather than raw request-string matching. A user message
+  whose non-approval content consists only of supported text and image parts is serialized as one request dict
+  with ordered content parts; text-only messages and other roles keep their existing serialization behavior.
 
 Both default to `None` (no-op → byte-identical stock OpenAI behavior) and are constructor args on
 `RawOpenAIChatCompletionClient` / `OpenAIChatCompletionClient`. Provider round-trips generally need
@@ -80,7 +82,12 @@ marked text is sent as ordinary input text.
 
 Responses citations remain `Content.annotations`, including annotation-only updates parsed from completed
 text parts and output messages. Streaming deduplication is request-local and keyed by item ID, content index,
-and annotation index, so separate references to the same URL remain distinct. `_parse_chunk_from_openai` retains
+and annotation index, so separate references to the same URL remain distinct. Responses text updates carry the
+provider item ID and part index in `additional_properties["openai"]` for wire projection. The adapter
+maps those fields to an opaque `additional_properties["core"]["stream_part_id"]` for aggregation, so
+a part snapshot or late citation applies only to its own part. Reasoning summary indices are distinct
+from raw reasoning content indices.
+`_parse_chunk_from_openai` retains
 the signature overridden by released Foundry clients. When assistant history is serialized back to Responses,
 only content-coordinate annotation regions become output-text spans; source-coordinate regions remain framework
 metadata and must not be interpreted as generated-text offsets.

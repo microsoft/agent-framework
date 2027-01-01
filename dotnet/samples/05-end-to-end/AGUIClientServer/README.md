@@ -133,10 +133,11 @@ IChatClient chatClient = new OpenAIClient(
     .GetResponsesClient()
     .AsIChatClientWithStoredOutputDisabled(model: deploymentName);
 
+builder.Services.AddChatClient(chatClient);
+
 builder
-    .AddAIAgent("AGUIAssistant", (services, name) => chatClient.AsAIAgent(new ChatClientAgentOptions
+    .AddChatClientAgent("AGUIAssistant", new ChatClientAgentOptions
     {
-        Name = name,
         // Mixed client/server calls otherwise leave both calls unexecuted on the server.
         // Retain server calls in the session and expose only client calls. The client executes them
         // and sends results with matching call IDs on the same thread's continuation request.
@@ -149,7 +150,7 @@ builder
             Instructions = "You are a helpful assistant.",
             Tools = [new HostedWebSearchTool()],
         },
-    }, services: services))
+    })
     .WithInMemorySessionStore();
 
 app.MapAGUIServer("AGUIAssistant", "/");

@@ -623,7 +623,7 @@ public sealed class FoundryChatClientTests
         var policies = chatClient.GetService<OpenAIRequestPolicies>();
         Assert.NotNull(policies);
         Assert.Equal(3, EntriesCount(policies!));
-        Assert.True(OpenAIRequestPoliciesReflection.ContainsPolicy(
+        Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(
             policies!,
             FoundryUserAgentPolicies.Registration.FeatureUsagePolicy));
     }
@@ -663,7 +663,7 @@ public sealed class FoundryChatClientTests
         var policies = chatClient.GetService<OpenAIRequestPolicies>();
         Assert.NotNull(policies);
         Assert.Equal(3, EntriesCount(policies!));
-        Assert.True(OpenAIRequestPoliciesReflection.ContainsPolicy(
+        Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(
             policies!,
             FoundryUserAgentPolicies.Registration.FeatureUsagePolicy));
     }
@@ -688,7 +688,7 @@ public sealed class FoundryChatClientTests
         var policies = chatClient.GetService<OpenAIRequestPolicies>();
         Assert.NotNull(policies);
         Assert.Equal(3, EntriesCount(policies!));
-        Assert.True(OpenAIRequestPoliciesReflection.ContainsPolicy(
+        Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(
             policies!,
             FoundryUserAgentPolicies.Registration.FeatureUsagePolicy));
     }
@@ -709,7 +709,7 @@ public sealed class FoundryChatClientTests
         var policies = chatClient.GetService<OpenAIRequestPolicies>();
         Assert.NotNull(policies);
         Assert.Equal(3, EntriesCount(policies!));
-        Assert.True(OpenAIRequestPoliciesReflection.ContainsPolicy(
+        Assert.True(OpenAIRequestPoliciesTestInspector.ContainsPolicy(
             policies!,
             FoundryUserAgentPolicies.Registration.FeatureUsagePolicy));
     }

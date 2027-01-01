@@ -427,6 +427,27 @@ public class JsonSerializationTests
         Assert.False(result.Is<int>());
     }
 
+    /// <summary>Checkpoint state can be saved again by a host that cannot deserialize its custom payload.</summary>
+    [Fact]
+    public void PortableValue_PreservesOpaquePayloadWhenResavedWithoutTypeMetadata()
+    {
+        // Arrange
+        JsonMarshaller typedMarshaller = new(TestCustomSerializedJsonOptions);
+        JsonMarshaller untypedMarshaller = new();
+        TestJsonSerializable payload = new() { Id = 42, Name = "inventory" };
+        JsonElement original = typedMarshaller.Marshal(new PortableValue(payload));
+
+        // Act
+        PortableValue opaque = untypedMarshaller.Marshal<PortableValue>(original);
+        JsonElement resaved = untypedMarshaller.Marshal(opaque);
+        PortableValue restored = typedMarshaller.Marshal<PortableValue>(resaved);
+
+        // Assert
+        Assert.False(opaque.IsDeserialized);
+        Assert.True(JsonElement.DeepEquals(original, resaved));
+        Assert.Equal(payload, restored.As<TestJsonSerializable>());
+    }
+
     /// <summary>Independently restored checkpoint values compare by payload before either is materialized.</summary>
     [Theory]
     [InlineData("draft", true)]

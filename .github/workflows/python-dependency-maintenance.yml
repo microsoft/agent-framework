@@ -315,7 +315,7 @@ jobs:
             exit 0
           fi
 
-          git commit -m "Python: chore: update dependencies"
+          git commit -m "chore(python:meta): update dependencies"
           git push --force-with-lease --set-upstream origin "${BRANCH}"
           echo "has_changes=true" >> "$GITHUB_OUTPUT"
 
@@ -326,7 +326,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const branch = "automation/python-dependency-maintenance"
-            const prTitle = "Python: chore: update dependencies"
+            const prTitle = "chore(python:meta): update dependencies"
             const issueTitle = "Python dependency maintenance PR needed"
             const owner = context.repo.owner
             const repo = context.repo.repo
@@ -372,7 +372,7 @@ jobs:
               "- [x] All unit tests pass, and I have added new tests where possible",
               "- [x] The PR follows the [Contribution Guidelines](https://github.com/microsoft/agent-framework/blob/main/CONTRIBUTING.md)",
               "- [x] This PR links to an agreed issue with no competing open PR, or the Related Issue section documents a trivial-change or repository-automation exception.",
-              '- [x] **This is not a breaking change.** If it _is_ a breaking change, add the `breaking change` label (or add "[BREAKING]" to the title prefix, before or after any language prefix) — a workflow keeps the label and title prefix in sync automatically.',
+              "- [x] **This is not a breaking change.** If it _is_ a breaking change, add `!` before the colon in the PR title, for example `feat(python:core)!: ...`. A workflow adds the `breaking change` label.",
             ].join("\n")
 
             const prBodyFence = "```"

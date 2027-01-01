@@ -15,7 +15,8 @@ internal static class ItemResourceConversions
 {
     /// <summary>
     /// Converts a sequence of <see cref="ItemResource"/> items to a list of <see cref="ChatMessage"/> objects.
-    /// Only converts message, function call, and function result items. Other item types are skipped.
+    /// Only converts message, function call/result, and MCP call items. Historical approval items and
+    /// other non-conversational item types are skipped.
     /// </summary>
     public static List<ChatMessage> ToChatMessages(IEnumerable<ItemResource> items)
     {
@@ -26,7 +27,12 @@ internal static class ItemResourceConversions
             switch (item)
             {
                 case ResponsesUserMessageItemResource userMsg:
-                    messages.Add(new ChatMessage(ChatRole.User, ConvertContents(userMsg.Content)));
+                    List<AIContent> userContents = ConvertContents(userMsg.Content);
+                    if (userContents.Count > 0 || userMsg.Content.Count == 0)
+                    {
+                        messages.Add(new ChatMessage(ChatRole.User, userContents));
+                    }
+
                     break;
 
                 case ResponsesAssistantMessageItemResource assistantMsg:
@@ -56,8 +62,50 @@ internal static class ItemResourceConversions
                     ]));
                     break;
 
-                    // Skip all other item types (reasoning, executor_action, web_search, etc.)
-                    // They are not relevant for conversation context.
+                case MCPCallItemResource mcpCall:
+                    if (string.IsNullOrWhiteSpace(mcpCall.Id) || string.IsNullOrWhiteSpace(mcpCall.Name))
+                    {
+                        break;
+                    }
+
+                    // MEAI places both the MCP tool call and its result in the same assistant message.
+                    List<AIContent> mcpCallContents =
+                    [
+                        new McpServerToolCallContent(
+                            mcpCall.Id,
+                            mcpCall.Name,
+                            mcpCall.ServerLabel ?? string.Empty)
+                        {
+                            Arguments = ParseMcpArguments(mcpCall.Arguments)
+                        }
+                    ];
+
+                    if (mcpCall.Error is not null || mcpCall.Output is not null)
+                    {
+                        List<AIContent> outputs = [];
+                        if (mcpCall.Output is not null)
+                        {
+                            outputs.Add(new TextContent(mcpCall.Output));
+                        }
+
+                        if (mcpCall.Error is not null)
+                        {
+                            outputs.Add(new ErrorContent(mcpCall.Error));
+                        }
+
+                        mcpCallContents.Add(new McpServerToolResultContent(mcpCall.Id)
+                        {
+                            Outputs = outputs
+                        });
+                    }
+
+                    messages.Add(new ChatMessage(ChatRole.Assistant, mcpCallContents));
+                    break;
+
+                    // Skip historical MCP approval request/response items (approval authority belongs to
+                    // AgentSession; replaying historical pairs into a fresh session would cause
+                    // ApprovalResponseBindingChatClient to drop the decision while leaving the request
+                    // orphaned) and all other non-conversational item types (reasoning, executor_action, etc.).
             }
         }
 
@@ -69,6 +117,13 @@ internal static class ItemResourceConversions
         var result = new List<AIContent>();
         foreach (var content in contents)
         {
+            // Historical approval responses stored in conversation items cannot authorize execution
+            // when seeding a fresh session and would be dropped by ApprovalResponseBindingChatClient.
+            if (content is ItemContentFunctionApprovalResponse)
+            {
+                continue;
+            }
+
             var aiContent = ItemContentConverter.ToAIContent(content);
             if (aiContent is not null)
             {
@@ -77,6 +132,26 @@ internal static class ItemResourceConversions
         }
 
         return result;
+    }
+
+    private static Dictionary<string, object?>? ParseMcpArguments(string? argumentsJson)
+    {
+        if (string.IsNullOrEmpty(argumentsJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(argumentsJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                ? ItemContentConverter.ToFunctionArguments(doc.RootElement)
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static Dictionary<string, object?>? ParseArguments(string? argumentsJson)

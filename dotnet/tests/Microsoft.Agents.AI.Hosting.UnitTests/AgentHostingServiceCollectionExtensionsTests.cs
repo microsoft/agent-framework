@@ -40,7 +40,7 @@ public class AgentHostingServiceCollectionExtensionsTests
     public void AddChatClientAgent_NullInstructions_AllowsNull()
     {
         var services = new ServiceCollection();
-        var result = services.AddChatClientAgent("agentName", null!);
+        var result = services.AddChatClientAgent("agentName", instructions: null);
         Assert.NotNull(result);
     }
 
@@ -51,7 +51,7 @@ public class AgentHostingServiceCollectionExtensionsTests
     public void AddChatClientAgentWithKey_NullName_ThrowsArgumentNullException()
     {
         var services = new ServiceCollection();
-        var exception = Assert.Throws<ArgumentNullException>(() => services.AddChatClientAgent(null!, "instructions", "key"));
+        var exception = Assert.Throws<ArgumentNullException>(() => services.AddChatClientAgent(null!, "instructions", chatClientServiceKey: "key"));
         Assert.Equal("name", exception.ParamName);
     }
 
@@ -62,7 +62,7 @@ public class AgentHostingServiceCollectionExtensionsTests
     public void AddChatClientAgentWithKey_NullInstructions_AllowsNull()
     {
         var services = new ServiceCollection();
-        var result = services.AddChatClientAgent("agentName", null, "key");
+        var result = services.AddChatClientAgent("agentName", instructions: null, chatClientServiceKey: "key");
         Assert.NotNull(result);
     }
 
@@ -333,7 +333,7 @@ public class AgentHostingServiceCollectionExtensionsTests
         var services = new ServiceCollection();
 
         // Act
-        services.AddChatClientAgent("agent", "instructions", lifetime);
+        services.AddChatClientAgent("agent", "instructions", lifetime: lifetime);
 
         // Assert
         var descriptor = services.FirstOrDefault(
@@ -352,23 +352,22 @@ public class AgentHostingServiceCollectionExtensionsTests
     /// </summary>
     [Theory]
     [InlineData(AddChatClientAgentOverload.Instructions)]
-    [InlineData(AddChatClientAgentOverload.ChatClientInstance)]
+    [InlineData(AddChatClientAgentOverload.Options)]
     [InlineData(AddChatClientAgentOverload.ChatClientServiceKey)]
-    [InlineData(AddChatClientAgentOverload.DescriptionAndChatClientServiceKey)]
+    [InlineData(AddChatClientAgentOverload.OptionsAndChatClientServiceKey)]
     public async Task AddChatClientAgent_ToolInvocationCanResolveServicesFromDIAsync(AddChatClientAgentOverload overload)
     {
         // Arrange
         var tool = new ServiceCapturingAIFunction();
         var services = new ServiceCollection();
         services.AddSingleton<IMarkerService, MarkerService>();
-        RegisterAgent(services, overload);
+        RegisterAgent(services, overload, tool);
 
-        var serviceProvider = services.BuildServiceProvider();
+        using var serviceProvider = services.BuildServiceProvider();
         var agent = serviceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
-        var runOptions = new ChatClientAgentRunOptions(new ChatOptions { Tools = [tool] });
 
         // Act
-        var response = await agent.RunAsync("call the tool", options: runOptions);
+        var response = await agent.RunAsync("call the tool");
 
         // Assert
         Assert.Equal("done", response.Text);
@@ -384,43 +383,77 @@ public class AgentHostingServiceCollectionExtensionsTests
     /// </summary>
     public enum AddChatClientAgentOverload
     {
-        /// <summary>The overload taking only a name and instructions.</summary>
+        /// <summary>The overload taking individual settings, using the default chat client.</summary>
         Instructions,
 
-        /// <summary>The overload taking an <see cref="IChatClient"/> instance.</summary>
-        ChatClientInstance,
+        /// <summary>The overload taking options, using the default chat client.</summary>
+        Options,
 
-        /// <summary>The overload taking a chat client service key.</summary>
+        /// <summary>The overload taking individual settings and a chat client service key.</summary>
         ChatClientServiceKey,
 
-        /// <summary>The overload taking a description and a chat client service key.</summary>
-        DescriptionAndChatClientServiceKey,
+        /// <summary>The overload taking options and a chat client service key.</summary>
+        OptionsAndChatClientServiceKey,
     }
 
     private sealed class ScopeMarker;
 
-    private static IAgentHostBuilder RegisterAgent(IServiceCollection services, AddChatClientAgentOverload overload)
+    private static IAgentHostBuilder RegisterAgent(IServiceCollection services, AddChatClientAgentOverload overload, AITool tool)
     {
+        const string Instructions = "Test instructions";
+        var options = new ChatClientAgentOptions { ChatOptions = new ChatOptions { Instructions = Instructions, Tools = [tool] } };
         switch (overload)
         {
             case AddChatClientAgentOverload.Instructions:
                 services.AddSingleton<IChatClient>(new ToolCallingChatClient());
-                return services.AddChatClientAgent(AgentName, "Test instructions");
+                return services.AddChatClientAgent(AgentName, Instructions, tools: [tool]);
 
-            case AddChatClientAgentOverload.ChatClientInstance:
-                return services.AddChatClientAgent(AgentName, "Test instructions", new ToolCallingChatClient());
+            case AddChatClientAgentOverload.Options:
+                services.AddSingleton<IChatClient>(new ToolCallingChatClient());
+                return services.AddChatClientAgent(AgentName, options);
 
             case AddChatClientAgentOverload.ChatClientServiceKey:
                 services.AddKeyedSingleton<IChatClient>(ChatClientServiceKey, new ToolCallingChatClient());
-                return services.AddChatClientAgent(AgentName, "Test instructions", (object?)ChatClientServiceKey);
+                return services.AddChatClientAgent(AgentName, Instructions, tools: [tool], chatClientServiceKey: ChatClientServiceKey);
 
-            case AddChatClientAgentOverload.DescriptionAndChatClientServiceKey:
+            case AddChatClientAgentOverload.OptionsAndChatClientServiceKey:
                 services.AddKeyedSingleton<IChatClient>(ChatClientServiceKey, new ToolCallingChatClient());
-                return services.AddChatClientAgent(AgentName, "Test instructions", "A test agent", ChatClientServiceKey);
+                return services.AddChatClientAgent(AgentName, options, chatClientServiceKey: ChatClientServiceKey);
 
             default:
                 throw new ArgumentOutOfRangeException(nameof(overload));
         }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(AgentName)]
+    public void AddChatClientAgent_WithOptions_UsesRegistrationNameWithoutChangingOptions(string? optionsName)
+    {
+        // Arrange
+        var services = new ServiceCollection().AddSingleton(Mock.Of<IChatClient>());
+        var options = new ChatClientAgentOptions { Name = optionsName };
+
+        // Act
+        services.AddChatClientAgent(AgentName, options);
+        using var serviceProvider = services.BuildServiceProvider();
+        var agent = serviceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+
+        // Assert
+        Assert.Equal(AgentName, agent.Name);
+        Assert.Equal(optionsName, options.Name);
+    }
+
+    [Fact]
+    public void AddChatClientAgent_WithConflictingOptionsName_ThrowsAtRegistration()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        var options = new ChatClientAgentOptions { Name = "TEST-AGENT" };
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>("options", () => services.AddChatClientAgent(AgentName, options));
     }
 
     /// <summary>

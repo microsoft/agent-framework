@@ -36,6 +36,35 @@ without repeating text that was already streamed. Annotation-added and completio
 by item, content part, and annotation position, so separate references to the same source remain distinct.
 Foundry clients that inherit the Responses parser receive the same behavior.
 
+## Azure content-filter results
+
+For completed Azure Responses API results, `OpenAIChatClient` maps any `content_filters` entry whose
+`blocked` value is `true` to `finish_reason="content_filter"`. Unblocked filter annotations do not
+change the finish reason. The complete provider response remains available as
+`ChatResponse.raw_representation`; with the OpenAI Python SDK, Azure's extension fields can be read
+from its `model_extra`, including the original `content_filters` entries and their `source_type`.
+Streaming terminal updates use the same finish-reason mapping and retain the provider event in
+`ChatResponseUpdate.raw_representation`. If a blocked result accompanies local function calls, both streaming and
+non-streaming execution raise `ResponseInvalidatedException` before those calls can run.
+
+## Native search history
+
+File-search and web-search calls remain native search content in responses and saved framework history.
+Without service-side continuation, replay combines each call and result into one provider item. If file-search
+results are unavailable (missing or `None`), the client instead sends the known search metadata as JSON in
+assistant text. This avoids a lookup of a provider item that was never stored, without inventing empty results.
+Known-empty or populated file-search results and web-search actions retain their native replay form.
+Service-side continuation does not resend these search items.
+Web-search history without a valid provider action is omitted during stateless replay.
+
+A search call that follows a reasoning item is replayed only together with that reasoning item, as function calls
+already are. That requires the item's encrypted reasoning content (`Content.protected_data`) in the saved history;
+the client requests it on every request that does not use service-side continuation. If the history no longer holds
+it, for example because it was saved by a store that drops the field, the client raises
+`ChatClientInvalidRequestException` before sending anything. Earlier versions sent that request without the search
+call. To continue such a conversation, use service-side continuation or exclude the complete reasoning/tool-call
+group from replay, including the reasoning item and all associated calls and results.
+
 ## Hosted function results
 
 `OpenAIChatClient` parses hosted `function_call_output` items in both streaming and non-streaming responses.

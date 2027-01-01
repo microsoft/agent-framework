@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1848,6 +1849,240 @@ async def test_file_checkpoint_storage_get_latest():
         assert latest_none is None
 
 
+async def test_file_checkpoint_storage_get_latest_raises_when_newest_cannot_be_decoded(tmp_path: Path) -> None:
+    from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_value
+
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+        state={"stage": "older"},
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+        state={"application": _TestCustomData(name="newer", value=2, tags=[])},
+    )
+
+    await storage.save(older)
+    # Model a checkpoint written before strict save-time restore validation was added.
+    # Encoding alone is safe here; this fixture does not deserialize the application type.
+    encoded = encode_checkpoint_value(newer.to_dict())
+    (tmp_path / "newer.json").write_text(json.dumps(encoded), encoding="utf-8")
+
+    latest = None
+    error = None
+    try:
+        latest = await storage.get_latest(workflow_name="test-workflow")
+    except WorkflowCheckpointException as ex:
+        error = ex
+
+    assert error is not None, (
+        "expected WorkflowCheckpointException for the newest checkpoint, "
+        f"got checkpoint id {latest.checkpoint_id if latest is not None else None!r}"
+    )
+    assert "deserialization blocked" in str(error)
+
+    # Listing remains intentionally tolerant and still returns its readable rows.
+    listed = await storage.list_checkpoints(workflow_name="test-workflow")
+    assert [checkpoint.checkpoint_id for checkpoint in listed] == ["older"]
+
+
+async def test_file_checkpoint_storage_get_latest_does_not_decode_older_checkpoint(tmp_path: Path) -> None:
+    from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_value
+
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+        state={"application": _TestCustomData(name="older", value=1, tags=[])},
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+        state={"stage": "newer"},
+    )
+
+    # Encode without save-time restore validation to model an older persisted row.
+    (tmp_path / "older.json").write_text(json.dumps(encode_checkpoint_value(older.to_dict())), encoding="utf-8")
+    await storage.save(newer)
+
+    latest = None
+    error = None
+    try:
+        latest = await storage.get_latest(workflow_name="test-workflow")
+    except WorkflowCheckpointException as ex:
+        error = ex
+
+    assert error is None, f"expected checkpoint id 'newer', got {type(error).__name__}: {error}"
+    assert latest is not None
+    assert latest.checkpoint_id == newer.checkpoint_id
+
+
+async def test_file_checkpoint_storage_get_latest_ignores_older_missing_nonordering_field(tmp_path: Path) -> None:
+    from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_value
+
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+        state={"stage": "newer"},
+    )
+
+    # Model an older persisted row with corrupt checkpoint payload metadata that is
+    # unrelated to ordering. The newer valid row should still be selectable.
+    encoded_older = encode_checkpoint_value(older.to_dict())
+    del encoded_older["graph_signature_hash"]
+    (tmp_path / "older.json").write_text(json.dumps(encoded_older), encoding="utf-8")
+    await storage.save(newer)
+
+    latest = None
+    error = None
+    try:
+        latest = await storage.get_latest(workflow_name="test-workflow")
+    except WorkflowCheckpointException as ex:
+        error = ex
+
+    assert error is None, f"expected checkpoint id 'newer', got {type(error).__name__}: {error}"
+    assert latest is not None
+    assert latest.checkpoint_id == newer.checkpoint_id
+
+
+async def test_file_checkpoint_storage_get_latest_raises_when_newest_missing_nonordering_field(tmp_path: Path) -> None:
+    from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_value
+
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+    )
+    await storage.save(older)
+    encoded_newer = encode_checkpoint_value(newer.to_dict())
+    del encoded_newer["graph_signature_hash"]
+    (tmp_path / "newer.json").write_text(json.dumps(encoded_newer), encoding="utf-8")
+
+    latest = None
+    error = None
+    try:
+        latest = await storage.get_latest(workflow_name="test-workflow")
+    except WorkflowCheckpointException as ex:
+        error = ex
+
+    assert error is not None, (
+        "expected WorkflowCheckpointException for newest checkpoint, "
+        f"got checkpoint id {latest.checkpoint_id if latest is not None else None!r}"
+    )
+    assert "graph_signature_hash" in str(error)
+
+
+async def test_file_checkpoint_storage_get_latest_surfaces_invalid_matching_timestamp(tmp_path: Path) -> None:
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="not-an-iso-timestamp",
+    )
+    await storage.save(older)
+    await storage.save(newer)
+
+    with pytest.raises(WorkflowCheckpointException, match="Failed to select the latest checkpoint"):
+        await storage.get_latest(workflow_name="test-workflow")
+
+
+async def test_file_checkpoint_storage_get_latest_ignores_child_storage_directories(tmp_path: Path) -> None:
+    parent_storage = FileCheckpointStorage(tmp_path)
+    child_storage = FileCheckpointStorage(tmp_path / "archive.json")
+    parent_checkpoint = WorkflowCheckpoint(
+        checkpoint_id="parent",
+        workflow_name="test-workflow",
+        graph_signature_hash="parent-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+    )
+    child_checkpoint = WorkflowCheckpoint(
+        checkpoint_id="child",
+        workflow_name="test-workflow",
+        graph_signature_hash="child-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+    )
+    await parent_storage.save(parent_checkpoint)
+    await child_storage.save(child_checkpoint)
+
+    latest = await parent_storage.get_latest(workflow_name="test-workflow")
+
+    assert latest is not None
+    assert latest.checkpoint_id == parent_checkpoint.checkpoint_id
+
+
+async def test_file_checkpoint_storage_get_latest_ignores_checkpoint_deleted_during_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = FileCheckpointStorage(tmp_path)
+    older = WorkflowCheckpoint(
+        checkpoint_id="older",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-01T00:00:00+00:00",
+    )
+    newer = WorkflowCheckpoint(
+        checkpoint_id="newer",
+        workflow_name="test-workflow",
+        graph_signature_hash="test-hash",
+        timestamp="2024-01-02T00:00:00+00:00",
+    )
+    await storage.save(older)
+    await storage.save(newer)
+
+    newer_path = tmp_path / "newer.json"
+    original_open = Path.open
+    deleted = False
+
+    def delete_before_open(path: Path, *args: Any, **kwargs: Any):
+        nonlocal deleted
+        if path == newer_path and not deleted:
+            path.unlink()
+            deleted = True
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", delete_before_open)
+
+    latest = await storage.get_latest(workflow_name="test-workflow")
+
+    assert deleted
+    assert latest is not None
+    assert latest.checkpoint_id == older.checkpoint_id
+
+
 async def test_file_checkpoint_storage_list_ids_corrupted_file():
     with tempfile.TemporaryDirectory() as temp_dir:
         storage = FileCheckpointStorage(temp_dir)
@@ -1929,6 +2164,37 @@ async def test_file_checkpoint_storage_roundtrip_datetime():
         assert loaded.state["specific_time"] == specific_datetime
         assert loaded.state["nested"]["created_at"] == now
         assert loaded.state["nested"]["updated_at"] == specific_datetime
+
+
+async def test_file_checkpoint_storage_roundtrip_allowlisted_zoneinfo_datetime():
+    """Allowlisted ZoneInfo values roundtrip inside datetime checkpoint state."""
+    from zoneinfo import ZoneInfoNotFoundError
+
+    try:
+        paris = ZoneInfo("Europe/Paris")
+    except ZoneInfoNotFoundError:
+        pytest.skip("No IANA time zone database is available for ZoneInfo.")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        storage = FileCheckpointStorage(temp_dir, allowed_checkpoint_types=["zoneinfo:ZoneInfo"])
+        ambiguous = datetime(2025, 10, 26, 2, 30, fold=1, tzinfo=paris)
+        checkpoint = WorkflowCheckpoint(
+            workflow_name="test-workflow",
+            graph_signature_hash="test-hash",
+            state={
+                "utc": datetime(2026, 10, 15, 12, 30, tzinfo=ZoneInfo("UTC")),
+                "paris": ambiguous,
+            },
+        )
+
+        await storage.save(checkpoint)
+        loaded = await storage.load(checkpoint.checkpoint_id)
+
+        assert loaded.state["utc"] == checkpoint.state["utc"]
+        assert loaded.state["utc"].tzinfo is ZoneInfo("UTC")
+        assert loaded.state["paris"] == ambiguous
+        assert loaded.state["paris"].tzinfo is paris
+        assert loaded.state["paris"].fold == ambiguous.fold
 
 
 async def test_file_checkpoint_storage_roundtrip_dataclass():

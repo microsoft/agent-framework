@@ -299,9 +299,14 @@ approval controls, hidden references, or other control-plane structures. Those
 checks remain independent.
 
 - Unstamped history is classified conservatively every time FIDES loads it.
-- Rewriting, deduplicating, compacting, merging, or externally truncating a
-  transcript does not preserve or infer trust. Retained unstamped messages are
-  reconstructed conservatively as **UNTRUSTED + PRIVATE**.
+- Rewriting, deduplicating, merging, or externally truncating a transcript does
+  not preserve or infer trust. Retained unstamped messages are reconstructed
+  conservatively as **UNTRUSTED + PRIVATE**.
+- A compaction summary created during the current run inherits the combined
+  labels of the messages it replaced. This applies to `CompactionProvider` and to
+  an agent- or client-level `compaction_strategy`. FIDES does not trust a summary
+  it did not see created: a summary loaded from storage, or one whose inputs
+  were not recorded, stops the run.
 - Do not combine session-managed history with caller-supplied full-transcript
   replay unless the history provider explicitly preserves FIDES provenance.
 - Messages from non-history context providers are not automatically folded into
@@ -393,6 +398,42 @@ agent = Agent(
     context_providers=[config],  # Injects tools, instructions, and middleware automatically
 )
 ```
+
+### Delegated Agents
+
+When an agent with `SecureAgentConfig` runs inside a FIDES-tracked tool call
+of another agent, for example through `Agent.as_tool()`, FIDES links the two
+security contexts:
+
+- The delegated agent starts with the label of the invocation that called it.
+  If the calling context is UNTRUSTED or PRIVATE, the delegated agent's own
+  tools are checked against that label. A later delegated agent in the same
+  tool call also inherits the labels of the agents that ran before it.
+- The result of the delegating tool combines the delegated agent's final
+  context label. Integrity and confidentiality that the delegated agent picked
+  up cannot be lost on the way back.
+
+When `propagate_session=True` and both agents use the same `source_id`, they
+already share one FIDES scope, so no extra linking is applied. In that case the
+delegated agent is checked against the shared context label only, not against
+labels of the delegating call's arguments. Removing the delegating tool from
+`allow_untrusted_tools` does not change this, because `accepts_untrusted`,
+approvals, and confidentiality checks are separate. Give the agents distinct
+`source_id` values whenever the delegated agent must enforce restrictions that
+only the delegating arguments carry.
+
+Linking depends on when the delegated run starts:
+
+- A run that starts while the delegating tool call is still open, including a
+  background run, inherits that invocation's label.
+- A result that a later tool call retrieves, for example a background agent's
+  output, does not automatically carry the delegated agent's final label.
+  Declare `confidentiality` and `source_integrity` on that retrieving tool's
+  `additional_properties`.
+
+Delegated agents that use the label tracking middleware without
+`SecureAgentConfig` are not linked; declare the same properties on the
+delegating tool when that path must carry labels.
 
 ### 3. Per-Item Embedded Labels
 
@@ -885,6 +926,13 @@ response = await agent.run(messages=[
 ```
 
 ### Example 2: Manual Setup (More Control)
+
+> [!WARNING]
+> Prefer `SecureAgentConfig`, which installs the middleware in the required order.
+> In manual setups, `LabelTrackingFunctionMiddleware` must run before
+> `PolicyEnforcementFunctionMiddleware` in the same middleware stack.
+> FIDES policy enforcement requires a valid context label. Without one, do not
+> assume that FIDES checks or blocks tool calls.
 
 ```python
 from agent_framework.security import (

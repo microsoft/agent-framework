@@ -5,7 +5,6 @@ using System.ClientModel;
 using System.ClientModel.Primitives;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -31,16 +30,8 @@ namespace Microsoft.Agents.AI.Foundry;
 /// Results appear in the Microsoft Foundry portal with a report URL for detailed analysis.
 /// </para>
 /// </remarks>
-[UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Serializing Dictionary<string, object> for eval API payloads.")]
-[UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Serializing Dictionary<string, object> for eval API payloads.")]
 public sealed class FoundryEvals : IAgentEvaluator
 {
-    private static readonly JsonSerializerOptions s_jsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
-        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
-    };
-
     private readonly EvaluationClient _evaluationClient;
     private readonly string _model;
     private readonly FoundryEvaluatorSpec[] _evaluators;
@@ -264,7 +255,7 @@ public sealed class FoundryEvals : IAgentEvaluator
                 evaluators, this._model, includeDataMapping: true, includeToolDefinitions: hasTools),
         };
 
-        var createEvalJson = JsonSerializer.Serialize(createEvalPayload, s_jsonOptions);
+        var createEvalJson = JsonSerializer.Serialize(createEvalPayload, FoundryEvalJsonContext.Default.WireCreateEvalRequest);
         var createEvalResult = await this._evaluationClient.CreateEvaluationAsync(
             BinaryContent.Create(BinaryData.FromString(createEvalJson)),
             new RequestOptions { CancellationToken = cancellationToken }).ConfigureAwait(false);
@@ -282,14 +273,14 @@ public sealed class FoundryEvals : IAgentEvaluator
             Name = $"{evalName} Run",
             DataSource = new WireJsonlDataSource
             {
-                Source = new WireFileContentSource
+                Source = new WireFileContentSource<WireEvalItemPayload>
                 {
-                    Content = payloads.ConvertAll(p => new WireItemWrapper { Item = p }),
+                    Content = payloads.ConvertAll(p => new WireItemWrapper<WireEvalItemPayload> { Item = p }),
                 },
             },
         };
 
-        var createRunJson = JsonSerializer.Serialize(createRunPayload, s_jsonOptions);
+        var createRunJson = JsonSerializer.Serialize(createRunPayload, FoundryEvalJsonContext.Default.WireCreateRunRequest);
         var createRunResult = await this._evaluationClient.CreateEvaluationRunAsync(
             evalId,
             BinaryContent.Create(BinaryData.FromString(createRunJson)),
@@ -455,8 +446,8 @@ public sealed class FoundryEvals : IAgentEvaluator
         FoundryFeatureUsage.MarkUsed(FeatureIndex.FoundryEvals);
 
         // Create the evaluation definition with the appropriate data source scenario
-        object dataSourceConfig;
-        object runDataSource;
+        WireDataSourceConfig dataSourceConfig;
+        WireDataSource runDataSource;
 
         if (responseIdList is { Count: > 0 })
         {
@@ -468,9 +459,9 @@ public sealed class FoundryEvals : IAgentEvaluator
                 ItemGenerationParams = new WireResponseRetrievalParams
                 {
                     DataMapping = new Dictionary<string, string> { ["response_id"] = "{{item.resp_id}}" },
-                    Source = new WireFileContentSource
+                    Source = new WireFileContentSource<WireResponseIdItem>
                     {
-                        Content = responseIdList.ConvertAll(id => new WireItemWrapper
+                        Content = responseIdList.ConvertAll(id => new WireItemWrapper<WireResponseIdItem>
                         {
                             Item = new WireResponseIdItem { RespId = id },
                         }),
@@ -498,7 +489,7 @@ public sealed class FoundryEvals : IAgentEvaluator
             TestingCriteria = FoundryEvalConverter.BuildTestingCriteria(resolvedEvaluators, model),
         };
 
-        var createEvalJson = JsonSerializer.Serialize(createEvalPayload, s_jsonOptions);
+        var createEvalJson = JsonSerializer.Serialize(createEvalPayload, FoundryEvalJsonContext.Default.WireCreateEvalRequest);
         var createEvalResult = await evalClient.CreateEvaluationAsync(
             BinaryContent.Create(BinaryData.FromString(createEvalJson)),
             new RequestOptions { CancellationToken = cancellationToken }).ConfigureAwait(false);
@@ -516,7 +507,7 @@ public sealed class FoundryEvals : IAgentEvaluator
             DataSource = runDataSource,
         };
 
-        var createRunJson = JsonSerializer.Serialize(createRunPayload, s_jsonOptions);
+        var createRunJson = JsonSerializer.Serialize(createRunPayload, FoundryEvalJsonContext.Default.WireCreateRunRequest);
         var createRunResult = await evalClient.CreateEvaluationRunAsync(
             evalId,
             BinaryContent.Create(BinaryData.FromString(createRunJson)),
@@ -645,6 +636,10 @@ public sealed class FoundryEvals : IAgentEvaluator
             ? evaluators
             : [Relevance, Coherence, TaskAdherence];
         EnsureAllSpecsValid(resolvedEvaluators, nameof(evaluators));
+
+        // Serialize target before creating the evaluation definition so invalid or unserializable
+        // target payloads fail fast without leaving an orphan eval resource on the service.
+        JsonElement serializedTarget = FoundryEvalJsonUtilities.SerializeTargetToElement(target);
         FoundryFeatureUsage.MarkUsed(FeatureIndex.FoundryEvals);
 
         var createEvalPayload = new WireCreateEvalRequest
@@ -654,7 +649,7 @@ public sealed class FoundryEvals : IAgentEvaluator
             TestingCriteria = FoundryEvalConverter.BuildTestingCriteria(resolvedEvaluators, model),
         };
 
-        var createEvalJson = JsonSerializer.Serialize(createEvalPayload, s_jsonOptions);
+        var createEvalJson = JsonSerializer.Serialize(createEvalPayload, FoundryEvalJsonContext.Default.WireCreateEvalRequest);
         var createEvalResult = await evalClient.CreateEvaluationAsync(
             BinaryContent.Create(BinaryData.FromString(createEvalJson)),
             new RequestOptions { CancellationToken = cancellationToken }).ConfigureAwait(false);
@@ -671,10 +666,10 @@ public sealed class FoundryEvals : IAgentEvaluator
             Name = $"{evalName} Run",
             DataSource = new WireTargetCompletionsDataSource
             {
-                Target = target,
-                Source = new WireFileContentSource
+                Target = serializedTarget,
+                Source = new WireFileContentSource<WireQueryItem>
                 {
-                    Content = queryList.ConvertAll(q => new WireItemWrapper
+                    Content = queryList.ConvertAll(q => new WireItemWrapper<WireQueryItem>
                     {
                         Item = new WireQueryItem { Query = q },
                     }),
@@ -682,7 +677,7 @@ public sealed class FoundryEvals : IAgentEvaluator
             },
         };
 
-        var createRunJson = JsonSerializer.Serialize(createRunPayload, s_jsonOptions);
+        var createRunJson = JsonSerializer.Serialize(createRunPayload, FoundryEvalJsonContext.Default.WireCreateRunRequest);
         var createRunResult = await evalClient.CreateEvaluationRunAsync(
             evalId,
             BinaryContent.Create(BinaryData.FromString(createRunJson)),
@@ -820,7 +815,8 @@ public sealed class FoundryEvals : IAgentEvaluator
             if (status is "completed" or "failed" or "canceled")
             {
                 string? reportUrl = root.TryGetProperty("report_url", out var urlProp) ? urlProp.GetString() : null;
-                string? errorMessage = root.TryGetProperty("error", out var errProp) ? errProp.ToString() : null;
+                string? errorMessage = root.TryGetProperty("error", out var errProp)
+                    && errProp.ValueKind != JsonValueKind.Null ? errProp.ToString() : null;
 
                 // Extract per-evaluator breakdown
                 Dictionary<string, PerEvaluatorResult>? perEvaluator = null;

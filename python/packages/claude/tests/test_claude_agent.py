@@ -11,6 +11,7 @@ import pytest
 from agent_framework import AgentResponseUpdate, AgentSession, Content, MCPStdioTool, Message, tool
 from agent_framework._settings import load_settings
 from agent_framework.exceptions import AgentInvalidRequestException
+from claude_agent_sdk import ClaudeAgentOptions as SDKOptions
 from claude_agent_sdk import ClaudeSDKClient
 
 from agent_framework_claude import ClaudeAgent, ClaudeAgentOptions, ClaudeAgentSettings, RawClaudeAgent
@@ -1300,6 +1301,35 @@ class TestFormatPrompt:
 
 class TestPrepareClientOptions:
     """Tests for _prepare_client_options method."""
+
+    def test_prepare_client_options_enables_verbatim_prompts_by_default(self, caplog: pytest.LogCaptureFixture) -> None:
+        agent = ClaudeAgent()
+
+        options = agent._prepare_client_options()  # type: ignore[reportPrivateUsage]
+
+        assert options.verbatim_prompts is True
+        assert "verbatim_prompts" not in caplog.text
+
+    def test_prepare_client_options_allows_verbatim_opt_out_with_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        agent = ClaudeAgent(default_options={"verbatim_prompts": False})
+
+        options = agent._prepare_client_options()  # type: ignore[reportPrivateUsage]
+
+        assert options.verbatim_prompts is False
+        assert "verbatim_prompts is disabled" in caplog.text
+
+    @pytest.mark.parametrize(("enabled", "warns"), [(True, False), (False, True)])
+    def test_injected_client_warns_without_verbatim_prompts(
+        self, caplog: pytest.LogCaptureFixture, enabled: bool, warns: bool
+    ) -> None:
+        client = MagicMock(spec=ClaudeSDKClient)
+        client.options = SDKOptions(verbatim_prompts=enabled)
+
+        ClaudeAgent(client=client)
+
+        assert ("does not set verbatim_prompts=True" in caplog.text) is warns
 
     def test_prepare_client_options_with_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test preparing options with settings."""

@@ -1531,11 +1531,14 @@ class _AgentHooksFunctionMiddleware(_AgentHooksMiddlewareBase, FunctionMiddlewar
             # still enters the transcript, so it is bracketed below (approval-request
             # control flow is passed through un-emitted further down instead).
             termination = exc
+            if context.result is None:
+                context.result = exc.result
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
             # The invocation errored: the contract still brackets it (is_error=True).
             # Only the exception type name crosses the boundary (spec §6.3/§14).
+            context.result = None
             try:
                 await state.emitter.emit(
                     state.builder.post_tool_call(
@@ -1562,12 +1565,15 @@ class _AgentHooksFunctionMiddleware(_AgentHooksMiddlewareBase, FunctionMiddlewar
                 raise termination
             return
 
+        # Recovery can retain context.result on a fatal failure. Publish only the checked output.
+        unchecked_result = context.result
+        context.result = None
         try:
-            value = _ToolResultCodec.to_wire(context.result)
+            value = _ToolResultCodec.to_wire(unchecked_result)
             outcome = await state.emitter.emit(
                 state.builder.post_tool_call(call_id=call_id, name=name, args=args, value=value)
             )
-            context.result = _ToolResultCodec.write_back(context.result, value, outcome.target)
+            context.result = _ToolResultCodec.write_back(unchecked_result, value, outcome.target)
         except InterceptionBlocked as exc:
             # §6.1: the result must be discarded as if the call had errored.
             self._block(context, exc, "post_tool_call")
@@ -1576,6 +1582,7 @@ class _AgentHooksFunctionMiddleware(_AgentHooksMiddlewareBase, FunctionMiddlewar
         except BaseException as exc:
             _halt_on_enforcement_failure(exc, "post_tool_call")
         if termination is not None:
+            termination.result = context.result
             raise termination
 
 

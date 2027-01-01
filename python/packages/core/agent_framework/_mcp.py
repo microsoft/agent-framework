@@ -6,10 +6,14 @@ import asyncio
 import base64
 import json
 import logging
+import ntpath
+import os
 import re
 import sys
 import warnings
 from abc import abstractmethod
+from array import array
+from bisect import bisect_left
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, _AsyncGeneratorContextManager, asynccontextmanager, contextmanager  # type: ignore
 from contextvars import ContextVar
@@ -18,6 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from inspect import currentframe, isawaitable
+from pathlib import PureWindowsPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, TypeAlias, TypedDict, TypeVar, cast
 
 if sys.version_info >= (3, 13):
@@ -46,13 +51,17 @@ from ._tools import (
     _FunctionResultPayloadBudget,  # pyright: ignore[reportPrivateUsage]
 )
 from ._types import (
+    Annotation,
     ChatOptions,
     Content,
     Message,
 )
-from .exceptions import ToolException, ToolExecutionException
+from .exceptions import ToolException, ToolExecutionException, UserInputRequiredException
 from .observability import (
+    _MCP_SERVER_NAME_PROPERTY,  # pyright: ignore[reportPrivateUsage]
+    _MCP_SERVER_URL_PROPERTY,  # pyright: ignore[reportPrivateUsage]
     OtelAttr,
+    _mcp_server_endpoint,  # pyright: ignore[reportPrivateUsage]
     create_mcp_client_span,
     set_mcp_span_error,
 )
@@ -201,15 +210,178 @@ MCPToolResultContentMode = Literal[
 MCP servers disagree on whether the two fields are duplicates or complementary (#7866).
 Callers pick an explicit policy:
 
-- ``structured_first`` (default): use ``structuredContent`` when present, else ``content``
+- ``structured_first`` (default): use ``structuredContent`` when present, else ``content``. When the result
+  has text content and ``url_citation`` entries in ``structuredContent.annotations`` or a content block's
+  ``_meta.annotations`` (for example, Foundry Toolbox web search), the text content is kept before
+  ``structuredContent`` and the citations are attached as framework annotations. Without text content, citations
+  are attached without spans to the selected structured result, when present.
 - ``content_first``: use ``content`` when non-empty, else ``structuredContent``
 - ``content_only``: ignore ``structuredContent`` for the model-visible result
-- ``structured_only``: ignore ``content`` for the model-visible result
+- ``structured_only``: ignore ``content`` for the model-visible result; attach recognized citations from
+  structured and content metadata without spans to the selected structured result
 - ``both``: append serialized ``structuredContent`` after ``content`` blocks
 
 The full MCP payload is still retained on the Host channel regardless of mode.
 Custom ``parse_tool_results`` overrides this policy entirely.
 """
+
+_MCPCitationKey: TypeAlias = tuple[str, str | None, int | None, int | None]
+
+
+def _utf16_surrogate_offsets(text: str) -> tuple[int, array[int]]:
+    """Return UTF-16 length and low-surrogate offsets belonging to pairs."""
+    offset = 0
+    previous_high = False
+    low_offsets = array("Q")
+    for character in text:
+        code = ord(character)
+        if code > 0xFFFF:
+            low_offsets.append(offset + 1)
+            offset += 2
+            previous_high = False
+        else:
+            if previous_high and 0xDC00 <= code <= 0xDFFF:
+                low_offsets.append(offset)
+            previous_high = 0xD800 <= code <= 0xDBFF
+            offset += 1
+    return offset, low_offsets
+
+
+def _parse_mcp_url_citation(value: Any) -> tuple[Annotation, _MCPCitationKey] | None:
+    """Validate an MCP ``url_citation`` entry."""
+    if not isinstance(value, Mapping):
+        return None
+    raw = cast(Mapping[str, Any], value)
+    url = raw.get("url")
+    if raw.get("type") != "url_citation" or not isinstance(url, str) or not url.strip():
+        return None
+
+    raw_title = raw.get("title")
+    title = raw_title if isinstance(raw_title, str) else None
+    raw_start, raw_end = raw.get("start_index"), raw.get("end_index")
+    start = raw_start if type(raw_start) is int else None
+    end = raw_end if type(raw_end) is int else None
+    citation = Annotation(type="citation", url=url)
+    if title is not None:
+        citation["title"] = title
+    return citation, (url, title, start, end)
+
+
+def _attach_mcp_citation_span(
+    citation: Annotation, key: _MCPCitationKey, text_utf16_length: int, low_offsets: Sequence[int]
+) -> None:
+    _, _, start, end = key
+    if start is not None and end is not None and 0 <= start <= end <= text_utf16_length:
+        # Citation offsets use UTF-16 code units; framework spans use Python text offsets.
+        start_pairs = bisect_left(low_offsets, start)
+        end_pairs = bisect_left(low_offsets, end)
+        if (start_pairs == len(low_offsets) or low_offsets[start_pairs] != start) and (
+            end_pairs == len(low_offsets) or low_offsets[end_pairs] != end
+        ):
+            citation["annotated_regions"] = [
+                {
+                    "type": "text_span",
+                    "start_index": start - start_pairs,
+                    "end_index": end - end_pairs,
+                }
+            ]
+
+
+def _mcp_block_annotations(item: Any) -> list[Any]:
+    """Collect annotation metadata from an MCP content block and its embedded resource."""
+    metadata: list[Any] = [getattr(item, "meta", None)]
+    resource = getattr(item, "resource", None)
+    if resource is not None:
+        metadata.append(getattr(resource, "meta", None))
+    annotations: list[Any] = []
+    for entry in metadata:
+        if isinstance(entry, Mapping):
+            values = cast(Mapping[str, Any], entry).get("annotations")
+            if isinstance(values, list):
+                annotations.extend(cast(list[Any], values))
+    return annotations
+
+
+def _project_mcp_url_citations(
+    mcp_type: types.CallToolResult,
+    content_items: list[Content],
+    structured_block: Content | None,
+    *,
+    structured_only: bool = False,
+) -> list[Content] | None:
+    """Attach URL citations to the selected MCP result content.
+
+    Keep cited text before structured content unless only structured content is selected. When text is not
+    selected, attach recognized citations without spans to the structured block, if present. Returns ``None``
+    when the result is an error or has no recognized ``url_citation`` entries. ``content_items`` must hold
+    exactly one parsed item per MCP content block.
+    """
+    if mcp_type.is_error:
+        return None
+    structured: Any = mcp_type.structured_content
+    structured_values = (
+        cast(Mapping[str, Any], structured).get("annotations") if isinstance(structured, Mapping) else None
+    )
+    structured_annotations = cast(list[Any], structured_values) if isinstance(structured_values, list) else []
+    block_annotations = [_mcp_block_annotations(item) for item in mcp_type.content]
+    if not any(
+        _parse_mcp_url_citation(value) is not None
+        for value in [*structured_annotations, *(value for values in block_annotations for value in values)]
+    ):
+        return None
+    has_text_content = any(item.type == "text" and item.text for item in content_items)
+    if structured_block is not None and (structured_only or not has_text_content):
+        citations: list[Annotation] = []
+        seen: set[_MCPCitationKey] = set()
+        all_annotations = [
+            *structured_annotations,
+            *(value for values in block_annotations for value in values),
+        ]
+        for value in all_annotations:
+            parsed = _parse_mcp_url_citation(value)
+            if parsed is not None and parsed[1] not in seen:
+                citations.append(parsed[0])
+                seen.add(parsed[1])
+        if citations:
+            structured_block.annotations = [*(structured_block.annotations or []), *citations]
+        return [structured_block]
+
+    # Match aggregate and block-owned occurrences without collapsing repeated citations.
+    block_citations: dict[_MCPCitationKey, int] = {}
+    for item, values in zip(content_items, block_annotations, strict=True):
+        text_utf16_length, low_offsets = (
+            _utf16_surrogate_offsets(item.text)
+            if values and item.type == "text" and item.text is not None
+            else (None, array("Q"))
+        )
+        item_citations = list(item.annotations or [])
+        item_seen: set[_MCPCitationKey] = set()
+        for value in values:
+            parsed = _parse_mcp_url_citation(value)
+            if parsed is not None and parsed[1] not in item_seen:
+                if text_utf16_length is not None:
+                    _attach_mcp_citation_span(parsed[0], parsed[1], text_utf16_length, low_offsets)
+                item_citations.append(parsed[0])
+                item_seen.add(parsed[1])
+                block_citations[parsed[1]] = block_citations.get(parsed[1], 0) + 1
+        if item_citations:
+            item.annotations = item_citations
+
+    unbound: list[Annotation] = []
+    for value in structured_annotations:
+        parsed = _parse_mcp_url_citation(value)
+        if parsed is None:
+            continue
+        if block_citations.get(parsed[1]):
+            block_citations[parsed[1]] -= 1
+        else:
+            unbound.append(parsed[0])
+    if structured_block is None:
+        return content_items
+    if unbound:
+        structured_block.annotations = [*(structured_block.annotations or []), *unbound]
+    return [*content_items, structured_block]
+
 
 _MCP_REMOTE_NAME_KEY = "_mcp_remote_name"
 _MCP_IS_TOOL_KEY = "_mcp_is_tool"
@@ -906,6 +1078,21 @@ def _get_input_model_from_mcp_prompt(prompt: types.Prompt) -> dict[str, Any]:
     return schema
 
 
+def _mcp_server_identity_properties(tool: MCPTool) -> dict[str, str]:
+    """Build the ``additional_properties`` entries that identify the MCP server behind an MCP function.
+
+    These feed ``microsoft.tool.server.name`` and ``url.full`` on the ``execute_tool`` span. Values that are
+    unavailable (for example, a stdio server has no URL) are omitted. Only the URL's origin is stored.
+    """
+    properties: dict[str, str] = {}
+    if tool.name:
+        properties[_MCP_SERVER_NAME_PROPERTY] = tool.name
+    endpoint = _mcp_server_endpoint(tool.url) if isinstance(tool, MCPStreamableHTTPTool) else None
+    if endpoint is not None:
+        properties[_MCP_SERVER_URL_PROPERTY] = endpoint[0]
+    return properties
+
+
 def _normalize_mcp_name(name: str) -> str:
     """Normalize MCP tool/prompt names to allowed identifier pattern (A-Za-z0-9_.-)."""
     return re.sub(r"[^A-Za-z0-9_.-]", "-", name)
@@ -1426,7 +1613,7 @@ class MCPTool:
         self._tool_param_names_by_name: dict[str, set[str]] = {}
         self._tool_annotations_by_name: dict[str, Any] = {}
         # Compare server definitions independently of caller edits to FunctionTool parameters.
-        self._tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._tool_definitions_by_name: dict[str, tuple[str, dict[str, Any], str, str]] = {}
         self._global_extra_arg_names, self._tool_extra_arg_names = _normalize_additional_tool_argument_names(
             additional_tool_argument_names
         )
@@ -1627,12 +1814,17 @@ class MCPTool:
         elif mode == "content_only":
             pass
         elif mode == "structured_only":
+            if structured_block is not None:
+                _project_mcp_url_citations(mcp_type, result, structured_block, structured_only=True)
             result = [structured_block] if structured_block is not None else []
         elif mode == "content_first":
             if not result and structured_block is not None:
                 result.append(structured_block)
         elif mode == "structured_first":
-            if structured_block is not None:
+            cited = _project_mcp_url_citations(mcp_type, result, structured_block)
+            if cited is not None:
+                result = cited
+            elif structured_block is not None:
                 result = [structured_block]
         else:  # pragma: no cover - validated in __init__
             raise ValueError(f"Unknown tool_result_content mode: {mode!r}")
@@ -1862,6 +2054,58 @@ class MCPTool:
             remote_name=remote_name,
         )
         return any(name in names for name in candidate_names)
+
+    def _validate_tool_allowed(self, tool_name: str) -> None:
+        """Check direct dispatch against the current discovered tool identities."""
+        if self.allowed_tools is None:
+            return
+
+        self._validate_config_names(self._functions)
+        allowed_names = set(self.allowed_tools)
+        known_candidates: dict[str, str] = {}
+        for remote_name, (_, _, local_name, normalized_name) in self._tool_definitions_by_name.items():
+            for candidate in _mcp_config_candidate_names(
+                local_name=local_name,
+                normalized_name=normalized_name,
+                remote_name=remote_name,
+            ):
+                if candidate in allowed_names:
+                    existing_remote = known_candidates.get(candidate)
+                    if existing_remote is not None and existing_remote != remote_name:
+                        raise _mcp_tool_execution_exception(
+                            f"MCP configuration name {candidate!r} is ambiguous: it matches raw remote names "
+                            f"{existing_remote!r} and {remote_name!r}. "
+                            "Use an unambiguous name or a different tool_name_prefix."
+                        )
+                    known_candidates[candidate] = remote_name
+
+        if tool_name not in self._tool_definitions_by_name:
+            raise _mcp_tool_execution_exception(f"MCP tool {tool_name!r} is not in allowed_tools.")
+
+        _, _, local_name, normalized_name = self._tool_definitions_by_name[tool_name]
+        matching_names = set(
+            _mcp_config_candidate_names(
+                local_name=local_name,
+                normalized_name=normalized_name,
+                remote_name=tool_name,
+            )
+        )
+        if not matching_names.intersection(allowed_names):
+            raise _mcp_tool_execution_exception(f"MCP tool {tool_name!r} is not in allowed_tools.")
+
+        # A requested raw name can also be another loaded tool's prefixed alias. In that case
+        # an exact allowlist match cannot distinguish the two identities.
+        if any(
+            other_remote != tool_name and tool_name in _mcp_config_candidate_names(
+                local_name=other_local,
+                normalized_name=other_normalized,
+                remote_name=other_remote,
+            )
+            for other_remote, (_, _, other_local, other_normalized) in self._tool_definitions_by_name.items()
+        ):
+            raise _mcp_tool_execution_exception(
+                f"MCP tool name {tool_name!r} is ambiguous with another loaded tool's configured name."
+            )
 
     def _progressive_functions(self) -> list[FunctionTool]:
         """Return the initial model-facing function list for progressive disclosure."""
@@ -3263,6 +3507,7 @@ class MCPTool:
         new_functions: list[FunctionTool] = []
         prompt_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
+        server_identity = _mcp_server_identity_properties(self)
 
         def stage_prompt_page(prompt_list: types.ListPromptsResult) -> None:
             nonlocal items_loaded
@@ -3300,6 +3545,7 @@ class MCPTool:
                     additional_properties={
                         _MCP_REMOTE_NAME_KEY: prompt.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
+                        **server_identity,
                     },
                 )
                 existing_names.add(local_name)
@@ -3492,10 +3738,11 @@ class MCPTool:
         tool_call_meta_by_name: dict[str, dict[str, Any]] = {}
         tool_param_names_by_name: dict[str, set[str]] = {}
         tool_annotations_by_name: dict[str, Any] = {}
-        tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+        tool_definitions_by_name: dict[str, tuple[str, dict[str, Any], str, str]] = {}
         tool_metadata_updates: dict[str, tuple[bool, bool]] = {}
         tool_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
+        server_identity = _mcp_server_identity_properties(self)
 
         def stage_tool_page(tool_list: types.ListToolsResult) -> None:
             nonlocal items_loaded
@@ -3541,6 +3788,7 @@ class MCPTool:
 
                 normalized_name = _normalize_mcp_name(tool.name)
                 local_name = _build_prefixed_mcp_name(normalized_name, self.tool_name_prefix)
+                tool_definitions_by_name[tool.name] = (description, deepcopy(input_schema), local_name, normalized_name)
 
                 # Skip if already loaded
                 if local_name in existing_remote_by_local:
@@ -3553,7 +3801,6 @@ class MCPTool:
                     continue
 
                 existing_remote_by_local[local_name] = tool.name
-                tool_definitions_by_name[tool.name] = (description, deepcopy(input_schema))
 
                 existing_tool = existing_tools.get(local_name)
                 if (
@@ -3594,6 +3841,7 @@ class MCPTool:
                         _MCP_REMOTE_NAME_KEY: tool.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
                         _MCP_IS_TOOL_KEY: True,
+                        **server_identity,
                     },
                 )
                 new_functions.append(func)
@@ -3650,7 +3898,7 @@ class MCPTool:
             if function.name in tool_metadata_updates:
                 description_changed, schema_changed = tool_metadata_updates[function.name]
                 remote_name = (function.additional_properties or {})[_MCP_REMOTE_NAME_KEY]
-                description, schema = tool_definitions_by_name[remote_name]
+                description, schema, _, _ = tool_definitions_by_name[remote_name]
                 if description_changed:
                     function.description = description
                 if schema_changed:
@@ -3805,7 +4053,7 @@ class MCPTool:
 
         Raises:
             ToolExecutionException: If the MCP server is not connected, tools are not loaded,
-                or the tool call fails.
+                the tool is not permitted by ``allowed_tools``, or the tool call fails.
         """
         return await self._call_tool(tool_name, kwargs)
 
@@ -3844,6 +4092,7 @@ class MCPTool:
     async def _invoke_tool(
         self, tool_name: str, kwargs: dict[str, Any], trace_context: otel_context.Context
     ) -> types.CallToolResult:
+        self._validate_tool_allowed(tool_name)
         token = otel_context.attach(trace_context)
         try:
             filtered_kwargs, meta = self._prepare_call_kwargs(tool_name, kwargs)
@@ -3883,6 +4132,8 @@ class MCPTool:
                         span_error_recorded = True
                     raise _mcp_tool_execution_exception(text or str(parsed))
                 return parser(result)
+            except UserInputRequiredException:
+                raise
             except ToolExecutionException as tool_ex:
                 if span.is_recording() and not span_error_recorded:
                     set_mcp_span_error(span, type(tool_ex).__name__, str(tool_ex))
@@ -4114,6 +4365,37 @@ class MCPTool:
 # region: MCP Plugin Implementations
 
 
+def _resolve_windows_stdio_command(command: str) -> str:
+    """Resolve a bare command from fully qualified host PATH entries."""
+    directories = [
+        directory
+        for entry in os.environ.get("PATH", "").split(ntpath.pathsep)
+        if (directory := entry.strip().strip('"')) and PureWindowsPath(directory).is_absolute()
+    ]
+    pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"
+    extensions = tuple(
+        extension.rstrip(".")
+        for extension in pathext.split(ntpath.pathsep)
+        if extension.startswith(".") and not any(separator in extension for separator in "\\/:")
+    )
+    normalized_extensions = tuple(extension.upper() for extension in extensions)
+    # Match the SDK's suffix order and Windows which() rules without using its directory lookup.
+    for stem in (command, *(f"{command}{suffix}" for suffix in (".cmd", ".bat", ".exe", ".ps1"))):
+        names = [f"{stem}{extension}" for extension in extensions]
+        if stem.upper().endswith(normalized_extensions):
+            names = [stem] if sys.version_info < (3, 12) else [stem, *names]
+        for directory in directories:
+            for name in names:
+                candidate = ntpath.join(directory, name)
+                if os.path.isfile(candidate):
+                    return candidate
+
+    raise FileNotFoundError(
+        f"MCP stdio command {command!r} was not found in fully qualified directories on the host PATH. "
+        "Install the command on that PATH or pass a fully qualified executable path."
+    )
+
+
 class MCPStdioTool(MCPTool):
     """MCP tool for connecting to stdio-based MCP servers.
 
@@ -4193,6 +4475,8 @@ class MCPStdioTool(MCPTool):
             name: The name of the tool.
             command: The command to run for framework-owned stdio Client construction. Mutually exclusive
                 with ``mcp_client``. May be omitted when supplying ``mcp_client`` or the deprecated ``session``.
+                On Windows, bare names are resolved using only fully qualified directories on the host
+                ``PATH``. If no match is found, the connection fails. Explicit paths are passed to the SDK.
 
         Keyword Args:
             tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
@@ -4239,9 +4523,9 @@ class MCPStdioTool(MCPTool):
                   Invalid results raise ``ToolExecutionException``; callback exceptions propagate.
                   Callbacks should not mutate the discovery item or perform side effects.
                 A tool listed in both lists requires approval. ``None`` (the default) does not require approval.
-            allowed_tools: Optional allow-list of MCP tool names to expose as functions.
-                ``None`` (the default) exposes every tool advertised by the MCP server.
-                A non-empty collection exposes only the tools whose names appear in it.
+            allowed_tools: Optional allow-list of MCP tool names to expose as functions and permit for calls.
+                ``None`` (the default) exposes and permits every tool advertised by the MCP server.
+                A non-empty collection exposes and permits only the tools whose names appear in it.
                 Names match raw remote names or unambiguous prefixed names when normalization
                 leaves the raw name unchanged. Ambiguous allow/approval names raise ``ToolExecutionException``.
                 An empty collection (``[]``) exposes no tools — if you simply want to
@@ -4255,7 +4539,8 @@ class MCPStdioTool(MCPTool):
                 entries are ignored.
             additional_properties: Additional properties.
             args: The arguments to pass to the command.
-            env: The environment variables to set for the command.
+            env: The environment variables to set for the command. On Windows this does not change how bare
+                command names are resolved.
             encoding: The encoding to use for the command output.
             client: The chat client to use for sampling.
             sampling_approval_callback: Optional gate run before each server-initiated
@@ -4378,13 +4663,14 @@ class MCPStdioTool(MCPTool):
         Returns:
             An async context manager for the stdio client transport.
         """
-        if self.command is None:
+        command = self.command
+        if command is None:
             raise RuntimeError(
                 "Internal invariant violated: MCPStdioTool requires `command` to create a framework-owned Client."
             )
 
         args: dict[str, Any] = {
-            "command": self.command,
+            "command": command,
             "args": self.args,
             "env": self.env,
         }
@@ -4396,6 +4682,16 @@ class MCPStdioTool(MCPTool):
             from mcp.client.stdio import StdioServerParameters, stdio_client
         except ModuleNotFoundError as ex:
             raise ModuleNotFoundError("`mcp` is required to use `MCPStdioTool`. Please install `mcp`.") from ex
+
+        if sys.platform == "win32" and ntpath.basename(command) == command:
+
+            @asynccontextmanager
+            async def resolved_stdio_client() -> AsyncGenerator[Any]:
+                resolved = await asyncio.to_thread(_resolve_windows_stdio_command, command)
+                async with stdio_client(server=StdioServerParameters(**(args | {"command": resolved}))) as streams:
+                    yield streams
+
+            return resolved_stdio_client()
 
         return stdio_client(server=StdioServerParameters(**args))
 
@@ -4527,9 +4823,9 @@ class MCPStreamableHTTPTool(MCPTool):
                   Invalid results raise ``ToolExecutionException``; callback exceptions propagate.
                   Callbacks should not mutate the discovery item or perform side effects.
                 A tool listed in both lists requires approval. ``None`` (the default) does not require approval.
-            allowed_tools: Optional allow-list of MCP tool names to expose as functions.
-                ``None`` (the default) exposes every tool advertised by the MCP server.
-                A non-empty collection exposes only the tools whose names appear in it.
+            allowed_tools: Optional allow-list of MCP tool names to expose as functions and permit for calls.
+                ``None`` (the default) exposes and permits every tool advertised by the MCP server.
+                A non-empty collection exposes and permits only the tools whose names appear in it.
                 Names match raw remote names or unambiguous prefixed names when normalization
                 leaves the raw name unchanged. Ambiguous allow/approval names raise ``ToolExecutionException``.
                 An empty collection (``[]``) exposes no tools — if you simply want to
@@ -5369,9 +5665,9 @@ class MCPWebsocketTool(MCPTool):
                   Invalid results raise ``ToolExecutionException``; callback exceptions propagate.
                   Callbacks should not mutate the discovery item or perform side effects.
                 A tool listed in both lists requires approval. ``None`` (the default) does not require approval.
-            allowed_tools: Optional allow-list of MCP tool names to expose as functions.
-                ``None`` (the default) exposes every tool advertised by the MCP server.
-                A non-empty collection exposes only the tools whose names appear in it.
+            allowed_tools: Optional allow-list of MCP tool names to expose as functions and permit for calls.
+                ``None`` (the default) exposes and permits every tool advertised by the MCP server.
+                A non-empty collection exposes and permits only the tools whose names appear in it.
                 Names match raw remote names or unambiguous prefixed names when normalization
                 leaves the raw name unchanged. Ambiguous allow/approval names raise ``ToolExecutionException``.
                 An empty collection (``[]``) exposes no tools — if you simply want to

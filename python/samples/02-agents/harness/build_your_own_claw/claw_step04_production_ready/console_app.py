@@ -3,7 +3,7 @@
 # dependencies = [
 #     "agent-framework-core",
 #     "agent-framework-foundry",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "agent-framework-purview",
 #     "agent-framework-tools",
 #     "agent-framework-monty",

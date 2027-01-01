@@ -22,6 +22,9 @@ routes:
   - { path: python/packages/duckdb/, owner: eavanvalkenburg, labels: [] }
   - { path: python/packages/foundry/, owner: eavanvalkenburg, labels: [agents, foundry] }
   - { path: python/packages/foundry_hosting/, owner: dargilco, labels: [foundry, hosting] }
+  - { path: python/packages/foundry_hosting_responses/, owner: dargilco, labels: [foundry, hosting] }
+  - { path: python/packages/foundry_hosting_invocations/, owner: dargilco, labels: [foundry, hosting] }
+  - { path: python/packages/foundry_hosting_a2a/, owner: dargilco, labels: [foundry, hosting, a2a] }
   - { path: python/packages/foundry_local/, owner: eavanvalkenburg, labels: [] }
   - { path: python/packages/gemini/, owner: eavanvalkenburg, labels: [] }
   - { path: python/packages/github_copilot/, owner: eavanvalkenburg, labels: [agents] }

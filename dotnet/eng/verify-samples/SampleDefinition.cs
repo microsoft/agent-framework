@@ -13,7 +13,7 @@ internal sealed class SampleDefinition
     public required string Name { get; init; }
 
     /// <summary>
-    /// Relative path from the dotnet/ directory to the sample project directory.
+    /// Relative path from the dotnet/ directory to the sample project directory or file-based app (.cs).
     /// </summary>
     public required string ProjectPath { get; init; }
 

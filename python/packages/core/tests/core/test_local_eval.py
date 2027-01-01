@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -28,6 +30,8 @@ from agent_framework._evaluation import (
     tool_calls_present,
 )
 from agent_framework._types import Content, Message
+
+from .rubric_results_helpers import _rubric_results
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -266,6 +270,16 @@ class TestReturnTypeCoercion:
         result = await explicit_pass(_make_item())  # type: ignore[misc]  # pyrefly: ignore[not-async]  # ty: ignore[invalid-await]
         assert result.passed is True
         assert result.reason == "all good"
+
+    @pytest.mark.asyncio
+    async def test_dict_with_passed_and_score_keeps_score(self):
+        @evaluator
+        def passed_with_score(response: str) -> dict:
+            return {"passed": True, "score": 0.3}
+
+        result = await passed_with_score(_make_item())  # type: ignore[misc]  # pyrefly: ignore[not-async]  # ty: ignore[invalid-await]
+        assert result.passed is True
+        assert result.score == 0.3
 
     @pytest.mark.asyncio
     async def test_dict_with_score_and_string_passed_raises(self):
@@ -828,6 +842,42 @@ class TestPerItemResults:
         assert results.items[1].input_text == "Q2"
         assert results.items[1].output_text == "R2"
 
+    @pytest.mark.asyncio
+    async def test_numeric_evaluator_scores_are_preserved(self):
+        @evaluator
+        def float_judge(response: str) -> float:
+            return 0.6
+
+        @evaluator
+        def dict_judge(response: str) -> dict:
+            return {"score": 0.3, "threshold": 0.2}
+
+        @evaluator
+        def bool_check(response: str) -> bool:
+            return True
+
+        results = await LocalEvaluator(float_judge, dict_judge, bool_check).evaluate([_make_item()])
+
+        scores = {s.name: s for s in results.items[0].scores}
+        assert scores["float_judge"].score == pytest.approx(0.6)
+        assert scores["float_judge"].passed is True
+        assert scores["dict_judge"].score == pytest.approx(0.3)
+        assert scores["dict_judge"].passed is True
+        # Boolean checks keep mapping to 1.0 / 0.0.
+        assert scores["bool_check"].score == 1.0
+
+    @pytest.mark.asyncio
+    async def test_numeric_evaluator_score_below_gate_raises(self):
+        @evaluator
+        def judge(response: str) -> float:
+            return 0.6
+
+        results = await LocalEvaluator(judge).evaluate([_make_item()])
+
+        results.assert_score_at_least(0.5)
+        with pytest.raises(EvalNotPassedError, match="judge=0.600"):
+            results.assert_score_at_least(0.8)
+
 
 # ---------------------------------------------------------------------------
 # num_repetitions validation
@@ -1141,19 +1191,6 @@ class TestAllPassedSubResults:
 # ---------------------------------------------------------------------------
 
 
-def _rubric_results(*scores_per_item: list[EvalScoreResult]) -> EvalResults:
-    items = [
-        EvalItemResult(item_id=f"item-{i}", status="pass", scores=scores) for i, scores in enumerate(scores_per_item)
-    ]
-    return EvalResults(
-        provider="test",
-        eval_id="ev1",
-        run_id="run1",
-        result_counts={"passed": len(items), "failed": 0, "errored": 0, "total": len(items)},
-        items=items,
-    )
-
-
 class TestRubricAssertions:
     """Tests for EvalResults.assert_dimension_score_at_least."""
 
@@ -1217,6 +1254,68 @@ class TestRubricAssertions:
         )
         with pytest.raises(EvalNotPassedError, match="not applicable"):
             results.assert_dimension_score_at_least("clarity", 3, evaluator="policy", require_applicable=True)
+
+    def test_require_applicable_raises_when_results_tree_has_no_items(self) -> None:
+        results = _rubric_results()
+
+        error: EvalNotPassedError | None = None
+        try:
+            results.assert_dimension_score_at_least(
+                "clarity",
+                3,
+                require_applicable=True,
+                msg="Custom empty-results message",
+            )
+        except EvalNotPassedError as exc:
+            error = exc
+
+        assert error is not None, f"Expected EvalNotPassedError for an empty root; got {error!r}"
+        assert str(error) == "Custom empty-results message"
+
+    def test_require_applicable_raises_when_nested_results_tree_has_no_items(self) -> None:
+        results = _rubric_results(
+            sub_results={
+                "first": _rubric_results(),
+                "second": _rubric_results(sub_results={"nested": _rubric_results()}),
+            },
+        )
+
+        error: EvalNotPassedError | None = None
+        try:
+            results.assert_dimension_score_at_least("clarity", 3, require_applicable=True)
+        except EvalNotPassedError as exc:
+            error = exc
+
+        assert error is not None, f"Expected EvalNotPassedError for an empty nested tree; got {error!r}"
+        assert "No items" in str(error)
+
+    def test_require_applicable_accepts_item_in_nested_results(self) -> None:
+        results = _rubric_results(
+            sub_results={
+                "nested": _rubric_results(
+                    [
+                        EvalScoreResult(
+                            name="policy",
+                            score=0.9,
+                            dimensions=[RubricScore(id="clarity", score=4, applicable=True, weight=1, reason="")],
+                        )
+                    ],
+                ),
+            },
+        )
+
+        results.assert_dimension_score_at_least("clarity", 3, require_applicable=True)
+
+    def test_empty_results_still_passes_by_default(self) -> None:
+        results = _rubric_results()
+
+        raised = False
+        try:
+            results.assert_dimension_score_at_least("clarity", 3)
+        except EvalNotPassedError:
+            raised = True
+
+        assert not raised, "Default mode should continue to pass on empty results"
 
     def test_evaluator_filter_isolates_offenders(self) -> None:
         results = _rubric_results(
@@ -1333,6 +1432,21 @@ class TestAssertScoreAtLeast:
         )
         # Should match "sub_eval" in sub-results and pass without error
         parent.assert_score_at_least(0.8, evaluator="sub_eval")
+
+    def test_check_result_subclass_can_add_required_fields(self) -> None:
+        @dataclass
+        class LabelledCheckResult(CheckResult):
+            label: str
+
+        result = LabelledCheckResult(True, "ok", "check", "positive", score=0.7)
+        assert result.label == "positive"
+        assert result.score == 0.7
+
+    def test_nan_score_raises(self) -> None:
+        results = _score_results([EvalScoreResult(name="relevance", score=math.nan)])
+        with pytest.raises(EvalNotPassedError) as exc:
+            results.assert_score_at_least(0.5)
+        assert "relevance=nan" in str(exc.value)
 
 
 class TestAssertNoFailedItems:

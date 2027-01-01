@@ -46,6 +46,9 @@ SMOKE_IMPORTS: dict[str, tuple[str, ...]] = {
     "agent-framework-duckdb": ("agent_framework_duckdb:DuckDBStore",),
     "agent-framework-foundry": ("agent_framework.foundry:FoundryAgent",),
     "agent-framework-foundry-hosting": ("agent_framework.foundry:FoundryAgentSessionStore",),
+    "agent-framework-foundry-hosting-a2a": ("agent_framework.foundry:A2AHostServer",),
+    "agent-framework-foundry-hosting-invocations": ("agent_framework.foundry:InvocationsHostServer",),
+    "agent-framework-foundry-hosting-responses": ("agent_framework.foundry:ResponsesHostServer",),
     "agent-framework-foundry-local": ("agent_framework.foundry:FoundryLocalClient",),
     "agent-framework-gemini": ("agent_framework.gemini:GeminiEmbeddingClient",),
     "agent-framework-github-copilot": ("agent_framework.github:GitHubCopilotAgent",),
@@ -149,6 +152,36 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _first_release_versions(
+    workspace_root: Path,
+    base_commit: str,
+    projects: dict[str, ReleaseProject],
+    names: set[str],
+) -> dict[str, str]:
+    """Allow explicit first releases without changing versions already on the base."""
+    if not names:
+        return {}
+    unknown = names - projects.keys()
+    if unknown:
+        raise ValueError(f"Unknown or non-canonical first-release distributions: {', '.join(sorted(unknown))}")
+
+    previously_selected: set[str] = set()
+    paths = _git(workspace_root, "ls-tree", "--name-only", "-r", "-z", base_commit, "--", ".github/").split("\0")
+    for path in paths:
+        if not Path(path).match(RELEASE_MANIFEST_GLOB):
+            continue
+        payload = json.loads(
+            _git(workspace_root, "show", f"{base_commit}:./{path}"), object_pairs_hook=_reject_duplicate_keys
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("packages"), dict):
+            raise ValueError(f"Historical release manifest {path} must contain a packages object")
+        previously_selected.update(payload["packages"])
+    repeated = names & previously_selected
+    if repeated:
+        raise ValueError(f"First-release distributions already in an earlier batch: {', '.join(sorted(repeated))}")
+    return {name: projects[name].version for name in sorted(names)}
+
+
 def validate_manifest(
     payload: object,
     projects: dict[str, ReleaseProject],
@@ -209,12 +242,21 @@ def main() -> None:
     parser.add_argument(
         "--ci", action="store_true", help="Check changed batches; skip PRs with no version/manifest change"
     )
+    parser.add_argument(
+        "--first-release",
+        action="append",
+        default=[],
+        metavar="DISTRIBUTION",
+        help="Include an unchanged workspace distribution in its first batch (repeatable; generation only)",
+    )
     args = parser.parse_args()
     workspace_root = Path(__file__).resolve().parents[1]
     if (not args.check or args.ci) and not args.base_ref:
         parser.error("--base-ref is required for generation and --ci")
     if args.ci and not args.check:
         parser.error("--ci requires --check")
+    if args.check and args.first_release:
+        parser.error("--first-release is only for generation; checks read the reviewed manifest")
     if not args.ci and not args.tag:
         parser.error("--tag is required outside PR CI")
     try:
@@ -223,7 +265,7 @@ def main() -> None:
             if args.base_ref
             else None
         )
-        versions = selected_versions(workspace_root, base_commit) if base_commit else None
+        versions = selected_versions(workspace_root, base_commit) if base_commit else {}
         expected_tag = args.tag
         if args.ci:
             changed_paths = [
@@ -270,17 +312,24 @@ def main() -> None:
             in _git(workspace_root, "for-each-ref", "--format=%(refname)", f"refs/tags/{expected_tag}").splitlines()
         ):
             raise ValueError(f"Release tag {expected_tag} already exists; choose a new overall release tag")
+        projects = _build_release_project_map(workspace_root)
         if args.check:
             payload = json.loads(manifest_path.read_text(), object_pairs_hook=_reject_duplicate_keys)
         else:
+            if base_commit is not None and args.first_release:
+                first_releases = _first_release_versions(workspace_root, base_commit, projects, set(args.first_release))
+                versions = dict(sorted((versions | first_releases).items()))
             payload = {
                 "tag": args.tag,
                 "packages": versions,
                 "smoke_imports": {name: list(SMOKE_IMPORTS.get(name, ())) for name in versions or {}},
             }
-        validate_manifest(payload, _build_release_project_map(workspace_root), expected_tag=expected_tag)
-        if versions is not None and payload["packages"] != versions:
-            raise ValueError("Manifest packages must exactly match version changes from --base-ref; regenerate it")
+        validate_manifest(payload, projects, expected_tag=expected_tag)
+        if args.check and base_commit is not None:
+            packages = payload["packages"]
+            if any(packages.get(name) != version for name, version in versions.items()):
+                raise ValueError("Manifest packages must include all version changes from --base-ref; regenerate it")
+            _first_release_versions(workspace_root, base_commit, projects, packages.keys() - versions.keys())
         if not args.check:
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             manifest_path.write_text(json.dumps(payload, indent=2) + "\n")

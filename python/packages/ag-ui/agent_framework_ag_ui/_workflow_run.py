@@ -1498,9 +1498,8 @@ async def run_workflow_stream(
                         "message": _PUBLIC_WORKFLOW_ERROR_MESSAGE,
                         "error_type": _details_code(details),
                     }
-                else:
-                    executor_payload["data"] = make_json_safe(getattr(event, "data", None))
 
+                # Activity events report progress only; results are delivered through output events.
                 yield ActivitySnapshotEvent(
                     message_id=f"{len(run_id)}:{run_id}:executor:{executor_id}" if executor_id else generate_event_id(),
                     activity_type="executor",

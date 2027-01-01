@@ -591,6 +591,28 @@ class TestFunctionMiddlewarePipeline:
         # Result should be set on context
         assert context.result == "test result"
 
+    async def test_failed_final_handler_publishes_no_result(self, mock_function: FunctionTool) -> None:
+        """A final handler that raises must not leave its un-awaited coroutine in context.result."""
+        results_seen_after_failure: list[Any] = []
+
+        class SwallowFailure(FunctionMiddleware):
+            async def process(self, context: FunctionInvocationContext, call_next: Any) -> None:
+                try:
+                    await call_next()
+                except RuntimeError:
+                    results_seen_after_failure.append(context.result)
+
+        pipeline = FunctionMiddlewarePipeline(SwallowFailure())
+        context = FunctionInvocationContext(function=mock_function, arguments=FunctionTestArgs(name="test"))
+
+        async def final_handler(ctx: FunctionInvocationContext) -> str:
+            raise RuntimeError("tool failed")
+
+        result = await pipeline.execute(context, final_handler)
+
+        assert results_seen_after_failure == [None]
+        assert result is None
+
     def test_init_empty(self) -> None:
         """Test FunctionMiddlewarePipeline initialization with no middleware."""
         pipeline = FunctionMiddlewarePipeline()

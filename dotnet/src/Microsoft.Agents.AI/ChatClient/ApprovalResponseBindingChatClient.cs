@@ -33,7 +33,7 @@ namespace Microsoft.Agents.AI;
 /// <list type="bullet">
 /// <item>If a recorded pending request exists for the response's request id, the response's tool call is rebound to
 /// the recorded (model-originated) tool call, so the approved call always matches the surfaced request's tool name
-/// and arguments. The pending entry is then consumed so an approval is honored only once.</item>
+/// and arguments. The pending entry is then consumed, so an approval is honored only once per session branch.</item>
 /// <item>If no recorded pending request exists, the response is ignored, so only approvals tied to a genuine,
 /// framework-issued request take effect.</item>
 /// <item>Any recorded request left unanswered on the next run is automatically rejected, allowing the

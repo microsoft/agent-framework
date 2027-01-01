@@ -5,3 +5,11 @@ __pycache__
 *.pyd
 .Python
 .env
+.azure
+.agent_configs
+.git
+venv
+.pytest_cache
+.ruff_cache
+.env.*
+!.env.example

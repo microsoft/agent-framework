@@ -19,7 +19,9 @@ import agent_framework._telemetry as telemetry
 import pytest
 from agent_framework import (
     Agent,
+    AgentResponseUpdate,
     ChatResponse,
+    ChatResponseUpdate,
     Content,
     FunctionInvocationConfiguration,
     Message,
@@ -137,8 +139,8 @@ def test_foundry_feature_usage_policy_removes_token_on_cross_origin_redirect() -
     assert "(feat=v1." not in transport.sent_headers[1]["User-Agent"]
 
 
-def test_foundry_feature_index_does_not_own_toolbox() -> None:
-    assert not hasattr(FeatureIndex, "FOUNDRY_TOOLBOX")
+def test_foundry_feature_index_owns_toolbox_bit() -> None:
+    assert FeatureIndex.FOUNDRY_TOOLBOX == 53
 
 
 def test_raw_foundry_chat_client_owns_foundry_feature_bit() -> None:
@@ -196,9 +198,9 @@ def _with_foundry_debug() -> Any:
 def _as_raw(mock_response: MagicMock) -> MagicMock:
     """Wrap ``mock_response`` so it looks like an OpenAI ``with_raw_response`` wrapper.
 
-    The chat client now calls ``responses.with_raw_response.{create,parse}`` and then
-    ``.parse()`` on the returned wrapper to get the actual response payload, plus
-    ``.headers`` to surface the ``x-ms-served-model`` Azure header.
+    The chat client calls ``responses.with_raw_response.create`` and then ``.parse()``
+    on the returned wrapper to get the actual response payload, plus ``.headers`` to
+    surface the ``x-ms-served-model`` Azure header.
     """
     mock_response.parse = MagicMock(return_value=mock_response)
     mock_response.headers = {}
@@ -210,10 +212,8 @@ def _make_mock_openai_client() -> MagicMock:
     client.default_headers = {}
     client.responses = MagicMock()
     client.responses.create = AsyncMock()
-    client.responses.parse = AsyncMock()
     client.responses.with_raw_response = MagicMock()
     client.responses.with_raw_response.create = AsyncMock()
-    client.responses.with_raw_response.parse = AsyncMock()
     client.responses.with_raw_response.retrieve = AsyncMock()
     client.files = MagicMock()
     client.files.create = AsyncMock()
@@ -310,24 +310,28 @@ def test_init_without_timeout_keeps_openai_client() -> None:
     assert client.client is mock_openai_client
 
 
-def test_init_with_default_header() -> None:
+async def test_init_with_default_header() -> None:
     default_headers = {"X-Unit-Test": "test-guid"}
-    mock_openai_client = _make_mock_openai_client()
-    project_client = MagicMock()
+    mock_openai_client = AsyncOpenAI(api_key="test-key")
+    project_client = MagicMock(spec=["get_openai_client"])
     project_client.get_openai_client.return_value = mock_openai_client
 
-    client = FoundryChatClient(
-        project_client=project_client,
-        model=_TEST_FOUNDRY_MODEL,
-        default_headers=default_headers,
-    )
+    try:
+        client = FoundryChatClient(
+            project_client=project_client,
+            model=_TEST_FOUNDRY_MODEL,
+            default_headers=default_headers,
+        )
 
-    assert client.model == _TEST_FOUNDRY_MODEL
-    for key, value in default_headers.items():
-        assert client.default_headers is not None
-        assert key in client.default_headers
-        assert client.default_headers[key] == value
-    project_client.get_openai_client.assert_called_once_with(default_headers=default_headers)
+        assert client.model == _TEST_FOUNDRY_MODEL
+        assert client.to_dict()["default_headers"] == default_headers
+        for key, value in default_headers.items():
+            assert client.default_headers is not None
+            assert key in client.default_headers
+            assert client.default_headers[key] == value
+        project_client.get_openai_client.assert_called_once_with(default_headers=default_headers)
+    finally:
+        await mock_openai_client.close()
 
 
 def test_init_with_project_endpoint_creates_project_client() -> None:
@@ -938,6 +942,130 @@ async def test_content_filter_exception() -> None:
     assert "content error" in str(exc_info.value)
 
 
+def test_filtered_function_invocation_response_skips_structured_parse() -> None:
+    """Foundry's outer function-invocation finalizer must preserve filtered output."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"par')],
+                finish_reason="content_filter",
+            )
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "content_filter"
+    actual_error: Exception | None = None
+    try:
+        value = response.value
+    except Exception as ex:
+        actual_error = ex
+        value = None
+    assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
+    assert value is None
+
+
+def test_function_invocation_response_retains_sdk_parsed_value() -> None:
+    """Keep the SDK-selected model instead of parsing concatenated output text."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    parsed_response = MagicMock(output_parsed=expected)
+
+    with patch.object(client, "_parse_terminal_response_from_updates", return_value=parsed_response):
+        response = client._finalize_function_invocation_updates(
+            [
+                ChatResponseUpdate(
+                    contents=[Content.from_text(expected.model_dump_json())],
+                    message_id="same-message",
+                ),
+                ChatResponseUpdate(
+                    contents=[Content.from_text(OutputStruct(location="Paris").model_dump_json())],
+                    message_id="same-message",
+                    finish_reason="stop",
+                ),
+            ],
+            response_format=OutputStruct,
+        )
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, f"expected SDK-parsed value {expected!r}; got {actual_value!r} ({actual_error!r})"
+
+
+def test_foundry_chat_agent_run_retains_sdk_parsed_value() -> None:
+    """Agent.run keeps the SDK-selected model across streamed update aggregation."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    expected = OutputStruct(location="Seattle", weather="Sunny")
+    parsed_response = MagicMock(output_parsed=expected)
+    updates = [
+        AgentResponseUpdate(
+            contents=[Content.from_text(expected.model_dump_json())],
+            raw_representation=ChatResponseUpdate(
+                contents=[Content.from_text(expected.model_dump_json())],
+                message_id="same-message",
+            ),
+        ),
+        AgentResponseUpdate(
+            contents=[Content.from_text(OutputStruct(location="Paris").model_dump_json())],
+            raw_representation=ChatResponseUpdate(
+                contents=[Content.from_text(OutputStruct(location="Paris").model_dump_json())],
+                message_id="same-message",
+                finish_reason="stop",
+            ),
+        ),
+    ]
+
+    with patch.object(client, "_parse_terminal_response_from_updates", return_value=parsed_response):
+        response = client._finalize_agent_response_updates(updates, response_format=OutputStruct)
+
+    actual_error: Exception | None = None
+    try:
+        actual_value = response.value
+    except Exception as ex:
+        actual_error = ex
+        actual_value = None
+    assert actual_value == expected, (
+        f"expected Agent.run SDK-parsed value {expected!r}; got {actual_value!r} ({actual_error!r})"
+    )
+
+
+def test_function_invocation_uses_final_non_null_finish_reason() -> None:
+    """A later successful model turn retains structured parsing after a filtered tool turn."""
+    project_client = MagicMock()
+    project_client.get_openai_client.return_value = _make_mock_openai_client()
+    client = FoundryChatClient(project_client=project_client, model="test-model")
+    response = client._finalize_function_invocation_updates(
+        [
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle')],
+                message_id="filtered-turn",
+                finish_reason="content_filter",
+            ),
+            ChatResponseUpdate(
+                contents=[Content.from_text('{"location":"Seattle","weather":"Sunny"}')],
+                message_id="final-turn",
+                finish_reason="stop",
+            ),
+        ],
+        response_format=OutputStruct,
+    )
+
+    assert response.finish_reason == "stop"
+    assert response.value == OutputStruct(location="Seattle", weather="Sunny")
+
+
 async def test_response_format_parse_path() -> None:
     mock_openai_client = _make_mock_openai_client()
     project_client = MagicMock()
@@ -950,11 +1078,11 @@ async def test_response_format_parse_path() -> None:
     mock_parsed_response.model = "test-model"
     mock_parsed_response.created_at = 1000000000
     mock_parsed_response.metadata = {}
-    mock_parsed_response.output_parsed = None
+    mock_parsed_response.output_parsed = OutputStruct(location="Parsed")
     mock_parsed_response.usage = None
     mock_parsed_response.finish_reason = None
     mock_parsed_response.conversation = None
-    client.client.responses.with_raw_response.parse = AsyncMock(return_value=_as_raw(mock_parsed_response))
+    client.client.responses.with_raw_response.create = AsyncMock(return_value=_as_raw(mock_parsed_response))
 
     response = await client.get_response(
         messages=[Message(role="user", contents=["Test message"])],
@@ -977,12 +1105,12 @@ async def test_response_format_parse_path_with_conversation_id() -> None:
     mock_parsed_response.model = "test-model"
     mock_parsed_response.created_at = 1000000000
     mock_parsed_response.metadata = {}
-    mock_parsed_response.output_parsed = None
+    mock_parsed_response.output_parsed = OutputStruct(location="Parsed")
     mock_parsed_response.usage = None
     mock_parsed_response.finish_reason = None
     mock_parsed_response.conversation = MagicMock()
     mock_parsed_response.conversation.id = "conversation_456"
-    client.client.responses.with_raw_response.parse = AsyncMock(return_value=_as_raw(mock_parsed_response))
+    client.client.responses.with_raw_response.create = AsyncMock(return_value=_as_raw(mock_parsed_response))
 
     response = await client.get_response(
         messages=[Message(role="user", contents=["Test message"])],
@@ -1047,7 +1175,7 @@ async def test_bad_request_error_non_content_filter() -> None:
         body={"error": {"code": "invalid_request", "message": "Invalid request"}},
     )
     mock_error.code = "invalid_request"
-    client.client.responses.with_raw_response.parse = AsyncMock(side_effect=mock_error)
+    client.client.responses.with_raw_response.create = AsyncMock(side_effect=mock_error)
 
     with pytest.raises(ChatClientException) as exc_info:
         await client.get_response(

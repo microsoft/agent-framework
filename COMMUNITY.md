@@ -6,7 +6,7 @@ Below are some ways that you can get involved in the Agent Framework Community.
 
 - [Discussions](https://github.com/microsoft/agent-framework/discussions): Ask questions, provide feedback and ideas to what you'd like to see from the Agent Framework.
 - [Issues](https://github.com/microsoft/agent-framework/issues) - If you find a bug, unexpected behavior or have a feature request, please open an issue.
-- [Pull Requests](https://github.com/microsoft/agent-framework/pulls) - We welcome contributions! Please see our [Contributing Guide](https://github.com/microsoft/agent-framework/blob/main/CONTRIBUTING.md)
+- [Pull Requests](https://github.com/microsoft/agent-framework/pulls) - We welcome contributions! Direct PR submissions are temporarily paused; see our [Contributing Guide](./CONTRIBUTING.md#contributing-while-pull-requests-are-disabled) for how to contribute via issues and forks.
 
 We do our best to respond to each submission.
 

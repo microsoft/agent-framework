@@ -3,7 +3,7 @@
 // Helpers for label-pr.yml, which runs from workflow_run on the default branch. It must never
 // trust data produced by the triggering run, so it resolves the PR through the GitHub API.
 
-const { syncBreakingChangeLabelFromTitle, syncTitleFromLabels } = require('./title_prefix.js');
+const { TYPES, TYPE_LABEL_PREFIX, labelsForTitle } = require('./conventional_title.js');
 const { checkPRWorkflowChanges } = require('./check_pr_workflow_changes.js');
 
 /** Build a context for one PR. Context.repo is a getter that object spread does not copy. */
@@ -64,14 +64,45 @@ async function inspectWorkflowRunPullRequests({ github, context, core }) {
   return revisions;
 }
 
-/** Add the breaking change label from the title, then sync title prefixes from labels. */
-async function syncPullRequestTitle({ github, context, core, pullNumber }) {
+const TYPE_LABELS = new Set(TYPES.map((type) => `${TYPE_LABEL_PREFIX}${type}`));
+
+/**
+ * Add language, `type: <type>` and `breaking change` labels from the title. Never edits the title.
+ * Only stale `type: <type>` labels are removed, and only when the title has a valid type.
+ */
+async function syncPullRequestLabels({ github, context, core, pullNumber }) {
   const { data: pullRequest } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
-  const prContext = createPullRequestContext(context, pullRequest);
-  await syncBreakingChangeLabelFromTitle({ github, context: prContext, core });
-  await syncTitleFromLabels({ github, context: prContext, core });
+  const current = pullRequest.labels.map((label) => typeof label === 'string' ? label : label.name);
+  const { parsed, labels } = labelsForTitle(pullRequest.title);
+  const has = (name) => current.some((label) => label.toLowerCase() === name.toLowerCase());
+
+  const toAdd = labels.filter((label) => !has(label));
+  const baseLabels = toAdd.filter((label) => !TYPE_LABELS.has(label));
+  const typeLabels = toAdd.filter((label) => TYPE_LABELS.has(label));
+  if (baseLabels.length > 0) {
+    await github.rest.issues.addLabels({ ...context.repo, issue_number: pullNumber, labels: baseLabels });
+    core.info(`Added labels: ${baseLabels.join(', ')}.`);
+  }
+  if (typeLabels.length > 0) {
+    // Added separately: a missing `type:` label cannot be created without issues: write.
+    try {
+      await github.rest.issues.addLabels({ ...context.repo, issue_number: pullNumber, labels: typeLabels });
+      core.info(`Added labels: ${typeLabels.join(', ')}.`);
+    } catch (error) {
+      core.warning(`Could not add ${typeLabels.join(', ')}. Create the label in the repository. ${error.message}`);
+    }
+  }
+
+  if (parsed.ok) {
+    for (const label of current.filter((name) => TYPE_LABELS.has(name) && !labels.includes(name))) {
+      await github.rest.issues.removeLabel({ ...context.repo, issue_number: pullNumber, name: label });
+      core.info(`Removed stale label: ${label}.`);
+    }
+  } else {
+    core.info(`Title does not follow the convention: ${parsed.error}`);
+  }
 }
 
 module.exports = {
-  createPullRequestContext, resolveWorkflowRunPullRequests, inspectWorkflowRunPullRequests, syncPullRequestTitle,
+  createPullRequestContext, resolveWorkflowRunPullRequests, inspectWorkflowRunPullRequests, syncPullRequestLabels,
 };

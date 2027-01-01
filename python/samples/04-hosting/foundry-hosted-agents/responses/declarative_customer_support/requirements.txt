@@ -1,6 +1,6 @@
 agent-framework-declarative
 agent-framework-foundry
-agent-framework-foundry-hosting
+agent-framework-foundry-hosting-responses
 agent-framework-openai
 azure-identity
 python-dotenv

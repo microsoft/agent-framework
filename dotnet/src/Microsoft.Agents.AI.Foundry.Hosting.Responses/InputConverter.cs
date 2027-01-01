@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
 using Azure.AI.AgentServer.Responses.Models;
@@ -303,8 +302,6 @@ internal static class InputConverter
             [new FunctionResultContent(funcOutput.CallId, output)]);
     }
 
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Deserializing function call arguments from SDK input.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Deserializing function call arguments from SDK input.")]
     private static ChatMessage ConvertItemFunctionToolCall(ItemFunctionToolCall funcCall)
     {
         IDictionary<string, object?>? arguments = null;
@@ -312,7 +309,9 @@ internal static class InputConverter
         {
             try
             {
-                arguments = JsonSerializer.Deserialize<Dictionary<string, object?>>(funcCall.Arguments);
+                arguments = JsonSerializer.Deserialize(
+                    funcCall.Arguments,
+                    FoundryResponsesJsonUtilities.DictionaryStringObjectTypeInfo);
             }
             catch (JsonException)
             {
@@ -528,8 +527,6 @@ internal static class InputConverter
         return $"MCP tool call ended with status '{mcpCall.Status}'.";
     }
 
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Deserializing tool-call arguments from SDK input.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Deserializing tool-call arguments from SDK input.")]
     private static Dictionary<string, object?>? ParseFunctionArgumentsObject(string? arguments)
     {
         if (string.IsNullOrWhiteSpace(arguments))
@@ -539,7 +536,9 @@ internal static class InputConverter
 
         try
         {
-            return JsonSerializer.Deserialize<Dictionary<string, object?>>(arguments);
+            return JsonSerializer.Deserialize(
+                arguments,
+                FoundryResponsesJsonUtilities.DictionaryStringObjectTypeInfo);
         }
         catch (JsonException)
         {
@@ -740,8 +739,6 @@ internal static class InputConverter
         }
     }
 
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Deserializing function call arguments from SDK output history.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Deserializing function call arguments from SDK output history.")]
     private static ChatMessage ConvertOutputItemFunctionCall(OutputItemFunctionToolCall funcCall)
     {
         IDictionary<string, object?>? arguments = null;
@@ -749,7 +746,9 @@ internal static class InputConverter
         {
             try
             {
-                arguments = JsonSerializer.Deserialize<Dictionary<string, object?>>(funcCall.Arguments);
+                arguments = JsonSerializer.Deserialize(
+                    funcCall.Arguments,
+                    FoundryResponsesJsonUtilities.DictionaryStringObjectTypeInfo);
             }
             catch (JsonException)
             {

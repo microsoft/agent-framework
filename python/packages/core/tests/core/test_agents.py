@@ -29,8 +29,10 @@ from agent_framework import (
     ChatOptions,
     ChatResponse,
     ChatResponseUpdate,
+    CompactionProvider,
     Content,
     ContextProvider,
+    ContextWindowCompactionStrategy,
     ContinuationToken,
     Embedding,
     FunctionMiddleware,
@@ -84,6 +86,34 @@ from agent_framework.security import (
 )
 
 from .conftest import MockBaseChatClient
+
+
+def test_agent_filtered_finalizer_does_not_reapply_response_format() -> None:
+    """Filtered structured output must not be lazily parsed by the Agent wrapper."""
+    from pydantic import BaseModel
+
+    class Output(BaseModel):
+        location: str
+
+    agent = Agent(client=MagicMock(), name="test-agent")
+    response = agent._finalize_response_updates(
+        [
+            AgentResponseUpdate(
+                contents=[Content.from_text('{"location":"blocked')],
+                finish_reason="content_filter",
+            )
+        ],
+        response_format=Output,
+    )
+
+    actual_error: Exception | None = None
+    try:
+        value = response.value
+    except Exception as ex:
+        actual_error = ex
+        value = None
+    assert actual_error is None, f"expected filtered value to remain None; actual parse error: {actual_error!r}"
+    assert value is None
 
 
 class _FixedTokenizer:
@@ -1087,7 +1117,7 @@ async def test_service_storage_updates_session_handle_per_service_call_before_no
         response_id="resp_call_1",
     )
     mock_get_non_streaming_response = AsyncMock(
-        side_effect=[first_response, RuntimeError("service down")],
+        side_effect=[first_response, RuntimeError("service down"), RuntimeError("settlement down")],
     )
 
     agent = Agent(
@@ -1099,11 +1129,13 @@ async def test_service_storage_updates_session_handle_per_service_call_before_no
 
     with (
         patch.object(chat_client_base, "_get_non_streaming_response", new=mock_get_non_streaming_response),
-        pytest.raises(RuntimeError, match="service down"),
+        pytest.raises(RuntimeError, match=r"^service down$"),
     ):
         await agent.run("What's the weather in Seattle?", session=session)
 
-    assert mock_get_non_streaming_response.await_count == 2
+    # The third request is the best-effort settlement of the tool result that the failed request never carried.
+    # It fails too, so the handle stays on the last accepted response and the original error reaches the caller.
+    assert mock_get_non_streaming_response.await_count == 3
     assert session.service_session_id == "resp_call_1"
 
 
@@ -5379,6 +5411,131 @@ async def _psc_run(agent: Agent[Any], text: str, session: AgentSession, *, strea
 
 
 @_psc_stream_params
+async def test_psc_reuses_compaction_without_appending_summaries(stream: bool) -> None:
+    """Keep the compacted model view separate from append-only history."""
+
+    class RoundTripHistory(_PscSpyHistoryProvider):
+        async def get_messages(
+            self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
+        ) -> list[Message]:
+            messages = await super().get_messages(session_id, state=state, **kwargs)
+            return [Message.from_dict(message.to_dict()) for message in messages]
+
+    tool_calls = 28
+    summaries_before_compaction: list[set[str]] = []
+    strategy = ContextWindowCompactionStrategy(max_context_window_tokens=200_000, max_output_tokens=64_000)
+
+    async def track_compaction(messages: list[Message]) -> bool:
+        summaries_before_compaction.append({
+            message.text for message in messages if message.text.startswith("[Tool results:")
+        })
+        return await strategy(messages)
+
+    @tool(name="look", approval_mode="never_require")
+    def look(n: int) -> str:
+        return f"result {n} " + "x" * 12_000
+
+    provider = RoundTripHistory()
+    script: list[tuple[str, ...]] = [("call", f"c{n}", "look", f'{{"n": {n}}}') for n in range(1, tool_calls + 1)]
+    script.append(("text", "done"))
+    client = _PscSpyChatClient(provider=provider, script=script)
+    agent = Agent(
+        client=client,
+        tools=[look],
+        compaction_strategy=track_compaction,
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+
+    assert await _psc_run(agent, "Do the work.", session, stream=stream) == "done"
+    assert client.saves_before_call == list(range(tool_calls + 1))
+    assert provider.save_calls == tool_calls + 1
+
+    final_request = client.received_messages[-1]
+    summaries = [message.text for message in final_request if message.text.startswith("[Tool results:")]
+    assert summaries
+    assert {
+        "summaries_are_unique": len(summaries) == len(set(summaries)),
+        "initial_request_is_present": any(
+            message.role == "user" and message.text == "Do the work." for message in final_request
+        ),
+    } == {"summaries_are_unique": True, "initial_request_is_present": True}
+    stored = await provider.get_messages(session.session_id)
+    assert sum(message.text == "Do the work." for message in stored) == 1
+    assert sum(content.type == "function_result" for message in stored for content in message.contents) == tool_calls
+    assert not any(message.text.startswith("[Tool results:") for message in stored)
+    assert not any(message.additional_properties.get(EXCLUDED_KEY) for message in stored)
+    assert summaries_before_compaction[-1], "previous summaries should be reused before compaction runs again"
+
+
+@_psc_stream_params
+async def test_psc_compaction_accepts_opaque_metadata(stream: bool) -> None:
+    """Model-only compaction must not require provider metadata to support deepcopy."""
+
+    class OpaqueMetadata:
+        def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+            raise TypeError("opaque metadata does not support deepcopy")
+
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(provider=provider, script=[("text", "done")])
+    agent = Agent(
+        client=client,
+        compaction_strategy=TruncationStrategy(max_n=2, compact_to=2),
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    metadata = OpaqueMetadata()
+    await provider.save_messages(
+        session.session_id, [Message("assistant", ["prior"], additional_properties={"opaque": metadata})]
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=stream) == "done"
+    assert client.received_messages[0][0].additional_properties["opaque"] is metadata
+
+
+@_psc_stream_params
+async def test_psc_agent_trigger_does_not_mutate_appended_history(stream: bool) -> None:
+    """Keep consumed trigger metadata private across subsequent calls."""
+    strategy = AgentTriggeredCompactionStrategy(
+        TruncationStrategy(max_n=2, compact_to=2, preserve_first_user_group=True)
+    )
+
+    @tool(approval_mode="never_require")
+    def lookup() -> str:
+        return "result"
+
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(
+        provider=provider,
+        script=[("call", "compact", strategy.tool.name, "{}"), ("call", "lookup", "lookup", "{}"), ("text", "done")],
+    )
+    agent = Agent(
+        client=client,
+        tools=[strategy.tool, lookup],
+        compaction_strategy=strategy,
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    await provider.save_messages(
+        session.session_id,
+        [Message("user", ["original task"]), Message("assistant", ["obsolete planning detail"])],
+    )
+
+    assert await _psc_run(agent, "Continue", session, stream=stream) == "done"
+    trigger = next(
+        content
+        for message in provider.stored_messages
+        for content in message.contents
+        if content.type == "function_call" and content.call_id == "compact"
+    )
+    assert "_agent_compaction_trigger_consumed" not in trigger.additional_properties
+    assert "obsolete planning detail" not in [message.text for message in client.received_messages[-1]]
+
+
+@_psc_stream_params
 async def test_psc_flag_on_store_false_persists_after_each_service_call(stream: bool) -> None:
     """Mode A (flag on, service does not store): function-call turn is persisted before the final call."""
     provider = _PscSpyHistoryProvider()
@@ -5398,6 +5555,55 @@ async def test_psc_flag_on_store_false_persists_after_each_service_call(stream: 
     assert provider.get_calls >= 1
     # No service-side storage, so no conversation id is propagated.
     assert session.service_session_id is None
+
+
+@_psc_stream_params
+async def test_psc_retry_does_not_duplicate_history_saved_before_failure(stream: bool) -> None:
+    """Recovery appends the missing result to a per-call history snapshot without replaying its prefix."""
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(provider=provider, stores_by_default=False, script=_psc_function_call_script())
+    middleware_calls = 0
+
+    @chat_middleware
+    async def fail_after_tool_call(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        nonlocal middleware_calls
+        middleware_calls += 1
+        if middleware_calls == 2:
+            raise MiddlewareFailure("model failed after tool execution")
+        await call_next()
+
+    agent = Agent(
+        client=client,
+        tools=[_psc_lookup_weather],
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    client_kwargs = {"middleware": [fail_after_tool_call]}
+
+    async def run(prompt: str | None) -> str:
+        if stream:
+            chunks: list[str] = []
+            async for update in agent.run(prompt, session=session, stream=True, client_kwargs=client_kwargs):
+                chunks.append(update.text or "")
+            return "".join(chunks)
+        response = await agent.run(prompt, session=session, client_kwargs=client_kwargs)
+        return response.text
+
+    with pytest.raises(MiddlewareFailure, match="model failed after tool execution"):
+        await run("What's the weather in Seattle?")
+
+    persisted_before_retry = provider.stored_messages
+    assert [message.role for message in persisted_before_retry] == ["user", "assistant"]
+    assert persisted_before_retry[-1].contents[0].call_id == "call_1"
+
+    assert await run(None) == "It is sunny in Seattle."
+
+    retry_messages = client.received_messages[-1]
+    assert [message.role for message in retry_messages] == ["user", "assistant", "tool"]
+    assert retry_messages[0].text == "What's the weather in Seattle?"
+    assert retry_messages[1].contents[0].call_id == "call_1"
+    assert retry_messages[2].contents[0].result == "Weather in Seattle: sunny"
 
 
 @_psc_stream_params
@@ -5477,6 +5683,26 @@ async def test_psc_reuses_fides_prepared_history_for_first_service_call(stream: 
     assert provider.get_calls == 1
     assert any(message.text == "history-snapshot-1" for message in client.received_messages[0])
     assert all(message.text != "history-snapshot-2" for message in client.received_messages[0])
+
+
+@_psc_stream_params
+async def test_psc_prepared_history_preserves_interleaved_compaction_order(stream: bool) -> None:
+    class InsertNote:
+        async def __call__(self, messages: list[Message]) -> bool:
+            messages.insert(1, Message(role="assistant", contents=["note"]))
+            return True
+
+    provider = _PscSpyHistoryProvider()
+    provider._messages.extend([Message(role="user", contents=["first"]), Message(role="assistant", contents=["last"])])
+    client = _PscSpyChatClient(provider=provider, stores_by_default=False, script=[("text", "done")])
+    agent = Agent(
+        client=cast(SupportsChatGetResponse, client),
+        context_providers=[provider, CompactionProvider(before_strategy=InsertNote())],
+        require_per_service_call_history_persistence=True,
+    )
+
+    assert await _psc_run(agent, "Continue", agent.create_session(), stream=stream) == "done"
+    assert [message.text for message in client.received_messages[0]] == ["first", "note", "last", "Continue"]
 
 
 @_psc_stream_params

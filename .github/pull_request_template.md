@@ -1,3 +1,7 @@
+<!-- PR title format (Conventional Commits): <type>(<language>:<target>)[!]: <description>
+     e.g. "feat(python:core-mcp): add tool filtering", "fix(dotnet:workflows-declarative): handle empty input",
+     "ci: update actions". See CONTRIBUTING.md#pull-request-titles. -->
+
 ### Motivation & Context
 
 <!-- Thank you for your contribution to the Agent Framework repo!
@@ -60,4 +64,4 @@ AI assistance details:
 - [ ] All unit tests pass, and I have added new tests where possible
 - [ ] The PR follows the [Contribution Guidelines](https://github.com/microsoft/agent-framework/blob/main/CONTRIBUTING.md)
 - [ ] This PR links to an agreed issue with no competing open PR, or the Related Issue section documents a trivial-change or repository-automation exception.
-- [x] **This is not a breaking change.** If it _is_ a breaking change, add the `breaking change` label (or add "[BREAKING]" to the title prefix, before or after any language prefix) — a workflow keeps the label and title prefix in sync automatically.
+- [x] **This is not a breaking change.** If it _is_ a breaking change, add `!` before the colon in the PR title, for example `feat(python:core)!: ...`. A workflow adds the `breaking change` label.
