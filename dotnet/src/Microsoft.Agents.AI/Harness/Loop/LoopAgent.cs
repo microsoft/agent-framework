@@ -1,6 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -69,11 +71,13 @@ public sealed class LoopAgent : DelegatingAIAgent
 
     private readonly IReadOnlyList<LoopEvaluator> _evaluators;
     private readonly int _maxIterations;
+    private readonly long? _maxTokens;
+    private readonly TimeSpan? _maxDuration;
     private readonly bool _freshContextPerIteration;
     private readonly string? _onBehalfOfAuthorName;
     private readonly bool _excludeOnBehalfOfMessages;
     private readonly bool _nonStreamingReturnsLastResponseOnly;
-    private readonly System.Func<AgentSession, CancellationToken, ValueTask>? _sessionCreatedCallback;
+    private readonly Func<AgentSession, CancellationToken, ValueTask>? _sessionCreatedCallback;
     private readonly ILogger _logger;
 
     /// <summary>
@@ -83,8 +87,8 @@ public sealed class LoopAgent : DelegatingAIAgent
     /// <param name="evaluator">The <see cref="LoopEvaluator"/> that decides whether to re-invoke the agent.</param>
     /// <param name="options">Optional configuration for the loop. When <see langword="null"/>, defaults are used.</param>
     /// <param name="loggerFactory">Optional factory used to create the loop's logger.</param>
-    /// <exception cref="System.ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluator"/> is <see langword="null"/>.</exception>
-    /// <exception cref="System.ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluator"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
     public LoopAgent(AIAgent innerAgent, LoopEvaluator evaluator, LoopAgentOptions? options = null, ILoggerFactory? loggerFactory = null)
         : this(innerAgent, [Throw.IfNull(evaluator)], options, loggerFactory)
     {
@@ -100,9 +104,9 @@ public sealed class LoopAgent : DelegatingAIAgent
     /// </param>
     /// <param name="options">Optional configuration for the loop. When <see langword="null"/>, defaults are used.</param>
     /// <param name="loggerFactory">Optional factory used to create the loop's logger.</param>
-    /// <exception cref="System.ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluators"/> is <see langword="null"/>, or <paramref name="evaluators"/> contains a <see langword="null"/> element.</exception>
-    /// <exception cref="System.ArgumentException"><paramref name="evaluators"/> is empty.</exception>
-    /// <exception cref="System.ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="innerAgent"/> or <paramref name="evaluators"/> is <see langword="null"/>, or <paramref name="evaluators"/> contains a <see langword="null"/> element.</exception>
+    /// <exception cref="ArgumentException"><paramref name="evaluators"/> is empty.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="LoopAgentOptions.MaxIterations"/> is less than 1.</exception>
     public LoopAgent(AIAgent innerAgent, IEnumerable<LoopEvaluator> evaluators, LoopAgentOptions? options = null, ILoggerFactory? loggerFactory = null)
         : base(innerAgent)
     {
@@ -110,7 +114,7 @@ public sealed class LoopAgent : DelegatingAIAgent
         LoopEvaluator[] evaluatorArray = evaluators.ToArray();
         if (evaluatorArray.Length == 0)
         {
-            throw new System.ArgumentException("At least one evaluator must be supplied.", nameof(evaluators));
+            throw new ArgumentException("At least one evaluator must be supplied.", nameof(evaluators));
         }
 
         foreach (LoopEvaluator item in evaluatorArray)
@@ -121,6 +125,8 @@ public sealed class LoopAgent : DelegatingAIAgent
         this._evaluators = evaluatorArray;
 
         this._maxIterations = Throw.IfLessThan(options?.MaxIterations ?? DefaultMaxIterations, 1);
+        this._maxTokens = options?.MaxTokens;
+        this._maxDuration = options?.MaxDuration;
         this._freshContextPerIteration = options?.FreshContextPerIteration ?? false;
         this._onBehalfOfAuthorName = options?.OnBehalfOfAuthorName;
         this._excludeOnBehalfOfMessages = options?.ExcludeOnBehalfOfMessages ?? false;
@@ -159,6 +165,11 @@ public sealed class LoopAgent : DelegatingAIAgent
         IEnumerable<ChatMessage> currentMessages = initialMessages;
         int iteration = 0;
 
+        // Budget tracking (tokens and wall-clock time) for the whole run.
+        long tokensUsed = 0;
+        bool tokenUsageMissingLogged = false;
+        Stopwatch? budgetStopwatch = this._maxDuration.HasValue ? Stopwatch.StartNew() : null;
+
         // Aggregates the full transcript across iterations: each iteration's surfaced on-behalf-of input messages
         // followed by that iteration's response messages. Unused when only the final response is returned.
         List<ChatMessage> transcript = [];
@@ -175,10 +186,53 @@ public sealed class LoopAgent : DelegatingAIAgent
             // Run the wrapped agent using the context's session once it exists (it may have been replaced for a fresh
             // context), otherwise the resolved session for the first run.
             AgentSession activeSession = context?.Session ?? session;
-            AgentResponse response = await this.InnerAgent.RunAsync(currentMessages, activeSession, options, cancellationToken).ConfigureAwait(false);
+
+            // Compute the remaining budget time for this iteration so a hung call is cancelled.
+            TimeSpan? remaining = budgetStopwatch is not null
+                ? this._maxDuration!.Value - budgetStopwatch.Elapsed
+                : null;
+
+            if (remaining.HasValue && remaining.Value <= TimeSpan.Zero)
+            {
+                // Budget already exhausted: return without running the agent. With no prior response there is nothing to return.
+                if (context is null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    throw new OperationCanceledException("MaxDuration elapsed before the first iteration completed.");
+                }
+
+                AgentResponse exhaustedResult = this.BuildResult(context.LastResponse, transcript, aggregatedUsage);
+                (exhaustedResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.TimeBudgetExceeded;
+                return exhaustedResult;
+            }
+
+            using CancellationTokenSource? iterationCts = remaining.HasValue
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                : null;
+            iterationCts?.CancelAfter(remaining!.Value);
+            CancellationToken iterationToken = iterationCts?.Token ?? cancellationToken;
+
+            AgentResponse response;
+            try
+            {
+                response = await this.InnerAgent.RunAsync(currentMessages, activeSession, options, iterationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (context is not null && IsBudgetTimeout(iterationCts, cancellationToken))
+            {
+                // The in-flight call was cancelled by the duration budget; return the last completed response.
+                AgentResponse timeoutResult = this.BuildResult(context.LastResponse, transcript, aggregatedUsage);
+                (timeoutResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.TimeBudgetExceeded;
+                return timeoutResult;
+            }
+
             iteration++;
 
             UsageAggregator.Accumulate(ref aggregatedUsage, response.Usage);
+
+            if (this._maxTokens.HasValue)
+            {
+                tokensUsed += this.CountTokens(response.Usage, iteration, ref tokenUsageMissingLogged);
+            }
 
             // Record this iteration's on-behalf-of input (before the response it elicited) and the response itself.
             transcript.AddRange(currentSurfaced);
@@ -198,11 +252,28 @@ public sealed class LoopAgent : DelegatingAIAgent
                 return this.BuildResult(response, transcript, aggregatedUsage);
             }
 
+            // Budget pre-checks — run before the cap and evaluators so an expensive judge is not called once a budget is exhausted.
+            if (budgetStopwatch is not null && budgetStopwatch.Elapsed >= this._maxDuration)
+            {
+                AgentResponse budgetResult = this.BuildResult(response, transcript, aggregatedUsage);
+                (budgetResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.TimeBudgetExceeded;
+                return budgetResult;
+            }
+
+            if (this._maxTokens.HasValue && tokensUsed >= this._maxTokens.Value)
+            {
+                AgentResponse budgetResult = this.BuildResult(response, transcript, aggregatedUsage);
+                (budgetResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.TokenBudgetExceeded;
+                return budgetResult;
+            }
+
             // Enforce the global safety cap regardless of what the evaluators want.
             if (iteration >= this._maxIterations)
             {
                 this.LogMaxIterationsReached(iteration);
-                return this.BuildResult(response, transcript, aggregatedUsage);
+                AgentResponse capResult = this.BuildResult(response, transcript, aggregatedUsage);
+                (capResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.IterationCapReached;
+                return capResult;
             }
 
             // Ask the evaluators whether to continue; stop when none of them request a re-invocation.
@@ -210,6 +281,14 @@ public sealed class LoopAgent : DelegatingAIAgent
             if (!step.ShouldContinue)
             {
                 return this.BuildResult(response, transcript, aggregatedUsage);
+            }
+
+            // Re-check the duration budget so a slow evaluator cannot exhaust it and still start another iteration.
+            if (budgetStopwatch is not null && budgetStopwatch.Elapsed >= this._maxDuration)
+            {
+                AgentResponse budgetResult = this.BuildResult(response, transcript, aggregatedUsage);
+                (budgetResult.AdditionalProperties ??= new())[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.TimeBudgetExceeded;
+                return budgetResult;
             }
 
             currentMessages = step.Messages;
@@ -247,6 +326,11 @@ public sealed class LoopAgent : DelegatingAIAgent
         IEnumerable<ChatMessage> currentMessages = initialMessages;
         int iteration = 0;
 
+        // Budget tracking (tokens and wall-clock time) for the whole run.
+        long tokensUsed = 0;
+        bool tokenUsageMissingLogged = false;
+        Stopwatch? budgetStopwatch = this._maxDuration.HasValue ? Stopwatch.StartNew() : null;
+
         // The loop-synthesized on-behalf-of messages that drive the current iteration (none for the first iteration).
         IReadOnlyList<ChatMessage> currentSurfaced = [];
 
@@ -262,27 +346,82 @@ public sealed class LoopAgent : DelegatingAIAgent
             // for the first iteration). They are flushed lazily on the first inner update so they can be stamped with
             // that update's ResponseId/AgentId, keeping them grouped with the iteration for downstream mergers.
             bool surfacedPending = currentSurfaced.Count > 0;
-            await foreach (var update in this.InnerAgent.RunStreamingAsync(currentMessages, activeSession, options, cancellationToken).ConfigureAwait(false))
-            {
-                if (surfacedPending)
-                {
-                    foreach (ChatMessage surfaced in currentSurfaced)
-                    {
-                        yield return CreateOnBehalfOfUpdate(surfaced, update.ResponseId);
-                    }
 
-                    surfacedPending = false;
+            // Compute the remaining budget time for this iteration so a hung stream is cancelled.
+            TimeSpan? remaining = budgetStopwatch is not null
+                ? this._maxDuration!.Value - budgetStopwatch.Elapsed
+                : null;
+
+            if (remaining.HasValue && remaining.Value <= TimeSpan.Zero)
+            {
+                if (context is null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    throw new OperationCanceledException("MaxDuration elapsed before the first iteration completed.");
                 }
 
-                updates.Add(update);
-                yield return update;
+                yield break;
+            }
+
+            using CancellationTokenSource? iterationCts = remaining.HasValue
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                : null;
+            iterationCts?.CancelAfter(remaining!.Value);
+            CancellationToken iterationToken = iterationCts?.Token ?? cancellationToken;
+
+            bool budgetTimedOut = false;
+            IAsyncEnumerator<AgentResponseUpdate> enumerator = this.InnerAgent.RunStreamingAsync(currentMessages, activeSession, options, iterationToken).GetAsyncEnumerator(iterationToken);
+            try
+            {
+                while (true)
+                {
+                    bool hasNext;
+                    try
+                    {
+                        hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (context is not null && IsBudgetTimeout(iterationCts, cancellationToken))
+                    {
+                        // The in-flight stream was cancelled by the duration budget; stop with what was already yielded.
+                        budgetTimedOut = true;
+                        break;
+                    }
+
+                    if (!hasNext)
+                    {
+                        break;
+                    }
+
+                    AgentResponseUpdate update = enumerator.Current;
+                    if (surfacedPending)
+                    {
+                        foreach (ChatMessage surfaced in currentSurfaced)
+                        {
+                            yield return CreateOnBehalfOfUpdate(surfaced, update.ResponseId);
+                        }
+
+                        surfacedPending = false;
+                    }
+
+                    updates.Add(update);
+                    yield return update;
+                }
+            }
+            finally
+            {
+                await enumerator.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (budgetTimedOut)
+            {
+                yield break;
             }
 
             // The inner agent produced no updates this iteration; surface the on-behalf-of messages anyway. Since there
             // is no iteration response to inherit from, generate a ResponseId so they still group together downstream.
             if (surfacedPending)
             {
-                string fallbackResponseId = System.Guid.NewGuid().ToString("N");
+                string fallbackResponseId = Guid.NewGuid().ToString("N");
                 foreach (ChatMessage surfaced in currentSurfaced)
                 {
                     yield return CreateOnBehalfOfUpdate(surfaced, fallbackResponseId);
@@ -307,6 +446,18 @@ public sealed class LoopAgent : DelegatingAIAgent
                 yield break;
             }
 
+            // Budget pre-checks (no exit-reason stamping in streaming; consistent with the iteration cap).
+            if (this._maxTokens.HasValue)
+            {
+                tokensUsed += this.CountTokens(response.Usage, iteration, ref tokenUsageMissingLogged);
+            }
+
+            if ((budgetStopwatch is not null && budgetStopwatch.Elapsed >= this._maxDuration)
+                || (this._maxTokens.HasValue && tokensUsed >= this._maxTokens.Value))
+            {
+                yield break;
+            }
+
             // Enforce the global safety cap regardless of what the evaluators want.
             if (iteration >= this._maxIterations)
             {
@@ -317,6 +468,12 @@ public sealed class LoopAgent : DelegatingAIAgent
             // Ask the evaluators whether to continue; stop when none of them request a re-invocation.
             LoopNextStep step = await this.EvaluateAndBuildNextAsync(context, feedbackLog, initialSessionSnapshot, cancellationToken).ConfigureAwait(false);
             if (!step.ShouldContinue)
+            {
+                yield break;
+            }
+
+            // Re-check the duration budget so a slow evaluator cannot exhaust it and still start another iteration.
+            if (budgetStopwatch is not null && budgetStopwatch.Elapsed >= this._maxDuration)
             {
                 yield break;
             }
@@ -392,7 +549,7 @@ public sealed class LoopAgent : DelegatingAIAgent
         => new(message.Role, message.Contents)
         {
             AuthorName = message.AuthorName,
-            MessageId = message.MessageId is { Length: > 0 } messageId ? messageId : System.Guid.NewGuid().ToString("N"),
+            MessageId = message.MessageId is { Length: > 0 } messageId ? messageId : Guid.NewGuid().ToString("N"),
             ResponseId = responseId,
         };
 
@@ -426,7 +583,7 @@ public sealed class LoopAgent : DelegatingAIAgent
             string? latest = feedback.Count > 0 ? feedback[feedback.Count - 1] : null;
             if (!string.IsNullOrWhiteSpace(latest))
             {
-                var feedbackMessage = new ChatMessage(ChatRole.User, latest) { AuthorName = this._onBehalfOfAuthorName, MessageId = System.Guid.NewGuid().ToString("N") };
+                var feedbackMessage = new ChatMessage(ChatRole.User, latest) { AuthorName = this._onBehalfOfAuthorName, MessageId = Guid.NewGuid().ToString("N") };
                 messages.Add(feedbackMessage);
                 surfaced.Add(feedbackMessage);
             }
@@ -448,7 +605,7 @@ public sealed class LoopAgent : DelegatingAIAgent
             }
         }
 
-        return any ? new ChatMessage(ChatRole.User, body.ToString()) { AuthorName = this._onBehalfOfAuthorName, MessageId = System.Guid.NewGuid().ToString("N") } : null;
+        return any ? new ChatMessage(ChatRole.User, body.ToString()) { AuthorName = this._onBehalfOfAuthorName, MessageId = Guid.NewGuid().ToString("N") } : null;
     }
 
     /// <summary>
@@ -460,6 +617,12 @@ public sealed class LoopAgent : DelegatingAIAgent
         => this._nonStreamingReturnsLastResponseOnly
             ? lastResponse.ApplyAggregatedUsage(aggregatedUsage)
             : lastResponse.ApplyAggregatedUsage(aggregatedUsage, transcript);
+
+    /// <summary>
+    /// Returns whether a cancellation came from the duration budget's timeout rather than the caller's token.
+    /// </summary>
+    private static bool IsBudgetTimeout(CancellationTokenSource? iterationCts, CancellationToken callerToken)
+        => iterationCts?.IsCancellationRequested == true && !callerToken.IsCancellationRequested;
 
     private static bool HasPendingApprovalRequests(AgentResponse response)
     {
@@ -475,6 +638,38 @@ public sealed class LoopAgent : DelegatingAIAgent
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Returns the number of tokens reported by <paramref name="usage"/>: <see cref="UsageDetails.TotalTokenCount"/>, falling
+    /// back to <see cref="UsageDetails.InputTokenCount"/> plus <see cref="UsageDetails.OutputTokenCount"/>. When the response
+    /// carries no token counts, returns zero and logs a warning (once per run) because the token budget cannot be enforced.
+    /// </summary>
+    private long CountTokens(UsageDetails? usage, int iteration, ref bool tokenUsageMissingLogged)
+    {
+        if (usage is not null && (usage.TotalTokenCount.HasValue || usage.InputTokenCount.HasValue || usage.OutputTokenCount.HasValue))
+        {
+            return usage.TotalTokenCount ?? ((usage.InputTokenCount ?? 0) + (usage.OutputTokenCount ?? 0));
+        }
+
+        if (!tokenUsageMissingLogged)
+        {
+            tokenUsageMissingLogged = true;
+            this.LogTokenUsageMissing(iteration);
+        }
+
+        return 0;
+    }
+
+    private void LogTokenUsageMissing(int iteration)
+    {
+        if (this._logger.IsEnabled(LogLevel.Warning))
+        {
+            this._logger.LogWarning(
+                "LoopAgent has MaxTokens set to {MaxTokens}, but the inner agent's response for iteration {Iteration} reported no token usage, so the token budget cannot be enforced for that response.",
+                this._maxTokens,
+                iteration);
+        }
     }
 
     private void LogMaxIterationsReached(int iteration)

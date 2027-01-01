@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Shared.DiagnosticIds;
+using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI;
 
@@ -114,4 +115,69 @@ public sealed class LoopAgentOptions
     /// it fires multiple times, the most recent invocation carries the session the loop is currently using.
     /// </remarks>
     public Func<AgentSession, CancellationToken, ValueTask>? SessionCreatedCallback { get; set; }
+
+    /// <summary>Gets or sets the maximum total LLM token spend across all iterations, or <see langword="null"/> for unconstrained.</summary>
+    /// <remarks>
+    /// <para>
+    /// Counts the input and output tokens used by the inner agent. For each iteration, the loop reads
+    /// <c>TotalTokenCount</c> from the inner agent's <c>AgentResponse.Usage</c>, falling back to
+    /// <c>InputTokenCount + OutputTokenCount</c> when <c>TotalTokenCount</c> is absent. What is counted cannot be configured.
+    /// </para>
+    /// <para>
+    /// The budget covers only the loop agent's own usage. Usage by child agents that the inner agent invokes (for example
+    /// as tools or background agents) is not included, because child agents can run on different models with different
+    /// costs; applications that need to account for that usage should capture it explicitly. Tokens spent by
+    /// <see cref="LoopEvaluator"/> instances, including judge model calls made by <see cref="AIJudgeLoopEvaluator"/>, are
+    /// not counted either.
+    /// </para>
+    /// <para>
+    /// If the inner agent reports no token usage, the budget cannot be enforced, and the loop logs a warning (once per run).
+    /// When exceeded, the loop stamps <c>AgentResponse.AdditionalProperties["loop_exit_reason"] = "token_budget_exceeded"</c>
+    /// (non-streaming only) and returns the last response.
+    /// </para>
+    /// </remarks>
+    public long? MaxTokens
+    {
+        get;
+        set
+        {
+            if (value.HasValue)
+            {
+                _ = Throw.IfLessThanOrEqual(value.Value, 0, nameof(value));
+            }
+
+            field = value;
+        }
+    }
+
+    /// <summary>Gets or sets the maximum wall-clock duration for the entire loop run, or <see langword="null"/> for unconstrained.</summary>
+    /// <remarks>
+    /// <para>
+    /// The remaining duration is passed to each inner agent call as a cancellation timeout, so an in-flight call that
+    /// outlives the budget is cancelled. When a call is cancelled by the budget after at least one iteration has
+    /// completed, the loop returns the last response, stamping
+    /// <c>AgentResponse.AdditionalProperties["loop_exit_reason"] = "time_budget_exceeded"</c> (non-streaming only); if the
+    /// first iteration is cancelled, an <see cref="OperationCanceledException"/> is thrown. The duration is also checked
+    /// between iterations, after each call completes and again after the evaluators run, so no new iteration starts once it
+    /// is exceeded.
+    /// </para>
+    /// <para>
+    /// Evaluators are not interrupted by the budget; a run can exceed the duration by as long as an evaluator takes.
+    /// Callers that need a hard deadline over evaluators too should pass a <see cref="CancellationToken"/> that cancels
+    /// after a timeout (for example via <see cref="CancellationTokenSource.CancelAfter(TimeSpan)"/>).
+    /// </para>
+    /// </remarks>
+    public TimeSpan? MaxDuration
+    {
+        get;
+        set
+        {
+            if (value.HasValue)
+            {
+                _ = Throw.IfLessThanOrEqual(value.Value.Ticks, 0, nameof(value));
+            }
+
+            field = value;
+        }
+    }
 }
