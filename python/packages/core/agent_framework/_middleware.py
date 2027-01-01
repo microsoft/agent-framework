@@ -693,24 +693,31 @@ class ChatContext:
     Examples:
         .. code-block:: python
 
-            from agent_framework import ChatMiddleware, ChatContext
+            from collections.abc import Awaitable, Callable
+
+            from agent_framework import ChatContext, ChatMiddleware, ChatResponse
 
 
-            class TokenCounterMiddleware(ChatMiddleware):
-                async def process(self, context: ChatContext, call_next):
-                    print(f"Chat client: {context.chat_client.__class__.__name__}")
+            class ChatInspectionMiddleware(ChatMiddleware):
+                async def process(
+                    self,
+                    context: ChatContext,
+                    call_next: Callable[[], Awaitable[None]],
+                ) -> None:
+                    print(f"Chat client: {context.client.__class__.__name__}")
                     print(f"Messages: {len(context.messages)}")
-                    print(f"Model: {context.options.get('model')}")
+                    model = context.options.get("model") if context.options else None
+                    print(f"Model: {model}")
 
                     # Store metadata
-                    context.metadata["input_tokens"] = self.count_tokens(context.messages)
+                    context.metadata["message_count"] = len(context.messages)
 
                     # Continue execution
                     await call_next()
 
-                    # Access result and count output tokens
-                    if context.result:
-                        context.metadata["output_tokens"] = self.count_tokens(context.result)
+                    # Inspect the finalized result on non-streaming calls
+                    if isinstance(context.result, ChatResponse) and context.result.usage_details:
+                        context.metadata["usage_details"] = context.result.usage_details
     """
 
     def __init__(
@@ -893,26 +900,25 @@ class AgentMiddleware(ABC):
         AgentMiddleware is an abstract base class. You must subclass it and implement
         the ``process()`` method to create custom agent middleware.
 
+        Calling ``call_next()`` again repeats the agent run, including any completed
+        tool calls. For model request retries, see the provider-level example in
+        :class:`ChatMiddleware`.
+
     Examples:
+        Given a configured chat client named ``client``, log each agent invocation.
+
         .. code-block:: python
 
-            from agent_framework import AgentMiddleware, AgentContext, Agent
+            from agent_framework import Agent, AgentContext, AgentMiddleware
 
 
-            class RetryMiddleware(AgentMiddleware):
-                def __init__(self, max_retries: int = 3):
-                    self.max_retries = max_retries
-
+            class LoggingMiddleware(AgentMiddleware):
                 async def process(self, context: AgentContext, call_next):
-                    for attempt in range(self.max_retries):
-                        await call_next()
-                        if context.result and not context.result.is_error:
-                            break
-                        print(f"Retry {attempt + 1}/{self.max_retries}")
+                    print(f"Starting {context.agent.name}")
+                    await call_next()
 
 
-            # Use with an agent
-            agent = Agent(client=client, name="assistant", middleware=[RetryMiddleware()])
+            agent = Agent(client=client, name="assistant", middleware=[LoggingMiddleware()])
     """
 
     @abstractmethod
@@ -1082,6 +1088,23 @@ class ChatMiddleware(ABC):
                 name="assistant",
                 middleware=[SystemPromptMiddleware("You are a helpful assistant.")],
             )
+
+        To retry rate-limited model requests, configure retries on the provider client
+        instead of calling ``call_next()`` more than once. Each ``call_next()`` call repeats
+        the downstream chat middleware on messages it may already have changed. That includes
+        the history middleware that ``Agent`` adds after yours when
+        ``require_per_service_call_history_persistence`` is enabled. Provider retries resend
+        only the HTTP request. This example requires ``OPENAI_API_KEY`` and ``OPENAI_MODEL``.
+
+        .. code-block:: python
+
+            from agent_framework import Agent
+            from agent_framework.openai import OpenAIChatClient
+            from openai import AsyncOpenAI
+
+            # max_retries counts additional attempts after the first request.
+            client = OpenAIChatClient(async_client=AsyncOpenAI(max_retries=4))
+            agent = Agent(client=client)
     """
 
     @abstractmethod
