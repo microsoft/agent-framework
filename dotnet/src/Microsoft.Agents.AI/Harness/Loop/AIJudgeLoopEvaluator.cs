@@ -28,7 +28,9 @@ namespace Microsoft.Agents.AI;
 /// When the request is not yet answered, the evaluator returns feedback built from
 /// <see cref="AIJudgeLoopEvaluatorOptions.FeedbackMessageTemplate"/> with the judge's gap analysis substituted for
 /// <see cref="GapAnalysisPlaceholder"/>. How that feedback is delivered to the agent (and whether the session is
-/// reset) is decided by the <see cref="LoopAgent"/> that consumes this evaluator.
+/// reset) is decided by the <see cref="LoopAgent"/> that consumes this evaluator. When the request is answered, the
+/// evaluator records <c>"completed"</c> under the <c>"loop_exit_reason"</c> key of
+/// <see cref="LoopContext.AdditionalProperties"/>, which the <see cref="LoopAgent"/> copies to its response.
 /// </para>
 /// <para>
 /// The judge instructions act as a template: any occurrence of <see cref="CriteriaPlaceholder"/> is replaced with the
@@ -179,9 +181,10 @@ public sealed class AIJudgeLoopEvaluator : LoopEvaluator
             answered = !text.Contains(MoreVerdictMarker) && text.Contains(DoneVerdictMarker);
         }
 
-        // The request is answered: stop looping.
+        // The request is answered: record the exit reason and stop looping.
         if (answered)
         {
+            context.AdditionalProperties[LoopExitReason.AdditionalPropertiesKey] = LoopExitReason.Completed;
             return LoopEvaluation.Stop();
         }
 
