@@ -23,11 +23,14 @@ Why it is built this way:
 
 File lifetime and cleanup:
 - The uploaded file is a project resource. It outlives the workflow run and the process until it
-  is deleted, so this sample deletes every upload in a `finally` block. If the process is killed
-  first, delete the file yourself by using the printed file ID.
+  is deleted. This sample tries to delete each file ID it received in a `finally` block, whether
+  the workflow succeeds or fails.
+- Cleanup is best effort. If a deletion fails or the process is killed first, delete the file
+  yourself by using the printed file ID. If an upload request fails without returning an ID, the
+  service may still have stored the file, so check the project's files for a leftover `sales.csv`.
 - Keep the file until the workflow finishes, because the manager can invoke the analyst again.
-- This sample does not support checkpoint resume: the file ID is kept only in memory, and the file
-  is deleted when the run ends. To add it, save the file ID, restore it into the provider before
+- This sample does not support checkpoint resume: the file ID is kept only in memory, and cleanup
+  runs when the run ends. To add it, save the file ID, restore it into the provider before
   resuming, and postpone deletion until the resumed run completes.
 - The Code Interpreter container is separate and temporary. The service expires it, together with
   any files created in it, so download generated files that you want to keep.
@@ -116,7 +119,7 @@ class CodeInterpreterFiles(ContextProvider):
         context.extend_tools(self.source_id, [self._client.get_code_interpreter_tool(file_ids=[self._current_file_id])])
 
     async def delete_uploads(self) -> None:
-        """Delete every uploaded file, continuing if one deletion fails."""
+        """Try to delete each known upload, reporting failures so they can be deleted manually."""
         self._current_file_id = None
         for file_id in self._uploaded_file_ids:
             try:
@@ -128,7 +131,7 @@ class CodeInterpreterFiles(ContextProvider):
 
 
 async def main() -> None:
-    """Run the workflow, then delete the uploaded files."""
+    """Run the workflow, then clean up the uploaded files."""
     # 1. Create the client. All agents share it here. If yours use different clients, give
     #    CodeInterpreterFiles the one that the analyst uses.
     client = FoundryChatClient(
