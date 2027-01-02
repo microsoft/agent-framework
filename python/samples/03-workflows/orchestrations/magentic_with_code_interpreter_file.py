@@ -16,10 +16,12 @@ Why it is built this way:
   agent that will read the file, especially when the agents use different providers.
 - The file ID does not exist when the workflow is built, so it cannot be a fixed `tools=` value.
   Resolving it per invocation also keeps working after Magentic resets its participants.
-- The producer tool returns a short status, not the CSV, so this path keeps the file content out
-  of the workflow messages. Magentic does share each agent's reply with the others. The analyst is
-  told not to print raw rows, but that is only an instruction: filter its replies if rows must
-  never appear in them.
+- The producer tool returns a short status, not the CSV, so the handoff keeps the file content out
+  of the workflow messages.
+- This does not hide the data from the analyst's model. The Python it writes can return raw rows in
+  the tool output, and its replies are shared with the other agents. The instruction not to print
+  rows is not a safeguard. If rows must never reach a model, aggregate them in your backend code
+  and share only the aggregates.
 
 File lifetime and cleanup:
 - The uploaded file is a project resource. It outlives the workflow run and the process until it
@@ -36,6 +38,7 @@ File lifetime and cleanup:
   any files created in it, so download generated files that you want to keep.
 
 Prerequisites:
+- pip install agent-framework-foundry agent-framework-orchestrations
 - FOUNDRY_PROJECT_ENDPOINT must be your Microsoft Foundry Agent Service (V2) project endpoint.
 - FOUNDRY_MODEL must be a model deployment that supports the Code Interpreter tool.
 - Run `az login` before executing the sample. Your identity must be able to upload and delete files.
@@ -121,13 +124,16 @@ class CodeInterpreterFiles(ContextProvider):
     async def delete_uploads(self) -> None:
         """Try to delete each known upload, reporting failures so they can be deleted manually."""
         self._current_file_id = None
-        for file_id in self._uploaded_file_ids:
-            try:
-                await self._client.client.files.delete(file_id)
+        file_ids, self._uploaded_file_ids = self._uploaded_file_ids, []
+        # Attempt every deletion before printing, so an output error cannot skip the remaining files.
+        results = await asyncio.gather(
+            *(self._client.client.files.delete(file_id) for file_id in file_ids), return_exceptions=True
+        )
+        for file_id, result in zip(file_ids, results, strict=True):
+            if isinstance(result, BaseException):
+                print(f"[Could not delete {file_id}; delete it manually: {result}]")
+            else:
                 print(f"[Deleted uploaded file {file_id}]")
-            except Exception as ex:
-                print(f"[Could not delete {file_id}; delete it manually: {ex}]")
-        self._uploaded_file_ids.clear()
 
 
 async def main() -> None:
@@ -192,15 +198,17 @@ async def main() -> None:
     )
     print(f"Task: {task}")
 
-    # 5. Run the workflow. Delete the uploads only once no agent can need them anymore.
+    # 5. Run the workflow. The `async with` block closes the stream before cleanup starts, even if
+    #    reading it fails, so the local run is asked to stop before the uploads are deleted.
     try:
         last_executor_id: str | None = None
-        async for event in workflow.run(task, stream=True):
-            if event.type in ("intermediate", "output"):
-                if event.executor_id != last_executor_id:
-                    print(f"\n- {event.executor_id}: ", end="", flush=True)
-                    last_executor_id = event.executor_id
-                print(cast(AgentResponseUpdate, event.data).text, end="", flush=True)
+        async with workflow.run(task, stream=True) as stream:
+            async for event in stream:
+                if event.type in ("intermediate", "output"):
+                    if event.executor_id != last_executor_id:
+                        print(f"\n- {event.executor_id}: ", end="", flush=True)
+                        last_executor_id = event.executor_id
+                    print(cast(AgentResponseUpdate, event.data).text, end="", flush=True)
         print()
     finally:
         try:

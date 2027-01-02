@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
+from agent_framework import ResponseStream
 from agent_framework.exceptions import ChatClientException
 from agent_framework.foundry import FoundryChatClient
 from openai import AsyncOpenAI
@@ -229,3 +230,51 @@ async def test_failed_deletion_reports_the_file_id(
 
     assert service.delete_requests == [_FILE_ID]
     assert f"Could not delete {_FILE_ID}; delete it manually" in capsys.readouterr().out
+
+
+async def test_every_upload_is_deleted_before_results_are_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = _FakeService()
+    _use_service(monkeypatch, service)
+    files = sample_module.CodeInterpreterFiles(sample_module.FoundryChatClient())
+    files._uploaded_file_ids = ["file-1", "file-2"]
+
+    def broken_print(*args: Any, **kwargs: Any) -> None:
+        raise BrokenPipeError
+
+    monkeypatch.setattr(sample_module, "print", broken_print, raising=False)
+
+    with pytest.raises(BrokenPipeError):
+        await files.delete_uploads()
+
+    assert sorted(service.delete_requests) == ["file-1", "file-2"]
+
+
+async def test_workflow_stream_is_closed_before_uploads_are_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = _FakeService()
+    _use_service(monkeypatch, service)
+    order: list[str] = []
+    close_stream = ResponseStream.close
+    delete_uploads = sample_module.CodeInterpreterFiles.delete_uploads
+
+    async def record_close(self: Any, exc: BaseException | None = None) -> None:
+        await close_stream(self, exc)
+        order.append("closed")
+
+    async def record_delete(self: Any) -> None:
+        order.append("deleting")
+        await delete_uploads(self)
+
+    def fail_on_agent_output(*args: Any, **kwargs: Any) -> None:
+        if args and "DataProducerAgent" in str(args[0]):
+            order.append("output failed")
+            raise BrokenPipeError
+
+    monkeypatch.setattr(ResponseStream, "close", record_close)
+    monkeypatch.setattr(sample_module.CodeInterpreterFiles, "delete_uploads", record_delete)
+    monkeypatch.setattr(sample_module, "print", fail_on_agent_output, raising=False)
+
+    with pytest.raises(BrokenPipeError):
+        await sample_module.main()
+
+    assert "closed" in order[order.index("output failed") : order.index("deleting")]
+    assert service.delete_requests == [_FILE_ID]
