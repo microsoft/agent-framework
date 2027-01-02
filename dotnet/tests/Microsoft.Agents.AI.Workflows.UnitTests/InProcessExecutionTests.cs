@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +17,439 @@ namespace Microsoft.Agents.AI.Workflows.UnitTests;
 /// </summary>
 public class InProcessExecutionTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FailedSuperStep_DiscardsPendingStateAsync(bool checkpointing, bool cancel)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        PendingStateExecutor executor = new(cancel ? cancellation : null);
+        Workflow workflow = new WorkflowBuilder(executor).Build();
+        InProcessExecutionEnvironment environment = checkpointing
+            ? InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory())
+            : InProcessExecution.Lockstep;
+        await using Run run = await environment.RunAsync(workflow, 0);
+        Assert.Null(executor.ObservedState);
+
+        // Act
+        await run.ResumeAsync(cancellation.Token, 1);
+        await run.ResumeAsync(default, 2);
+
+        // Assert
+        Assert.Equal(0, executor.ObservedState);
+        await run.ResumeAsync(default, 3);
+        Assert.Equal(2, executor.ObservedState);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedSuperStep_AllowsCheckpointRestoreAsync(bool cancel)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        PendingStateExecutor executor = new(cancel ? cancellation : null);
+        Workflow workflow = new WorkflowBuilder(executor).Build();
+        InProcessExecutionEnvironment environment = InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory());
+        await using Run run = await environment.RunAsync(workflow, 0);
+        CheckpointInfo checkpoint = Assert.Single(run.Checkpoints);
+
+        // Act
+        await run.ResumeAsync(cancellation.Token, 1);
+        await run.RestoreCheckpointAsync(checkpoint);
+        await run.ResumeAsync(default, 2);
+
+        // Assert
+        Assert.Equal(0, executor.ObservedState);
+    }
+
+    private sealed class PendingStateExecutor(CancellationTokenSource? cancellation) : Executor<int>("stateful"), IResettableExecutor
+    {
+        public int? ObservedState { get; private set; }
+
+        public ValueTask ResetAsync() => default;
+
+        public override async ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            this.ObservedState = await context.ReadStateAsync<int?>("value", cancellationToken: cancellationToken);
+            await context.QueueStateUpdateAsync("value", message, cancellationToken: cancellationToken);
+            if (message == 1)
+            {
+                cancellation?.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("The superstep failed after queuing state.");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancelledSuperStep_ReturningHandlerDiscardsStateAsync(bool checkpointing)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        SuperstepStateExecutor executor = new("start", cancellation) { CancelWithoutThrowing = true };
+        Workflow workflow = new WorkflowBuilder(executor).Build();
+        InProcessExecutionEnvironment environment = checkpointing
+            ? InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory())
+            : InProcessExecution.Lockstep;
+        await using Run run = await environment.RunAsync(workflow, 0);
+
+        // Act
+        await run.ResumeAsync(cancellation.Token, 1);
+        await run.ResumeAsync(default, 2);
+
+        // Assert
+        Assert.Equal(0, executor.ObservedState);
+        if (checkpointing)
+        {
+            Assert.Equal(2, run.Checkpoints.Count);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FailedSuperStep_DiscardsDownstreamMessagesAsync(bool checkpointing, bool cancel)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        SuperstepStateExecutor source = new("source", cancel ? cancellation : null) { ForwardMessages = true };
+        List<int> deliveries = [];
+        Func<int, int> collect = message => { deliveries.Add(message); return message; };
+        var target = collect.BindAsExecutor("target");
+        Workflow workflow = new WorkflowBuilder(source).AddEdge(source, target).Build();
+        InProcessExecutionEnvironment environment = checkpointing
+            ? InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory())
+            : InProcessExecution.Lockstep;
+        await using Run run = await environment.RunAsync(workflow, 0);
+        Assert.Equal([0], deliveries);
+
+        // Act
+        await run.ResumeAsync(cancellation.Token, 1);
+        await run.ResumeAsync(default, 2);
+
+        // Assert
+        Assert.Equal([0, 2], deliveries);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task FailedSuperStep_PreservesSuccessfulLifecycleStateAsync(int lifecycle, bool cancel)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        SuperstepStateExecutor executor = new("stateful", cancel ? cancellation : null);
+        WorkflowBuilder builder;
+        if (lifecycle == 1)
+        {
+            SuperstepStateExecutor start = new("start", cancel ? cancellation : null) { ForwardMessages = true };
+            builder = new WorkflowBuilder(start).AddEdge(start, executor);
+        }
+        else
+        {
+            builder = new WorkflowBuilder(executor);
+        }
+        Workflow workflow = builder.Build();
+        InProcessExecutionEnvironment environment = InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory());
+        await using Run run = await environment.RunAsync(workflow, lifecycle == 2 ? 0 : 1, cancellationToken: cancellation.Token);
+        if (lifecycle == 2)
+        {
+            await run.RestoreCheckpointAsync(run.Checkpoints[0]);
+            await run.ResumeAsync(cancellation.Token, 1);
+        }
+
+        // Act
+        await run.ResumeAsync(default, 2);
+
+        // Assert
+        Assert.Equal(lifecycle == 2 ? 43 : 42, executor.ObservedState);
+        Assert.Equal(1, executor.Initializations);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task CancelledSuperStep_HookDiscardsStateAndAllowsRestoreAsync(bool checkpointHook, bool returnNormally)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        SuperstepStateExecutor executor = new("stateful", cancellation)
+        {
+            CancelInCheckpointHook = checkpointHook,
+            CancelWithoutThrowing = returnNormally
+        };
+        Workflow workflow = new WorkflowBuilder(executor).Build();
+        InProcessExecutionEnvironment environment = InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory());
+        await using Run run = await environment.RunAsync(workflow, 0);
+        CheckpointInfo checkpoint = Assert.Single(run.Checkpoints);
+        executor.CancelInHook = true;
+
+        // Act
+        await run.ResumeAsync(cancellation.Token, 2);
+        Assert.Equal(checkpoint, Assert.Single(run.Checkpoints));
+        executor.CancelInHook = false;
+        await run.ResumeAsync(default, 3);
+
+        // Assert: only the general failure path reports a workflow error.
+        Assert.DoesNotContain(run.OutgoingEvents, e => e is WorkflowErrorEvent);
+        Assert.Equal(0, executor.ObservedState);
+        await run.RestoreCheckpointAsync(checkpoint);
+        await run.ResumeAsync(default, 4);
+        Assert.Equal(43, executor.ObservedState);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FailedSuperStep_ConflictingLifecycleStateIsReportedAndDiscardedAsync(bool handlerFails, bool restore)
+    {
+        // Arrange: the first input commits state; the trigger initializes two executors whose lifecycle
+        // writes conflict on a shared key.
+        ConflictRoutingExecutor start = new(handlerFails);
+        ConflictingInitExecutor first = new("first", 1);
+        ConflictingInitExecutor second = new("second", 2);
+        Workflow workflow = new WorkflowBuilder(start).AddFanOutEdge(start, [first, second]).Build();
+        InProcessExecutionEnvironment environment = InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory());
+        await using Run run = await environment.RunAsync(workflow, 1);
+        CheckpointInfo committed = Assert.Single(run.Checkpoints);
+        Assert.DoesNotContain(run.NewEvents, e => e is WorkflowErrorEvent);
+
+        // Act
+        await run.ResumeAsync(default, ConflictRoutingExecutor.Trigger);
+        List<Exception?> errors = run.NewEvents.OfType<WorkflowErrorEvent>().Select(e => e.Exception).ToList();
+
+        // Assert: a failing handler skips step publication, so only cleanup publishes the conflicting writes.
+        // Otherwise step publication fails first and cleanup reports the conflict again for the retained writes.
+        Assert.Equal(2, errors.Count);
+        if (handlerFails)
+        {
+            TargetInvocationException handlerError = Assert.IsType<TargetInvocationException>(errors[0]);
+            Assert.Equal(ConflictRoutingExecutor.FailureMessage, handlerError.InnerException?.Message);
+        }
+        else
+        {
+            AssertConflict(errors[0]);
+        }
+        AssertConflict(errors[1]);
+        Assert.Equal(committed, Assert.Single(run.Checkpoints));
+        Assert.Equal(0, first.Deliveries + second.Deliveries);
+
+        // Act: restore immediately, or continue on the live run.
+        if (restore)
+        {
+            await run.RestoreCheckpointAsync(committed);
+        }
+        await run.ResumeAsync(default, 2);
+        await run.ResumeAsync(default, 3);
+
+        // Assert: committed state survived the failure and a later write is published.
+        Assert.DoesNotContain(run.NewEvents, e => e is WorkflowErrorEvent);
+        Assert.Equal([null, 1, 1, 2], start.ObservedCommitted);
+
+        static void AssertConflict(Exception? error)
+        {
+            InvalidOperationException conflict = Assert.IsType<InvalidOperationException>(error);
+            Assert.Equal("Expected exactly one update for key 'value'.", conflict.Message);
+        }
+    }
+
+    private sealed class ConflictRoutingExecutor(bool failAfterRouting) : Executor<int>("start"), IResettableExecutor
+    {
+        public const int Trigger = 10;
+        public const string FailureMessage = "Failure after routing to conflicting initializers.";
+
+        protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
+            => base.ConfigureProtocol(protocolBuilder).SendsMessage<int>();
+
+        public List<int?> ObservedCommitted { get; } = [];
+
+        public ValueTask ResetAsync() => default;
+
+        public override async ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            this.ObservedCommitted.Add(await context.ReadStateAsync<int?>("committed", cancellationToken: cancellationToken));
+            if (message != Trigger)
+            {
+                await context.QueueStateUpdateAsync("committed", message, cancellationToken: cancellationToken);
+                return;
+            }
+
+            await context.SendMessageAsync(message, cancellationToken: cancellationToken);
+            if (failAfterRouting)
+            {
+                throw new InvalidOperationException(FailureMessage);
+            }
+        }
+    }
+
+    private sealed class ConflictingInitExecutor(string id, int value) : Executor<int>(id), IResettableExecutor
+    {
+        public int Deliveries { get; private set; }
+
+        public ValueTask ResetAsync() => default;
+
+        protected internal override ValueTask InitializeAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
+            => context.QueueStateUpdateAsync("value", value, "shared", cancellationToken);
+
+        public override ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            this.Deliveries++;
+            return default;
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentRoutes_InitializeColdTargetOnceAsync()
+    {
+        // Arrange: two routes reach the same cold target in one superstep. The first initialization
+        // blocks until the other route has requested the target, so both requests overlap it.
+        using ManualResetEventSlim routeRequested = new();
+        ColdTargetExecutor target = new(routeRequested);
+        Func<int, int> forward = message => message;
+        var start = forward.BindAsExecutor("start");
+        ConcurrentRouteExecutor left = new("left", routeRequested);
+        ConcurrentRouteExecutor right = new("right", routeRequested);
+        Workflow workflow = new WorkflowBuilder(start)
+            .AddFanOutEdge(start, [left, right])
+            .AddEdge(left, target)
+            .AddEdge(right, target)
+            .Build();
+
+        // Act
+        await using Run run = await InProcessExecution.Lockstep.RunAsync(workflow, 1);
+
+        // Assert
+        Assert.True(target.OverlappedRoute);
+        Assert.Equal(1, target.Initializations);
+        Assert.Equal(2, target.Deliveries);
+        Assert.DoesNotContain(run.OutgoingEvents, e => e is WorkflowErrorEvent);
+    }
+
+    private sealed class ConcurrentRouteExecutor(string id, ManualResetEventSlim routeRequested) : Executor<int>(id), IResettableExecutor
+    {
+        protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
+            => base.ConfigureProtocol(protocolBuilder).SendsMessage<int>();
+
+        public ValueTask ResetAsync() => default;
+
+        // Route from a thread-pool thread so one route can block in initialization while the other proceeds.
+        public override ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+            => new(Task.Run(() => this.RouteAsync(message, context, cancellationToken), cancellationToken));
+
+        private async Task RouteAsync(int message, IWorkflowContext context, CancellationToken cancellationToken)
+        {
+            // The first route is blocked inside the target's initialization until this signal, so only the
+            // other route can set it, and only after it has requested the target.
+            ValueTask send = context.SendMessageAsync(message, cancellationToken: cancellationToken);
+            routeRequested.Set();
+            await send;
+        }
+    }
+
+    private sealed class ColdTargetExecutor(ManualResetEventSlim routeRequested) : Executor<int>("target"), IResettableExecutor
+    {
+        private int _initializations;
+        private int _deliveries;
+
+        public int Initializations => Volatile.Read(ref this._initializations);
+        public int Deliveries => Volatile.Read(ref this._deliveries);
+        public bool OverlappedRoute { get; private set; }
+
+        public ValueTask ResetAsync() => default;
+
+        protected internal override ValueTask InitializeAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref this._initializations) == 1)
+            {
+                this.OverlappedRoute = routeRequested.Wait(TimeSpan.FromSeconds(30), cancellationToken);
+            }
+
+            return context.QueueStateUpdateAsync("value", 42, cancellationToken: cancellationToken);
+        }
+
+        public override ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref this._deliveries);
+            return default;
+        }
+    }
+
+    private sealed class SuperstepStateExecutor(string id, CancellationTokenSource? cancellation) : Executor<int>(id), IResettableExecutor
+    {
+        protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
+            => base.ConfigureProtocol(protocolBuilder).SendsMessage<int>();
+
+        public bool CancelWithoutThrowing { get; init; }
+        public bool ForwardMessages { get; init; }
+        public bool CancelInCheckpointHook { get; init; }
+        public bool CancelInHook { get; set; }
+        public int? ObservedState { get; private set; }
+        public int Initializations { get; private set; }
+
+        public ValueTask ResetAsync() => default;
+
+        protected internal override ValueTask InitializeAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            this.Initializations++;
+            return context.QueueStateUpdateAsync("value", 42, cancellationToken: cancellationToken);
+        }
+
+        protected internal override ValueTask OnCheckpointRestoredAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
+            => context.QueueStateUpdateAsync("value", 43, cancellationToken: cancellationToken);
+
+        protected internal override ValueTask OnMessageDeliveryStartingAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
+            => this.CancelInHook && !this.CancelInCheckpointHook ? this.CancelHookAsync(context, cancellationToken) : default;
+
+        protected internal override ValueTask OnCheckpointingAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
+            => this.CancelInHook && this.CancelInCheckpointHook ? this.CancelHookAsync(context, cancellationToken) : default;
+
+        private async ValueTask CancelHookAsync(IWorkflowContext context, CancellationToken cancellationToken)
+        {
+            await context.QueueStateUpdateAsync("value", -1, cancellationToken: cancellationToken);
+            cancellation!.Cancel();
+            if (!this.CancelWithoutThrowing)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+
+        public override async ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            this.ObservedState = await context.ReadStateAsync<int?>("value", cancellationToken: cancellationToken);
+            await context.QueueStateUpdateAsync("value", message, cancellationToken: cancellationToken);
+            if (this.ForwardMessages)
+            {
+                await context.SendMessageAsync(message, cancellationToken: cancellationToken);
+            }
+            if (message == 1)
+            {
+                cancellation?.Cancel();
+                if (this.CancelWithoutThrowing)
+                {
+                    return;
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("Failure after state and message writes.");
+            }
+        }
+    }
+
     /// <summary>
     /// The non-streaming version (RunAsync) should execute the workflow and produce events,
     /// similar to the streaming version (StreamAsync + TrySendMessageAsync).
