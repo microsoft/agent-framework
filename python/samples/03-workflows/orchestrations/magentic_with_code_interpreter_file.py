@@ -7,25 +7,28 @@ What it does:
   uploads it through the *receiving* agent's client.
 - DataAnalystAgent analyzes the CSV with the hosted Code Interpreter tool. A context provider
   adds the tool, configured with the uploaded file ID, each time the agent is invoked.
-- The Magentic manager decides who speaks next and only ever sees short text messages.
+- The Magentic manager decides who speaks next. The handoff itself adds no CSV content to messages.
 
 Why it is built this way:
 - Workflow state and local files live in your process. The hosted Code Interpreter cannot read
-  them; it only sees files listed in the `file_ids` of its tool configuration.
+  them, so the file must be uploaded and listed in the `file_ids` of its tool configuration.
 - File IDs belong to the service and project that issued them. Upload with the client of the
   agent that will read the file, especially when the agents use different providers.
 - The file ID does not exist when the workflow is built, so it cannot be a fixed `tools=` value.
   Resolving it per invocation also keeps working after Magentic resets its participants.
-- The producer tool returns a short status, not the CSV, so the file content is never added to
-  the workflow messages. The analyst's instructions also ask it not to print raw rows.
+- The producer tool returns a short status, not the CSV, so this path keeps the file content out
+  of the workflow messages. Magentic does share each agent's reply with the others. The analyst is
+  told not to print raw rows, but that is only an instruction: filter its replies if rows must
+  never appear in them.
 
 File lifetime and cleanup:
 - The uploaded file is a project resource. It outlives the workflow run and the process until it
   is deleted, so this sample deletes every upload in a `finally` block. If the process is killed
   first, delete the file yourself by using the printed file ID.
-- Keep the file until the workflow finishes, because the manager can invoke the analyst again. To
-  resume from a checkpoint in another process, persist the file ID and delete the file only after
-  the resumed run completes.
+- Keep the file until the workflow finishes, because the manager can invoke the analyst again.
+- This sample does not support checkpoint resume: the file ID is kept only in memory, and the file
+  is deleted when the run ends. To add it, save the file ID, restore it into the provider before
+  resuming, and postpone deletion until the resumed run completes.
 - The Code Interpreter container is separate and temporary. The service expires it, together with
   any files created in it, so download generated files that you want to keep.
 
@@ -197,8 +200,10 @@ async def main() -> None:
                 print(cast(AgentResponseUpdate, event.data).text, end="", flush=True)
         print()
     finally:
-        await analyst_files.delete_uploads()
-        await client.close()
+        try:
+            await analyst_files.delete_uploads()
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":
